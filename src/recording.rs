@@ -478,6 +478,18 @@ pub fn apply_known(mut outcome: DiffOutcome, entries: &[Value]) -> DiffOutcome {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_coverage_line_counts_one_line_in_the_singular() {
+        assert_eq!(
+            coverage_line(&json!({"lines": 1, "reached": 1})).as_deref(),
+            Some("the recorded cases ran 1 of the original's 1 line (100%)")
+        );
+        assert_eq!(
+            coverage_line(&json!({"lines": 4, "reached": 3})).as_deref(),
+            Some("the recorded cases ran 3 of the original's 4 lines (75%)")
+        );
+    }
+
     fn outcome() -> DiffOutcome {
         DiffOutcome {
             total: 3,
