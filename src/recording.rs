@@ -133,8 +133,10 @@ pub fn coverage_line(c: &Value) -> Option<String> {
     }
     // `{:.0}` rounds 99.9% up to `100%`, which reads as full coverage while a line never ran:
     // below 100 the share is floored, and it only prints `100%` when every line ran.
+    // A one-line unit reads "1 line", like every other count (issue #855).
     let mut line = format!(
-        "the recorded cases ran {reached} of the original's {lines} lines ({})",
+        "the recorded cases ran {reached} of the original's {} ({})",
+        crate::report::count(lines as usize, "line"),
         percent(reached, lines)
     );
     if !missed.is_empty() {

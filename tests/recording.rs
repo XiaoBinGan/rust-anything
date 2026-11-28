@@ -449,6 +449,48 @@ fn record_prints_one_case_in_the_singular() {
 }
 
 #[test]
+fn the_coverage_line_counts_one_line_in_the_singular() {
+    // Issue #855: a one-line unit said "1 of the original's 1 lines".
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "one-line",
+        &[
+            (
+                "package.json",
+                "{\"name\": \"one\", \"type\": \"module\"}\n",
+            ),
+            ("one.ts", "export function one(): number { return 1 }\n"),
+        ],
+    );
+    let cli = env!("CARGO_BIN_EXE_rust-anything");
+    let crate_dir = root.join("port");
+    let run = |args: &[&std::ffi::OsStr]| {
+        let out = Command::new(cli).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&[
+        "bridge".as_ref(),
+        root.as_os_str(),
+        "one.ts".as_ref(),
+        "--out".as_ref(),
+        crate_dir.as_os_str(),
+    ]);
+    let printed = run(&["record".as_ref(), crate_dir.as_os_str()]);
+    let coverage = recording::saved_coverage(&crate_dir);
+    std::fs::remove_dir_all(&root).unwrap();
+    let coverage = coverage.expect("record saves coverage");
+    assert_eq!(coverage["lines"], 1, "{coverage}");
+    assert!(
+        printed.contains("of the original's 1 line ("),
+        "one line reads singular: {printed}"
+    );
+    assert!(!printed.contains("1 lines"), "{printed}");
+}
+
+#[test]
 fn record_count_zero_without_inputs_is_refused_and_keeps_the_cases() {
     // `--count 0` with nothing else to record used to replace cases.jsonl with an empty file and
     // exit 0, losing the earlier recording.
