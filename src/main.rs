@@ -26,7 +26,7 @@ use rust_anything::{
 #[command(
     name = "rust-anything",
     version,
-    about = "Rewrite TypeScript/JavaScript, Python, C, Go, Ruby, Java, Kotlin, PHP, C# or PowerShell apps in Rust, one verified piece at a time",
+    about = "Rewrite TypeScript/JavaScript, Python, C, Go, Ruby, Java, Kotlin, PHP, C#, PowerShell or Swift apps in Rust, one verified piece at a time",
     after_help = "Loop per unit: analyze -> bridge -> record -> port src/port.rs -> build -> diff -> shadow -> gate\nOnly the slow part: go --agent claude -- <workload>, then enable/disable and report"
 )]
 struct Cli {
@@ -174,6 +174,12 @@ enum Cmd {
         /// Stop pinning the clock and random numbers.
         #[arg(long)]
         no_pin_clock: bool,
+        /// Run the original with no network, its repository read-only and CPU and memory limits
+        /// (RUST_ANYTHING_SANDBOX_CPU seconds, 600 by default; RUST_ANYTHING_SANDBOX_MEMORY_MB,
+        /// 4096, Linux only): bubblewrap on Linux, sandbox-exec on macOS. Fails when the tool
+        /// is missing rather than recording unsandboxed.
+        #[arg(long)]
+        sandbox: bool,
     },
     /// 3b. Build the crate's native module for its language (napi-rs `.node` or wasm-bindgen output
     /// for TS/JS, a PyO3 extension for Python, a shared library for the others) or, with
@@ -400,7 +406,7 @@ enum Cmd {
         /// `<crate>/shadow/<name>.shadow.ts` (TypeScript), `<crate>/shadow/<name>_shadow.py`
         /// (Python), `<crate>/shadow/<name>_shadow.c` (C), `<crate>/go/shadow/<pkg>.go` (Go),
         /// `<crate>/ruby/<lib>_shadow.rb` (Ruby), and a folder, `<crate>/java/`, for Java and
-        /// Kotlin. PHP, C# and PowerShell have no shadow module yet and stop with an error.
+        /// Kotlin. PHP, C#, PowerShell and Swift have no shadow module yet and stop with an error.
         #[arg(long, short)]
         out: Option<PathBuf>,
     },
@@ -477,8 +483,8 @@ enum Cmd {
         json: bool,
     },
     /// Map the port: every unit of the original, the crate that ports it, its cases and last
-    /// diff, the whole app's glue, and which recordings the original changed past since they
-    /// were made. Commit the map (`--write`) to see upstream changes in it.
+    /// diff, its last switch from the audit log, the whole app's glue, and which recordings the
+    /// original changed past since they were made. Commit the map (`--write`) to see upstream changes in it.
     Map {
         /// Repository root.
         #[arg(default_value = ".")]
@@ -492,6 +498,16 @@ enum Cmd {
         /// Exit 1 when the original changed since any port was recorded.
         #[arg(long)]
         check: bool,
+        /// Print the machine-readable report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The audit log (rust/audit.jsonl): every enable, disable, app wire and app lift, and each
+    /// gate result, oldest first, with the time, the version and the commit.
+    Log {
+        /// Repository root, or a crate folder made by `bridge`.
+        #[arg(default_value = ".")]
+        repo: PathBuf,
         /// Print the machine-readable report as JSON.
         #[arg(long)]
         json: bool,
@@ -528,7 +544,8 @@ enum AppCmd {
         /// Repository root.
         #[arg(default_value = ".")]
         repo: PathBuf,
-        /// Extra cases: JSONL of `{"name", "args": [...], "stdin", "env": {...}, "files": {path: text}}`.
+        /// Extra cases: JSONL of `{"name", "args": [...], "stdin", "env": {...}, "files": {path: text},
+        /// "remove": [paths]}`. `remove` deletes paths from the `--fresh` copy before the case runs.
         #[arg(long)]
         inputs: Option<PathBuf>,
         /// Normalizer: `timestamps`, `uuids`, `key-order`, or `name=regex` for your own. Repeatable;
@@ -638,6 +655,11 @@ enum AppCmd {
         /// with the effects.
         #[arg(long, value_name = "COMMAND")]
         db_dump: Option<String>,
+        /// Run the original with no network, the repository read-only and CPU and memory limits,
+        /// as `record --sandbox` does. On macOS loopback stays open for `--http` and the effect
+        /// sinks; on Linux (bubblewrap) they do not combine with it.
+        #[arg(long)]
+        sandbox: bool,
         /// Print the machine-readable report as JSON.
         #[arg(long)]
         json: bool,
@@ -786,11 +808,12 @@ enum AppCmd {
 }
 
 /// `3 distinct differences in 41 cases:` and a line per difference, most cases first.
-fn say_groups(groups: &[rust_anything::mismatch::Group]) {
+/// `cases` is the number of distinct failing cases: one case can differ in two ways, so it
+/// cannot be summed from the groups.
+fn say_groups(groups: &[rust_anything::mismatch::Group], cases: usize) {
     if groups.is_empty() {
         return;
     }
-    let cases: usize = groups.iter().map(|g| g.cases).sum();
     say!(
         "{} in {}:",
         counted(groups.len(), "distinct difference"),
@@ -811,7 +834,7 @@ fn say_replay(replay: &app::ReplayOutcome) {
             f.total
         );
     }
-    say_groups(&replay.groups);
+    say_groups(&replay.groups, replay.failures.len());
     for f in replay.failures.iter().take(20) {
         let fields: Vec<String> = f
             .problems
@@ -845,15 +868,18 @@ fn recorded_summary(
     dir: &std::path::Path,
     examples: usize,
     inputs: usize,
+    no_args: usize,
     traps: usize,
     dropped: Option<usize>,
 ) -> String {
+    let mut parts = format!("{examples} from examples, {inputs} from inputs");
+    if no_args > 0 {
+        parts.push_str(&format!(", {} with no arguments", counted(no_args, "run")));
+    }
     let head = format!(
-        "Recorded {} in {} ({} from examples, {} from inputs, {}",
+        "Recorded {} in {} ({parts}, {}",
         counted(cases, "case"),
         dir.display(),
-        examples,
-        inputs,
         counted(traps, "trap")
     );
     match dropped {
@@ -980,10 +1006,15 @@ fn run() -> Result<ExitCode> {
             device,
             pin_clock,
             no_pin_clock,
+            sandbox,
         } => {
             anyhow::ensure!(
                 profile != Profile::Host || device.is_none(),
                 "`--device` needs `--profile android`"
+            );
+            anyhow::ensure!(
+                !sandbox || !from_tests,
+                rust_anything::from_tests::NOT_SANDBOXED
             );
             anyhow::ensure!(
                 from_tests || test_command.is_empty(),
@@ -1050,6 +1081,7 @@ fn run() -> Result<ExitCode> {
                 module: module.as_deref(),
                 resolve_from: resolve_from.as_deref(),
                 node_args: &node_args,
+                sandbox,
             };
             let outcome = match profile {
                 Profile::Host => harness::record(&opts)?,
@@ -1240,7 +1272,7 @@ fn run() -> Result<ExitCode> {
                 if !d.missing.is_empty() {
                     say!("Missing exports: {}", d.missing.join(", "));
                 }
-                say_groups(&d.groups);
+                say_groups(&d.groups, d.mismatches.len());
                 for m in &d.mismatches {
                     if m.get("case").is_some() {
                         say!(
@@ -1471,6 +1503,9 @@ fn run() -> Result<ExitCode> {
             force,
             json,
         } => {
+            // An unsupported crate gets the shadow-module error before any build or diff.
+            let manifest = bridge::Manifest::load(&crate_dir)?;
+            rust_anything::enable::supported(&manifest)?;
             let diff_opts = harness::DiffOptions {
                 crate_dir: &crate_dir,
                 module: None,
@@ -1501,6 +1536,14 @@ fn run() -> Result<ExitCode> {
                 }
                 rust_anything::enable::enable(&crate_dir)?
             };
+            let selection = if partial {
+                Some("partial")
+            } else if only.is_empty() {
+                None
+            } else {
+                Some("only")
+            };
+            rust_anything::audit::switched(&crate_dir, "enable", &on, selection, force);
             if json {
                 say!("{}", serde_json::to_string_pretty(&on)?);
             } else {
@@ -1528,6 +1571,7 @@ fn run() -> Result<ExitCode> {
         }
         Cmd::Disable { crate_dir, json } => {
             let off = rust_anything::enable::disable(&crate_dir)?;
+            rust_anything::audit::switched(&crate_dir, "disable", &off, None, false);
             if json {
                 say!("{}", serde_json::to_string_pretty(&off)?);
             } else if off.files.is_empty() {
@@ -1748,6 +1792,14 @@ fn run() -> Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
         }
+        Cmd::Log { repo, json } => {
+            let log = rust_anything::audit::read(&repo)?;
+            if json {
+                say!("{}", serde_json::to_string_pretty(&log)?);
+            } else {
+                say_raw!("{}", rust_anything::audit::text(&log));
+            }
+        }
         Cmd::Doctor { json } => {
             let report = rust_anything::doctor::run();
             if json {
@@ -1821,6 +1873,7 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
             effect_response,
             db_reset,
             db_dump,
+            sandbox,
             json,
             run,
         } => {
@@ -1868,6 +1921,7 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                 effects,
                 ready_secs: ready_timeout,
                 ready_request: ready.as_deref(),
+                sandbox,
             })?;
             if json {
                 say!("{}", serde_json::to_string_pretty(&outcome)?);
@@ -1880,6 +1934,7 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                     &outcome.dir,
                     outcome.examples,
                     outcome.inputs,
+                    outcome.no_args,
                     outcome.traps,
                     (outcome.traps_dropped > 0).then_some(outcome.traps_dropped)
                 )
@@ -2003,7 +2058,7 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                 say!("{}", serde_json::to_string_pretty(&outcome)?);
             } else {
                 say!("{}/{} requests matched", outcome.matched, outcome.requests);
-                say_groups(&outcome.groups);
+                say_groups(&outcome.groups, outcome.mismatches.len());
                 if !outcome.mismatches.is_empty() {
                     say!("Log: {}", outcome.log.display());
                 }
@@ -2280,16 +2335,20 @@ mod tests {
         // already singular.
         let dir = Path::new("/tmp/app-cases");
         assert_eq!(
-            recorded_summary(1, dir, 0, 0, 1, None),
+            recorded_summary(1, dir, 0, 0, 0, 1, None),
             "Recorded 1 case in /tmp/app-cases (0 from examples, 0 from inputs, 1 trap)"
         );
         assert_eq!(
-            recorded_summary(2, dir, 1, 1, 61, None),
+            recorded_summary(2, dir, 1, 1, 0, 61, None),
             "Recorded 2 cases in /tmp/app-cases (1 from examples, 1 from inputs, 61 traps)"
         );
         assert_eq!(
-            recorded_summary(1, dir, 0, 0, 0, Some(1)),
+            recorded_summary(1, dir, 0, 0, 0, 0, Some(1)),
             "Recorded 1 case in /tmp/app-cases (0 from examples, 0 from inputs, 0 traps, 1 trap dropped)"
+        );
+        assert_eq!(
+            recorded_summary(1, dir, 0, 0, 1, 0, None),
+            "Recorded 1 case in /tmp/app-cases (0 from examples, 0 from inputs, 1 run with no arguments, 0 traps)"
         );
     }
 }

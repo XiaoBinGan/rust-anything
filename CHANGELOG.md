@@ -2,6 +2,61 @@
 
 ## Unreleased
 
+- The directory plugin's description names PowerShell and Swift among the languages and in the
+  shadow exceptions (#846, #923 by @aaas72).
+- The MCP `record` tool's `inputs` description mentions `"kwargs"` for Python and Ruby arguments
+  passed by keyword (#880, #903 by @OnurrUgur).
+- HTTP reads behind `app record`, `app replay` and `app shadow` retry a read that a signal
+  interrupts (`Interrupted system call`) until the request's deadline, where one interrupted read
+  used to fail the case with `no response: Interrupted system call` (#912 by @abiramcodes).
+- `analyze --whole-app` reads a Gemfile group written with braces (`group :test { ... }` or
+  `group(:test) { ... }`) as a group; its closing `}` never closed it before, so every later gem
+  was read as a development dependency (#875, #912 by @abiramcodes).
+- `disable` lists only the functions the removed block had switched on: after `enable --only add`
+  it said `greet` was back in the original too, though it was never on (#832, #912 by @abiramcodes).
+- `enable` on a language it cannot switch in place (Go, C and the others) gives the shadow-module
+  error at once, instead of building, diffing and asking for the cases to pass (#837, #912 by @abiramcodes).
+- `record --module` and `diff --module` refuse a crate that is not TS/JS before anything runs
+  (#833, #912 by @abiramcodes).
+- PowerShell `<# ... #>` comment-based help no longer counts as lines of code in `analyze`, `map`
+  and `gate`'s size check (#834, #912 by @abiramcodes).
+- Mail recorded with `--effects smtp` decodes `windows-1252` and `cp1252` as windows-1252, so `€`,
+  `“` and `”` are no longer stored as control characters; a header with multibyte text next to an
+  encoded word no longer panics the decoder (#836, #912 by @abiramcodes).
+- `rules` on a folder that does not exist fails with `no folder <path>` and creates nothing; the
+  MCP `rules` tool checks the same way (#831, #912 by @abiramcodes).
+- `diff`, `app replay` and `app shadow` count distinct failing cases in their `N distinct
+  differences in M cases:` line, so one case that differs in two ways is one case (#830, #912 by @abiramcodes).
+- The sandbox environment test compares variables by name and no longer prints the environment
+  when it fails, so a failing run cannot show tokens (#910, #911 by @AyhamJo7).
+- `app record` without examples or inputs names its one run in the summary ("1 run with no
+  arguments", `no_args` in `--json`); `app replay --port` on a CLI recording fails instead of being
+  ignored; `setup --remove` says "Removed rust-anything from" and its columns line up for Claude
+  Code; the `remove` field of `app record --inputs` is in the help, the docs and the error message
+  (#838, #839, #840, #851, #893 by @abiramcodes).
+- `record --sandbox` and `app record --sandbox` (MCP `record` and `app_record`: `sandbox`) run
+  the original with no network, its repository read-only and CPU and memory limits:
+  bubblewrap on Linux (`--unshare-net`, the file system read-only apart from the run's scratch
+  and work folders), sandbox-exec on macOS (writes refused in the repository, loopback kept for
+  `--http` and effect sinks, no memory limit). A missing tool fails with its install command
+  instead of recording unsandboxed, and `doctor` has a `sandbox` line.
+- An audit log of every change to what runs in production. `enable` (with `--only`, `--partial`
+  or `--force`), `disable`, `app wire`, `app lift` and `go` append a line to
+  `<repo>/rust/audit.jsonl`, and every `gate` appends its result: the time in UTC, the command,
+  the unit and crate, the functions switched, gate's pass or fail with check and case counts, the
+  rust-anything version and the repository's git commit, never a user name or email. A forced
+  `enable` is marked `"forced": true`. The file is only appended to. `rust-anything log <repo>`
+  (`--json`, and the MCP `log` tool) reads it, and `map` has a "Last change" column.
+
+- Swift units: `analyze` reads SwiftPM packages (targets, `.package(url:)` dependencies mapped to
+  crates, SwiftUI/UIKit files set aside as UI) and flags Swift's traps, grapheme-counted strings
+  and `Double` formatting; `bridge`, `record`, `build`, `diff` and `gate` cover a file's top-level
+  functions with `String`, integer, `Double`, `Bool`, optional, array and `[String: T]` types and
+  `throws`. The generated `swift/<Crate>.swift` keeps each function's labels and defaults and
+  calls Rust through a C module map; `record` compiles a driver with `swiftc` and keeps an `Int`
+  overflow as a trap, which a port matches by panicking (Swift crates build with
+  `overflow-checks`). `doctor` checks for `swiftc`. No `shadow`, `--batch`, `bench` or `profile`
+  for Swift yet (#200).
 - `record` refuses to leave a secret in `cases.jsonl`. A recorded function that returned the
   value of an environment variable such as `API_TOKEN` or `DB_PASSWORD` wrote it into the file
   the workflow says to commit. When the recording holds the value (8 characters or more) of a
