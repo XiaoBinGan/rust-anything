@@ -747,6 +747,8 @@ impl MutableState {
             match node.kind() {
                 "navigation_expression" => {
                     let written: String = text(node, source).split_whitespace().collect();
+                    // `(Config).token` is `Config.token`: parentheses around a receiver change nothing.
+                    let written = written.replace(['(', ')'], "");
                     let Some(receiver) = written.split_once('.').map(|(r, _)| r) else {
                         return;
                     };
@@ -770,8 +772,9 @@ impl MutableState {
                     }
                 }
                 "identifier" => {
-                    // A declaration's own name is not a read of a same-named property.
-                    if is_declaration_name(node) || is_call_name(node) {
+                    // A declaration's own name is not a read of a same-named property, and a type
+                    // name (`fun f(): String`) is not one either.
+                    if is_declaration_name(node) || is_call_name(node) || is_type_name(node) {
                         return;
                     }
                     // A selector inside `x.name` is not a bare reference to `name`.
@@ -825,6 +828,23 @@ fn property_name(property: Node<'_>, source: &str) -> Option<String> {
         }
     });
     found
+}
+
+/// Whether `node` sits in a type: `fun f(): String`, `val x: Config`, a cast, a type argument. A type
+/// name is not a read of a property that happens to share it.
+fn is_type_name(node: Node<'_>) -> bool {
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        match parent.kind() {
+            "function_declaration" | "property_declaration" | "parameter" | "block" => {
+                return false;
+            }
+            kind if kind.contains("type") => return true,
+            _ => {}
+        }
+        current = parent.parent();
+    }
+    false
 }
 
 /// Whether `node` is what a call calls: `count()` is a function, not a read of a `var count`.
@@ -1259,6 +1279,34 @@ mod tests {
     use super::*;
 
     #[test]
+    #[test]
+    fn a_parenthesised_receiver_and_a_type_name_are_told_apart() {
+        // Fourth review of #1065: `(Config).token` reads the object's variable, and a return type is
+        // not a read of a property with the same name.
+        let source = "package a\n\
+             \n\
+             var String = 0\n\
+             object Config { var token = \"\" }\n\
+             fun paren(): String = (Config).token\n\
+             fun typed(): String = \"ok\"\n";
+        let fns = exports("src/a/Paren.kt", source);
+        let reason = |name: &str| {
+            fns.iter()
+                .find(|f| f.name == name)
+                .and_then(|f| f.blocker.clone())
+        };
+        assert_eq!(
+            reason("paren").as_deref(),
+            Some("reads app state (`Config.token`)"),
+            "parentheses around the receiver: {fns:?}"
+        );
+        let typed = reason("typed").unwrap_or_default();
+        assert!(
+            !typed.contains("reads app state"),
+            "a type name is not a property read: {typed}"
+        );
+    }
+
     fn this_state_and_calls_are_told_apart_from_plain_reads() {
         // Third review of #1065: `this.token` inside the object, and `count()` not being a read.
         let source = "package a\n\
