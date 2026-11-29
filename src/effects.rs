@@ -741,7 +741,8 @@ fn push(events: &Mutex<Vec<String>>, event: String) {
 fn body_text(body: &[u8]) -> String {
     match std::str::from_utf8(body) {
         Ok(t) => t.to_string(),
-        Err(_) => format!("({} bytes)", body.len()),
+        // A one-byte binary body said "1 bytes" (found while sweeping the report text).
+        Err(_) => format!("({})", crate::report::count(body.len(), "byte")),
     }
 }
 
