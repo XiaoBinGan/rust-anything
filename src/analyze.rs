@@ -1336,6 +1336,30 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_of_another_language_says_so() {
+        // Found by probing, not from an issue: a Python project that carries a `package.json` for its
+        // tooling was analysed as TypeScript/JavaScript and answered "No unit to port was found" with
+        // no reason at all.
+        let dir = std::env::temp_dir().join(format!("rust-anything-mixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"m","type":"module"}"#).unwrap();
+        std::fs::write(
+            dir.join("src/a.ts"),
+            "export const f = (n: number) => n + 1\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/b.py"), "def g(n):\n    return n + 1\n").unwrap();
+        let others = other_language_sources(&dir, Lang::Ts);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            others,
+            vec![(Lang::Python, 1)],
+            "the .py file is counted, the .ts one is not"
+        );
+    }
+
+    #[test]
     fn a_unit_is_its_folder_under_the_source_root() {
         // Issue #786: the id becomes the unit's name and its column in the plan, so a file one
         // folder deeper has to keep its folder.
