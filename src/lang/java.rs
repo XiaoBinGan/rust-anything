@@ -530,6 +530,7 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
         let Some(body) = class.child_by_field_name("body") else {
             continue;
         };
+        let mutable = static_mutable_fields(body, source);
         for method in named_children(body) {
             if method.kind() != "method_declaration" {
                 continue;
@@ -613,6 +614,9 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
             if blocker.is_none() {
                 blocker = reads_environment(&calls);
             }
+            if blocker.is_none() {
+                blocker = uses_static_mutable(method, source, &mutable);
+            }
             out.push(ExportedFn {
                 name,
                 file: path.to_string(),
@@ -643,6 +647,88 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
         }
     }
     out
+}
+
+/// The `static` fields of a class body that are not `final`: state the original owns and mutates,
+/// which a port cannot share with it (issue #745's remaining part).
+fn static_mutable_fields(body: Node, source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    syntax::walk(body, |node| {
+        if node.kind() != "field_declaration" {
+            return;
+        }
+        let Some(mods) = named_children(node)
+            .into_iter()
+            .find(|c| c.kind() == "modifiers")
+        else {
+            return;
+        };
+        let words: Vec<&str> = text(mods, source).split_whitespace().collect();
+        if !words.contains(&"static") || words.contains(&"final") {
+            return;
+        }
+        for d in named_children(node) {
+            if d.kind() == "variable_declarator"
+                && let Some(name) = d.child_by_field_name("name")
+            {
+                out.push(text(name, source).to_string());
+            }
+        }
+    });
+    out
+}
+
+/// Why a method that touches one of its class's `static` mutable fields stays in the original: the
+/// field is state two copies would each own, and the port would not see the original's writes.
+///
+/// Both `count` and `Class.count` count, since a static field is reachable by its bare name inside
+/// the class. A local variable or a parameter of the same name shadows it and is not a read of it.
+fn uses_static_mutable(method: Node, source: &str, mutable: &[String]) -> Option<String> {
+    if mutable.is_empty() {
+        return None;
+    }
+    let mut shadowed: Vec<String> = Vec::new();
+    if let Some(list) = method.child_by_field_name("parameters") {
+        for p in named_children(list) {
+            if let Some(name) = p.child_by_field_name("name") {
+                shadowed.push(text(name, source).to_string());
+            }
+        }
+    }
+    syntax::walk(method, |node| {
+        if matches!(
+            node.kind(),
+            "local_variable_declaration" | "catch_formal_parameter"
+        ) {
+            let mut children = named_children(node);
+            if let Some(name) = children.pop().and_then(|d| d.child_by_field_name("name")) {
+                shadowed.push(text(name, source).to_string());
+            }
+        }
+    });
+    let mut hit = None;
+    syntax::walk(method, |node| {
+        if hit.is_some() {
+            return;
+        }
+        let name = match node.kind() {
+            // `count` on its own.
+            "identifier" => text(node, source).to_string(),
+            // `Class.count`.
+            "field_access" => match node.child_by_field_name("field") {
+                Some(f) => text(f, source).to_string(),
+                None => return,
+            },
+            _ => return,
+        };
+        if shadowed.contains(&name) {
+            return;
+        }
+        if mutable.contains(&name) {
+            hit = Some(format!("touches the static field `{name}`"));
+        }
+    });
+    hit
 }
 
 /// Why a method that reads the clock or the machine's default locale stays in the original.
@@ -886,6 +972,35 @@ public class Totals {
             reason("plain"),
             None,
             "a method that reads neither keeps its signature"
+        );
+    }
+
+    #[test]
+    fn a_method_that_touches_a_static_mutable_field_stays_in_java() {
+        // Issue #745, remaining part: a `static` field that is not `final` is state two copies
+        // would each own.
+        let source = "package a;\n\
+             public class Counter {\n\
+             public static final int LIMIT = 3;\n\
+             static int calls = 0;\n\
+             public static int bump() { calls = calls + 1; return calls; }\n\
+             public static int plain(int calls) { return calls + LIMIT; }\n\
+             }\n";
+        let fns = exports("src/a/Counter.java", source);
+        let reason = |name: &str| {
+            fns.iter()
+                .find(|f| f.name == name)
+                .and_then(|f| f.blocker.clone())
+        };
+        assert_eq!(
+            reason("bump").as_deref(),
+            Some("touches the static field `calls`"),
+            "{fns:?}"
+        );
+        assert_eq!(
+            reason("plain"),
+            None,
+            "a parameter of the same name shadows the field, and a `final` field is not state"
         );
     }
 
