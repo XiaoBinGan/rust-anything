@@ -608,6 +608,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_attachment_of_one_byte_reads_one_byte() {
+        // A single-byte attachment used to read "1 bytes" in the recorded mail.
+        let mail = "From: a@b.test\r\n\
+             To: c@d.test\r\n\
+             Subject: one\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=b1\r\n\
+             \r\n\
+             --b1\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=\"one.bin\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             /w==\r\n\
+             --b1--\r\n";
+        let out = format_email(mail);
+        assert!(
+            out.contains("attachment one.bin (application/octet-stream, 1 byte, sha256:"),
+            "{out}"
+        );
+        assert!(!out.contains("1 bytes"), "{out}");
+    }
+
+    #[test]
     fn sha256_matches_standard_vectors() {
         assert_eq!(
             sha256_hex(b""),
