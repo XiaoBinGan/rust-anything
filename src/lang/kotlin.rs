@@ -1239,7 +1239,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[test]
     fn a_package_qualified_name_and_a_annotation_resolve_to_the_same_var() {
         // The three points of #1065's second review: `a.count`, a function named like a var, and a
         // name taken from an annotation instead of the declaration.
@@ -1268,6 +1267,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn state_is_matched_the_way_kotlin_scopes_it() {
         // The six points of #1065's review, one case each.
         let source = "package a\n\
