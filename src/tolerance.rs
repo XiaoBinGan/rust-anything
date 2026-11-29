@@ -16,6 +16,24 @@ pub fn check(tolerance: f64) -> Result<f64> {
     Ok(tolerance)
 }
 
+/// The largest tolerance that needs no explicit permission. Floats from a port of numeric code
+/// differ by rounding, around 1e-9; a tolerance above this forgives real differences (0.5 lets
+/// any two numbers within a factor of two match), so it must be asked for by name.
+pub const LARGE: f64 = 1e-6;
+
+/// `check`, and a value above `LARGE` only with `allow_large` (`--allow-large-tolerance`), for
+/// the commands that set a tolerance on a crate.
+pub fn check_bounded(tolerance: f64, allow_large: bool) -> Result<f64> {
+    let tolerance = check(tolerance)?;
+    ensure!(
+        allow_large || tolerance <= LARGE,
+        "--float-tolerance {tolerance} is above {LARGE}, which forgives differences that are not \
+         rounding (every verdict then counts them as matches); use a smaller one such as 1e-9, \
+         or pass --allow-large-tolerance if you mean it"
+    );
+    Ok(tolerance)
+}
+
 pub(crate) fn near(e: f64, a: f64, tolerance: f64) -> bool {
     (e - a).abs() <= tolerance * e.abs().max(a.abs()).max(1.0)
 }
@@ -153,6 +171,18 @@ pub fn apply(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_large_tolerance_needs_to_be_asked_for() {
+        assert_eq!(check_bounded(1e-9, false).unwrap(), 1e-9);
+        assert_eq!(check_bounded(1e-6, false).unwrap(), 1e-6);
+        let err = check_bounded(0.5, false).unwrap_err().to_string();
+        assert!(err.contains("--allow-large-tolerance"), "{err}");
+        assert_eq!(check_bounded(0.5, true).unwrap(), 0.5);
+        // The range check still comes first, with its own message.
+        let err = check_bounded(2.0, true).unwrap_err().to_string();
+        assert!(err.contains("at least 0 and below 1"), "{err}");
+    }
 
     #[test]
     fn json_numbers_within_tolerance() {

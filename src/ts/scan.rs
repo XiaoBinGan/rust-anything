@@ -4,20 +4,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Argument, ArrowFunctionExpression, AssignmentExpression, AwaitExpression, BinaryExpression,
-    CallExpression, Class, DoWhileStatement, ExportAllDeclaration, ExportFromDeclaration,
-    Expression, ForInStatement, ForOfStatement, ForStatement, Function, IdentifierReference,
-    ImportDeclaration, ImportExpression, NewExpression, RegExpLiteral, StaticMemberExpression,
-    TSAnyKeyword, TSFunctionType, TSMethodSignature, ThrowStatement, TryStatement, UnaryExpression,
-    WhileStatement, YieldExpression,
+    Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, AwaitExpression,
+    BinaryExpression, CallExpression, Class, Declaration, DoWhileStatement, ExportAllDeclaration,
+    ExportFromDeclaration, Expression, ForInStatement, ForOfStatement, ForStatement, Function,
+    IdentifierReference, ImportDeclaration, ImportExpression, NewExpression, RegExpLiteral,
+    SimpleAssignmentTarget, Statement, StaticMemberExpression, TSAnyKeyword, TSFunctionType,
+    TSMethodSignature, ThrowStatement, TryStatement, UnaryExpression, UpdateExpression,
+    VariableDeclarationKind, WhileStatement, YieldExpression,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{SourceType, Span};
-use oxc_syntax::{operator::UnaryOperator, scope::ScopeFlags};
+use oxc_syntax::{
+    operator::{BinaryOperator, UnaryOperator},
+    scope::ScopeFlags,
+};
 use serde::Serialize;
 
-use crate::risks::{Risk, regex_folds_differently, regex_needs_fancy};
+use crate::risks::{Risk, regex_classes_differ, regex_folds_differently, regex_needs_fancy};
 
 /// A runtime a file depends on directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -58,6 +62,33 @@ const STRING_OFFSET_METHODS: &[&str] = &[
     "lastIndexOf",
     "padStart",
     "padEnd",
+];
+/// `Math` functions whose last digit differs between V8 and the platform's libm.
+const MATH_TRANSCENDENTAL: &[&str] = &[
+    "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "asinh", "acosh",
+    "atanh", "exp", "expm1", "log", "log2", "log10", "log1p", "pow", "cbrt", "hypot",
+];
+/// `Date` methods that read or write in the machine's time zone.
+const LOCAL_TIME_METHODS: &[&str] = &[
+    "getHours",
+    "getMinutes",
+    "getSeconds",
+    "getMilliseconds",
+    "getDay",
+    "getDate",
+    "getMonth",
+    "getFullYear",
+    "getYear",
+    "getTimezoneOffset",
+    "setHours",
+    "setMinutes",
+    "setSeconds",
+    "setMilliseconds",
+    "setDate",
+    "setMonth",
+    "setFullYear",
+    "toDateString",
+    "toTimeString",
 ];
 const BROWSER_GLOBALS: &[&str] = &[
     "window",
@@ -147,7 +178,32 @@ pub fn scan(path: &str, source: &str) -> FileFacts {
     let source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::ts());
     let allocator = Allocator::default();
     let ret = Parser::new(&allocator, source, source_type).parse();
+    // Module-level `let` and `var`: a function that assigns to one has state of its own.
+    let mut module_state = BTreeSet::new();
+    for statement in &ret.program.body {
+        let vars = match statement {
+            Statement::VariableDeclaration(vars) => Some(vars),
+            Statement::ExportDeclaration(export) => match &export.declaration {
+                Declaration::VariableDeclaration(vars) => Some(vars),
+                _ => None,
+            },
+            _ => None,
+        };
+        for vars in vars.into_iter().filter(|v| {
+            matches!(
+                v.kind,
+                VariableDeclarationKind::Let | VariableDeclarationKind::Var
+            )
+        }) {
+            for declarator in &vars.declarations {
+                if let oxc_ast::ast::BindingPattern::BindingIdentifier(id) = &declarator.id {
+                    module_state.insert(id.name.as_str().to_string());
+                }
+            }
+        }
+    }
     let mut collector = Collector {
+        module_state,
         line_starts: std::iter::once(0)
             .chain(
                 source
@@ -171,6 +227,7 @@ pub fn scan(path: &str, source: &str) -> FileFacts {
 }
 
 struct Collector {
+    module_state: BTreeSet<String>,
     line_starts: Vec<u32>,
     facts: FileFacts,
 }
@@ -194,7 +251,11 @@ impl Collector {
     }
 
     fn check_regex(&mut self, pattern: &str, flags: &str, span: Span) {
-        if regex_needs_fancy(pattern, flags) || regex_folds_differently(pattern, flags) {
+        // `\d`, `\w` and `\b` are ASCII in JS and Unicode in the `regex` crate.
+        if regex_needs_fancy(pattern, flags)
+            || regex_folds_differently(pattern, flags)
+            || regex_classes_differ(pattern)
+        {
             self.add(Risk::RegexSyntax, span);
         }
         if flags.contains('d') {
@@ -311,6 +372,27 @@ impl<'a> Visit<'a> for Collector {
                         self.add(Risk::Intl, it.span);
                     }
                     (Some("Date"), "parse") => self.add(Risk::DateParsing, it.span),
+                    (Some("Math"), f) if MATH_TRANSCENDENTAL.contains(&f) => {
+                        self.add(Risk::NumberSemantics, it.span);
+                    }
+                    (_, "toString") if is_number_literal(it.arguments.first()) => {
+                        self.add(Risk::NumberSemantics, it.span);
+                    }
+                    (_, "toPrecision" | "toExponential") => {
+                        self.add(Risk::NumberSemantics, it.span);
+                    }
+                    // `a.sort()` compares as strings (UTF-16 code units); Rust's `sort` does not.
+                    (_, "sort" | "toSorted") if it.arguments.is_empty() => {
+                        self.add(Risk::OrderedCollections, it.span);
+                    }
+                    (_, "split")
+                        if string_arg(it.arguments.first()).is_some_and(|s| s.is_empty()) =>
+                    {
+                        self.add(Risk::StringOffsets, it.span);
+                    }
+                    (_, f) if LOCAL_TIME_METHODS.contains(&f) => {
+                        self.add(Risk::DateParsing, it.span);
+                    }
                     (_, "matchAll" | "exec") => self.add(Risk::StringOffsets, it.span),
                     (_, method) if STRING_OFFSET_METHODS.contains(&method) => {
                         self.add(Risk::StringOffsets, it.span);
@@ -344,6 +426,8 @@ impl<'a> Visit<'a> for Collector {
             }
             Some("Map" | "Set") => self.add(Risk::OrderedCollections, it.span),
             Some("Date") if it.arguments.is_empty() => self.add(Risk::ClockAndRandom, it.span),
+            // `new Date(y, m, d)` is in the machine's time zone.
+            Some("Date") if it.arguments.len() >= 2 => self.add(Risk::DateParsing, it.span),
             // One argument that is not a number literal: a string the engine parses.
             Some("Date") if it.arguments.len() == 1 && !is_number_literal(it.arguments.first()) => {
                 self.add(Risk::DateParsing, it.span);
@@ -363,6 +447,9 @@ impl<'a> Visit<'a> for Collector {
     }
 
     fn visit_static_member_expression(&mut self, it: &StaticMemberExpression<'a>) {
+        if it.property.name == "env" && identifier(&it.object) == Some("process") {
+            self.add(Risk::SharedState, it.span);
+        }
         if matches!(it.property.name.as_str(), "indices" | "lastIndex") {
             self.add(Risk::StringOffsets, it.span);
         }
@@ -447,7 +534,13 @@ impl<'a> Visit<'a> for Collector {
     fn visit_binary_expression(&mut self, it: &BinaryExpression<'a>) {
         if it.operator.is_bitwise() {
             self.add(Risk::NumberSemantics, it.span);
-        } else if it.operator.is_in() {
+        } else if it.operator.is_in()
+            || matches!(
+                it.operator,
+                BinaryOperator::Equality | BinaryOperator::Inequality
+            )
+        {
+            // `==` converts its operands: `0 == ''` and `null == undefined` are true.
             self.add(Risk::DynamicTyping, it.span);
         }
         walk::walk_binary_expression(self, it);
@@ -460,7 +553,21 @@ impl<'a> Visit<'a> for Collector {
         walk::walk_unary_expression(self, it);
     }
 
+    fn visit_update_expression(&mut self, it: &UpdateExpression<'a>) {
+        if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = &it.argument
+            && self.module_state.contains(id.name.as_str())
+        {
+            self.add(Risk::SharedState, it.span);
+        }
+        walk::walk_update_expression(self, it);
+    }
+
     fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        if let AssignmentTarget::AssignmentTargetIdentifier(id) = &it.left
+            && self.module_state.contains(id.name.as_str())
+        {
+            self.add(Risk::SharedState, it.span);
+        }
         if it.operator.is_bitwise() {
             self.add(Risk::NumberSemantics, it.span);
         }
@@ -587,6 +694,79 @@ mod tests {
         );
         assert_eq!(facts.risks[&Risk::RegexSyntax], [1]);
         assert_eq!(facts.risks[&Risk::NumberSemantics], [2, 3, 4, 5, 6, 7, 7]);
+    }
+
+    /// One tiny file per trap: silence is a decision, so each trap must raise its risk.
+    #[test]
+    fn the_common_js_traps_each_raise_a_risk() {
+        let traps: &[(&str, Risk)] = &[
+            (
+                "export const a = (s: string) => /^\\d+$/.test(s)",
+                Risk::RegexSyntax,
+            ),
+            (
+                "export const a = (s: string) => s.split(/\\s+/)",
+                Risk::RegexSyntax,
+            ),
+            (
+                "export const a = (s: string) => s.replace(/\\bfoo\\b/g, '')",
+                Risk::RegexSyntax,
+            ),
+            (
+                "export const a = (xs: number[]) => xs.sort()",
+                Risk::OrderedCollections,
+            ),
+            (
+                "export const a = (s: string) => s.split('')",
+                Risk::StringOffsets,
+            ),
+            (
+                "export const a = (x: any, y: any) => x == y",
+                Risk::DynamicTyping,
+            ),
+            (
+                "export const a = (d: Date) => d.getDay()",
+                Risk::DateParsing,
+            ),
+            (
+                "export const a = (y: number) => new Date(y, 1, 2)",
+                Risk::DateParsing,
+            ),
+            (
+                "export const a = (x: number) => Math.sin(x) + Math.pow(x, 0.3)",
+                Risk::NumberSemantics,
+            ),
+            (
+                "export const a = (n: number) => n.toString(2)",
+                Risk::NumberSemantics,
+            ),
+            (
+                "export const a = (n: number) => n.toPrecision(3)",
+                Risk::NumberSemantics,
+            ),
+            ("export const a = () => process.env.HOME", Risk::SharedState),
+            (
+                "let counter = 0\nexport const a = () => ++counter",
+                Risk::SharedState,
+            ),
+            (
+                "let total = 0\nexport function add(n: number) { total += n; return total }",
+                Risk::SharedState,
+            ),
+        ];
+        for (code, risk) in traps {
+            let facts = scan("t.ts", code);
+            assert!(facts.risks.contains_key(risk), "{code}: {:?}", facts.risks);
+        }
+        // Not traps: a comparator, strict equality, a constant.
+        for code in [
+            "export const a = (xs: number[]) => xs.sort((p, q) => p - q)",
+            "export const a = (x: number, y: number) => x === y",
+            "const k = 1\nexport const a = () => k",
+            "export const a = (n: number) => n.toString()",
+        ] {
+            assert!(scan("t.ts", code).risks.is_empty(), "{code}");
+        }
     }
 
     #[test]

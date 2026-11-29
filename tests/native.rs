@@ -710,6 +710,24 @@ fn unported_stubs_never_match_a_go_panic() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// A `uint64` parameter crosses as JSON, not through the typed entry points: a Rust panic there
+/// used to carry no `Rust panic:` text, so it matched a recorded Go panic.
+#[test]
+fn unported_stubs_never_match_a_go_panic_on_the_json_path() {
+    let root = project(
+        "stubs-go-json",
+        &[
+            ("go.mod", "module example.com/bang\n\ngo 1.22\n"),
+            (
+                "bang/bang.go",
+                "package bang\n\nfunc Bang(n uint64) string {\n\tif n == 0 {\n\t\tpanic(\"zero\")\n\t}\n\treturn \"!\"\n}\n",
+            ),
+        ],
+    );
+    stubs_fail(&root, "bang/", None, "go");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn napi_errors_keep_their_class_and_async_exports_reject() {
     if !common::have("node") {

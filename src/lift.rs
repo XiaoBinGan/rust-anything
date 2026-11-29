@@ -690,6 +690,379 @@ fn asset_items(repo: &Path, sources: &[PathBuf]) -> Vec<Item> {
     items
 }
 
+/// Source with its comments blanked (strings are kept), so a scan reads code and not prose.
+fn without_comments(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    let mut in_str = false;
+    while i < b.len() {
+        let c = b[i];
+        if in_str {
+            if c == b'\\' && i + 1 < b.len() {
+                let len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&src[i..i + 1 + len]);
+                i += 1 + len;
+                continue;
+            }
+            if c == b'"' {
+                in_str = false;
+            }
+            let len = src[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&src[i..i + len]);
+            i += len;
+        } else if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut depth = 1;
+            i += 2;
+            while i < b.len() && depth > 0 {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if b[i] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+        } else if c == b'\'' && b.get(i + 2) == Some(&b'\'') {
+            // A char literal such as '"' must not open a string.
+            out.push_str(&src[i..i + 3]);
+            i += 3;
+        } else {
+            if c == b'"' {
+                in_str = true;
+            }
+            let len = src[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&src[i..i + len]);
+            i += len;
+        }
+    }
+    out
+}
+
+/// Programs that run other programs or interpret the original's language.
+const INTERPRETERS: [&str; 24] = [
+    "node",
+    "nodejs",
+    "python",
+    "python3",
+    "py",
+    "ruby",
+    "java",
+    "php",
+    "dotnet",
+    "deno",
+    "bun",
+    "tsx",
+    "ts-node",
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "env",
+    "npx",
+    "npm",
+    "perl",
+];
+
+/// Crates that embed an interpreter or a VM, or run other processes: a front door built on one
+/// answers from the original's language, not from Rust.
+const EMBEDDED_RUNTIMES: [&str; 18] = [
+    "pyo3",
+    "rquickjs",
+    "deno_core",
+    "deno_runtime",
+    "boa_engine",
+    "mlua",
+    "rlua",
+    "rustpython",
+    "rustpython-vm",
+    "magnus",
+    "rutie",
+    "v8",
+    "wasmtime",
+    "wasmer",
+    "duct",
+    "subprocess",
+    "xshell",
+    "cmd_lib",
+];
+
+/// What the scan of a lifted front door looks for: the recorded command's words and the
+/// repository folder name the original; everything else is generic.
+struct EscapeScan<'a> {
+    repo: &'a Path,
+    /// The recorded command's words that name a file (`tcli.py`, `dist/cli.js`).
+    entry_words: Vec<String>,
+    /// The program names those words give (`tcli`).
+    entry_stems: Vec<String>,
+}
+
+impl<'a> EscapeScan<'a> {
+    fn new(repo: &'a Path, run: &[String]) -> Self {
+        let entry_words: Vec<String> = run
+            .iter()
+            .filter(|w| !w.starts_with('-') && (w.contains('.') || w.contains('/')))
+            .filter(|w| repo.join(w).exists())
+            .cloned()
+            .collect();
+        let entry_stems = run
+            .iter()
+            .filter(|w| !w.starts_with('-'))
+            .filter_map(|w| {
+                Path::new(w)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_lowercase())
+            })
+            .collect();
+        EscapeScan {
+            repo,
+            entry_words,
+            entry_stems,
+        }
+    }
+
+    /// Failures and warnings for the Rust sources and manifests of `crates`: a spawned process,
+    /// an embedded interpreter, a path into the original.
+    fn scan(&self, crates: &[PathBuf]) -> (Vec<String>, Vec<String>) {
+        let spawn = Regex::new(
+            r"\bprocess::Command::new\b|\btokio::process\b|\bCommandExt\b|\.exec\(\)|\blibc::(?:exec\w*|system|popen|posix_spawn\w*|fork)\b",
+        )
+        .expect("valid regex");
+        let plain_new = Regex::new(r"\bCommand::new\b").expect("valid regex");
+        let import =
+            Regex::new(r"(?s)process::(?:Command\b|\{[^}]*\bCommand\b)").expect("valid regex");
+        let literal = Regex::new(r#"Command::new\(\s*&?\s*"([^"]*)""#).expect("valid regex");
+        let repo_path = self.repo.to_string_lossy().into_owned();
+        let mut failures = Vec::new();
+        let mut warnings = Vec::new();
+        for dir in crates {
+            let crate_name = dir
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            if let Ok(manifest) = std::fs::read_to_string(dir.join("Cargo.toml"))
+                && let Ok(doc) = manifest.parse::<DocumentMut>()
+            {
+                for table in ["dependencies", "build-dependencies", "dev-dependencies"] {
+                    for dep in doc
+                        .get(table)
+                        .and_then(TomlItem::as_table_like)
+                        .into_iter()
+                        .flat_map(|t| t.iter().map(|(k, _)| k.to_string()))
+                    {
+                        if EMBEDDED_RUNTIMES.contains(&dep.as_str()) {
+                            failures.push(format!(
+                                "{crate_name}: depends on `{dep}`, which runs an interpreter or another process: the lifted binary has to answer in Rust"
+                            ));
+                        }
+                    }
+                }
+            }
+            let mut files: Vec<PathBuf> = files_under(&dir.join("src"));
+            let build = dir.join("build.rs");
+            if build.is_file() {
+                files.push(build);
+            }
+            for file in files {
+                if file.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let rel = file
+                    .strip_prefix(dir)
+                    .unwrap_or(&file)
+                    .display()
+                    .to_string();
+                let text = without_comments(&std::fs::read_to_string(&file).unwrap_or_default());
+                // The call, with the lines after it: rustfmt puts a long argument on its own line.
+                let all: Vec<&str> = text.lines().collect();
+                let mut spawns: Vec<(usize, String)> = Vec::new();
+                // `Command::new` is also clap's: it starts a process only where the file brings
+                // in the standard library's `Command`.
+                let imports_process = import.is_match(&text);
+                for (n, line) in all.iter().enumerate() {
+                    if spawn.is_match(line) || (imports_process && plain_new.is_match(line)) {
+                        spawns.push((n + 1, all[n..all.len().min(n + 3)].join(" ")));
+                    }
+                }
+                if spawns.is_empty() && imports_process {
+                    spawns.push((1, "use std::process::Command".to_string()));
+                }
+                for (n, line) in spawns {
+                    let at = format!("{crate_name}/{rel}:{n}");
+                    let program = literal.captures(&line).map(|c| c[1].to_string());
+                    let base = program.as_deref().map(|p| {
+                        Path::new(p)
+                            .file_stem()
+                            .map_or_else(String::new, |s| s.to_string_lossy().to_lowercase())
+                    });
+                    let original = base.as_ref().is_some_and(|b| {
+                        INTERPRETERS.contains(&b.as_str())
+                            || b.starts_with("python")
+                            || self.entry_stems.contains(b)
+                    });
+                    match program {
+                        Some(p) if !original => warnings.push(format!(
+                            "{at}: starts the process `{p}`: the lifted binary needs it installed (the original hidden replay below ran it)"
+                        )),
+                        Some(p) => failures.push(format!(
+                            "{at}: starts `{p}`, the original's interpreter or program: a front door that shells out to the original is not Rust"
+                        )),
+                        None => failures.push(format!(
+                            "{at}: spawns a process whose program is not a string literal (`{}`), so the lift cannot tell it is not the original",
+                            line.trim()
+                        )),
+                    }
+                }
+                for (n, line) in text.lines().enumerate() {
+                    let at = format!("{crate_name}/{rel}:{}", n + 1);
+                    if line.contains("original::") {
+                        failures.push(format!(
+                            "{at}: still calls `original::`: answer the case in Rust"
+                        ));
+                    }
+                    if (!repo_path.is_empty() && line.contains(&repo_path))
+                        || line.contains("RUST_ANYTHING_REPO")
+                        || (line.contains("CARGO_MANIFEST_DIR") && line.contains(".."))
+                    {
+                        failures.push(format!(
+                            "{at}: builds a path into the repository the original lives in: the lifted binary must not read it"
+                        ));
+                    }
+                    for word in &self.entry_words {
+                        if line.contains(&format!("\"{word}\""))
+                            || line.contains(&format!("/{word}\""))
+                        {
+                            failures
+                                .push(format!("{at}: names the original's entry point `{word}`"));
+                        }
+                    }
+                }
+            }
+        }
+        (failures, warnings)
+    }
+}
+
+/// The original's files moved out of the way while the lifted binary is replayed, put back when
+/// this is dropped (a failed lift, a panic and a finished lift alike).
+struct HiddenOriginal {
+    moved: Vec<(PathBuf, PathBuf)>,
+}
+
+const HIDDEN_SUFFIX: &str = ".rust-anything-hidden";
+
+impl HiddenOriginal {
+    /// Hides what the recorded command runs: each word that names a file or folder of the
+    /// repository (outside `rust/`), as the top-level folder or file that holds it.
+    fn hide(repo: &Path, run: &[String]) -> Result<Self> {
+        let mut tops: Vec<PathBuf> = Vec::new();
+        for word in run.iter().filter(|w| !w.starts_with('-')) {
+            let Ok(path) = repo.join(word).canonical() else {
+                continue;
+            };
+            let Ok(rel) = path.strip_prefix(repo) else {
+                continue;
+            };
+            let Some(first) = rel.components().next() else {
+                continue;
+            };
+            let name = first.as_os_str().to_string_lossy();
+            if name == "rust" || name == ".git" || name.ends_with(HIDDEN_SUFFIX) {
+                continue;
+            }
+            let top = repo.join(first.as_os_str());
+            if !tops.contains(&top) {
+                tops.push(top);
+            }
+        }
+        let mut hidden = HiddenOriginal { moved: Vec::new() };
+        for top in tops {
+            let mut target = top.clone().into_os_string();
+            target.push(HIDDEN_SUFFIX);
+            let target = PathBuf::from(target);
+            ensure!(
+                !target.exists(),
+                "{} is left over from an earlier lift that was stopped: move it back to {} first",
+                target.display(),
+                top.display()
+            );
+            std::fs::rename(&top, &target).with_context(|| {
+                format!("hiding {} to replay without the original", top.display())
+            })?;
+            hidden.moved.push((top, target));
+        }
+        Ok(hidden)
+    }
+
+    fn names(&self, repo: &Path) -> Vec<String> {
+        self.moved
+            .iter()
+            .map(|(from, _)| {
+                from.strip_prefix(repo)
+                    .unwrap_or(from)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+}
+
+impl Drop for HiddenOriginal {
+    fn drop(&mut self) {
+        for (from, to) in self.moved.drain(..).rev() {
+            if let Err(e) = std::fs::rename(&to, &from) {
+                eprintln!(
+                    "could not move {} back to {}: {e}; move it back by hand",
+                    to.display(),
+                    from.display()
+                );
+            }
+        }
+    }
+}
+
+/// What the recording checks that the lifted `cargo test` (trycmd) does not: it reads command
+/// lines, standard streams and written files, and nothing the recording added besides.
+fn trycmd_gaps(repo: &Path, config: Option<&app::Config>) -> Vec<&'static str> {
+    let mut gaps = Vec::new();
+    if let Some(config) = config {
+        if config.effects.is_some() {
+            gaps.push("the effects (HTTP calls, mail, database)");
+        }
+        if config.float_tolerance.is_some() || !config.float_files.is_empty() {
+            gaps.push("the float tolerance");
+        }
+        if !config.normalizers.is_empty() || config.normalize.iter().any(|n| n != "key-order") {
+            gaps.push("the normalizers (timestamps, ids, patterns)");
+        }
+    }
+    let has = |ext: &str| {
+        std::fs::read_dir(app::cases_dir(repo))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|x| x == ext))
+    };
+    if has("removed") {
+        gaps.push("the files a case removes");
+    }
+    if has(crate::effects::EXT) && !gaps.iter().any(|g| g.starts_with("the effects")) {
+        gaps.push("the effects (HTTP calls, mail, database)");
+    }
+    gaps
+}
+
 /// Lifts the app and, when it did, appends the lift to the repository's audit log.
 pub fn lift(opts: &LiftOptions) -> Result<LiftOutcome> {
     let outcome = lift_app_dir(opts)?;
@@ -763,7 +1136,7 @@ fn lift_app_dir(opts: &LiftOptions) -> Result<LiftOutcome> {
                 unit.name,
                 glue.display()
             ));
-        } else if !library && glue_text.contains("original::") {
+        } else if !library && without_comments(&glue_text).contains("original::") {
             blockers.push(format!(
                 "{}: the glue in {} still hands cases to the original (`original::`): answer them in Rust, then lift again",
                 unit.name,
@@ -773,7 +1146,10 @@ fn lift_app_dir(opts: &LiftOptions) -> Result<LiftOutcome> {
         units.push((unit.clone(), dir));
     }
     let main = std::fs::read_to_string(app_dir.join("src/main.rs")).unwrap_or_default();
-    if !library && !is_generated_main(&main, &state) && main.contains("original::") {
+    if !library
+        && !is_generated_main(&main, &state)
+        && without_comments(&main).contains("original::")
+    {
         blockers.push(
             "src/main.rs was changed and still calls the original: remove `mod original`, `original::report_fallbacks()` and `original::run` by hand, then lift again"
                 .to_string(),
@@ -908,6 +1284,26 @@ fn lift_app_dir(opts: &LiftOptions) -> Result<LiftOutcome> {
     )?;
 
     let mut checklist = Vec::new();
+    if !library {
+        let run: Vec<String> = config.as_ref().map(|c| c.run.clone()).unwrap_or_default();
+        let mut crates = vec![stage_app.clone()];
+        crates.extend(staged_units.iter().map(|(_, _, s)| s.clone()));
+        crates.extend(staged_deps.iter().map(|(_, s)| s.clone()));
+        let (failures, warnings) = EscapeScan::new(&repo, &run).scan(&crates);
+        for line in &failures {
+            checklist.push(Item::new("no original", Mark::Fail, line.clone()));
+        }
+        for line in &warnings {
+            checklist.push(Item::new("no original", Mark::Warn, line.clone()));
+        }
+        if failures.is_empty() && warnings.is_empty() {
+            checklist.push(Item::new(
+                "no original",
+                Mark::Pass,
+                "no process is started, no interpreter is embedded and no path leads into the original in rust/app or the units",
+            ));
+        }
+    }
     for (unit, dir, staged) in &staged_units {
         for check in gate::rust_checks(staged, &dir.join("target")) {
             checklist.push(Item::from_check(&unit.crate_name, check));
@@ -924,14 +1320,26 @@ fn lift_app_dir(opts: &LiftOptions) -> Result<LiftOutcome> {
     for check in gate::rust_checks(&stage_app, &target_dir) {
         checklist.push(Item::from_check("rust/app", check));
     }
+    let gaps = trycmd_gaps(&repo, config.as_ref());
     checklist.push(Item::new(
         "replay in CI",
-        if state.kind != AppKind::Cli || key_order || !skipped.is_empty() || reset.is_some() {
+        if state.kind != AppKind::Cli
+            || key_order
+            || !skipped.is_empty()
+            || reset.is_some()
+            || !gaps.is_empty()
+        {
             Mark::Warn
         } else {
             Mark::Pass
         },
-        if library {
+        if !gaps.is_empty() && state.kind == AppKind::Cli && !library {
+            format!(
+                "rust/app/tests/app_cases.rs runs the cases with trycmd on `cargo test`, which does not check {}: run `rust-anything app replay <repo> --build <the binary>` in CI for those",
+                gaps.join(", ")
+            )
+        } else {
+            String::from(if library {
             "the recorded cases ran through the units' bindings, which the lift removes: `cargo test` on the crates is what CI keeps; turn the cases that matter into Rust tests"
         } else if state.kind == AppKind::Http {
             "trycmd runs command lines only: run `rust-anything app replay <repo> --build <the binary>` in CI for the HTTP cases"
@@ -945,6 +1353,7 @@ fn lift_app_dir(opts: &LiftOptions) -> Result<LiftOutcome> {
             "rust/app/tests/app_cases.rs runs the cases with trycmd on `cargo test`, which compares JSON as text: also run `rust-anything app replay` in CI for the key-order normalizer"
         } else {
             "rust/app/tests/app_cases.rs runs the recorded cases with trycmd on `cargo test`"
+        })
         },
     ));
     checklist.extend(target_items(&repo, &stage_app, &target_dir));
@@ -1003,23 +1412,41 @@ fn lift_app_dir(opts: &LiftOptions) -> Result<LiftOutcome> {
             None
         }
         Ok(exe) => {
+            // The lifted binary has no fallback hook, so nothing it reports can say it did not
+            // use the original: replay it with the original's entry point moved away, which a
+            // front door that still shells out to it cannot survive.
+            let run: Vec<String> = config.as_ref().map(|c| c.run.clone()).unwrap_or_default();
+            let hidden = HiddenOriginal::hide(&repo, &run)?;
+            let names = hidden.names(&repo);
             let replay = app::replay(&ReplayOptions {
                 case: None,
                 repo: &repo,
                 build: Some(&app::shell_quote(&exe.to_string_lossy())),
                 timeout_secs: None,
                 port: None,
-            })?;
+            });
+            drop(hidden);
+            let replay = replay?;
+            let answered = replay.fallback.as_ref().map_or(0, |f| f.cases);
             checklist.push(Item::new(
                 "replay",
-                if replay.passed == replay.total {
-                    Mark::Pass
-                } else {
+                if replay.passed != replay.total || answered != 0 {
                     Mark::Fail
+                } else if names.is_empty() {
+                    Mark::Warn
+                } else {
+                    Mark::Pass
                 },
                 format!(
-                    "{}/{} cases pass against the lifted binary, fallback rate 0 (no fallback path left)",
-                    replay.passed, replay.total
+                    "{}/{} cases pass against the lifted binary with the original hidden ({}); {} cases fell back to the original",
+                    replay.passed,
+                    replay.total,
+                    if names.is_empty() {
+                        "nothing in the repository was named by the recorded command, so nothing could be hidden".to_string()
+                    } else {
+                        format!("moved away for the run: {}", names.join(", "))
+                    },
+                    answered
                 ),
             ));
             Some(replay)
@@ -1148,6 +1575,132 @@ mod tests {
     }
 
     use super::*;
+
+    fn crate_with(tag: &str, glue: &str, deps: &str) -> (PathBuf, PathBuf) {
+        let root = crate::app::temp_dir(tag).unwrap();
+        let dir = root.join("rust/app");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"app\"\n\n[dependencies]\n{deps}"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/glue.rs"), glue).unwrap();
+        (root, dir)
+    }
+
+    #[test]
+    fn a_glue_that_runs_the_original_is_not_pure() {
+        let repo_dir = crate::app::temp_dir("lift-scan-repo").unwrap();
+        std::fs::write(repo_dir.join("tcli.py"), "").unwrap();
+        let repo = repo_dir.as_path();
+        let inside = format!("fn f() {{ let _ = \"{}/data\"; }}", repo.display());
+        let run = vec!["python3".to_string(), "tcli.py".to_string()];
+        for (glue, what) in [
+            (
+                "fn f() { std::process::Command::new(\"python3\").arg(\"x\").status(); }",
+                "starts `python3`",
+            ),
+            (
+                "fn f(p: &str) { Command::new(p).status(); }\nuse std::process::Command;",
+                "not a string literal",
+            ),
+            (
+                "use std::process::Command;\nfn f() {\n    Command::new(\n        \"node\",\n    );\n}",
+                "starts `node`",
+            ),
+            (
+                "use std::process::{Child, Command};",
+                "not a string literal",
+            ),
+            (&inside, "builds a path into the repository"),
+            (
+                "fn f() { let _ = \"tcli.py\"; }",
+                "names the original's entry point",
+            ),
+            (
+                "fn f() { crate::original::run(); }",
+                "still calls `original::`",
+            ),
+        ] {
+            let (root, dir) = crate_with("lift-scan", glue, "");
+            let (failures, _) = EscapeScan::new(repo, &run).scan(&[dir]);
+            std::fs::remove_dir_all(&root).unwrap();
+            assert!(
+                failures.iter().any(|f| f.contains(what)),
+                "{glue}: {failures:?}"
+            );
+        }
+        std::fs::remove_dir_all(&repo_dir).unwrap();
+        let repo = Path::new("/nowhere/repo");
+        // An embedded interpreter is refused through the manifest alone.
+        let (root, dir) = crate_with("lift-scan-dep", "", "pyo3 = \"0.22\"\n");
+        let (failures, _) = EscapeScan::new(repo, &run).scan(&[dir]);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(failures.iter().any(|f| f.contains("pyo3")), "{failures:?}");
+    }
+
+    #[test]
+    fn a_comment_or_an_unrelated_tool_is_not_an_escape() {
+        let repo = Path::new("/nowhere/repo");
+        let run = vec!["python3".to_string(), "tcli.py".to_string()];
+        let glue = "// the old glue called `original::run` and Command::new(\"python3\")\n\
+                    /* tcli.py */\nfn f() { let _ = std::process::Command::new(\"git\").status(); }\n\
+                    fn g() -> &'static str { \"http://example.test//not-a-comment\" }\n";
+        let (root, dir) = crate_with("lift-scan-ok", glue, "serde = \"1\"\n");
+        let (failures, warnings) = EscapeScan::new(repo, &run).scan(&[dir]);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+        // A program that is not the original's is shown, not refused: the hidden replay decides.
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("`git`"), "{warnings:?}");
+    }
+
+    #[test]
+    fn the_checks_trycmd_does_not_run_are_named() {
+        let repo = crate::app::temp_dir("lift-gaps").unwrap();
+        let config: app::Config = serde_json::from_str(
+            r#"{"schema":"s","name":"t","run":["x"],"normalizers":{"id":"\\d+"},"effects":{}}"#,
+        )
+        .unwrap();
+        let none = trycmd_gaps(&repo, None);
+        assert!(none.is_empty(), "{none:?}");
+        std::fs::create_dir_all(app::cases_dir(&repo)).unwrap();
+        std::fs::write(app::cases_dir(&repo).join("a.removed"), "x\n").unwrap();
+        let gaps = trycmd_gaps(&repo, Some(&config));
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert_eq!(
+            gaps,
+            [
+                "the effects (HTTP calls, mail, database)",
+                "the normalizers (timestamps, ids, patterns)",
+                "the files a case removes"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_original_is_moved_away_and_always_put_back() {
+        let repo = crate::app::temp_dir("lift-hide").unwrap();
+        std::fs::write(repo.join("tcli.py"), "print(1)").unwrap();
+        std::fs::create_dir_all(repo.join("rust/app")).unwrap();
+        std::fs::create_dir_all(repo.join("lib")).unwrap();
+        std::fs::write(repo.join("lib/a.js"), "").unwrap();
+        let run: Vec<String> = ["node", "lib/a.js", "tcli.py", "--flag", "rust/app"]
+            .map(String::from)
+            .to_vec();
+        let repo = repo.canonical().unwrap();
+        {
+            let hidden = HiddenOriginal::hide(&repo, &run).unwrap();
+            assert_eq!(hidden.names(&repo), ["lib", "tcli.py"]);
+            assert!(!repo.join("tcli.py").exists());
+            assert!(!repo.join("lib").exists());
+            assert!(repo.join("rust/app").is_dir());
+        }
+        assert!(repo.join("tcli.py").is_file());
+        assert!(repo.join("lib/a.js").is_file());
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
 
     #[test]
     fn port_modules_follow_crate_paths() {

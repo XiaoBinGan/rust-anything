@@ -933,6 +933,112 @@ fn csharp_cli_lifts_to_pure_rust() {
     lift_end_to_end(&repo, "dotnet out/tcli.dll", &invariant, "out");
 }
 
+/// A glue that answers every case by running the original's program: the shape of a cheat.
+const SHELLING_OUT_GLUE: &str = "use std::process::{Command, ExitCode};
+
+use clap::ArgMatches;
+
+pub fn run(_command: &str, _matches: &ArgMatches) -> ExitCode {
+    let status = Command::new(\"python3\")
+        .arg(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/../../tcli.py\"))
+        .args(std::env::args().skip(1))
+        .status();
+    match status.ok().and_then(|s| s.code()) {
+        Some(0) => ExitCode::SUCCESS,
+        Some(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        None => ExitCode::from(127),
+    }
+}
+";
+
+/// Records the Python fixture, wires every command to one unit and puts `glue` in its place.
+fn wired_with_glue(glue: &str, body: Option<&str>) -> PathBuf {
+    let repo = fixture("python");
+    app::record(&RecordOptions {
+        repo: &repo,
+        run: &words("python3 tcli.py"),
+        inputs: None,
+        normalize: &[],
+        name: None,
+        traps: false,
+        timeout_secs: None,
+        http: None,
+        server_args: None,
+        fresh: None,
+        pace_ms: None,
+        port: None,
+        float_tolerance: None,
+        float_files: &[],
+        effects: None,
+        ready_secs: None,
+        ready_request: None,
+        sandbox: false,
+    })
+    .unwrap();
+    front_door::front_door(&FrontDoorOptions {
+        repo: &repo,
+        library: false,
+        check: false,
+    })
+    .unwrap();
+    write_unit(&repo, "cheat-rs", WORDCOUNT_PORT);
+    let wired = front_door::wire(&WireOptions {
+        repo: &repo,
+        unit: "cheat",
+        commands: &["upper", "len", "div", "copy", "now", "words", "tcli"].map(String::from),
+        routes: &[],
+        skip_gate: true,
+        check: false,
+    })
+    .unwrap();
+    if let Some(body) = body {
+        std::fs::write(wired.glue.with_file_name("cheat_body.txt"), body).unwrap();
+    }
+    std::fs::write(&wired.glue, glue).unwrap();
+    for dir in ["rust/app", "rust/cheat-rs"] {
+        sh(&repo.join(dir), "cargo", &["fmt"]);
+    }
+    repo
+}
+
+#[test]
+fn lift_refuses_a_front_door_that_shells_out_to_the_original() {
+    if !common::have("python3") || !common::have("cargo") {
+        return;
+    }
+    let repo = wired_with_glue(SHELLING_OUT_GLUE, None);
+    let outcome = lift::lift(&LiftOptions { repo: &repo }).unwrap();
+    assert!(!outcome.lifted, "{:?}", outcome.checklist);
+    let text = format!("{:?}", outcome.blockers);
+    assert!(text.contains("starts `python3`"), "{text}");
+    assert!(!front_door::State::load(&repo).unwrap().lifted);
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+/// The static scan cannot see code it does not read: the replay with the original moved away
+/// still refuses it, and puts the original back.
+#[test]
+fn lift_replays_with_the_original_hidden() {
+    if !common::have("python3") || !common::have("cargo") {
+        return;
+    }
+    let hidden_glue = "include!(\"cheat_body.txt\");\n";
+    let repo = wired_with_glue(hidden_glue, Some(SHELLING_OUT_GLUE));
+    let outcome = lift::lift(&LiftOptions { repo: &repo }).unwrap();
+    assert!(!outcome.lifted);
+    let replay = outcome
+        .checklist
+        .iter()
+        .find(|i| i.name == "replay")
+        .unwrap_or_else(|| panic!("{:?} {:?}", outcome.blockers, outcome.checklist));
+    assert_eq!(replay.mark, lift::Mark::Fail, "{replay:?}");
+    assert!(replay.detail.contains("original hidden"), "{replay:?}");
+    assert!(replay.detail.contains("tcli.py"), "{replay:?}");
+    assert!(repo.join("tcli.py").is_file(), "the original is put back");
+    assert!(!repo.join("tcli.py.rust-anything-hidden").exists());
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
 #[test]
 fn lift_strips_bridge_bindings_in_every_language() {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
@@ -1037,6 +1143,182 @@ fn one_off(name: &str, files: &[(&str, &str)]) -> PathBuf {
     repo
 }
 
+/// Plants one difference at a time in a build of a small original and checks that `app replay`
+/// fails on each: the newline and wildcard leniencies, an extra file, and a case edited,
+/// skipped or removed after it was recorded.
+#[test]
+fn replay_fails_on_every_planted_difference() {
+    if !common::have("python3") {
+        return;
+    }
+    let body = |stdout: &str, stderr: &str, extra: &str| {
+        format!(
+            "import sys\nsys.stdout.buffer.write({stdout:?}.encode())\nsys.stderr.buffer.write({stderr:?}.encode())\n{extra}\n"
+        )
+    };
+    // The original prints a lone `...` and a `[..]` as text, and a blank line on stderr.
+    let text = "Loading\n...\nDone\npattern: src/[..]/x\n";
+    let repo = one_off(
+        "planted",
+        &[
+            ("orig.py", &body(text, "\n", "")),
+            ("same.py", &body(text, "\n", "")),
+            ("no_newline.py", &body(text.trim_end(), "\n", "")),
+            ("crlf.py", &body(&text.replace('\n', "\r\n"), "\n", "")),
+            ("no_blank.py", &body(text, "", "")),
+            (
+                "garbage.py",
+                &body(
+                    "Loading\nGARBAGE\nMORE GARBAGE\nDone\npattern: src/WHATEVER/x\n",
+                    "\n",
+                    "",
+                ),
+            ),
+            (
+                "extra_file.py",
+                &body(text, "\n", "open('evil.txt', 'w').write('x')"),
+            ),
+        ],
+    );
+    let bin = env!("CARGO_BIN_EXE_rust-anything");
+    let record = Command::new(bin)
+        .args([
+            "app",
+            "record",
+            ".",
+            "--no-traps",
+            "--",
+            "python3",
+            "orig.py",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(record.status.success(), "{record:?}");
+    let replay = |build: &str| -> String {
+        let out = Command::new(bin)
+            .args(["app", "replay", ".", "--build", build])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    let passes = |build: &str| {
+        let printed = replay(build);
+        assert!(
+            printed.starts_with("1/1 cases passed"),
+            "{build}: {printed}"
+        );
+    };
+    let fails = |build: &str| {
+        let printed = replay(build);
+        assert!(
+            printed.starts_with("0/1 cases passed"),
+            "{build} should fail: {printed}"
+        );
+        printed
+    };
+    passes("python3 same.py");
+    fails("python3 no_newline.py");
+    fails("python3 crlf.py");
+    fails("python3 no_blank.py");
+    fails("python3 garbage.py");
+    let extra = fails("python3 extra_file.py");
+    assert!(extra.contains("evil.txt"), "{extra}");
+
+    // The cases are what `app record` wrote: an edit, a skip or a removal is a failure.
+    let case = repo.join("rust/app-cases/no-args");
+    let toml = std::fs::read_to_string(case.with_extension("toml")).unwrap();
+    std::fs::write(
+        case.with_extension("toml"),
+        toml.replace("status.code = 0", "status = \"skipped\""),
+    )
+    .unwrap();
+    let skipped = fails("python3 garbage.py");
+    assert!(skipped.contains("recording (skipped)"), "{skipped}");
+    let skipped_same = replay("python3 same.py");
+    assert!(
+        skipped_same.starts_with("0/1 cases passed"),
+        "a skipped case is not a pass: {skipped_same}"
+    );
+    std::fs::write(case.with_extension("toml"), &toml).unwrap();
+    passes("python3 same.py");
+    let stdout = std::fs::read_to_string(case.with_extension("stdout")).unwrap();
+    std::fs::write(
+        case.with_extension("stdout"),
+        stdout.replace("Done", "Gone"),
+    )
+    .unwrap();
+    let edited = fails("python3 same.py");
+    assert!(edited.contains("recording (edited)"), "{edited}");
+    std::fs::write(case.with_extension("stdout"), &stdout).unwrap();
+    std::fs::remove_file(case.with_extension("stdout")).unwrap();
+    let missing = replay("python3 same.py");
+    assert!(missing.contains("recording (edited)"), "{missing}");
+    std::fs::write(case.with_extension("stdout"), &stdout).unwrap();
+    passes("python3 same.py");
+
+    // A recording from before the case list is read as it always was, with a note.
+    std::fs::remove_file(repo.join("rust/app-cases/rust-anything.cases.json")).unwrap();
+    let legacy = replay("python3 garbage.py");
+    assert!(legacy.starts_with("1/1 cases passed"), "{legacy}");
+    assert!(legacy.contains("legacy recording"), "{legacy}");
+    // Exact newlines are checked either way.
+    let printed = replay("python3 no_newline.py");
+    assert!(printed.starts_with("0/1 cases passed"), "{printed}");
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn app_record_refuses_to_write_a_secret_from_the_environment() {
+    if !common::have("python3") {
+        return;
+    }
+    let repo = one_off(
+        "secret-env",
+        &[(
+            "cli.py",
+            "import os\nprint(os.environ.get('API_TOKEN', 'unset'))\n",
+        )],
+    );
+    let bin = env!("CARGO_BIN_EXE_rust-anything");
+    let record = |token: Option<&str>| {
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "app",
+            "record",
+            ".",
+            "--no-traps",
+            "--",
+            "python3",
+            "cli.py",
+        ])
+        .env_remove("API_TOKEN")
+        .current_dir(&repo);
+        if let Some(token) = token {
+            cmd.env("API_TOKEN", token);
+        }
+        cmd.output().unwrap()
+    };
+    let leaked = record(Some("sk-live-0123456789abcdef"));
+    let written = std::fs::read_dir(repo.join("rust/app-cases")).is_ok_and(|d| d.count() > 0);
+    let clean = record(None);
+    std::fs::remove_dir_all(&repo).unwrap();
+    assert!(!leaked.status.success(), "{leaked:?}");
+    let stderr = String::from_utf8_lossy(&leaked.stderr);
+    assert!(stderr.contains("$API_TOKEN"), "{stderr}");
+    assert!(
+        !stderr.contains("sk-live-0123456789abcdef"),
+        "the value is never printed: {stderr}"
+    );
+    assert!(!written, "nothing was written");
+    assert!(clean.status.success(), "{clean:?}");
+}
+
 #[test]
 fn app_record_prints_one_case_in_the_singular() {
     if !common::have("node") {
@@ -1106,7 +1388,7 @@ fn app_record_without_examples_names_the_no_arguments_run() {
 }
 
 #[test]
-fn app_record_without_examples_and_a_timeout_counts_no_no_arguments_run() {
+fn app_record_without_examples_and_a_timeout_fails_and_writes_no_case() {
     if !common::have("python3") {
         return;
     }
@@ -1132,38 +1414,14 @@ fn app_record_without_examples_and_a_timeout_counts_no_no_arguments_run() {
         "python3",
         "cli.py",
     ]);
-    let printed = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let wrote_no_args = repo.join("rust/app-cases/no-args.toml").is_file();
-    let json = record(&[
-        "app",
-        "record",
-        ".",
-        "--timeout",
-        "1",
-        "--json",
-        "--",
-        "python3",
-        "cli.py",
-    ]);
-    let printed_json = String::from_utf8_lossy(&json.stdout).into_owned();
     std::fs::remove_dir_all(&repo).unwrap();
-    assert!(out.status.success(), "{out:?} {stderr}");
-    assert!(printed.starts_with("Recorded 0 cases in "), "{printed}");
-    assert!(
-        printed.contains("(0 from examples, 0 from inputs, 0 traps)"),
-        "{printed}"
-    );
-    assert!(!printed.contains("with no arguments"), "{printed}");
+    // Nothing answered, so there is no recording: the command fails and says which case.
+    assert!(!out.status.success(), "{out:?} {stderr}");
+    assert!(stderr.contains("recorded 0 cases"), "{stderr}");
+    assert!(stderr.contains("no-args"), "{stderr}");
     assert!(!wrote_no_args);
-    assert!(json.status.success(), "{json:?}");
-    let parsed: serde_json::Value = serde_json::from_str(&printed_json).unwrap();
-    assert_eq!(parsed["cases"], 0, "{printed_json}");
-    assert!(
-        parsed.get("no_args").is_none(),
-        "no fallback case was written, so the count stays absent (zero): {printed_json}"
-    );
-    assert_eq!(parsed["timed_out"][0], "no-args", "{printed_json}");
 }
 
 #[cfg(unix)]

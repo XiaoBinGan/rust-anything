@@ -237,7 +237,11 @@ fn report_on_a_built_crate_writes_markdown_and_svg_and_reflects_enable() {
     let svg = std::fs::read_to_string(&card_before.svg).unwrap();
     assert_valid_svg_xml(&svg);
 
-    enable::enable(&crate_dir).unwrap();
+    // `mul` is not in the Rust module, so a full switch-on would rebind it to nothing: `enable`
+    // loads the module first and refuses. `add` alone goes on, and `mul` keeps its original.
+    let err = enable::enable(&crate_dir).unwrap_err().to_string();
+    assert!(err.contains("does not provide mul"), "{err}");
+    enable::enable_only(&crate_dir, Some(&["add".to_string()]), &[]).unwrap();
 
     let card_after = card::report(&card::Options {
         crate_dir: &crate_dir,
@@ -250,4 +254,61 @@ fn report_on_a_built_crate_writes_markdown_and_svg_and_reflects_enable() {
     assert_eq!(card_after.enabled, Some(true));
     let md_after = std::fs::read_to_string(&card_after.markdown).unwrap();
     assert!(md_after.contains("| Switched on | on |"), "{md_after}");
+}
+
+#[test]
+fn report_refuses_a_recording_that_cannot_be_trusted() {
+    // A card is a green number for a pull request: it is not written for a recording whose
+    // fingerprint file is gone (so nothing says it is still the original's behavior), whose
+    // cases were edited, or whose original changed.
+    let tmp = TempDir::new("card-untrusted");
+    let root = tmp.path();
+    write_file(
+        &root.join("package.json"),
+        "{\"name\":\"card-untrusted\",\"version\":\"1.0.0\"}\n",
+    );
+    write_file(
+        &root.join("src/math.ts"),
+        "export function add(a: number, b: number): number { return a + b; }\n",
+    );
+    let crate_dir = root.join("rust/math");
+    bridge::bridge(&bridge::Options {
+        root,
+        unit: "src/math.ts",
+        kind: Some(Kind::Napi),
+        out: Some(crate_dir.clone()),
+        name: Some("math".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    write_file(
+        &crate_dir.join("cases.jsonl"),
+        "{\"fn\":\"add\",\"args\":[1,2],\"ok\":3}\n",
+    );
+    let options = || card::Options {
+        crate_dir: &crate_dir,
+        out: None,
+        min_ms: 5,
+        node_args: &[],
+        resolve_from: None,
+    };
+    // No recorded-from.json at all.
+    let err = card::report(&options()).unwrap_err().to_string();
+    assert!(err.contains("cannot be trusted"), "{err}");
+    assert!(err.contains("recorded-from.json"), "{err}");
+    assert!(!crate_dir.join("report").exists(), "no card was written");
+    // The original changed after it was recorded.
+    let manifest = bridge::Manifest::load(&crate_dir).unwrap();
+    rust_anything::recording::save_fingerprint(&crate_dir, &manifest, None).unwrap();
+    write_file(
+        &root.join("src/math.ts"),
+        "export function add(a: number, b: number): number { return a + b + 1; }\n",
+    );
+    let err = card::report(&options()).unwrap_err().to_string();
+    assert!(err.contains("changed since it was recorded"), "{err}");
 }

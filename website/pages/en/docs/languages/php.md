@@ -8,9 +8,9 @@ description: PHP is in preview. analyze plans a PHP app, and a PHP CLI or server
 | | |
 | --- | --- |
 | Unit | a folder of functions and `public static` methods |
-| Bridge | coming next: PHP FFI over a C ABI |
+| Bridge | a JSON dispatcher over `ext-ffi` |
 | Today | whole apps: `app record`, `app replay` and the front door, for CLIs and servers (`php -S`) |
-| Status | Preview: `analyze` and whole apps only; units cannot be bridged yet |
+| Status | Verified on PEAR `XML_Util` 1.4.5 behind a facade: 1,838/1,838, gate passes; no `shadow`, no `--batch`, no `profile` |
 
 `analyze` plans a PHP app: Composer packages and PSR-4 autoloading, risks such as loose comparison and integer overflow into floats, and Composer packages mapped to crates. Types come from PHP types and phpdoc.
 
@@ -23,6 +23,6 @@ rust-anything app replay .
 rust-anything app front-door .
 ```
 
-Porting its units into Rust through PHP's FFI is the next step ([issue #2](https://github.com/erkamyaman/rust-anything/issues/2)). Until then, `bridge` refuses PHP units with a clear message.
+Top-level functions with scalar, string, list and assoc-array parameters bridge through PHP's FFI; static methods, classes, objects, references, variadics, callables and generators stay in PHP with the reason.
 
 CI does not install PHP, so the PHP tests run only on a machine that has it.

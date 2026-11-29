@@ -38,7 +38,7 @@ Choices made so far, with reasons. Each one can be revisited.
 | L4 | TS types map to `String`, `f64`, `bool`, `Vec`, `Option`; anything structured crosses as JSON. | Faithful to JS (numbers are f64) and always compiles; the port can introduce real types behind the binding. |
 | L5 | `record` generates deterministic inputs from parameter types, with edge-case corpora, and derives one string argument from another half the time. | Reproducible recordings; search-like functions rarely hit on unrelated random strings. |
 | L6 | Recording and diffing run in Node through generated scripts, with a lossless codec (`undefined`, `NaN`, `-0`, BigInt, Map/Set, key order, lone surrogates). | The comparison sees exactly what a JS caller sees. Lone surrogates were found by the fixture tests: JS `slice` can split emoji. |
-| L7 | Both sides throwing counts as agreement; messages are not compared. | Error text is rarely a contract and would make every port fail on wording. |
+| L7 | A throw must be of the recorded error's type (TS/JS class name, Python exception class); messages are not compared, and a Rust panic never matches a recorded error. | Error text is rarely a contract and would make every port fail on wording, but "any throw matches any throw" let a stub that always throws pass every error case. Recordings made before the type was saved still pass, with a counted note. |
 | L8 | wasm builds use `cargo` + `wasm-bindgen-cli` (version-checked), not wasm-pack. | wasm-pack downloads tools at run time, which fails offline and in locked-down CI. |
 | L9 | Shadow mode returns the original's result, runs Rust second, and never lets Rust errors reach callers. | Shipping shadow code must not change behavior; only the report sees Rust. |
 | L10 | The MCP server is a small hand-written JSON-RPC loop on serde_json. | The stdio transport needs four methods; an SDK would add churn for no gain. |
@@ -47,6 +47,8 @@ Choices made so far, with reasons. Each one can be revisited.
 | L13 | One shared cargo target folder, with each package name owned by one crate folder. | Dependencies compile once; ownership keeps two same-named crates from replacing each other's library (pitfalls). Front doors stay apart: every app binary has the same name. |
 | L14 | `gate` fails a port that writes three or more recorded values the original never spells out, mentions the recording files, has fewer tests or assertions than at the last passing gate, or runs on a `cases.jsonl` whose recorded lines changed. One or two such literals only get named, and `// recorded-literal: <reason>` lets a library constant stay. | Agents told to make every case pass sometimes hard-code results, delete failing tests or edit the recording; `diff` alone cannot tell. A port legitimately repeats a few values (a library constant, a fixed message), so a single hit must not fail, and the escape needs a reason someone can read. |
 | L15 | Port rules live in `rust/RULES.md` in the repository, one bullet each, added with `rules --add` and put in every prompt rust-anything writes (`go`'s TASK.md, the MCP prompts). | A correction the user makes once must reach the next unit and the next agent. A committed Markdown file is readable, reviewable and editable by hand, and needs no agent-specific memory. |
+| L16 | A check that cannot run fails; it never reads as nothing to check. A missing `recorded-from.json`, a dropped case, a recording that shrank, a fuzz run whose inputs could not be recorded: each is an error with the command that fixes it. | A stale-recording check that returned `None` when its file was gone let `rm recorded-from.json` switch off two checks. |
+| L17 | Anything that loosens a verdict (tolerance, key order, known differences, dropped inputs, a smaller recording, `--force`) takes an explicit flag, is bounded where it can be, and is printed on the first line of the verdict. | Each of these turned failures into matches with no trace in the output an agent reads. |
 
 ## Learned from porting x18n's core
 
@@ -91,7 +93,7 @@ Choices made so far, with reasons. Each one can be revisited.
 | S8 | `profile` runs a real workload under the language's own profiler (`node --cpu-prof`, `cProfile`) and ranks the repository's functions by inclusive time, with callers and the argument that varies per call. | Which code to port is a property of how it is called, not of the code: x18n's `fuzzyScore` is a leaf (slower in Rust per call) but a quarter of a search, called 50,000 times by one loop. |
 | S9 | Batch classes (`--batch fn:param`): the items cross once, then `run` maps the function over all of them and `rank` returns the indexes of results above a minimum, best first (stable, like JS `sort`). Items and results are scalars or strings; numbers come back as typed arrays. | Research and a prototype agreed: the gains come from keeping data on the Rust side and using all cores, not from faster crossings. Indexes, not strings, cross back: the caller already holds the items. |
 | S10 | A `<Function>Index` struct in `port.rs` (`new(items)`, `run(fixed args)`) replaces the default per-item loop; every crate with batches depends on rayon, wasm included, where it runs on one thread. | Preparing items once (lowercasing, masks) was the second 4x on x18n search; one `port.rs` then builds for napi and wasm. |
-| S11 | Batches in every bridged language: magnus classes in the original Ruby module (the original's defaults and keywords kept), a Go type over a Rust handle (`New…`, `Run`, `Rank`, `Close`, a finalizer), and a Java `AutoCloseable` class freed by `close` or a `Cleaner`. Go strings cross packed in one buffer. | The same pattern pays everywhere: Go and Java, where per-call ports lose, gain 3-4x. |
+| S11 | Batches in every bridged language: magnus classes in the original Ruby module (the original's defaults and keywords kept), a Go type over a Rust handle (`New…`, `Run`, `Rank`, `Close`, a finalizer), and a Java `AutoCloseable` class freed by `close` or a `Cleaner`. Go strings cross packed in one buffer. | Keeping the items in Rust is the point of a batch. The 3-4x Go and Java gains first measured were withdrawn (the Java original was faster under JMH; the Go row has not been re-measured): `bench` decides per workload. |
 | S12 | Crates with batches use mimalloc as Rust's global allocator (not wasm). `bridge --allocator rusty_alloc` picks rusty_alloc, a pure-Rust allocator, instead (wasm crates too). The choice is kept in `rust-anything.json`. | Ports allocate per item, and the system allocator serialized the threads: 1.6x on 4 cores in pure Rust, slower than one thread inside a Go process; 3.2x with mimalloc. Only Rust code uses that heap: every buffer that crosses is copied or freed by Rust. rusty_alloc is an option, not the default: the allocator lands in every generated crate, and mimalloc has years of production use behind it. Measurements by its maintainer are in #96 and #112. |
 | S13 | `profile` per runtime: node `--cpu-prof`, cProfile, `go test -cpuprofile` read through `go tool pprof -raw` (inlined frames kept), JFR execution samples (`jfr print --stack-depth 256`), and for Ruby a TracePoint call tracer loaded through `RUBYOPT`. Sampled stacks share one aggregator; the batch parameter is found from each language's loop forms. | Each is the profiler that ships with the runtime; Ruby has none built in that samples, and stackprof is a gem the repository may not have. |
 | S14 | String results go back in bulk: Go allocates one buffer of the results' total size and Rust copies into it on all cores (Go reads it with `unsafe.String`, one slice per result); Java gets one `char[]` of UTF-16 encoded on all cores, plus the lengths, and slices it with `new String(chars, at, len)`. Typed JNI strings cross as UTF-16 (`GetStringRegion`, `NewString`), not modified UTF-8. | Joining and freeing results on one thread, a second copy in Go, and one JNI call per Java string cost as much as the work: Java's batch went from 25 to 14 ms, its per-call port from 90 to 63 ms. |
@@ -109,18 +111,26 @@ Choices made so far, with reasons. Each one can be revisited.
   dominates: measure with `bench`, and batch the loop around them. Batches take one scalar or
   string parameter (Ruby: any value) and return scalars or strings; not for C.
 - Shadow mode compares synchronous Rust results; functions that mutate their arguments are run on
-  already-mutated input by the second implementation.
-- C: only scalar and `const char *` APIs cross the bridge; output buffers (`char *out, size_t *len`)
+  already-mutated input by the second implementation. `record` and `diff` compare return values
+  only, so `bridge` keeps in the original every export that returns nothing, prints, changes an
+  argument in place, reads the environment or module state, or takes a callback or class instance;
+  the rule is one function (`bridge::js_only_reason` and the per-language `lang::effects`), shared
+  by `bridge`, `analyze` and `profile`, and `--force` does not apply to it. C records `out` and
+  `buffer` arguments back, so a C function that writes through them is bridged.
+- C: scalars, `const char *`, byte buffers with a length, out-pointers to one scalar and structs of
+  scalars cross the bridge; an array pointer followed by its count, a string followed by its length,
   and state structs stay in C. Functions defined through macros are not seen.
 - Go: methods, generics, variadics, pointers, interfaces and channels stay in Go; struct
-  parameters cross as JSON with their exported fields.
+  parameters cross as JSON with their exported fields when the struct of plain fields is declared
+  in the same file. A named type that is not one (`type Color int`, a struct in another file, a
+  struct with a pointer field) stays in Go with the reason.
 - Ruby: module functions only (`def self.x`, `module_function`); classes and methods that take
   blocks stay in Ruby. Without YARD tags, parameters not used as numbers cross as untyped JSON.
 - Java: `public static` methods of public classes only; overloads, generics, `char` and object
   types stay in Java. `record` compiles the module's sources with `javac` alone, so code that
-  needs Maven dependencies on the classpath cannot be recorded yet.
-- No way yet to mark a recorded case as undefined behavior that does not crash (`ispunct(1000)`);
-  remove it from `cases.jsonl` by hand.
+  needs Maven dependencies has them put on `CLASSPATH` before `record` (3.4.0).
+- No way yet to mark a recorded case as undefined behavior that does not crash (`ispunct(1000)`):
+  change the inputs or keep that function in C. Do not edit `cases.jsonl`: `gate` fails an edited recording.
 - Go and Java: leaf functions are faster in their own language, since one call into Rust costs
   more than their work; `bench` recommends porting bigger units there. Interfaces, pointers,
   channels, Java objects other than strings, lists, arrays and maps, and Java primitive arrays

@@ -238,7 +238,7 @@ pub fn diff(crate_dir: &Path, manifest: &Manifest) -> Result<DiffOutcome> {
     }
     let rust = built_library(crate_dir, manifest)?;
     let (driver, sigs) = driver(crate_dir, manifest)?;
-    let out = crate_dir.join(WORK_DIR).join("diff.json");
+    let out = crate::harness::fresh_result(crate_dir, "diff")?;
     run(
         python()
             .arg(&driver)
@@ -249,7 +249,7 @@ pub fn diff(crate_dir: &Path, manifest: &Manifest) -> Result<DiffOutcome> {
             .arg(&out),
         "python (ctypes)",
     )?;
-    Ok(serde_json::from_str(&std::fs::read_to_string(&out)?)?)
+    crate::harness::read_result(crate_dir, &out, "python (ctypes)")
 }
 
 pub fn bench(crate_dir: &Path, manifest: &Manifest, min_ms: u64) -> Result<Vec<BenchRow>> {
@@ -290,6 +290,8 @@ pub fn bench(crate_dir: &Path, manifest: &Manifest, min_ms: u64) -> Result<Vec<B
         .arg("-lm");
     run(&mut cmd, "cc (bench)")?;
     let out = work.join("bench.json");
+    // A run that ends early must not leave the previous timings to be read as its own.
+    let _ = std::fs::remove_file(&out);
     run(Command::new(&bin).arg(&out), "bench")?;
     let timings: serde_json::Map<String, Value> =
         serde_json::from_str(&std::fs::read_to_string(&out)?)?;
@@ -867,7 +869,7 @@ def record(lib, sigs, inputs, out_path):
 
 def diff(lib, sigs, cases_path, out_path):
     functions = bind(lib, json.load(open(sigs)))
-    summary = {"total": 0, "passed": 0, "failed": 0, "missing": [], "mismatches": []}
+    summary = {"total": 0, "passed": 0, "failed": 0, "missing": [], "mismatches": [], "not_rerun": 0}
     for c in cases_of(cases_path):
         summary["total"] += 1
         if c["fn"] not in functions:
@@ -880,8 +882,10 @@ def diff(lib, sigs, cases_path, out_path):
             "returns a pointer outside its arguments",
             "writes a pointer outside its arguments",
         ):
-            # The original's behavior is undefined there: any answer of the port passes.
+            # The original's behavior is undefined there: any answer of the port passes. They are
+            # counted apart, so the verdict says how many cases were not run against the port.
             summary["passed"] += 1
+            summary["not_rerun"] += 1
             continue
         got = isolated(functions, c)
         expected = {"error": c["error"]} if "error" in c else {"ok": c.get("ok")}

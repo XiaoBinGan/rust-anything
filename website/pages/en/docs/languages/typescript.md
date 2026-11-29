@@ -10,7 +10,7 @@ description: Port Node.js code, TypeScript or JavaScript, to Rust through napi-r
 | Unit | a folder or a file |
 | Bridge | napi-rs or wasm-bindgen with a generated binary wire; classes and async included |
 | Recorded and replayed by | Node, running the `.ts` sources |
-| Needs | Node 22.6+ (`profile` needs Node 24+) |
+| Needs | Node 22.6+ (`profile -- node` works there; `npx` and `npm run` need a Node that allows `--cpu-prof` in `NODE_OPTIONS`, as 24 does) |
 | Status | Verified |
 
 ## Choosing the bridge
