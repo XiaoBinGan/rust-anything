@@ -3191,6 +3191,36 @@ mod tests {
     }
 
     #[test]
+    fn has_functions_walks_each_type_once_per_size() {
+        let steps = |count: usize| {
+            let names: Vec<String> = (0..count).map(|i| format!("T{i}")).collect();
+            let types: Vec<LocalType> = names
+                .iter()
+                .map(|n| {
+                    let body: Vec<String> = names.iter().map(|m| format!("  f{m}: {m}")).collect();
+                    local_type(n, &format!("interface {n} {{\n{}\n}}", body.join("\n")))
+                })
+                .collect();
+            let by_name = TypesByName::new(&types);
+            take_walk_steps();
+            assert!(
+                !by_name.has_functions("T0"),
+                "no type has a function member"
+            );
+            take_walk_steps()
+        };
+        let small = steps(250);
+        let large = steps(1_000);
+        assert!(small >= 250, "250 types took only {small} steps");
+        assert!(small <= 3 * 250, "250 types took {small} steps");
+        assert!(large <= 3 * 1_000, "1,000 types took {large} steps");
+        assert!(
+            large <= 6 * small,
+            "1,000 types took {large} steps against {small} for 250: that is not linear"
+        );
+    }
+
+    #[test]
     fn readme_lists_classes_and_writes_no_empty_heading() {
         let export = r#"{"name": "add", "file": "a.ts", "line": 3, "params": [], "returns": "number", "is_async": false, "is_generator": false, "type_params": [], "uses_instanceof": false}"#;
         let class = r#"{"name": "Counter", "file": "counter.ts", "line": 1, "constructor": [], "methods": [], "blocker": null}"#;
