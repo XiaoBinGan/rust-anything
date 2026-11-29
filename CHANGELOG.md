@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `analyze` looks type aliases up by name instead of scanning every type in scope, which was most
+  of its time on large TypeScript repositories (#1032, #1033 by @XiaoBinGan).
 - `analyze` (and `bridge`, which runs it first) parses each imported file once per run instead of
   once per importer, so a monorepo where a package imports another workspace package no longer
   takes minutes: LibreChat went from 134 s to 7.3 s in a release build, with identical output
