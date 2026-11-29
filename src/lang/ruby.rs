@@ -1,5 +1,5 @@
 //! Ruby: gems, requires, risks, the gem-to-crate table, and module functions (`def self.x`,
-//! `module_function`) with YARD types mapped into the TS-like type dialect.
+//! `module_function`, `extend self`) with YARD types mapped into the TS-like type dialect.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -973,8 +973,9 @@ fn infer_numbers(params: &mut [Param], node: Node, source: &str) {
     }
 }
 
-/// Module functions: `def self.name` in a module or class, and methods after `module_function`
-/// or inside `class << self`. The receiver goes into `prototype` as `Module::Path.name(...)`.
+/// Module functions: `def self.name` in a module or class, and methods after `module_function`,
+/// in a module that calls `extend self`, or inside `class << self`. The receiver goes into
+/// `prototype` as `Module::Path.name(...)`.
 pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
     if !path.ends_with(".rb") {
         return Vec::new();
@@ -1008,17 +1009,22 @@ fn namespace(
     scope.push(text(name, source).to_string());
     let receiver = scope.join("::");
     let is_module = node.kind() == "module";
+    let body = node
+        .child_by_field_name("body")
+        .map(named_children)
+        .unwrap_or_default();
+    // Unlike `module_function`, `extend self` covers the methods defined before it too.
+    let extend_self = is_module
+        && body
+            .iter()
+            .any(|i| i.kind() == "call" && is_extend_self(text(*i, source)));
     let mut module_function = false;
     let mut private = false;
     let mut hidden: Vec<String> = Vec::new();
     let mut found = Vec::new();
     // Instance methods so far, for `module_function :name` after them.
     let mut instance: Vec<Node> = Vec::new();
-    for item in node
-        .child_by_field_name("body")
-        .map(named_children)
-        .unwrap_or_default()
-    {
+    for item in body {
         match item.kind() {
             "identifier" if text(item, source) == "module_function" && is_module => {
                 module_function = true;
@@ -1047,7 +1053,7 @@ fn namespace(
             {
                 found.extend(method_fn(path, &receiver, item, source, lines));
             }
-            "method" if module_function && !private => {
+            "method" if (module_function || extend_self) && !private => {
                 found.extend(method_fn(path, &receiver, item, source, lines));
             }
             "method" if !private => instance.push(item),
@@ -1074,6 +1080,12 @@ fn namespace(
     found.sort_by_key(|f| f.line);
     out.extend(found);
     scope.pop();
+}
+
+/// `extend self` or `extend(self)`, not `extend OtherModule`.
+fn is_extend_self(call: &str) -> bool {
+    let call: String = call.split_whitespace().collect::<Vec<_>>().join(" ");
+    matches!(call.as_str(), "extend self" | "extend(self)")
 }
 
 /// The receiver and method name of an export: `("Textkit::Words", "slugify")`.
@@ -1255,5 +1267,32 @@ group :test {
         assert_eq!(names, ["shellsplit", "scale"]);
         assert_eq!(fns[0].params[0].ts_type, "unknown");
         assert_eq!(fns[1].params[0].ts_type, "number");
+    }
+
+    #[test]
+    fn extend_self_exports_the_public_methods() {
+        let src = "module Slug\n  def size(text) = text.length\n\n  extend self\n\n  \
+                   # @param text [String]\n  # @return [String]\n  \
+                   def make(text) = text.downcase.gsub(/\\s+/, \"-\")\n\n  \
+                   def tidy(text) = text\n  private_class_method :tidy\n\n  \
+                   private\n\n  def helper(text) = text\nend\n";
+        let fns = exports("lib/slug.rb", src);
+        let names: Vec<(String, String)> = fns.iter().map(receiver).collect();
+        assert_eq!(
+            names,
+            [
+                ("Slug".to_string(), "size".to_string()),
+                ("Slug".to_string(), "make".to_string()),
+            ]
+        );
+        assert_eq!(fns[1].params[0].ts_type, "string");
+        assert_eq!(fns[1].returns, "string");
+    }
+
+    #[test]
+    fn extend_of_another_module_exports_nothing() {
+        let src = "module Slug\n  extend Helpers\n\n  def make(text) = text\nend\n\n\
+                   class Box\n  extend self\n\n  def make(text) = text\nend\n";
+        assert!(exports("lib/slug.rb", src).is_empty());
     }
 }

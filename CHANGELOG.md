@@ -92,6 +92,9 @@
   and the second crate ran the first one's code. Taking over a name now drops that name's old
   build there. This was the intermittent `fuzz_finds_a_mismatch...` CI failure: two tests bridge a
   `calc.ts` into a `calc_rs` crate at once.
+- Ruby: a module that calls `extend self` exports its public instance methods, those defined
+  before the call too, so `bridge` finds them. `private` still hides the methods after it,
+  `private_class_method` still applies, and `extend OtherModule` does not count (#1047 by @MannXo).
 - New apps in Rust, spec first (CLIs). `rust-anything new <dir>` starts a binary crate with
   `spec/`: SPEC.md (what the app does, what it does not, open questions), RULES.md and
   `spec/cases/`, trycmd cases in the format `app record` writes. The user approves the cases with

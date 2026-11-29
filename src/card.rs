@@ -337,7 +337,7 @@ pub fn markdown(card: &Card) -> String {
          | Comparison | {} |\n\
          | Recorded cases matched | {} |\n\
          | Speedup, call included | {} |\n\
-         | Fallback to the original | {} ({} of {} cases) |\n\
+         | Fallback to the original | {} ({} of {}) |\n\
          | Switched on | {} |\n\
          | End state | {} |\n\n",
         card.crate_name,
@@ -365,7 +365,7 @@ pub fn markdown(card: &Card) -> String {
         },
         fallback_percent(card),
         card.fallback_cases,
-        card.cases,
+        crate::report::count(card.cases, "recorded case"),
         state(card),
         card.end_state.map_or_else(
             || "not chosen".to_string(),
@@ -758,6 +758,27 @@ mod tests {
     }
 
     #[test]
+    fn a_one_case_report_reads_singular_in_the_fallback_row() {
+        // The card's SVG said "1 recorded case" after #890, but the markdown table kept
+        // "(1 of 1 cases)".
+        let mut one = card();
+        one.cases = 1;
+        one.matched = 1;
+        one.fallback_cases = 1;
+        let md = markdown(&one);
+        assert!(
+            md.contains("| Fallback to the original | 100.0% (1 of 1 recorded case) |"),
+            "{md}"
+        );
+        assert!(!md.contains("1 recorded cases"), "{md}");
+        let many = markdown(&card());
+        assert!(
+            many.contains("(0 of 412 recorded cases)"),
+            "the plural row is unchanged: {many}"
+        );
+    }
+
+    #[test]
     fn reviewers_see_the_end_state_intended_differences_and_kept_exports() {
         let md = markdown(&card());
         assert!(md.contains("| End state | not chosen |"), "{md}");
@@ -805,12 +826,16 @@ mod tests {
         c.cases = 2001;
         c.fallback_cases = 1;
         assert!(svg(&c).contains("Fallback to the original: &lt;0.1% of cases"));
-        assert!(markdown(&c).contains("| Fallback to the original | <0.1% (1 of 2001 cases) |"));
+        assert!(
+            markdown(&c)
+                .contains("| Fallback to the original | <0.1% (1 of 2001 recorded cases) |")
+        );
         c.cases = 2000;
         c.fallback_cases = 1999;
         assert!(svg(&c).contains("Fallback to the original: &gt;99.9% of cases"));
         assert!(
-            markdown(&c).contains("| Fallback to the original | >99.9% (1999 of 2000 cases) |")
+            markdown(&c)
+                .contains("| Fallback to the original | >99.9% (1999 of 2000 recorded cases) |")
         );
         // None and all still print as they are, and so does a share that rounds to neither.
         c.fallback_cases = 0;

@@ -278,6 +278,15 @@ impl Lang {
     }
 
     /// File extensions of the language's source files.
+    /// Directories this language's own discovery skips: a dependency tree, a virtual environment.
+    /// Counting another language's files without them would promise a language that finds nothing.
+    pub fn skip_dirs(self) -> &'static [&'static str] {
+        match self {
+            Self::Python => crate::lang::python::SKIP_DIRS,
+            _ => &[],
+        }
+    }
+
     pub fn extensions(self) -> &'static [&'static str] {
         match self {
             Self::Ts => &[

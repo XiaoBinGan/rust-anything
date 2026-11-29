@@ -1589,6 +1589,88 @@ end
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A module that calls `extend self` exports its public instance methods, including those defined
+/// before the call, and records and replays through `Slug.name(...)`.
+#[test]
+fn ruby_extend_self_module_bridges_records_and_diffs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ruby-extend-self");
+    let dir = std::env::temp_dir().join(format!(
+        "rust-anything-ruby-extend-self-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "lib/slug/",
+        kind: None,
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let manifest = Manifest::load(&dir).unwrap();
+    let names: Vec<&str> = manifest.exports.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["size", "make", "flip"]);
+    let mut port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    assert!(port.contains("pub fn make(text: String)"), "{port}");
+    if !common::have_ruby_3() {
+        return;
+    }
+    let recorded = harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 30,
+        inputs: None,
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .unwrap();
+    let cases = std::fs::read_to_string(dir.join("cases.jsonl")).unwrap();
+    for f in ["size", "make", "flip"] {
+        assert!(cases.contains(&format!("\"fn\":\"{f}\"")), "{f}: {cases}");
+    }
+    for (name, body) in [
+        ("size", "Ok(text.chars().count() as i64)"),
+        ("flip", "Ok(text.chars().rev().collect())"),
+    ] {
+        let stub = format!("unimplemented!(\"port `{name}` from lib/slug/slug.rb\")");
+        assert!(port.contains(&stub), "{stub}");
+        port = port.replace(&stub, body);
+    }
+    std::fs::write(dir.join("src/port.rs"), &port).unwrap();
+    harness::build(&dir).unwrap();
+    let (diff, counts) = harness::diff_full_with_counts(&DiffOptions {
+        crate_dir: &dir,
+        module: None,
+        ignore_key_order: false,
+        float_tolerance: None,
+        node_args: &[],
+    })
+    .unwrap();
+    assert_eq!(diff.total, recorded.cases);
+    for f in ["size", "flip"] {
+        let (p, t) = counts[f];
+        assert!(t > 0 && p == t, "{f}: {p}/{t} {:?}", diff.mismatches);
+    }
+    // `make` is not ported, so it panics in Rust.
+    assert!(
+        diff.failed > 0
+            && diff
+                .mismatches
+                .iter()
+                .all(|m| m["fn"].as_str() == Some("make")),
+        "{:?}",
+        diff.mismatches
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A Java unit that imports a class from outside its source tree, as a Gradle or Maven module
 /// imports its dependencies, records with that class on CLASSPATH.
 #[test]

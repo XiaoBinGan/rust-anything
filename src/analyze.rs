@@ -268,6 +268,45 @@ fn compiled_hint() -> &'static str {
      visible behavior is a separate project"
 }
 
+/// The source files of *other* supported languages under `root`, by language: a repository is analysed
+/// as one language, and a file of another one is not a source file here. Counting them lets the plan
+/// say why a mixed folder came out empty instead of saying nothing.
+fn other_language_sources(root: &Path, lang: Lang) -> Vec<(Lang, usize)> {
+    use clap::ValueEnum;
+    let mut counts: BTreeMap<&'static str, (Lang, usize)> = BTreeMap::new();
+    for entry in crate::walk::builder(root).build().flatten() {
+        // `.flatten()` yields directories too: a folder called `example.py` is not a Python source.
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        for other in Lang::value_variants() {
+            if *other == lang || !other.extensions().contains(&ext) {
+                continue;
+            }
+            // That language's own discovery skips its dependency tree and virtual environments, so
+            // counting those files would suggest a language that then finds nothing. Only components
+            // inside `root` count: a project that happens to live under a folder called `docs` is not
+            // skipped by discovery, which starts at `root`.
+            let skipped = other.skip_dirs();
+            let Ok(rel) = entry.path().strip_prefix(root) else {
+                continue;
+            };
+            if rel
+                .components()
+                .any(|c| skipped.contains(&c.as_os_str().to_string_lossy().as_ref()))
+            {
+                continue;
+            }
+            let slot = counts.entry(other.name()).or_insert((*other, 0));
+            slot.1 += 1;
+        }
+    }
+    counts.into_values().collect()
+}
+
 pub fn analyze(root: &Path) -> Result<Report> {
     analyze_opts(root, None)
 }
@@ -792,8 +831,27 @@ fn build(
                 if hidden == 1 { "is" } else { "are" },
             ));
         }
+        // A mixed folder: files of another language are there, but this plan is for `lang`, so they
+        // are not sources here. Saying so beats "No unit to port was found" with no reason.
+        let others = other_language_sources(root, lang);
+        if !others.is_empty() {
+            let listed: Vec<String> = others
+                .iter()
+                .map(|(other, n)| {
+                    format!("{} of {}", crate::report::count(*n, "file"), other.name())
+                })
+                .collect();
+            warnings.push(format!(
+                "no {} source file was analyzed, but {} under {}: one repository is analyzed as one \
+                 language, and passing `--lang` picks another",
+                lang.name(),
+                listed.join(", "),
+                root.display()
+            ));
+        }
         if hidden == 0
             && compiled == 0
+            && others.is_empty()
             && requested_lang.is_none()
             && Lang::detect_optional(root).is_none()
         {
@@ -1425,6 +1483,80 @@ mod tests {
             dev_deps: Vec::new(),
             namespaces: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_root_below_a_skipped_name_is_still_counted() {
+        // Review on #1070: only components inside `root` count. A project that lives under a folder
+        // called `docs` is found by `--lang python`, so it has to be counted.
+        let outer = std::env::temp_dir().join(format!("rust-anything-docs-{}", std::process::id()));
+        let dir = outer.join("docs");
+        let _ = std::fs::remove_dir_all(&outer);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.py"), "x = 1\n").unwrap();
+        let others = other_language_sources(&dir, Lang::Ts);
+        let _ = std::fs::remove_dir_all(&outer);
+        assert_eq!(
+            others,
+            vec![(Lang::Python, 1)],
+            "the root's own name does not count"
+        );
+    }
+
+    #[test]
+    fn a_virtual_environment_is_not_counted_as_python_sources() {
+        // Found by reviewing #1070: Python discovery skips `venv`, so counting `venv/lib/a.py` would
+        // tell a reader to pick Python, which then finds no source files at all.
+        let dir = std::env::temp_dir().join(format!("rust-anything-venv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("venv/lib")).unwrap();
+        std::fs::write(dir.join("venv/lib/a.py"), "x = 1\n").unwrap();
+        let others = other_language_sources(&dir, Lang::Ts);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            others.is_empty(),
+            "a virtual environment is not a source folder: {others:?}"
+        );
+    }
+
+    #[test]
+    fn a_directory_named_like_a_source_file_is_not_counted() {
+        // The walk yields directories as well as files, so `src/example.py/` used to count as a file.
+        let dir = std::env::temp_dir().join(format!("rust-anything-dirpy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("example.py")).unwrap();
+        std::fs::write(dir.join("real.py"), "def f():\n    return 1\n").unwrap();
+        let others = other_language_sources(&dir, Lang::Ts);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            others,
+            vec![(Lang::Python, 1)],
+            "the directory is not a file"
+        );
+    }
+
+    #[test]
+    fn a_folder_of_another_language_says_so() {
+        // Found by probing, not from an issue: a Python project that carries a `package.json` for its
+        // tooling was analysed as TypeScript/JavaScript and answered "No unit to port was found" with
+        // no reason at all.
+        let dir = std::env::temp_dir().join(format!("rust-anything-mixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"m","type":"module"}"#).unwrap();
+        std::fs::write(
+            dir.join("src/a.ts"),
+            "export const f = (n: number) => n + 1\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/b.py"), "def g(n):\n    return n + 1\n").unwrap();
+        let others = other_language_sources(&dir, Lang::Ts);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            others,
+            vec![(Lang::Python, 1)],
+            "the .py file is counted, the .ts one is not"
+        );
     }
 
     #[test]

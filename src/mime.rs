@@ -9,7 +9,8 @@ const MAX_DEPTH: usize = 16;
 
 /// Parse a raw SMTP DATA payload into a stable, mailer-independent view:
 /// canonical decoded headers (`From`, `To`, `Cc`, `Subject`) followed by each
-/// leaf MIME part (`part <type>` + decoded body, or `attachment <name> (<type>, <size> bytes, sha256:<hex>)`).
+/// leaf MIME part (`part <type>` + decoded body, or `attachment <name> (<type>, <size>, sha256:<hex>)`, with the size
+/// counted like every other count: `1 byte`, `8 bytes`).
 pub fn format_email(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n");
     let (headers, body) = split_headers_body(&normalized);
@@ -66,8 +67,8 @@ pub fn format_email(raw: &str) -> String {
                 bytes,
             } => {
                 out.push_str(&format!(
-                    "attachment {filename} ({media_type}, {} bytes, sha256:{})\n",
-                    bytes.len(),
+                    "attachment {filename} ({media_type}, {}, sha256:{})\n",
+                    crate::report::count(bytes.len(), "byte"),
                     sha256_hex(&bytes),
                 ));
             }
@@ -629,6 +630,30 @@ fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_attachment_of_one_byte_reads_one_byte() {
+        // A single-byte attachment used to read "1 bytes" in the recorded mail.
+        let mail = "From: a@b.test\r\n\
+             To: c@d.test\r\n\
+             Subject: one\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=b1\r\n\
+             \r\n\
+             --b1\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=\"one.bin\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             \r\n\
+             /w==\r\n\
+             --b1--\r\n";
+        let out = format_email(mail);
+        assert!(
+            out.contains("attachment one.bin (application/octet-stream, 1 byte, sha256:"),
+            "{out}"
+        );
+        assert!(!out.contains("1 bytes"), "{out}");
+    }
 
     #[test]
     fn sha256_matches_standard_vectors() {
