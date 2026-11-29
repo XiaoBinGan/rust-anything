@@ -604,6 +604,15 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
             if out.iter().any(|f: &ExportedFn| f.name == name) {
                 blocker = Some(super::OVERLOADED.into());
             }
+            let calls = method
+                .child_by_field_name("body")
+                .map_or_else(Vec::new, |body| calls(body, source, &class_name));
+            // A port would read the machine it runs on, not the one the original ran on, so a
+            // method that reads the clock or the default locale stays here (issue #745, after its
+            // first part landed in 36c426e).
+            if blocker.is_none() {
+                blocker = reads_environment(&calls);
+            }
             out.push(ExportedFn {
                 name,
                 file: path.to_string(),
@@ -617,9 +626,7 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
                     signature.join(", ")
                 )),
                 blocker,
-                calls: method
-                    .child_by_field_name("body")
-                    .map_or_else(Vec::new, |body| calls(body, source, &class_name)),
+                calls,
                 ..Default::default()
             });
         }
@@ -636,6 +643,46 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
         }
     }
     out
+}
+
+/// Why a method that reads the clock or the machine's default locale stays in the original.
+///
+/// Both are environment a port would take from the machine it runs on instead of the one the
+/// original ran on: a timestamp is not reproducible, and a locale changes case folding, number
+/// formatting and the first day of the week.
+fn reads_environment(calls: &[String]) -> Option<String> {
+    const CLOCK: [&str; 9] = [
+        "System.currentTimeMillis",
+        "System.nanoTime",
+        "Instant.now",
+        "LocalDate.now",
+        "LocalTime.now",
+        "LocalDateTime.now",
+        "ZonedDateTime.now",
+        "OffsetDateTime.now",
+        "Clock.systemUTC",
+    ];
+    const LOCALE: [&str; 4] = [
+        "Locale.getDefault",
+        "TimeZone.getDefault",
+        "ZoneId.systemDefault",
+        "Charset.defaultCharset",
+    ];
+    let hit = |set: &[&str]| {
+        calls
+            .iter()
+            .find(|call| set.iter().any(|name| ends_with_call(call, name)))
+            .cloned()
+    };
+    if let Some(call) = hit(&CLOCK) {
+        return Some(format!("reads the clock (`{call}`)"));
+    }
+    hit(&LOCALE).map(|call| format!("reads the default locale (`{call}`)"))
+}
+
+/// Whether `call`, as [`calls`] names it, ends with `name`.
+fn ends_with_call(call: &str, name: &str) -> bool {
+    call == name || call.ends_with(&format!(".{name}"))
 }
 
 /// The methods a body of `class` calls, as `Owner.name`: `class.name` for an unqualified call,
@@ -806,6 +853,39 @@ public class Totals {
                 .as_deref()
                 .unwrap_or("")
                 .contains("values of any type")
+        );
+    }
+
+    #[test]
+    fn a_method_that_reads_the_clock_or_the_default_locale_stays_in_java() {
+        // Issue #745, remaining part: a port reads the machine it runs on, not the one the
+        // original ran on.
+        let source = "package a;\n\
+             public class Clock {\n\
+             public static long stamps() { return System.currentTimeMillis(); }\n\
+             public static String upper(String s) { return s.toUpperCase(Locale.getDefault()); }\n\
+             public static long plain() { return 1L; }\n\
+             }\n";
+        let fns = exports("src/a/Clock.java", source);
+        let reason = |name: &str| {
+            fns.iter()
+                .find(|f| f.name == name)
+                .and_then(|f| f.blocker.clone())
+        };
+        assert_eq!(
+            reason("stamps").as_deref(),
+            Some("reads the clock (`System.currentTimeMillis`)"),
+            "{fns:?}"
+        );
+        assert_eq!(
+            reason("upper").as_deref(),
+            Some("reads the default locale (`Locale.getDefault`)"),
+            "{fns:?}"
+        );
+        assert_eq!(
+            reason("plain"),
+            None,
+            "a method that reads neither keeps its signature"
         );
     }
 
