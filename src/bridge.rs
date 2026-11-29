@@ -173,6 +173,17 @@ struct TypesByName<'a> {
     by_name: std::collections::HashMap<&'a str, &'a LocalType>,
 }
 
+/// How many `walk` steps a test ran: the count a timing test cannot give (issue #1058). Only built
+/// for tests, so production code carries no atomic.
+#[cfg(test)]
+pub(crate) static WALK_STEPS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn take_walk_steps() -> usize {
+    WALK_STEPS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl<'a> TypesByName<'a> {
     /// The first type of each name, which is the one a linear search finds.
     fn new(types: &'a [LocalType]) -> Self {
@@ -193,6 +204,10 @@ impl<'a> TypesByName<'a> {
         if !seen.insert(name) {
             return false;
         }
+        // A type is visited once, whatever the graph: an unwinding walk visits it again per edge,
+        // which is the quadratic shape this counts (issue #1058).
+        #[cfg(test)]
+        WALK_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(t) = self.by_name.get(name) else {
             return false;
         };
