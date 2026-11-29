@@ -78,5 +78,6 @@
       "line": 42,
       "reason": "returns a pointer (`char*`): who frees it must be designed"
     }
-  ]
+  ],
+  "legacy_recording": true
 }

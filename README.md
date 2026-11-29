@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-Migrate your app to Rust, and prove it still behaves the same.
+Migrate your app to Rust, and check it still behaves the same.
 </p>
 
 <p align="center">
@@ -98,7 +98,8 @@ rust-anything doctor          # checks the runtimes your original needs, with th
 > [!WARNING]
 > Recording runs the original's real code. Work on a copy, and point a server at a test database.
 > `record --sandbox` and `app record --sandbox` run it with no network, the repository read-only
-> and CPU and memory limits (bubblewrap on Linux, sandbox-exec on macOS; `doctor` checks for it).
+> and a CPU limit (sandbox-exec on macOS, bubblewrap on Linux; `doctor` checks for it). There is no
+> memory limit on macOS, and the Linux path has not been run yet (see [STATUS](docs/STATUS.md)).
 
 > [!TIP]
 > **Agents:** read [rustanything.ai/llms.txt](https://rustanything.ai/llms.txt) for the install steps, every command and the porting workflow.
@@ -112,9 +113,9 @@ rust-anything doctor          # checks the runtimes your original needs, with th
   </picture>
 </p>
 
-**What counts as done.** Behavior, not your tests. `record` runs the original on generated and given inputs and saves what each call returns, throws and prints. A port is done when `gate` passes: every recorded case matches, and fmt, clippy, `cargo test`, the `unsafe` check, the stub check and the check for recorded answers pasted into the port all pass. Your own tests run too.
+**What counts as done.** Behavior, not your tests. `record` runs the original on generated and given inputs and saves what each call returns, throws and prints. A port is done when `gate` passes: every recorded case matches (an error must have the original's type; its message text is not compared), and fmt, clippy, `cargo test`, the `unsafe` check, the stub check and the check for recorded answers pasted into the port all pass. Your own tests run too.
 
-**Your tests become cases.** `record --from-tests -- npx jest` (or `pytest`) runs the original's own suite and records every call it makes to the unit. `--pin-clock` fixes the clock and random numbers on both sides, so date-dependent code can match.
+**Your tests become cases.** `record --from-tests -- npx jest` (or `pytest`) runs the original's own suite and records the calls it makes to the unit. `--pin-clock` fixes the clock and random numbers on both sides (TS/JS with the napi bridge, and Python), so date-dependent code can match. Calls whose arguments include a function, a symbol, a cycle, a RegExp or an Error are left out of what `--from-tests` records.
 
 <p align="center">
   <picture>
@@ -129,9 +130,9 @@ rust-anything doctor          # checks the runtimes your original needs, with th
 
 **The original keeps changing?** `app drift` replays the original against its recording and lists what now answers differently, and the [GitHub Action](docs/install.md#in-ci) runs `gate` on every push.
 
-**You make the calls.** When you correct the port's behavior, `rules --add "<rule>"` keeps it, and every later agent prompt includes it. Everything rust-anything writes lives in `<repo>/rust/`.
+**You make the calls.** When you correct the port's behavior, `rules --add "<rule>"` keeps it, and every later agent prompt includes it. Everything rust-anything generates lives in `<repo>/rust/`; `enable` edits the original's files with one removable block, and `setup` writes your agents' config.
 
-**Report or migrate, you pick.** `analyze` and `profile` only report: a ranked plan of what to port, and what is hot under a real workload. They are plain commands, so the report costs no tokens. `go` migrates one unit: it bridges the hottest function, records it, hands the port to your agent, then builds, diffs and gates it, and switches it on only when everything matches (TS/JS, Python and PowerShell; `disable` switches it back off).
+**Report or migrate, you pick.** `analyze` and `profile` only report: a ranked plan of what to port, and what is hot under a real workload. They are plain commands, so the report costs no tokens. `go` migrates one unit: it bridges the hottest function, records it, hands the port to your agent, then builds, diffs and gates it, and switches it on only when everything matches. It needs `profile`, so it runs for TS/JS, Python, Go, Ruby and Java; it switches on in place for TS/JS and Python (`disable` switches it back off), and for the others it stops after `gate` and `bench`. PowerShell units go through `bridge`, `record`, `diff`, `gate` and `enable` by hand: `profile` does not run PowerShell.
 
 **How long a run takes.** One `go` run ports one unit, with at most `--rounds` agent turns (3 by default): one for the port, then one per failing diff or gate. A whole app is one run per unit, so you can stop after any of them.
 
@@ -151,7 +152,7 @@ rust-anything doctor          # checks the runtimes your original needs, with th
 | C | Verified | ffmpeg's libavutil, glibc |
 | C# | Verified | Google.Protobuf (2,941/2,941) |
 | PHP | Verified | PEAR `XML_Util` (1,838/1,838) |
-| Kotlin | Tested | this repository's fixtures, including Android |
+| Kotlin | Tested | this repository's fixtures; Android on one TV, 279 of 291 cases matched, 12 not investigated |
 | PowerShell | Tested | this repository's fixtures |
 | Swift | Tested | this repository's fixtures |
 

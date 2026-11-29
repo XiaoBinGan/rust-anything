@@ -298,12 +298,26 @@ fn mismatch(req: &Req, problems: Vec<Problem>) -> Failure {
     }
 }
 
+/// A header the kept inputs leave out: the host (the replay sets its own) and everything that
+/// names who made the request. The inputs file is meant to be committed or handed to an agent.
+fn is_credential(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "host" | "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+    ) || [
+        "token", "secret", "api-key", "apikey", "session", "csrf", "password",
+    ]
+    .iter()
+    .any(|word| name.contains(word))
+}
+
 /// Appends the mismatch's shape to the log and, with `--keep`, the request to the inputs.
 fn record(outcome: &ShadowOutcome, failure: &Failure, req: &Req) -> Result<()> {
     append(&outcome.log, &serde_json::to_string(failure)?)?;
     if let Some(inputs) = &outcome.inputs {
         let mut kept = req.clone();
-        kept.headers.retain(|k, _| !k.eq_ignore_ascii_case("host"));
+        kept.headers.retain(|k, _| !is_credential(k));
         append(inputs, &serde_json::to_string(&kept)?)?;
     }
     Ok(())
@@ -402,6 +416,48 @@ mod tests {
         assert!(sinks.db_reset.is_none() && sinks.db_dump.is_none());
         let fresh = sinks_for(None);
         assert!(fresh.http && fresh.smtp && fresh.smtp_parts);
+    }
+
+    #[test]
+    fn kept_inputs_carry_no_credentials() {
+        // `--keep` wrote every header but `host`, `Authorization` and cookies included, into a
+        // file the workflow says to commit.
+        let dir = crate::app::temp_dir("shadow-keep").unwrap();
+        let inputs = dir.join(INPUTS_FILE);
+        let headers: BTreeMap<String, String> = [
+            ("Host", "example.test"),
+            ("Authorization", "Bearer hunter2"),
+            ("Cookie", "sid=abc"),
+            ("X-Api-Key", "k-123"),
+            ("x-csrf-token", "t"),
+            ("Accept", "application/json"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let req = Req {
+            method: "GET".to_string(),
+            path: "/users".to_string(),
+            headers,
+            body: None,
+            body_base64: None,
+            body_file: None,
+        };
+        let outcome = ShadowOutcome {
+            requests: 1,
+            matched: 0,
+            mismatches: Vec::new(),
+            groups: Vec::new(),
+            log: dir.join("log.jsonl"),
+            inputs: Some(inputs.clone()),
+        };
+        record(&outcome, &mismatch(&req, Vec::new()), &req).unwrap();
+        let written = std::fs::read_to_string(&inputs).unwrap();
+        for secret in ["hunter2", "sid=abc", "k-123", "example.test"] {
+            assert!(!written.contains(secret), "{secret} in {written}");
+        }
+        assert!(written.contains("application/json"), "{written}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -114,6 +114,13 @@ pub struct Report {
 /// Hot functions in the report and in `--json`.
 pub const SHOWN: usize = 25;
 
+/// Below this run length the report says its shares are noisy.
+pub const SHORT_RUN_MS: f64 = 300.0;
+/// A run shorter than this says too little about where the time goes to advise a port.
+pub const MIN_RUN_MS: f64 = 100.0;
+/// A function under this share of the run is not "hot".
+pub const MIN_SHARE_PCT: f64 = 5.0;
+
 fn shown<S: serde::Serializer>(hot: &[Hot], s: S) -> std::result::Result<S::Ok, S::Error> {
     s.collect_seq(hot.iter().take(SHOWN))
 }
@@ -127,6 +134,46 @@ pub const CHILD_ADVICE: &str = "Porting code will not speed this up: keep one lo
                                 open, batch the commands, or call the API directly.";
 
 impl Report {
+    /// How far to trust the shares: how long the run was, what the profiler adds to it, and the
+    /// time that is spent waiting.
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.total_ms < SHORT_RUN_MS {
+            notes.push(format!(
+                "The run took {:.0} ms, start-up included: shares of a run this short move by tens of points \
+                 between runs. Loop the workload or give it a bigger input before acting on a share.",
+                self.total_ms
+            ));
+        }
+        if self.language == Lang::Python {
+            notes.push(
+                "Python is profiled with cProfile, which traces every call and slows call-heavy code several \
+                 times: the times are of the profiled run, and a function with many small calls looks hotter \
+                 than it is."
+                    .into(),
+            );
+        }
+        let waiting = self
+            .hot
+            .iter()
+            .filter(|h| h.mostly_waits())
+            .map(|h| h.name.as_str())
+            .collect::<Vec<_>>();
+        if !waiting.is_empty() {
+            notes.push(format!(
+                "Most of the time of {} goes to waiting (child processes, sleeps, blocked reads, locks, queues): \
+                 porting does not shorten a wait.",
+                waiting
+                    .iter()
+                    .take(3)
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        notes
+    }
+
     /// "38% of the run waits on child processes (`sleep` from `lib.js:6`)." With several,
     /// "(mostly `sleep` from ...)".
     pub fn child_summary(&self) -> Option<String> {
@@ -299,6 +346,11 @@ struct Acc {
     spawn_ms: f64,
     /// Waiting on child processes under this function, its callees' included.
     waits_ms: f64,
+    /// Time in blocking calls it makes itself (`time.sleep`, a socket read, a lock, a queue,
+    /// a future): the same work in Rust still waits.
+    blocked_ms: f64,
+    /// It starts threads or hands work to a pool: the work runs where the profile does not look.
+    hands_off: bool,
 }
 
 type Key = (String, String, u32);
@@ -793,7 +845,86 @@ fn ingest_entries(root: &Path, entries: &[Value]) -> (HashMap<Key, Acc>, f64) {
         }
     }
     let unowned = child_waits(root, entries, &mut functions);
+    blocked_waits(root, entries, &mut functions);
     (functions, unowned)
+}
+
+/// A call in Python's runtime that blocks the calling thread: a sleep, a socket, a lock, a
+/// queue, a future, a thread join. cProfile measures wall time, so this time lands on the caller
+/// as if it were work.
+fn python_blocking(file: &str, name: &str, stdlib: bool) -> bool {
+    if file == "~" {
+        return name.contains("time.sleep")
+            || name.contains("select.select")
+            || name.contains("select.poll")
+            || name.contains("posix.waitpid")
+            || name.contains("_thread.lock' objects")
+                && (name.contains("'acquire'") || name.contains("'__enter__'"))
+            || name.contains("_socket.socket' objects")
+                && ["'recv", "'accept'", "'connect'", "'sendall'", "'send'"]
+                    .iter()
+                    .any(|m| name.contains(m));
+    }
+    let base = file.rsplit(['/', '\\']).next().unwrap_or(file);
+    stdlib
+        && match base {
+            "threading.py" => matches!(name, "wait" | "join" | "_wait_for_tstate_lock" | "acquire"),
+            "queue.py" => matches!(name, "get" | "put" | "join"),
+            "_base.py" => matches!(name, "result" | "exception" | "wait" | "as_completed"),
+            "selectors.py" => name == "select",
+            "socket.py" => matches!(name, "accept" | "readinto" | "recv_into"),
+            "ssl.py" => matches!(name, "read" | "recv" | "do_handshake"),
+            "pool.py" => matches!(name, "get" | "wait" | "map" | "join"),
+            _ => false,
+        }
+}
+
+/// A call that starts threads or gives work to a pool: what it runs is not in the profile.
+fn python_hands_off(file: &str, name: &str, stdlib: bool) -> bool {
+    let base = file.rsplit(['/', '\\']).next().unwrap_or(file);
+    stdlib
+        && match base {
+            "threading.py" => name == "start",
+            "thread.py" | "process.py" => matches!(name, "submit" | "map"),
+            "pool.py" => matches!(name, "apply_async" | "map_async" | "starmap" | "imap"),
+            _ => false,
+        }
+}
+
+/// Charges each user function the blocking time of the calls it makes itself, and notes the ones
+/// that start threads.
+fn blocked_waits(root: &Path, entries: &[Value], functions: &mut HashMap<Key, Acc>) {
+    let stdlib: HashSet<&str> = entries
+        .iter()
+        .filter(|e| e["stdlib"].as_bool() == Some(true))
+        .filter_map(|e| e["file"].as_str())
+        .collect();
+    for e in entries {
+        let file = e["file"].as_str().unwrap_or("");
+        let name = e["name"].as_str().unwrap_or("");
+        let is_std = stdlib.contains(file);
+        let blocking = python_blocking(file, name, is_std);
+        let hands_off = python_hands_off(file, name, is_std);
+        if !blocking && !hands_off {
+            continue;
+        }
+        for c in e["callers"].as_array().into_iter().flatten() {
+            let Some(cfile) = relative(root, c["file"].as_str().unwrap_or("")) else {
+                continue;
+            };
+            let ckey = (
+                cfile,
+                c["name"].as_str().unwrap_or("").to_string(),
+                u32::try_from(c["line"].as_u64().unwrap_or(0)).unwrap_or(0),
+            );
+            if let Some(acc) = functions.get_mut(&ckey) {
+                if blocking {
+                    acc.blocked_ms += c["total"].as_f64().unwrap_or(0.0);
+                }
+                acc.hands_off |= hands_off;
+            }
+        }
+    }
 }
 
 /// Python's calls that wait for a child process: `subprocess.run` and its kin, a `Popen`'s
@@ -1764,20 +1895,46 @@ fn report(
             let top = callers.first();
             let small_per_call = ns_per_call.is_some_and(|ns| ns < 20_000.0) || (a.calls.is_none() && top.is_some_and(|c| c.ms >= 0.5 * a.total_ms));
             let params: Vec<String> = export.as_ref().map(|e| e.params.iter().map(|p| p.name.clone()).collect()).unwrap_or_default();
-            let child_pct = (a.total_ms > 0.0 && a.waits_ms / a.total_ms >= 0.01)
-                .then(|| (100.0 * a.waits_ms / a.total_ms).min(100.0));
+            let blocked_pct = if a.total_ms > 0.0 {
+                (100.0 * a.blocked_ms / a.total_ms).min(100.0)
+            } else {
+                0.0
+            };
+            // `go` passes over a function that mostly waits, on a child process or on anything
+            // else that blocks: the same work in Rust still waits.
+            let child_pct = (a.total_ms > 0.0 && (a.waits_ms + a.blocked_ms) / a.total_ms >= 0.01)
+                .then(|| (100.0 * (a.waits_ms + a.blocked_ms) / a.total_ms).min(100.0));
+            let handed_off = a.hands_off && a.self_ms < 0.5 * a.total_ms;
             let mut batch_spec = None;
             let port_it = |u: &str| {
+                // A run of 31 ms, or a function under 5% of the run, is noise: the shares of a
+                // run this short move by tens of points between runs.
+                if total_ms < MIN_RUN_MS || total_pct < MIN_SHARE_PCT {
+                    return format!(
+                        "Too little to call hot: {total_pct:.0}% of a {total_ms:.0} ms run. Profile a longer workload (loop it, or give it a bigger input) \
+                         before porting `{name}`; if it still stands out, `rust-anything bridge {} {u}`.",
+                        root.display()
+                    );
+                }
                 format!(
                     "Hot and exported by `{u}`: port it (`rust-anything bridge {} {u}`), then check `rust-anything bench`.",
                     root.display()
                 )
             };
             let advice = match (&unit, &export) {
+                _ if blocked_pct >= 50.0 => format!(
+                    "Hot, but {blocked_pct:.0}% of its time is spent waiting (a sleep, a blocked read, a lock, a \
+                     queue or a thread): porting will not shorten a wait. Look at what it waits for."
+                ),
                 _ if child_pct.is_some_and(|p| p >= 50.0) => format!(
                     "Hot, but {:.0}% of its time waits on child processes. {CHILD_ADVICE}",
                     child_pct.unwrap_or_default()
                 ),
+                _ if handed_off => {
+                    "Hot, but most of its time is spent handing work to threads or a pool, and what runs there is not in \
+                     this profile: profile the workers (a run of the function they call), or port what they call."
+                        .into()
+                }
                 _ if is_top_level(&name, line) => {
                     "The file's top level: nothing calls it and there is nothing to port. See the functions it calls.".into()
                 }
@@ -2247,6 +2404,13 @@ pub fn markdown(r: &Report) -> String {
                     .as_deref()
                     .map_or_else(|| "-".into(), |u| format!("`{u}`"))
             );
+        }
+    }
+    let notes = r.notes();
+    if !notes.is_empty() {
+        out.push_str("\n## How far to trust this\n\n");
+        for n in &notes {
+            let _ = writeln!(out, "- {n}");
         }
     }
     if let Some(summary) = r.child_summary() {
@@ -3336,7 +3500,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             root.join("app.py"),
-            "from lib import lev\n\nfor _ in range(3000):\n    lev(\"kitten\", \"sitting\")\n",
+            "from lib import lev\n\nfor _ in range(30000):\n    lev(\"kitten\", \"sitting\")\n",
         )
         .unwrap();
         let functions: HashMap<Key, Acc> = [
@@ -3400,7 +3564,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             root.join("app.py"),
-            "from lib import lev\n\nfor _ in range(3000):\n    lev(\"kitten\", \"sitting\")\n",
+            "from lib import lev\n\nfor _ in range(30000):\n    lev(\"kitten\", \"sitting\")\n",
         )
         .unwrap();
         // 10 us a call, called from the script's top level: the loop-caller advice applies.
@@ -3409,8 +3573,8 @@ mod tests {
             (
                 module.clone(),
                 Acc {
-                    self_ms: 5.0,
-                    total_ms: 35.0,
+                    self_ms: 50.0,
+                    total_ms: 350.0,
                     calls: Some(1),
                     ..Default::default()
                 },
@@ -3418,10 +3582,10 @@ mod tests {
             (
                 ("lib.py".to_string(), "lev".to_string(), 1),
                 Acc {
-                    self_ms: 30.0,
-                    total_ms: 30.0,
-                    calls: Some(3000),
-                    callers: [(module, (30.0, Some(3000)))].into_iter().collect(),
+                    self_ms: 300.0,
+                    total_ms: 300.0,
+                    calls: Some(30000),
+                    callers: [(module, (300.0, Some(30000)))].into_iter().collect(),
                     ..Default::default()
                 },
             ),
@@ -3434,7 +3598,7 @@ mod tests {
             &["python3".into()],
             functions,
             0.0,
-            35.0,
+            350.0,
         );
         std::fs::remove_dir_all(&root).unwrap();
         let lev = r.hot.iter().find(|h| h.name == "lev").expect("lev is hot");
@@ -3444,6 +3608,77 @@ mod tests {
             "{}",
             lev.advice
         );
+    }
+
+    #[test]
+    fn a_sleep_is_waiting_and_a_short_run_is_not_advice_to_port() {
+        let root =
+            std::env::temp_dir().join(format!("rust-anything-sleeps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("demo")).unwrap();
+        std::fs::write(
+            root.join("demo/io.py"),
+            "import time\n\ndef load_all(names):\n    for n in names:\n        time.sleep(0.05)\n\ndef crunch(n):\n    return sum(range(n))\n",
+        )
+        .unwrap();
+        let abs = |f: &str| root.join(f).to_string_lossy().into_owned();
+        let entries: Vec<Value> = serde_json::from_value(serde_json::json!([
+            {"file": abs("demo/io.py"), "name": "load_all", "line": 3, "calls": 1,
+             "self": 0.0, "total": 303.0, "callers": []},
+            {"file": "~", "name": "<built-in method time.sleep>", "line": 0, "calls": 6,
+             "self": 303.0, "total": 303.0,
+             "callers": [{"file": abs("demo/io.py"), "name": "load_all", "line": 3, "calls": 6, "total": 303.0}]},
+            {"file": abs("demo/io.py"), "name": "crunch", "line": 7, "calls": 1,
+             "self": 120.0, "total": 120.0, "callers": []},
+        ]))
+        .unwrap();
+        let (functions, unowned) = ingest_entries(&root, &entries);
+        let r = report(
+            &root,
+            Lang::Python,
+            &["python3".into()],
+            functions,
+            unowned,
+            450.0,
+        );
+        let load = r.hot.iter().find(|h| h.name == "load_all").unwrap();
+        assert!(load.mostly_waits(), "{load:?}");
+        assert!(load.advice.contains("spent waiting"), "{}", load.advice);
+        assert!(!load.advice.contains("port it"), "{}", load.advice);
+        let crunch = r.hot.iter().find(|h| h.name == "crunch").unwrap();
+        assert!(!crunch.mostly_waits(), "{crunch:?}");
+        // `go` takes the function that works, not the one that sleeps.
+        assert_eq!(crate::go::pick(&r, None).unwrap().function, "crunch");
+
+        // A 31 ms program, and a function under 5% of a long run, are not "port it".
+        let acc = |ms: f64| Acc {
+            self_ms: ms,
+            total_ms: ms,
+            ..Default::default()
+        };
+        for (ms, total) in [(25.0, 31.0), (10.0, 400.0)] {
+            let functions: HashMap<Key, Acc> =
+                [(("demo/io.py".to_string(), "crunch".to_string(), 7), acc(ms))]
+                    .into_iter()
+                    .collect();
+            let r = report(
+                &root,
+                Lang::Python,
+                &["python3".into()],
+                functions,
+                0.0,
+                total,
+            );
+            let advice = r.hot.first().map(|h| h.advice.clone()).unwrap_or_default();
+            assert!(
+                advice.starts_with("Too little to call hot"),
+                "{ms}/{total}: {advice}"
+            );
+        }
+        let md = markdown(&r);
+        assert!(md.contains("How far to trust this"), "{md}");
+        assert!(md.contains("cProfile"), "{md}");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -73,6 +73,11 @@ pub struct Port {
     pub last_gate: Option<LastGate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_upstream: Option<String>,
+    /// Why the recording cannot be trusted besides a changed original: its fingerprint file is
+    /// missing, recorded cases were edited or removed, a case was dropped. `map --check` fails on
+    /// any, as it does on a changed original.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recording_problems: Vec<String>,
     /// The last `enable`, `disable`, `app wire` or `app lift` of this crate in the audit log.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_change: Option<crate::audit::Entry>,
@@ -127,6 +132,15 @@ impl PortMap {
         self.ports
             .iter()
             .filter(|p| p.changed_upstream.is_some())
+            .count()
+    }
+
+    /// Ports whose recording cannot be trusted for another reason than a changed original
+    /// (`recording::verify`): `map --check` fails on these too.
+    pub fn untrusted(&self) -> usize {
+        self.ports
+            .iter()
+            .filter(|p| !p.recording_problems.is_empty())
             .count()
     }
 }
@@ -300,6 +314,11 @@ fn port(root: &Path, dir: &Path, m: &Manifest, log: &[crate::audit::Entry]) -> P
         last_diff_at: crate::state::load(dir, crate::state::LAST_DIFF),
         last_gate: crate::state::load(dir, crate::state::LAST_GATE),
         changed_upstream: recording::stale(dir, m),
+        recording_problems: recording::verify(dir, m, recording::VerifyOptions::default())
+            .problems
+            .into_iter()
+            .filter(|p| !p.contains("changed since it was recorded"))
+            .collect(),
     }
 }
 fn manifests(dir: &Path) -> Vec<PathBuf> {
@@ -393,6 +412,19 @@ fn render(out: &mut String, map: &PortMap, repo: &Path, written: bool) -> std::f
         )?,
     }
 
+    if map.untrusted() > 0 {
+        writeln!(
+            out,
+            "**{} {} cannot be trusted** (fingerprint missing, cases edited, removed or dropped): `rust-anything record` it again.\n",
+            map.untrusted(),
+            if map.untrusted() == 1 {
+                "recording"
+            } else {
+                "recordings"
+            }
+        )?;
+    }
+
     if !map.crate_errors.is_empty() {
         writeln!(out, "## Crate folders that could not be read\n")?;
         writeln!(
@@ -425,7 +457,12 @@ fn render(out: &mut String, map: &PortMap, repo: &Path, written: bool) -> std::f
                 p.cases,
                 p.last_diff
                     .map_or("not run".into(), |(m, t)| format!("{m}/{t}")),
-                if !p.recorded {
+                if !p.recording_problems.is_empty() {
+                    format!(
+                        "**cannot be trusted**: `rust-anything record {}`",
+                        p.crate_dir
+                    )
+                } else if !p.recorded {
                     "not recorded".into()
                 } else if p.changed_upstream.is_some() {
                     format!("**changed**: `rust-anything record {}`", p.crate_dir)

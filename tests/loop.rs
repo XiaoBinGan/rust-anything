@@ -2728,11 +2728,35 @@ fn gate_catches_hard_coded_results_edited_recordings_and_removed_tests() {
         "{}",
         check.detail
     );
+    // A marker excuses a constant the original takes from a library, not a table of results:
+    // three recorded values under markers still fail.
     std::fs::write(
         dir.join("src/port.rs"),
         port(" // recorded-literal: a fixed table in the original's library"),
     )
     .unwrap();
+    let check = rust_anything::gate::literals_check(&dir, &manifest).unwrap();
+    assert!(!check.passed, "{check:?}");
+    assert!(
+        check.detail.contains("a marker excuses a constant"),
+        "{}",
+        check.detail
+    );
+    // One or two such constants, marked with a reason, are fine.
+    let two_marked: String = port("")
+        .lines()
+        .enumerate()
+        .map(|(n, line)| {
+            if (3..5).contains(&n) {
+                format!(
+                    "{line} // recorded-literal: a constant the original takes from a library\n"
+                )
+            } else {
+                format!("{line}\n")
+            }
+        })
+        .collect();
+    std::fs::write(dir.join("src/port.rs"), two_marked).unwrap();
     let check = rust_anything::gate::literals_check(&dir, &manifest).unwrap();
     assert!(check.passed, "{check:?}");
 

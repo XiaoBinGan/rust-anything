@@ -28,6 +28,10 @@ runs:
       env:
         CRATES: ${{ inputs.crates }}
       run: |
+        if [ -z "$(printf '%s' "$CRATES" | tr -d '[:space:]')" ]; then
+          echo "::error::the crates input is empty, so nothing would be gated and the step would pass. Give it the crate folders made by rust-anything bridge, e.g. crates: rust/my-port-rs"
+          exit 1
+        fi
         status=0
         for crate in $CRATES; do
           echo "::group::rust-anything gate $crate"

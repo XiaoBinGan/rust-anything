@@ -227,9 +227,9 @@ pub fn diff(crate_dir: &Path, m: &Manifest) -> Result<DiffOutcome> {
             crate_dir.display()
         );
     }
-    let out = crate_dir.join(WORK_DIR).join("diff.json");
+    let out = crate::harness::fresh_result(crate_dir, "diff")?;
     driver(crate_dir, m, "diff", &cases, &out, 0, true)?;
-    Ok(serde_json::from_str(&std::fs::read_to_string(&out)?)?)
+    crate::harness::read_result(crate_dir, &out, "Java driver (diff)")
 }
 
 pub fn bench(crate_dir: &Path, m: &Manifest, min_ms: u64) -> Result<Vec<BenchRow>> {

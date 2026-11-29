@@ -159,6 +159,82 @@ HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
 "#;
 
 #[test]
+fn an_https_request_reaches_the_sink_and_not_the_network() {
+    let Some(python) = common::python() else {
+        return;
+    };
+    let repo =
+        std::env::temp_dir().join(format!("rust-anything-effects-tls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join("notify.py"),
+        "import urllib.request\ntry:\n    urllib.request.urlopen('https://hooks.example.test/a', data=b'x')\nexcept Exception as e:\n    print('failed', type(e).__name__)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("inputs.jsonl"),
+        "{\"name\": \"a\", \"args\": []}\n",
+    )
+    .unwrap();
+    let effects = EffectsConfig::from_args(&["http".into()], &[], None, None).unwrap();
+    let outcome = record(&repo, python, effects);
+    assert_eq!(outcome.cases, 1, "{outcome:?}");
+    let recorded = std::fs::read_to_string(app::cases_dir(&repo).join("a.effects")).unwrap();
+    std::fs::remove_dir_all(&repo).unwrap();
+    assert!(
+        recorded.contains("https CONNECT hooks.example.test:443"),
+        "{recorded}"
+    );
+}
+
+#[test]
+fn a_db_dump_that_fails_is_an_error_and_not_the_state_to_match() {
+    let Some(python) = common::python() else {
+        return;
+    };
+    let repo =
+        std::env::temp_dir().join(format!("rust-anything-effects-dump-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("notify.py"), "print('hi')\n").unwrap();
+    std::fs::write(repo.join("dump.py"), "import sys\nsys.exit(3)\n").unwrap();
+    std::fs::write(
+        repo.join("inputs.jsonl"),
+        "{\"name\": \"a\", \"args\": []}\n",
+    )
+    .unwrap();
+    let effects =
+        EffectsConfig::from_args(&[], &[], None, Some(&format!("{python} dump.py"))).unwrap();
+    let err = app::record(&RecordOptions {
+        repo: &repo,
+        run: &[python.to_string(), "notify.py".to_string()],
+        inputs: Some(&repo.join("inputs.jsonl")),
+        normalize: &[],
+        name: Some("notify"),
+        traps: false,
+        timeout_secs: None,
+        http: None,
+        server_args: None,
+        fresh: None,
+        pace_ms: None,
+        port: None,
+        float_tolerance: None,
+        float_files: &[],
+        effects,
+        ready_secs: None,
+        ready_request: None,
+        sandbox: false,
+    })
+    .unwrap_err();
+    std::fs::remove_dir_all(&repo).unwrap();
+    assert!(
+        format!("{err:#}").contains("--db-dump failed while recording"),
+        "{err:#}"
+    );
+}
+
+#[test]
 fn a_server_that_mails_twice_fails_only_on_that_request() {
     let Some(python) = common::python() else {
         return;

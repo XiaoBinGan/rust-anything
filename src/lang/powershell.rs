@@ -851,6 +851,10 @@ fn function_fn(path: &str, node: Node, source: &str) -> Option<ExportedFn> {
     if dynamic {
         blocker.get_or_insert_with(|| "reads `$PSCmdlet` or `$args`".into());
     }
+    if blocker.is_none() {
+        let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+        blocker = super::effects::reason(super::Lang::Powershell, &names, text(node, source));
+    }
     let prototype = match block {
         Some(_) if declared => Some(format!("param({})", list.map_or("", |l| text(l, source)))),
         Some(b) => Some(dedent(text(b, source), b.start_position().column)),

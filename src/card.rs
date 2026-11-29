@@ -31,7 +31,17 @@ pub struct Card {
     pub language_id: String,
     pub functions: Vec<String>,
     pub cases: usize,
+    /// Cases that match the original, the ones `known-diffs.jsonl` accepts included.
     pub matched: usize,
+    /// Of `matched`, the cases the port answers differently and a person accepted as intended.
+    pub accepted: usize,
+    /// What the cases were compared under: `comparison: exact`, or the float tolerance, key order
+    /// and known differences that loosened it.
+    pub comparison: String,
+    /// What the card leans on besides a clean diff: a recording that is not verified, cases
+    /// accepted as known differences.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Geometric mean of `original_ns / rust_ns` over the timed functions, call included.
     pub speedup: f64,
     pub bench: Vec<BenchRow>,
@@ -68,7 +78,12 @@ impl Card {
     /// Every benched function was left out of the timing because its cases do not match, so the
     /// card has no speed to claim.
     fn nothing_timed(&self) -> bool {
-        !self.bench.is_empty() && self.bench.iter().all(|b| b.failing)
+        self.bench.iter().all(|b| b.failing)
+    }
+
+    /// Cases that match with no accepted difference among them.
+    fn exact(&self) -> usize {
+        self.matched - self.accepted.min(self.matched)
     }
 
     pub fn fallback_rate(&self) -> f64 {
@@ -98,6 +113,19 @@ pub fn report(opts: &Options) -> Result<Card> {
         )
     })?;
     let manifest = Manifest::load(&crate_dir)?;
+    // A card says what the recorded cases showed, so the recording has to be the one `record`
+    // wrote from this original: a card for a stale or edited recording would be a green number
+    // for a port nobody checked against it.
+    let verified = crate::recording::verify(
+        &crate_dir,
+        &manifest,
+        crate::recording::VerifyOptions::default(),
+    );
+    anyhow::ensure!(
+        verified.ok(),
+        "no report for a recording that cannot be trusted:\n{}",
+        verified.refusal()
+    );
     if let Some(dir) = opts.resolve_from {
         dir.canonical()
             .with_context(|| format!("resolving {}", dir.display()))?;
@@ -118,6 +146,16 @@ pub fn report(opts: &Options) -> Result<Card> {
     })?;
     let verdict = harness::verdict(&bench, manifest.language);
     let per_function = cases_per_function(&crate_dir);
+    let comparison = crate::recording::Loosening::read(&crate_dir);
+    let mut notes = verified.notes.clone();
+    if diff.accepted > 0 {
+        notes.push(format!(
+            "{} of {} cases are accepted as known differences ({}), not matches",
+            diff.accepted,
+            diff.total,
+            crate::recording::KNOWN_DIFFS
+        ));
+    }
     let fallback_cases = diff
         .missing
         .iter()
@@ -138,6 +176,9 @@ pub fn report(opts: &Options) -> Result<Card> {
         functions: manifest.exports.iter().map(|f| f.name.clone()).collect(),
         cases: diff.total,
         matched: diff.passed,
+        accepted: diff.accepted,
+        comparison: comparison.line(),
+        notes,
         speedup: verdict.speedup,
         bench,
         fallback_cases,
@@ -184,8 +225,8 @@ fn cases_per_function(crate_dir: &Path) -> BTreeMap<String, usize> {
     let mut out = BTreeMap::new();
     let text = std::fs::read_to_string(crate_dir.join(harness::CASES)).unwrap_or_default();
     for line in text.lines() {
-        if let Ok(case) = serde_json::from_str::<serde_json::Value>(line)
-            && let Some(name) = case["fn"].as_str()
+        if let Ok(case) = harness::parse_deep(line)
+            && let Some(name) = case["fn"].as_str().or_else(|| case["class"].as_str())
         {
             *out.entry(name.to_string()).or_default() += 1;
         }
@@ -293,7 +334,8 @@ pub fn markdown(card: &Card) -> String {
         "## `{}` in Rust\n\n![{} report card](card.svg)\n\n\
          | | |\n| --- | --- |\n\
          | Unit | `{}` ({}) |\n\
-         | Recorded cases matched | {} / {} |\n\
+         | Comparison | {} |\n\
+         | Recorded cases matched | {} |\n\
          | Speedup, call included | {} |\n\
          | Fallback to the original | {} ({} of {} cases) |\n\
          | Switched on | {} |\n\
@@ -302,8 +344,20 @@ pub fn markdown(card: &Card) -> String {
         card.crate_name,
         card.unit,
         card.language,
-        card.matched,
-        card.cases,
+        card.comparison
+            .strip_prefix("comparison: ")
+            .or_else(|| card.comparison.strip_prefix("comparison "))
+            .unwrap_or(&card.comparison),
+        if card.accepted > 0 {
+            format!(
+                "{} / {} exactly, {} accepted as known differences",
+                card.exact(),
+                card.cases,
+                card.accepted
+            )
+        } else {
+            format!("{} / {}", card.matched, card.cases)
+        },
         if card.nothing_timed() {
             NOTHING_TO_COMPARE.to_string()
         } else {
@@ -318,6 +372,9 @@ pub fn markdown(card: &Card) -> String {
             |e| format!("{}: {}", e.name(), e.after_cut_over())
         ),
     );
+    for note in &card.notes {
+        let _ = writeln!(out, "Note: {}\n", cell(note));
+    }
     if !card.bench.is_empty() {
         out.push_str(
             "| Function | Cases | Original per call | Rust per call | Speedup |\n| --- | ---: | ---: | ---: | ---: |\n",
@@ -445,13 +502,25 @@ pub fn svg(card: &Card) -> String {
     } else {
         speed_phrase(card.speedup)
     };
-    let all = card.matched == card.cases && card.cases > 0;
+    let all = card.matched == card.cases && card.cases > 0 && card.accepted == 0;
     // A crate recorded from one input has one case, so every count here reads singular for one
     // (issue #887).
     let headline = if all {
         format!(
             "Same result as the original on all {}",
             crate::report::count(card.cases, "recorded case")
+        )
+    } else if card.accepted > 0 {
+        format!(
+            "{} of {} match, {} accepted as known {}",
+            card.exact(),
+            crate::report::count(card.cases, "recorded case"),
+            card.accepted,
+            if card.accepted == 1 {
+                "difference"
+            } else {
+                "differences"
+            }
         )
     } else {
         format!(
@@ -487,17 +556,28 @@ pub fn svg(card: &Card) -> String {
 <rect x="648" y="360" width="{rust_w:.0}" height="14" rx="7" fill="#e8561a"/>
 <text x="600" y="460" font-size="28" fill="#1a1a1a" text-anchor="middle">{headline}: <tspan font-weight="700" fill="#e8561a">{speed}</tspan></text>
 <text x="600" y="500" font-size="18" fill="#777777" text-anchor="middle">Fallback to the original: {fallback} of cases · call included · {machine}</text>
+<text x="600" y="528" font-size="16" fill="#b45309" text-anchor="middle">{loosened}</text>
 <text x="600" y="556" font-size="17" fill="#888888" text-anchor="middle">github.com/erkamyaman/rust-anything</text>
 </g>
 </svg>
 "##,
         label = esc(&format!(
-            "{}: {} of {} match, {}",
+            "{}: {} of {} match{}, {}",
             card.crate_name,
-            card.matched,
+            card.exact(),
             crate::report::count(card.cases, "recorded case"),
+            if card.accepted > 0 {
+                format!(", {} accepted as known differences", card.accepted)
+            } else {
+                String::new()
+            },
             speed
         )),
+        loosened = esc(&if card.comparison == "comparison: exact" {
+            String::new()
+        } else {
+            card.comparison.clone()
+        }),
         name = esc(&card.crate_name),
         title_size = if card.crate_name.chars().count() > 22 {
             24
@@ -570,6 +650,9 @@ mod tests {
             functions: vec!["dedupe".into()],
             cases: 412,
             matched: 412,
+            accepted: 0,
+            comparison: "comparison: exact".into(),
+            notes: Vec::new(),
             speedup: 31.4,
             bench: vec![BenchRow {
                 name: "dedupe".into(),
@@ -843,5 +926,66 @@ mod tests {
         // The plural is unchanged.
         let many = svg(&card());
         assert!(many.contains("all 412 recorded cases"), "{many}");
+    }
+
+    #[test]
+    fn cases_accepted_as_known_differences_are_never_called_the_same_result() {
+        // A port that answers 12 of 412 cases differently, each accepted in known-diffs.jsonl,
+        // does not have "the same result on all 412 recorded cases".
+        let mut c = card();
+        c.accepted = 12;
+        c.comparison = "comparison loosened: 12 known differences in known-diffs.jsonl".into();
+        c.notes = vec!["12 of 412 cases are accepted as known differences".into()];
+        let out = svg(&c);
+        assert!(!out.contains("Same result"), "{out}");
+        assert!(
+            out.contains("400 of 412 recorded cases match, 12 accepted as known differences"),
+            "{out}"
+        );
+        assert!(
+            out.contains("comparison loosened: 12 known differences"),
+            "{out}"
+        );
+        let md = markdown(&c);
+        assert!(
+            md.contains(
+                "| Recorded cases matched | 400 / 412 exactly, 12 accepted as known differences |"
+            ),
+            "{md}"
+        );
+        assert!(
+            md.contains("| Comparison | loosened: 12 known differences"),
+            "{md}"
+        );
+        assert!(md.contains("Note: 12 of 412 cases are accepted"), "{md}");
+        // One accepted case reads singular.
+        c.accepted = 1;
+        assert!(
+            svg(&c).contains("1 accepted as known difference:"),
+            "{}",
+            svg(&c)
+        );
+    }
+
+    #[test]
+    fn a_loosened_comparison_is_on_the_card_even_when_every_case_matches() {
+        let mut c = card();
+        c.comparison = "comparison loosened: float tolerance 0.5".into();
+        let md = markdown(&c);
+        assert!(
+            md.contains("| Comparison | loosened: float tolerance 0.5 |"),
+            "{md}"
+        );
+        assert!(svg(&c).contains("comparison loosened: float tolerance 0.5"));
+        // Exact reads exact.
+        assert!(markdown(&card()).contains("| Comparison | exact |"));
+    }
+
+    #[test]
+    fn a_card_with_nothing_timed_claims_no_speed() {
+        let mut c = card();
+        c.bench = Vec::new();
+        assert!(svg(&c).contains("nothing to compare"));
+        assert!(!markdown(&c).contains("geometric mean"));
     }
 }

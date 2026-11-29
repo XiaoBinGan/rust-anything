@@ -130,6 +130,9 @@ pub fn exported_classes(path: &str, source: &str) -> Vec<ExportedClass> {
                     match m.kind {
                         MethodDefinitionKind::Constructor => {
                             constructor = params_of(&m.value.params);
+                            if m.value.params.rest.is_some() {
+                                blockers.push("the constructor takes a rest parameter".into());
+                            }
                             // `constructor(public data)`: a parameter property is a public field.
                             if m.value.params.items.iter().any(|p| {
                                 matches!(p.accessibility, Some(TSAccessibility::Public))
@@ -151,16 +154,29 @@ pub fn exported_classes(path: &str, source: &str) -> Vec<ExportedClass> {
                                 continue;
                             };
                             let f = &m.value;
+                            let params = params_of(&f.params);
+                            // A rest parameter is not part of the bridged signature: keep the class.
+                            if f.params.rest.is_some() {
+                                blockers.push(format!("method `{name}` takes a rest parameter"));
+                            }
+                            // Printing or changing an argument is not seen by the recording (a
+                            // method that returns nothing is seen through the calls after it).
+                            let blocker = crate::lang::effects::reason(
+                                crate::lang::Lang::Ts,
+                                &params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+                                &text(m.span),
+                            );
                             methods.push(ExportedFn {
                                 name,
                                 file: path.to_string(),
                                 line: line(m.span.start),
-                                params: params_of(&f.params),
+                                params,
                                 returns: annotation(f.return_type.as_deref()),
                                 is_async: f.r#async,
                                 is_generator: f.generator,
                                 type_params: Vec::new(),
                                 uses_instanceof: uses_instanceof(&text(m.span)),
+                                blocker,
                                 ..Default::default()
                             });
                         }
@@ -291,57 +307,82 @@ fn functions(path: &str, source: &str, declarations: bool) -> Vec<ExportedFn> {
 
     let function_entry = |f: &oxc_ast::ast::Function, doc: &JsDoc, exported: Option<String>| {
         let id = f.id.as_ref()?;
+        let params = params(&f.params, doc);
+        let code = text(f.span);
+        let returns = inferred_returns(
+            returns_of(f.return_type.as_deref(), doc),
+            &code,
+            f.generator,
+            f.body.is_some(),
+        );
+        let blocker = if f.body.is_some() {
+            effect_blocker(&params, &code)
+        } else {
+            None
+        };
         Some(ExportedFn {
             name: exported.unwrap_or_else(|| id.name.as_str().to_string()),
             file: path.to_string(),
             line: line(f.span.start),
-            params: params(&f.params, doc),
-            returns: returns_of(f.return_type.as_deref(), doc),
+            blocker,
+            params,
+            returns,
             is_async: f.r#async,
             is_generator: f.generator,
             type_params: type_params_of(f.type_parameters.as_deref(), &text),
-            uses_instanceof: uses_instanceof(&text(f.span)),
+            uses_instanceof: uses_instanceof(&code),
             ..Default::default()
         })
     };
-    let declarator_entry =
-        |declarator: &oxc_ast::ast::VariableDeclarator, doc: &JsDoc, exported: Option<String>| {
-            let name = binding_name(&declarator.id)?;
-            let type_names =
-                |tp: Option<&oxc_ast::ast::TSTypeParameterDeclaration>| type_params_of(tp, &text);
-            let (fn_params, returns, is_async, is_generator, span, type_params) =
-                match &declarator.init {
-                    Some(Expression::ArrowFunctionExpression(f)) => (
-                        &f.params,
-                        f.return_type.as_deref(),
-                        f.r#async,
-                        false,
-                        f.span,
-                        type_names(f.type_parameters.as_deref()),
-                    ),
-                    Some(Expression::FunctionExpression(f)) => (
-                        &f.params,
-                        f.return_type.as_deref(),
-                        f.r#async,
-                        f.generator,
-                        f.span,
-                        type_names(f.type_parameters.as_deref()),
-                    ),
-                    _ => return None,
-                };
-            Some(ExportedFn {
-                name: exported.unwrap_or(name),
-                file: path.to_string(),
-                line: line(span.start),
-                params: params(fn_params, doc),
-                returns: returns_of(returns, doc),
-                is_async,
-                is_generator,
-                type_params,
-                uses_instanceof: uses_instanceof(&text(span)),
-                ..Default::default()
-            })
+    let declarator_entry = |declarator: &oxc_ast::ast::VariableDeclarator,
+                            doc: &JsDoc,
+                            exported: Option<String>| {
+        let name = binding_name(&declarator.id)?;
+        let type_names =
+            |tp: Option<&oxc_ast::ast::TSTypeParameterDeclaration>| type_params_of(tp, &text);
+        let (fn_params, returns, is_async, is_generator, span, type_params) = match &declarator.init
+        {
+            Some(Expression::ArrowFunctionExpression(f)) => (
+                &f.params,
+                f.return_type.as_deref(),
+                f.r#async,
+                false,
+                f.span,
+                type_names(f.type_parameters.as_deref()),
+            ),
+            Some(Expression::FunctionExpression(f)) => (
+                &f.params,
+                f.return_type.as_deref(),
+                f.r#async,
+                f.generator,
+                f.span,
+                type_names(f.type_parameters.as_deref()),
+            ),
+            _ => return None,
         };
+        let params = params(fn_params, doc);
+        let code = text(span);
+        let block_body = !matches!(
+            declarator.init,
+            Some(Expression::ArrowFunctionExpression(_))
+        ) || code
+            .split_once("=>")
+            .is_some_and(|(_, body)| body.trim_start().starts_with('{'));
+        let returns = inferred_returns(returns_of(returns, doc), &code, is_generator, block_body);
+        Some(ExportedFn {
+            name: exported.unwrap_or(name),
+            file: path.to_string(),
+            line: line(span.start),
+            blocker: effect_blocker(&params, &code),
+            params,
+            returns,
+            is_async,
+            is_generator,
+            type_params,
+            uses_instanceof: uses_instanceof(&code),
+            ..Default::default()
+        })
+    };
 
     let mut out = Vec::new();
     let mut local = std::collections::HashMap::new();
@@ -478,6 +519,34 @@ fn type_params_of(
     .unwrap_or_default()
 }
 
+/// The return type of a function with no annotation: `void` when its block body never returns a
+/// value, so `bridge` keeps it (the recording only compares return values).
+fn inferred_returns(returns: String, code: &str, generator: bool, block_body: bool) -> String {
+    if returns == "unknown"
+        && block_body
+        && !generator
+        && !crate::lang::effects::has_value_return(crate::lang::Lang::Ts, code)
+    {
+        "void".into()
+    } else {
+        returns
+    }
+}
+
+/// Why a function cannot be checked by its return value even though it returns one: it prints,
+/// or changes an argument in place.
+fn effect_blocker(params: &[Param], code: &str) -> Option<String> {
+    let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+    // An untyped parameter that the body calls is a function.
+    let untyped: Vec<&str> = params
+        .iter()
+        .filter(|p| p.ts_type == "unknown" && !p.rest)
+        .map(|p| p.name.as_str())
+        .collect();
+    crate::lang::effects::called_param(crate::lang::Lang::Ts, &untyped, code)
+        .or_else(|| crate::lang::effects::reason(crate::lang::Lang::Ts, &names, code))
+}
+
 fn uses_instanceof(code: &str) -> bool {
     code.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
         .any(|word| word == "instanceof")
@@ -563,7 +632,52 @@ mod tests {
             ),
             ("boolean", true)
         );
-        assert_eq!(found[2].returns, "unknown");
+        // No annotation and no `return x`: it returns nothing, which `bridge` keeps in JS.
+        assert_eq!(found[2].returns, "void");
+    }
+
+    #[test]
+    fn a_function_that_returns_nothing_prints_or_changes_an_argument_is_blocked() {
+        let found = exported_functions(
+            "e.ts",
+            "export function fill(o: {n: number}) { o.n = 99 }\n\
+             export function mutate(a: number[]): number { a.push(1); return a.length }\n\
+             export function log(s: string): string { console.log(s); return s }\n\
+             export const quiet = (s: string) => { void s }\n\
+             export const arrow = (s: string) => s.length\n\
+             export function pure(a: number[]): number[] { const b = [...a]; b.sort(); return b }\n",
+        );
+        let by = |n: &str| found.iter().find(|f| f.name == n).unwrap();
+        assert_eq!(by("fill").returns, "void");
+        assert!(by("mutate").blocker.as_deref().unwrap().contains("mutates"));
+        assert!(by("log").blocker.as_deref().unwrap().contains("prints"));
+        assert_eq!(by("quiet").returns, "void");
+        assert_eq!(by("arrow").returns, "unknown");
+        assert_eq!(by("pure").blocker, None);
+    }
+
+    #[test]
+    fn a_class_with_a_rest_parameter_or_a_mutating_method_is_kept() {
+        let classes = exported_classes(
+            "c.ts",
+            "export class Joiner { constructor(sep: string, ...parts: string[]) {} add(x: string, ...more: string[]): string { return x } }\n\
+             export class Sorter { run(a: number[]): number { a.sort(); return a[0] } }\n\
+             export class Ok { run(a: number[]): number { return a.length } }\n",
+        );
+        let by = |n: &str| classes.iter().find(|c| c.name == n).unwrap();
+        assert!(
+            by("Joiner")
+                .blocker
+                .as_deref()
+                .unwrap()
+                .contains("rest parameter")
+        );
+        assert!(
+            crate::bridge::class_reason(by("Sorter"), &[], true)
+                .unwrap()
+                .contains("mutates")
+        );
+        assert_eq!(crate::bridge::class_reason(by("Ok"), &[], true), None);
     }
 
     #[test]
