@@ -264,6 +264,10 @@ fn other_language_sources(root: &Path, lang: Lang) -> Vec<(Lang, usize)> {
     use clap::ValueEnum;
     let mut counts: BTreeMap<&'static str, (Lang, usize)> = BTreeMap::new();
     for entry in crate::walk::builder(root).build().flatten() {
+        // `.flatten()` yields directories too: a folder called `example.py` is not a Python source.
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
         let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) else {
             continue;
         };
@@ -1333,6 +1337,22 @@ mod tests {
             dev_deps: Vec::new(),
             namespaces: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_directory_named_like_a_source_file_is_not_counted() {
+        // The walk yields directories as well as files, so `src/example.py/` used to count as a file.
+        let dir = std::env::temp_dir().join(format!("rust-anything-dirpy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("example.py")).unwrap();
+        std::fs::write(dir.join("real.py"), "def f():\n    return 1\n").unwrap();
+        let others = other_language_sources(&dir, Lang::Ts);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            others,
+            vec![(Lang::Python, 1)],
+            "the directory is not a file"
+        );
     }
 
     #[test]
