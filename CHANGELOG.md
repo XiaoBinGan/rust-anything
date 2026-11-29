@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `bridge` keeps a Java method in Java when it reads the clock (`System.currentTimeMillis`,
+  `Instant.now`, ...) or the machine's default locale, time zone or charset, since a port would read
+  the machine it runs on (#745, #1036 by @XiaoBinGan).
 - Steadier `--json` for scripts, CI and other tools. Every result says which JSON it is
   (`"schema": "rust-anything/gate@1"` and likewise for `map`, `diff`, `enable`, `disable`,
   `report`), and `gate`, `diff`, `report`, `enable` and `disable` say when they ran (`at`, UTC).
