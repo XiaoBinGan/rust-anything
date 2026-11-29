@@ -16,7 +16,10 @@ pub const DRIVER_MODULE: &str = "RustAnythingDriver";
 /// The port type of a Swift `UInt` or `UInt64`: the dialect calls every Swift integer `int`, which is
 /// `i64` in the port and cannot hold the upper half of their range (issue #1045).
 pub fn unsigned_port_type(swift_type: &str) -> Option<String> {
-    matches!(swift_type.trim(), "UInt" | "UInt64").then(|| "u64".to_string())
+    // `Swift.UInt64` is spelled with its module, as `swift_to_ts` already strips it.
+    let name = swift_type.trim();
+    let name = name.strip_prefix("Swift.").unwrap_or(name);
+    matches!(name, "UInt" | "UInt64").then(|| "u64".to_string())
 }
 
 pub fn camel(m: &Manifest) -> String {
