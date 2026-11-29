@@ -169,6 +169,96 @@ pub fn cases_dir(repo: &Path) -> PathBuf {
     }
 }
 
+/// `rust/app-cases/rust-anything.cases.json`: what `app record` wrote for each case, kept next to
+/// the cases so a replay can tell an edited, skipped or removed case from the recording, and
+/// which fields hold wildcards the recording made (every other field is compared as written).
+/// A recording without it is a legacy one: its `[..]` and `...` lines are read as wildcards.
+pub(crate) const META_FILE: &str = "rust-anything.cases.json";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub(crate) struct CaseMeta {
+    #[serde(default)]
+    pub schema: String,
+    /// What the original ran on when it was recorded: `runtime` (the interpreter's version line)
+    /// and `package` (`name@version` of the npm package the command runs), when they are known.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub original: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cases: BTreeMap<String, CaseEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CaseEntry {
+    /// SHA-256 over the case's files as `app record` wrote them.
+    pub digest: String,
+    /// The fields whose `[..]` and `...` lines are the recording's noise: `stdout`, `stderr`,
+    /// `effects`, `file <path>`.
+    #[serde(default)]
+    pub wild: Vec<String>,
+}
+
+impl CaseMeta {
+    pub(crate) fn load(dir: &Path) -> Result<Option<CaseMeta>> {
+        let path = dir.join(META_FILE);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        Ok(Some(serde_json::from_str(&text).with_context(|| {
+            format!(
+                "parsing {}: record again with `rust-anything app record`",
+                path.display()
+            )
+        })?))
+    }
+
+    pub(crate) fn save(&mut self, dir: &Path) -> Result<()> {
+        self.schema = "rust-anything-cases/1".to_string();
+        std::fs::write(
+            dir.join(META_FILE),
+            serde_json::to_string_pretty(self)? + "\n",
+        )
+        .with_context(|| format!("writing {}", dir.join(META_FILE).display()))
+    }
+}
+
+/// A fingerprint of everything that makes up one case: its `.toml`, input and expected output.
+pub(crate) fn case_digest(dir: &Path, name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut feed = |label: &str, bytes: &[u8]| {
+        hash.update((label.len() as u64).to_le_bytes());
+        hash.update(label.as_bytes());
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    };
+    for ext in CASE_FILES {
+        let path = dir.join(format!("{name}.{ext}"));
+        if path.is_file() {
+            feed(ext, &std::fs::read(&path).unwrap_or_default());
+        } else if path.is_dir() {
+            for file in walk_files(&path) {
+                let rel = file.strip_prefix(&path).unwrap_or(&file);
+                feed(
+                    &format!("{ext}/{}", rel.to_string_lossy().replace('\\', "/")),
+                    &std::fs::read(&file).unwrap_or_default(),
+                );
+            }
+        }
+    }
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether this process already said a recording is a legacy one.
+static LEGACY_NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn note_once(text: &str) {
+    if !LEGACY_NOTED.swap(true, Ordering::SeqCst) {
+        eprintln!("{text}");
+    }
+}
+
 /// One line of an `--inputs` file.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -842,13 +932,15 @@ pub fn cli_root_arg(root: &Path) -> String {
     }
 }
 
+/// The lines of `text`, each as it is: a `\r` stays, and a lone `\n` is one empty line, not none.
+/// Whether the text ends with a newline is for the caller to compare.
 fn lines(text: &str) -> Vec<&str> {
-    let text = text.strip_suffix('\n').unwrap_or(text);
     if text.is_empty() {
         return Vec::new();
     }
-    text.split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+    text.strip_suffix('\n')
+        .unwrap_or(text)
+        .split('\n')
         .collect()
 }
 
@@ -1019,6 +1111,10 @@ fn line_matches_within(expected: &str, actual: &str, tol: Option<f64>) -> bool {
 
 /// trycmd's matching: `[..]` is any text within a line, a `...` line is any number of lines.
 fn text_matches(expected: &str, actual: &str, tol: Option<f64>) -> bool {
+    // The final newline is part of the output, and `lines` leaves it out.
+    if expected.ends_with('\n') != actual.ends_with('\n') {
+        return false;
+    }
     let (e, a) = (lines(expected), lines(actual));
     let m = a.len();
     let mut next = vec![false; m + 1];
@@ -1103,7 +1199,22 @@ fn tokens(line: &str) -> Vec<&str> {
 pub(crate) fn merge_line(a: &str, b: &str) -> String {
     let (ta, tb) = (tokens(a), tokens(b));
     if ta.len() != tb.len() {
-        return "[..]".to_string();
+        // A different number of tokens (a random number of words): what both lines start with
+        // and end with stays, and only the middle is noise. Nothing in common is the whole line.
+        let prefix = ta.iter().zip(&tb).take_while(|(x, y)| x == y).count();
+        let room = ta.len().min(tb.len()) - prefix;
+        let suffix = ta
+            .iter()
+            .rev()
+            .zip(tb.iter().rev())
+            .take(room)
+            .take_while(|(x, y)| x == y)
+            .count();
+        return format!(
+            "{}[..]{}",
+            ta[..prefix].concat(),
+            ta[ta.len() - suffix..].concat()
+        );
     }
     let same: Vec<bool> = ta.iter().zip(&tb).map(|(x, y)| x == y).collect();
     let mut out = String::new();
@@ -1695,7 +1806,7 @@ pub struct RecordOptions<'a> {
     /// Servers: a request that says the app is ready once it answers, e.g. `GET /health`; kept from
     /// the last recording when `None`.
     pub ready_request: Option<&'a str>,
-    /// Run the original with no network, the repository read-only and CPU and memory limits
+    /// Run the original with no network, the repository read-only and a CPU limit and, on Linux only, a memory limit
     /// ([`crate::process::Sandbox`]); loopback stays open for a server and effect sinks where
     /// the sandbox allows it (macOS).
     pub sandbox: bool,
@@ -1731,6 +1842,10 @@ pub struct RecordOutcome {
     pub timed_out: Vec<String>,
     /// The cases this recording wrote.
     pub recorded: Vec<String>,
+    /// `curl` lines in the README or scripts the recorder could not read (an option it does not
+    /// know, a shell operator): they are not cases, so nothing checks what they show.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_examples: Vec<String>,
     /// Cases the last recording in this folder wrote and this one did not (a timeout included):
     /// removed, apart from files a case that stays reads (`fs.base`).
     pub stale: Vec<String>,
@@ -2196,12 +2311,27 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     if config.http.is_some() {
         let mut outcome = crate::http::record(&repo, &config, &norm, opts)?;
         config.unordered = unordered_of(&outcome.noise);
-        drop_stale(&mut outcome, if previous_http { &previous } else { &[] })?;
+        let dropped = recording_dropped(&outcome);
+        let kept_before = if previous_http { &previous[..] } else { &[] };
+        drop_stale(
+            &mut outcome,
+            if dropped.is_some() { &[] } else { kept_before },
+        )?;
         config.recorded = outcome.recorded.clone();
+        if dropped.is_some() {
+            for name in kept_before {
+                if !config.recorded.contains(name) {
+                    config.recorded.push(name.clone());
+                }
+            }
+        }
         std::fs::write(
             cases_dir(&repo).join(CONFIG_FILE),
             serde_json::to_string_pretty(&config)? + "\n",
         )?;
+        if let Some(message) = dropped {
+            bail!("{message}");
+        }
         if config.http.as_ref().is_some_and(|h| h.fresh.is_empty()) {
             let _ = std::fs::remove_dir_all(
                 cases_dir(&repo)
@@ -2321,17 +2451,70 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         unstable: Vec::new(),
         timed_out: Vec::new(),
         recorded: Vec::new(),
+        skipped_examples: Vec::new(),
         stale: Vec::new(),
         kept: Vec::new(),
     };
+    let mut settled = Vec::new();
+    let mut literal = Vec::new();
     for ((name, case), runs) in planned.iter().zip(runs) {
         let (one, two) = runs?;
+        for effects in [&one.effects, &two.effects].into_iter().flatten() {
+            if let Some(failure) = crate::effects::dump_failure(effects) {
+                bail!(
+                    "case {name}: --db-dump failed while recording ({}): fix the command, since a failed dump would be recorded as the database state to match",
+                    failure
+                        .trim_start_matches("(db dump failed: ")
+                        .trim_end_matches(')')
+                );
+            }
+        }
         if one.status == Status::Timeout || two.status == Status::Timeout {
             outcome.timed_out.push(name.clone());
             continue;
         }
         let rec = settle(&norm, case, &one, &two);
+        literal.extend(
+            literal_wildcards(case, &one, &two, &rec)
+                .into_iter()
+                .map(|field| format!("{name} ({field})")),
+        );
+        settled.push((name, case, rec));
+    }
+    ensure!(
+        literal.is_empty(),
+        "the original prints `[..]` or a `...` line itself in {}, and its two runs also differ there: the recording would read that text as a wildcard. Make the runs agree (`--normalize name=regex` for the part that changes) and record again",
+        literal.join(", ")
+    );
+    let leaked: Vec<String> = settled
+        .iter()
+        .flat_map(|(name, case, rec)| {
+            leaked_secrets(case, rec)
+                .into_iter()
+                .map(move |var| format!("{name} (${var})"))
+        })
+        .collect();
+    ensure!(
+        leaked.is_empty(),
+        "the recording holds the value of an environment variable whose name says it is a secret, in {}: it would be committed with the cases. Record with `env -u NAME` for each variable named, or change the inputs. Nothing was written",
+        leaked.join(", ")
+    );
+    let mut meta = CaseMeta::load(&dir).unwrap_or_default().unwrap_or_default();
+    meta.original = original_runtime(&repo, &config.run);
+    for (name, case, rec) in settled {
         write_case(&dir, &config.name, name, case, &rec)?;
+        meta.cases.insert(
+            name.clone(),
+            CaseEntry {
+                digest: case_digest(&dir, name),
+                wild: rec
+                    .noise
+                    .iter()
+                    .filter(|(_, kind)| *kind != NoiseKind::Order)
+                    .map(|(field, _)| field.clone())
+                    .collect(),
+            },
+        );
         if no_args_name.as_deref() == Some(name.as_str()) {
             outcome.no_args += 1;
         }
@@ -2352,12 +2535,35 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         }
     }
     config.unordered = unordered_of(&outcome.noise);
-    drop_stale(&mut outcome, if previous_http { &[] } else { &previous })?;
+    // A recording that lost cases (one timed out, or none was written) must not also lose the
+    // ones recorded before: they stay, and the command fails so nobody reads it as complete.
+    let dropped = recording_dropped(&outcome);
+    let kept_before = if previous_http { &[] } else { &previous[..] };
+    drop_stale(
+        &mut outcome,
+        if dropped.is_some() { &[] } else { kept_before },
+    )?;
     config.recorded = outcome.recorded.clone();
+    if dropped.is_some() {
+        for name in kept_before {
+            if !config.recorded.contains(name) && dir.join(format!("{name}.toml")).is_file() {
+                config.recorded.push(name.clone());
+            }
+        }
+    }
+    for name in &outcome.stale {
+        meta.cases.remove(name);
+    }
+    meta.cases
+        .retain(|name, _| dir.join(format!("{name}.toml")).is_file());
     std::fs::write(
         dir.join(CONFIG_FILE),
         serde_json::to_string_pretty(&config)? + "\n",
     )?;
+    meta.save(&dir)?;
+    if let Some(message) = dropped {
+        bail!("{message}");
+    }
     if config.fresh.is_empty() {
         let fresh_dir = dir.join(FRESH_DIR);
         let retained_reads = bases_read(&dir, &BTreeSet::new());
@@ -2367,6 +2573,147 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         }
     }
     Ok(outcome)
+}
+
+/// Fields of a case where the original printed wildcard syntax itself and its two runs also
+/// differ, so the recording could not tell the original's text from its own wildcards.
+fn literal_wildcards(case: &Case, one: &Run, two: &Run, rec: &Recorded) -> Vec<String> {
+    let text = |bytes: &[u8]| has_wildcard_text(&String::from_utf8_lossy(bytes));
+    let (w1, w2) = (one.written(case), two.written(case));
+    rec.noise
+        .iter()
+        .filter(|(_, kind)| *kind != NoiseKind::Order)
+        .filter(|(field, _)| match field.as_str() {
+            "stdout" => text(&one.stdout) || text(&two.stdout),
+            "stderr" => text(&one.stderr) || text(&two.stderr),
+            f if f == crate::effects::EXT => [&one.effects, &two.effects]
+                .iter()
+                .any(|e| e.as_deref().is_some_and(text)),
+            f => f.strip_prefix("file ").is_some_and(|path| {
+                [&w1, &w2]
+                    .iter()
+                    .any(|files| files.get(Path::new(path)).is_some_and(|b| text(b)))
+            }),
+        })
+        .map(|(field, _)| field.clone())
+        .collect()
+}
+
+/// Parts of an environment variable's name that say its value is a secret.
+const SECRET_NAME_PARTS: [&str; 8] = [
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "PASSPHRASE",
+    "CREDENTIAL",
+    "API_KEY",
+    "PRIVATE_KEY",
+];
+
+/// The secret-looking environment variables (this process's, and the case's own) whose value
+/// is in what would be written for the case. Names only, never values.
+fn leaked_secrets(case: &Case, rec: &Recorded) -> Vec<String> {
+    let mut texts: Vec<Vec<u8>> = vec![rec.stdout.clone(), rec.stderr.clone()];
+    texts.extend(rec.effects.clone());
+    texts.extend(rec.written.values().cloned());
+    texts.extend(case.stdin.clone());
+    texts.push(case.args.join("\n").into_bytes());
+    let texts: Vec<String> = texts
+        .iter()
+        .map(|t| String::from_utf8_lossy(t).into_owned())
+        .collect();
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    let own = std::env::vars().chain(case.env.clone());
+    for (name, value) in own {
+        let upper = name.to_uppercase();
+        if value.chars().count() >= 8
+            && SECRET_NAME_PARTS.iter().any(|part| upper.contains(part))
+            && texts.iter().any(|t| t.contains(&value))
+        {
+            found.insert(name);
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// What the original runs on and as: the interpreter's version, and the npm package a
+/// `node node_modules/<package>/...` command runs, so a later `package` can tell the original it
+/// pins from the one that was recorded.
+fn original_runtime(repo: &Path, run: &[String]) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    if let Some(program) = run.first()
+        && !program.contains('/')
+        && !program.contains('\\')
+    {
+        let flag = if stem(program) == "java" {
+            "-version"
+        } else {
+            "--version"
+        };
+        let known = [
+            "node", "nodejs", "python", "python3", "ruby", "php", "deno", "bun", "java",
+        ];
+        if known.contains(&stem(program).as_str()) {
+            let mut cmd = Command::new(program);
+            cmd.arg(flag).current_dir(repo);
+            if let Ok(out) = crate::process::output(&mut cmd, crate::process::QUICK)
+                && out.status.success()
+            {
+                let text = [out.stdout, out.stderr].concat();
+                if let Some(line) = String::from_utf8_lossy(&text)
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with("Picked up"))
+                {
+                    found.insert("runtime".to_string(), format!("{program} {line}"));
+                }
+            }
+        }
+    }
+    if let Some(entry) = run.iter().find_map(|w| w.strip_prefix("node_modules/")) {
+        let parts: Vec<&str> = entry.split('/').collect();
+        let take = if entry.starts_with('@') { 2 } else { 1 };
+        if parts.len() > take {
+            let name = parts[..take].join("/");
+            if let Ok(text) =
+                std::fs::read_to_string(repo.join("node_modules").join(&name).join("package.json"))
+                && let Ok(pkg) = serde_json::from_str::<Value>(&text)
+                && let Some(version) = pkg["version"].as_str()
+            {
+                found.insert("package".to_string(), format!("{name}@{version}"));
+            }
+        }
+    }
+    found
+}
+
+/// Set to accept a recording that lost cases to timeouts or errors (the cases that did answer are
+/// kept either way).
+const ALLOW_DROPPED_ENV: &str = "RUST_ANYTHING_ALLOW_DROPPED";
+
+/// Why a recording cannot stand: cases that did not answer, or none that did.
+pub(crate) fn recording_dropped(outcome: &RecordOutcome) -> Option<String> {
+    if std::env::var_os(ALLOW_DROPPED_ENV).is_some_and(|v| !v.is_empty() && v != "0") {
+        return None;
+    }
+    if outcome.cases == 0 {
+        return Some(format!(
+            "recorded 0 cases ({} did not answer: {}); the cases recorded before were kept. Fix the app or the inputs and record again",
+            outcome.timed_out.len(),
+            outcome.timed_out.join(", ")
+        ));
+    }
+    if outcome.timed_out.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} of {} cases did not answer (timed out or no response) and were not recorded: {}. The {} that did are written, and the cases recorded before were kept. Fix the app or the inputs and record again, or set {ALLOW_DROPPED_ENV}=1 to accept the smaller recording",
+        outcome.timed_out.len(),
+        outcome.timed_out.len() + outcome.cases,
+        outcome.timed_out.join(", "),
+        outcome.cases
+    ))
 }
 
 fn unordered_of(noise: &[Noise]) -> BTreeMap<String, Vec<String>> {
@@ -2592,6 +2939,44 @@ fn compare_floats(
     ))
 }
 
+/// Text with its wildcard syntax made plain, so it is compared as written: `[..]` and a `...`
+/// line become two-character codes after `\u{e000}`, which itself is doubled. Both sides go
+/// through it, and `unescape_literal` gives the text back for a message.
+fn escape_literal(text: &str) -> String {
+    let text = text.replace('\u{e000}', "\u{e000}\u{e000}");
+    let text = text.replace("[..]", "\u{e000}1");
+    if !text.split('\n').any(|l| l == "...") {
+        return text;
+    }
+    text.split('\n')
+        .map(|l| if l == "..." { "\u{e000}2" } else { l })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn unescape_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\u{e000}' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('1') => out.push_str("[..]"),
+            Some('2') => out.push_str("..."),
+            Some(other) => out.push(other),
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether `text` holds what `app record` would read as a wildcard: `[..]` or a `...` line.
+pub(crate) fn has_wildcard_text(text: &str) -> bool {
+    text.contains("[..]") || text.split('\n').any(|l| l == "...")
+}
+
 pub(crate) fn compare(
     norm: &Normalizers,
     expected: &[u8],
@@ -2599,24 +2984,46 @@ pub(crate) fn compare(
     binary: bool,
     unordered: bool,
 ) -> Option<String> {
+    compare_with(norm, expected, actual, binary, unordered, true)
+}
+
+/// `compare`, where `wild` says whether `[..]` and `...` lines in `expected` are wildcards (the
+/// recording's own noise) or text the original printed.
+pub(crate) fn compare_with(
+    norm: &Normalizers,
+    expected: &[u8],
+    actual: &[u8],
+    binary: bool,
+    unordered: bool,
+    wild: bool,
+) -> Option<String> {
     if !binary && let (Ok(e), Ok(a)) = (std::str::from_utf8(expected), std::str::from_utf8(actual))
     {
         let e = norm.canonical(&norm.apply(e));
         let a = norm.canonical(&norm.apply(a));
+        let (e, a) = if wild {
+            (e, a)
+        } else {
+            (escape_literal(&e), escape_literal(&a))
+        };
         let tol = norm.float_tolerance;
+        let shown = |text: String| if wild { text } else { unescape_literal(&text) };
         if unordered {
+            if e.ends_with('\n') != a.ends_with('\n') {
+                return Some(shown(render_diff(&e, &a, tol)));
+            }
             let (mut el, mut al) = (lines(&e), lines(&a));
             let same = lines_match_in_any_order(&el, &al, tol);
             el.sort_unstable();
             al.sort_unstable();
             return (!same).then(|| {
-                format!(
+                shown(format!(
                     "(lines compared in any order: the original's own runs disagreed on it)\n{}",
                     render_diff(&el.join("\n"), &al.join("\n"), tol)
-                )
+                ))
             });
         }
-        return (!text_matches(&e, &a, tol)).then(|| render_diff(&e, &a, tol));
+        return (!text_matches(&e, &a, tol)).then(|| shown(render_diff(&e, &a, tol)));
     }
     (expected != actual).then(|| {
         format!(
@@ -2637,6 +3044,34 @@ pub(crate) fn locate(
     binary: bool,
     unordered: bool,
 ) -> crate::mismatch::At {
+    locate_with(norm, expected, actual, binary, unordered, true)
+}
+
+/// `locate`, as `compare_with` reads the wildcards of `expected`.
+pub(crate) fn locate_with(
+    norm: &Normalizers,
+    expected: &[u8],
+    actual: &[u8],
+    binary: bool,
+    unordered: bool,
+    wild: bool,
+) -> crate::mismatch::At {
+    let mut at = locate_in_text(norm, expected, actual, binary, unordered, wild);
+    if !wild && let Some(context) = at.context.as_mut() {
+        context.expected = unescape_literal(&context.expected);
+        context.actual = unescape_literal(&context.actual);
+    }
+    at
+}
+
+fn locate_in_text(
+    norm: &Normalizers,
+    expected: &[u8],
+    actual: &[u8],
+    binary: bool,
+    unordered: bool,
+    wild: bool,
+) -> crate::mismatch::At {
     use crate::mismatch::{At, text_at};
     let (false, Ok(e), Ok(a)) = (
         binary,
@@ -2651,6 +3086,11 @@ pub(crate) fn locate(
     };
     let e = norm.canonical(&norm.apply(e));
     let a = norm.canonical(&norm.apply(a));
+    let (e, a) = if wild {
+        (e, a)
+    } else {
+        (escape_literal(&e), escape_literal(&a))
+    };
     let structured = |v: &serde_json::Value| v.is_object() || v.is_array();
     if !unordered
         && let (Ok(ej), Ok(aj)) = (
@@ -2815,6 +3255,7 @@ pub struct ReplayOutcome {
     pub groups: Vec<crate::mismatch::Group>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check(
     norm: &Normalizers,
     command: &[String],
@@ -2823,8 +3264,13 @@ fn check(
     timeout: Duration,
     effects: Option<&crate::effects::EffectsConfig>,
     base: Option<&Path>,
+    entry: Option<&CaseEntry>,
+    recorded: bool,
 ) -> Result<(Vec<Problem>, Option<bool>)> {
     let run = run_case(command, repo, &spec.case, timeout, effects, base, false)?;
+    // A case `app record` wrote reads wildcards only where it made them; a legacy or hand-written
+    // case reads them everywhere, as it always did.
+    let wild_in = |field: &str| entry.is_none_or(|e| e.wild.iter().any(|f| f == field));
     let mut problems = Vec::new();
     let status_ok = match (&spec.status, &run.status) {
         (Expect::Code(e), Status::Code(a)) => e == a,
@@ -2869,17 +3315,51 @@ fn check(
         ),
     ] {
         let unordered = norm.unordered(&spec.name, field);
+        let wild = wild_in(field);
         if let Some(expected) = expected
-            && let Some(detail) = compare(norm, expected, actual, spec.binary, unordered)
+            && let Some(detail) = compare_with(norm, expected, actual, spec.binary, unordered, wild)
         {
-            problems.push(Problem::new(field, detail).at(locate(
+            problems.push(Problem::new(field, detail).at(locate_with(
                 norm,
                 expected,
                 actual,
                 spec.binary,
                 unordered,
+                wild,
             )));
         }
+    }
+    if spec.removed.is_none() && recorded && !run.removed.is_empty() {
+        problems.push(
+            Problem::new(
+                "removed files",
+                format!(
+                    "the original removed no file here, the build removed:\n{}",
+                    run.removed
+                        .iter()
+                        .map(|p| format!("  {}\n", p.display()))
+                        .collect::<String>()
+                ),
+            )
+            .at(crate::mismatch::At {
+                expected_len: Some(0),
+                actual_len: Some(run.removed.len()),
+                ..crate::mismatch::At::new("value")
+            }),
+        );
+    }
+    if let Some(failure) = run
+        .effects
+        .as_deref()
+        .and_then(crate::effects::dump_failure)
+    {
+        problems.push(
+            Problem::new(
+                crate::effects::EXT,
+                format!("{failure}: the database state was not compared\n"),
+            )
+            .at(crate::mismatch::At::new("db dump failed")),
+        );
     }
     if let Some(expected) = &spec.removed
         && *expected != run.removed
@@ -2906,11 +3386,15 @@ fn check(
             }),
         );
     }
+    let mut paired: BTreeSet<PathBuf> = BTreeSet::new();
     if let Some(out_dir) = &spec.out_dir {
         let recorded = read_files(out_dir);
         let pairs = norm.pair_files(recorded.keys(), run.files.keys());
         for (path, expected) in recorded {
             let field = format!("file {}", path.display());
+            if let Some(other) = pairs.get(&path) {
+                paired.insert(other.clone());
+            }
             match pairs.get(&path).and_then(|other| run.files.get(other)) {
                 None => problems.push(
                     Problem::new(field, "not written\n")
@@ -2923,17 +3407,43 @@ fn check(
                         Some(width) => {
                             compare_floats(&expected, actual, width, norm.float_tolerance)
                         }
-                        None => compare(norm, &expected, actual, false, unordered),
+                        None => {
+                            compare_with(norm, &expected, actual, false, unordered, wild_in(&field))
+                        }
                     };
                     if let Some(detail) = detail {
                         let at = match width {
                             Some(_) => crate::mismatch::At::new("value"),
-                            None => locate(norm, &expected, actual, false, unordered),
+                            None => locate_with(
+                                norm,
+                                &expected,
+                                actual,
+                                false,
+                                unordered,
+                                wild_in(&field),
+                            ),
                         };
                         problems.push(Problem::new(field, detail).at(at));
                     }
                 }
             }
+        }
+    }
+    // What the original did not write, the build must not write either: a case that has no `.out/`
+    // is one where the original wrote nothing.
+    if recorded {
+        for path in run
+            .written(&spec.case)
+            .keys()
+            .filter(|p| !paired.contains(*p))
+        {
+            problems.push(
+                Problem::new(
+                    format!("file {}", path.display()),
+                    "written by the build, and the original did not write it\n",
+                )
+                .at(crate::mismatch::At::new("unexpected file")),
+            );
         }
     }
     Ok((problems, run.fallback))
@@ -3183,10 +3693,54 @@ fn replay_cases(opts: &ReplayOptions) -> Result<ReplayOutcome> {
         );
         Some(base)
     };
+    // What `app record` wrote: which cases were edited since, which fields hold its wildcards.
+    let meta = CaseMeta::load(&dir)?;
+    let mut edited: BTreeMap<String, &str> = BTreeMap::new();
+    let mut legacy = 0;
+    for spec in &specs {
+        match meta.as_ref().and_then(|m| m.cases.get(&spec.name)) {
+            Some(entry) => {
+                if case_digest(&dir, &spec.name) != entry.digest {
+                    edited.insert(
+                        spec.name.clone(),
+                        "the case's files differ from what `app record` wrote (edited by hand?): record again, or delete its entry from rust-anything.cases.json to accept the edit",
+                    );
+                }
+            }
+            None => {
+                let texts = [&spec.stdout, &spec.stderr, &spec.effects];
+                let in_files = spec.out_dir.as_deref().is_some_and(|d| {
+                    read_files(d)
+                        .values()
+                        .any(|b| has_wildcard_text(&String::from_utf8_lossy(b)))
+                });
+                if in_files
+                    || texts
+                        .iter()
+                        .filter_map(|t| t.as_deref())
+                        .any(|t| has_wildcard_text(&String::from_utf8_lossy(t)))
+                {
+                    legacy += 1;
+                }
+            }
+        }
+    }
+    if config.recorded.is_empty() {
+        // Hand-written cases or a build-only replay: nothing was recorded to compare with.
+    } else if meta.is_none() {
+        note_once(
+            "note: legacy recording: it has no rust-anything.cases.json, so edited, skipped or removed cases cannot be told from the recording and `[..]` / `...` lines are read as wildcards. Record again to fix both.",
+        );
+    } else if legacy > 0 {
+        note_once(&format!(
+            "note: {legacy} cases are not in rust-anything.cases.json (written by hand or by an older recording); their `[..]` and `...` lines are read as wildcards."
+        ));
+    }
     let check_one = |spec: &Spec| {
         if matches!(spec.status, Expect::Skip) {
             return Ok((Vec::new(), None));
         }
+        let entry = meta.as_ref().and_then(|m| m.cases.get(&spec.name));
         check(
             &norm,
             &command,
@@ -3195,6 +3749,8 @@ fn replay_cases(opts: &ReplayOptions) -> Result<ReplayOutcome> {
             timeout,
             effects,
             base.as_deref(),
+            entry,
+            entry.is_some() || config.recorded.contains(&spec.name),
         )
     };
     let results: Vec<Result<_>> = if effects.is_some_and(crate::effects::EffectsConfig::serial) {
@@ -3215,10 +3771,30 @@ fn replay_cases(opts: &ReplayOptions) -> Result<ReplayOutcome> {
     let (mut reported, mut fell_back) = (false, Vec::new());
     for (spec, result) in specs.iter().zip(results) {
         if matches!(spec.status, Expect::Skip) {
+            // A skipped case is a case that was not checked: it counts as one that did not pass,
+            // so neither the count nor `app lift` can read it as green.
             outcome.skipped += 1;
+            outcome.total += 1;
+            outcome.failures.push(Failure {
+                case: spec.name.clone(),
+                args: spec.case.args.clone(),
+                problems: vec![
+                    Problem::new(
+                        "recording",
+                        "the case says `status = \"skipped\"`, so it was not run: remove the case or its `skipped` status\n",
+                    )
+                    .at(crate::mismatch::At::new("skipped")),
+                ],
+            });
             continue;
         }
-        let (problems, fallback) = result?;
+        let (mut problems, fallback) = result?;
+        if let Some(why) = edited.get(&spec.name) {
+            problems.push(
+                Problem::new("recording", format!("{why}\n"))
+                    .at(crate::mismatch::At::new("edited")),
+            );
+        }
         outcome.total += 1;
         reported |= fallback.is_some();
         if fallback == Some(true) {
@@ -3231,6 +3807,27 @@ fn replay_cases(opts: &ReplayOptions) -> Result<ReplayOutcome> {
                 case: spec.name.clone(),
                 args: spec.case.args.clone(),
                 problems,
+            });
+        }
+    }
+    if opts.case.is_none()
+        && let Some(meta) = &meta
+    {
+        for name in meta.cases.keys() {
+            if specs.iter().any(|s| &s.name == name) {
+                continue;
+            }
+            outcome.total += 1;
+            outcome.failures.push(Failure {
+                case: name.clone(),
+                args: Vec::new(),
+                problems: vec![
+                    Problem::new(
+                        "recording",
+                        "the case was recorded and its files are gone: record again, or delete its entry from rust-anything.cases.json to drop it\n",
+                    )
+                    .at(crate::mismatch::At::new("removed")),
+                ],
             });
         }
     }
@@ -3437,7 +4034,64 @@ mod tests {
         ));
         assert!(text_matches_exact("head\n...\ntail\n", "head\ntail\n"));
         assert!(!text_matches_exact("head\ntail\n", "head\nmid\ntail\n"));
-        assert!(text_matches_exact("a\r\nb", "a\nb\n"));
+        // The final newline, a `\r` and a blank line are output too.
+        assert!(!text_matches_exact("a\r\nb", "a\nb\n"));
+        assert!(!text_matches_exact("a\nb\n", "a\nb"));
+        assert!(!text_matches_exact("a\nb\n", "a\r\nb\n"));
+        assert!(!text_matches_exact("", "\n"));
+        assert!(!text_matches_exact("\n", ""));
+        assert!(text_matches_exact("a\n\nb\n", "a\n\nb\n"));
+    }
+
+    #[test]
+    fn text_the_original_printed_is_not_a_wildcard() {
+        let norm = norm_with_tolerance(None);
+        let original = b"Loading\n...\nDone\npattern: src/[..]/x\n";
+        let wrong = b"Loading\nGARBAGE\nMORE GARBAGE\nDone\npattern: src/WHATEVER/x\n";
+        // The legacy reading: the recording's text is its own wildcards.
+        assert!(compare_with(&norm, original, wrong, false, false, true).is_none());
+        // A case `app record` wrote names its wildcard fields: this one has none.
+        assert!(compare_with(&norm, original, wrong, false, false, false).is_some());
+        assert!(compare_with(&norm, original, original, false, false, false).is_none());
+        let at = locate_with(&norm, original, wrong, false, false, false);
+        assert_eq!(at.line, Some(2), "{at:?}");
+        // The message shows the text as printed, not the code that kept it apart.
+        let detail = compare_with(&norm, original, wrong, false, false, false).unwrap();
+        assert!(
+            detail.contains("- ...") && detail.contains("src/[..]/x"),
+            "{detail}"
+        );
+        assert!(!detail.contains('\u{e000}'), "{detail}");
+        // A real private-use character in the output is not mistaken for a code.
+        let tricky = "[\u{e000}1\u{e000}]\n";
+        assert!(
+            compare_with(
+                &norm,
+                tricky.as_bytes(),
+                tricky.as_bytes(),
+                false,
+                false,
+                false
+            )
+            .is_none()
+        );
+        assert!(compare_with(&norm, b"[..]\n", tricky.as_bytes(), false, false, false).is_some());
+    }
+
+    #[test]
+    fn a_line_with_another_number_of_tokens_keeps_what_it_shares() {
+        assert_eq!(
+            merge_line("result: w w w", "result: w w"),
+            "result: w w[..]"
+        );
+        assert_eq!(merge_line("n=1 total", "n=22 33 total"), "n=[..] total");
+        assert_eq!(merge_line("one", "two words"), "[..]");
+        let merged = merge_noise("result: a b c\ndone\n", "result: a b\ndone\n");
+        assert!(!text_matches_exact(
+            &merged,
+            "COMPLETELY DIFFERENT GARBAGE\ndone\n"
+        ));
+        assert!(text_matches_exact(&merged, "result: a b c d\ndone\n"));
     }
 
     #[test]

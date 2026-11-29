@@ -336,6 +336,66 @@ fn normalized_name(name: &str) -> String {
 
 // ---- scanning --------------------------------------------------------------------------------
 
+/// Local names of imported modules and functions, to the dotted name they have in their module:
+/// `import re as regex` gives `regex` -> `re`; `from re import sub as s` gives `s` -> `re.sub`.
+fn import_aliases(root: Node, source: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    syntax::walk(root, |node| match node.kind() {
+        "import_statement" => {
+            for child in named_children(node) {
+                if child.kind() == "aliased_import"
+                    && let (Some(name), Some(alias)) = (
+                        child.child_by_field_name("name"),
+                        child.child_by_field_name("alias"),
+                    )
+                {
+                    out.insert(
+                        text(alias, source).to_string(),
+                        text(name, source).to_string(),
+                    );
+                }
+            }
+        }
+        "import_from_statement" => {
+            let Some(module) = node.child_by_field_name("module_name") else {
+                return;
+            };
+            let module = text(module, source);
+            if module.starts_with('.') {
+                return;
+            }
+            let mut cursor = node.walk();
+            for name in node.children_by_field_name("name", &mut cursor) {
+                let (orig, local) = match name.kind() {
+                    "aliased_import" => (
+                        name.child_by_field_name("name"),
+                        name.child_by_field_name("alias"),
+                    ),
+                    _ => (Some(name), Some(name)),
+                };
+                if let (Some(orig), Some(local)) = (orig, local) {
+                    out.insert(
+                        text(local, source).to_string(),
+                        format!("{module}.{}", text(orig, source)),
+                    );
+                }
+            }
+        }
+        _ => {}
+    });
+    out
+}
+
+/// `callee` with its first segment replaced by what that name was imported as.
+fn resolve_alias(callee: &str, aliases: &HashMap<String, String>) -> String {
+    let (first, rest) = callee.split_once('.').map_or((callee, ""), |(f, r)| (f, r));
+    match aliases.get(first) {
+        Some(full) if rest.is_empty() => full.clone(),
+        Some(full) => format!("{full}.{rest}"),
+        None => callee.to_string(),
+    }
+}
+
 pub fn scan(source: &str) -> FileFacts {
     let mut facts = FileFacts {
         loc: syntax::loc(source, crate::lang::Lang::Python),
@@ -353,6 +413,7 @@ pub fn scan(source: &str) -> FileFacts {
             .or_default()
             .push(syntax::line(node));
     };
+    let aliases = import_aliases(root, source);
     syntax::walk(root, |node| match node.kind() {
         "import_statement" => {
             for child in named_children(node) {
@@ -390,7 +451,9 @@ pub fn scan(source: &str) -> FileFacts {
             let Some(function) = node.child_by_field_name("function") else {
                 return;
             };
-            let callee = text(function, source);
+            // `from re import sub`, `import re as regex`: the scan judges the name the module has.
+            let resolved = resolve_alias(text(function, source), &aliases);
+            let callee = resolved.as_str();
             match callee {
                 "eval" | "exec" | "compile" | "__import__" | "importlib.import_module" => {
                     add(&mut facts, Risk::DynamicCode, node)
@@ -421,18 +484,31 @@ pub fn scan(source: &str) -> FileFacts {
                 | "asyncio.gather" => {
                     add(&mut facts, Risk::Concurrency, node);
                 }
-                _ if callee.starts_with("re.") => {
+                "re.compile" | "re.match" | "re.search" | "re.fullmatch" | "re.sub" | "re.subn"
+                | "re.split" | "re.findall" | "re.finditer" => {
                     let pattern = node
                         .child_by_field_name("arguments")
                         .and_then(|a| named_children(a).into_iter().next())
-                        .filter(|a| a.kind() == "string");
+                        // An f-string builds its pattern at runtime.
+                        .filter(|a| {
+                            a.kind() == "string"
+                                && !named_children(*a)
+                                    .iter()
+                                    .any(|c| c.kind() == "interpolation")
+                        });
                     match pattern {
-                        Some(p) if regex_needs_fancy(text(p, source), "") => {
+                        Some(p)
+                            if regex_needs_fancy(text(p, source), "")
+                                || crate::risks::regex_classes_differ(text(p, source)) =>
+                        {
                             add(&mut facts, Risk::RegexSyntax, node)
                         }
                         Some(_) => {}
                         None => add(&mut facts, Risk::DynamicRegex, node),
                     }
+                }
+                "os.getenv" | "os.environ.get" | "os.getcwd" | "getenv" => {
+                    add(&mut facts, Risk::SharedState, node)
                 }
                 _ if callee.ends_with(".find")
                     || callee.ends_with(".index")
@@ -471,6 +547,7 @@ pub fn scan(source: &str) -> FileFacts {
         {
             add(&mut facts, Risk::ArrayParameters, node)
         }
+        "global_statement" => add(&mut facts, Risk::SharedState, node),
         "raise_statement" | "try_statement" => add(&mut facts, Risk::Exceptions, node),
         "yield" => add(&mut facts, Risk::Generators, node),
         "await" => add(&mut facts, Risk::Async, node),
@@ -1297,7 +1374,9 @@ fn unwrap_decorated<'t>(node: Node<'t>, source: &str) -> (Vec<String>, Node<'t>)
 }
 
 /// Unannotated parameters the body uses as numbers (`r - g`, `x * 0.5`, `max(r, g)`, `x < 1`)
-/// become `number`: generated inputs then fit what the code expects.
+/// become `number`: generated inputs then fit what the code expects. `int(s)`, `float(s)` and
+/// `s * n` also take strings, so they say nothing: a parameter typed `number` is never recorded
+/// with a string.
 pub fn infer_numbers(params: &mut [Param], body: Node, source: &str) {
     let unknown: Vec<String> = params
         .iter()
@@ -1322,7 +1401,9 @@ pub fn infer_numbers(params: &mut [Param], body: Node, source: &str) {
                     return;
                 };
                 match op {
-                    "-" | "*" | "/" | "//" | "**" => vec![l, r],
+                    "-" | "/" | "//" | "**" => vec![l, r],
+                    // `s * n` repeats a string: only a float literal says the other side is a number.
+                    "*" if l.kind() == "float" || r.kind() == "float" => vec![l, r],
                     "+" | "%" if is_number(l) || is_number(r) => vec![l, r],
                     _ => return,
                 }
@@ -1338,10 +1419,8 @@ pub fn infer_numbers(params: &mut [Param], body: Node, source: &str) {
                 let f = n
                     .child_by_field_name("function")
                     .map_or("", |f| text(f, source));
-                if !matches!(
-                    f,
-                    "min" | "max" | "abs" | "round" | "float" | "int" | "divmod"
-                ) && !f.starts_with("math.")
+                if !matches!(f, "min" | "max" | "abs" | "round" | "divmod")
+                    && !f.starts_with("math.")
                 {
                     return;
                 }
@@ -1410,14 +1489,27 @@ fn function(
     {
         blocker = blocker.or_else(|| Some(format!("decorated with `@{d}`")));
     }
+    let mut returns: String = node
+        .child_by_field_name("return_type")
+        .map_or_else(|| "unknown".into(), |r| to_ts_type(text(r, source)));
+    // The annotation says `None`, or there is none and the body never returns a value.
+    if !generator
+        && returns == "unknown"
+        && let Some(body) = body
+        && !super::effects::has_value_return(super::Lang::Python, text(body, source))
+    {
+        returns = "undefined".into();
+    }
+    if blocker.is_none() {
+        let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+        blocker = super::effects::reason(super::Lang::Python, &names, text(node, source));
+    }
     Some(ExportedFn {
         name,
         file: path.to_string(),
         line: syntax::line(node),
         params,
-        returns: node
-            .child_by_field_name("return_type")
-            .map_or_else(|| "unknown".into(), |r| to_ts_type(text(r, source))),
+        returns,
         is_async: text(node, source).starts_with("async"),
         is_generator: generator,
         blocker,
@@ -2122,6 +2214,91 @@ mod tests {
         let types: Vec<&str> = fns[0].params.iter().map(|p| p.ts_type.as_str()).collect();
         assert_eq!(types, ["number", "number", "number"]);
         assert_eq!(fns[1].params[0].ts_type, "unknown");
+    }
+
+    #[test]
+    fn risks_are_found_however_the_module_was_imported() {
+        // Each risk written four ways: plain, aliased module, from-import, aliased from-import.
+        let cases: &[(&str, Risk)] = &[
+            (
+                "import re\ndef f(s):\n    return re.sub(r'(?<=a)b', '', s)\n",
+                Risk::RegexSyntax,
+            ),
+            (
+                "import re as regex\ndef f(s):\n    return regex.sub(r'(?<=a)b', '', s)\n",
+                Risk::RegexSyntax,
+            ),
+            (
+                "from re import sub\ndef f(s):\n    return sub(r'(?<=a)b', '', s)\n",
+                Risk::RegexSyntax,
+            ),
+            (
+                "from re import compile as rc\ndef f(s):\n    return rc(r'(a)\\1')\n",
+                Risk::RegexSyntax,
+            ),
+            (
+                "import re\ndef f(s, p):\n    return re.compile(f'{p}x')\n",
+                Risk::DynamicRegex,
+            ),
+            (
+                "import random\ndef f():\n    return random.random()\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                "import random as r\ndef f():\n    return r.random()\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                "from random import randint\ndef f():\n    return randint(1, 2)\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                "from time import time\ndef f():\n    return time()\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                "from datetime import datetime\ndef f():\n    return datetime.now()\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                "import datetime as dt\ndef f():\n    return dt.datetime.now()\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                "import os\ndef f():\n    return os.getenv('USER')\n",
+                Risk::SharedState,
+            ),
+            (
+                "counter = 0\ndef f():\n    global counter\n    counter += 1\n    return counter\n",
+                Risk::SharedState,
+            ),
+        ];
+        for (code, risk) in cases {
+            let facts = scan(code);
+            assert!(facts.risks.contains_key(risk), "{code}: {:?}", facts.risks);
+        }
+        // `re.escape` and the method on a result are not patterns.
+        let facts = scan(
+            "import re\ndef f(s, x):\n    return re.sub('a', 'b', s).strip() + re.escape(x)\n",
+        );
+        assert!(
+            !facts.risks.contains_key(&Risk::DynamicRegex),
+            "{:?}",
+            facts.risks
+        );
+    }
+
+    #[test]
+    fn a_parameter_that_may_be_a_string_is_not_typed_as_a_number() {
+        // `int(s)` parses a string, `s * n` repeats one: the recording must be free to pass strings.
+        let src = "def parse(s):\n    return int(s) + 1\n\n\
+                   def rep(s, n):\n    return s * n\n\n\
+                   def halve(x):\n    return x * 0.5\n";
+        let (fns, _) = exports("m.py", src);
+        assert_eq!(fns[0].params[0].ts_type, "unknown");
+        assert_eq!(fns[1].params[0].ts_type, "unknown");
+        assert_eq!(fns[1].params[1].ts_type, "unknown");
+        assert_eq!(fns[2].params[0].ts_type, "number");
     }
 
     #[test]

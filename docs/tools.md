@@ -62,14 +62,16 @@ Runs the original's code or commands.
 | `inputs` | string |  | JSONL file of extra cases: {"fn": name, "args": [...]}, plus "kwargs": {...} for Python and Ruby arguments passed by keyword. |
 | `module` | string |  | JS only: import the original from this JS module instead of the TS source. |
 | `resolve_from` | string |  | Resolve npm packages from this folder's node_modules. |
-| `float_tolerance` | number |  | Numeric code: floats match when they differ by at most this times the larger magnitude (absolute below 1), e.g. 1e-9. Saved with the crate for diff and gate; 0 removes it. |
+| `float_tolerance` | number |  | Numeric code: floats match when they differ by at most this times the larger magnitude (absolute below 1), e.g. 1e-9. Saved with the crate for diff and gate; 0 removes it. Above 1e-6 needs allow_large_tolerance: it forgives differences that are not rounding. |
+| `allow_large_tolerance` | boolean |  | Allow a float_tolerance above 1e-6. |
 | `ignore_key_order` | boolean |  | Compare objects regardless of key order, now and in every later diff, gate, enable and report; false saves the opposite. |
 | `node_args` | string[] |  | Extra arguments for node, e.g. ["--import=tsx"]. |
 | `test_command` | string[] |  | TS/JS or Python: also record every call the original's own test suite makes to the unit's functions, e.g. ["npx", "jest"] or ["pytest"]. Runs in the original's folder. |
 | `profile` | string |  | Record on this machine (default) or on a connected Android device (JVM crates). |
 | `device` | string |  | Android device serial; picked automatically when only one is connected. |
 | `pin_clock` | boolean |  | TS/JS (napi) and Python: true pins the clock and random numbers while recording and diffing (`Date.now()`, `new Date()`, `Math.random`; `time.time`, `datetime.now`, `random`) to the values in pinned.json, and writes src/port/pinned.rs for the port to read them (`mod pinned;` in port.rs). Kept for later runs; false stops pinning. |
-| `sandbox` | boolean |  | Run the original with no network, its repository read-only and CPU and memory limits: bubblewrap on Linux, sandbox-exec on macOS. Fails when the tool is missing rather than recording unsandboxed. Not with test_command or profile android. |
+| `sandbox` | boolean |  | Run the original with no network, its repository read-only and a CPU limit and, on Linux only, a memory limit: bubblewrap on Linux, sandbox-exec on macOS. Fails when the tool is missing rather than recording unsandboxed. Not with test_command or profile android. |
+| `allow_dropped` | integer |  | Let record leave out up to this many generated inputs it could not record (the original's result could not be encoded, or it ended the run). Default 0: record fails and keeps the old recording. gate then needs accept_dropped for the ones left out. |
 
 ## Build crate
 
@@ -92,7 +94,7 @@ Runs the original's code or commands.
 
 Tool `diff` · CLI `rust-anything diff`
 
-Replay cases.jsonl against the built Rust module and list mismatches. With `profile: "android"`, replay on the device against the .so built for its ABI.
+Replay cases.jsonl against the built Rust module and list mismatches. `comparison` says what was loosened (float tolerance, key order, known differences) and `recording` whether the recording can be trusted (changed original, edited cases, no fingerprint, dropped cases); a failed verdict sets isError and `verdict: "fail"`. With `profile: "android"`, replay on the device against the .so built for its ABI.
 
 Runs the original's code or commands.
 
@@ -105,7 +107,8 @@ Runs the original's code or commands.
 | `ignore_key_order` | boolean |  | Compare objects regardless of key order. |
 | `module` | string |  | Test this JS module instead of the crate's `index.cjs`. |
 | `node_args` | string[] |  | Extra arguments for node, e.g. ["--import=tsx"]. |
-| `float_tolerance` | number |  | Floats match within this tolerance for this run (the one saved by record otherwise). |
+| `float_tolerance` | number |  | Floats match within this tolerance for this run (the one saved by record otherwise). Above 1e-6 needs allow_large_tolerance. |
+| `allow_large_tolerance` | boolean |  | Allow a float_tolerance above 1e-6. |
 | `redact` | boolean |  | Mismatches as shapes only: where they differ, types, lengths and hashes, never values or arguments; safe to paste into an issue or hand to another agent. |
 
 ## Profile workload
@@ -126,9 +129,9 @@ Runs the original's code or commands.
 
 Tool `go` · CLI `rust-anything go`
 
-The hot-path loop in one call: profile the workload, pick the top portable function (the outermost loop; batched where profile says so), bridge it into `rust/<function>-rs`, record generated cases plus the calls the workload makes, write TASK.md, hand the port to `agent` (claude, codex, or a command reading the prompt on stdin), then build, diff and gate, and switch the unit on with `enable` only when every case matches, gate passes and `bench` shows it is not slower as its callers call it. Without `agent` it stops at `waiting_for_port`: port src/port.rs as TASK.md says and call go again; finished steps are kept. Returns the stage (waiting_for_port, mismatch, gate_failed, slower, on, passed), the speedup, the pick, the steps and what to do next. TASK.md includes the repository's port rules (`rules`).
+The hot-path loop in one call: profile the workload, pick the top portable function (the outermost loop; batched where profile says so), bridge it into `rust/<function>-rs`, record generated cases plus the calls the workload makes, write TASK.md, hand the port to `agent` (claude, codex, or a command reading the prompt on stdin), then build, diff and gate, and switch the unit on with `enable` only when every case matches, gate passes and `bench` shows it is not slower as its callers call it. Without `agent` it stops at `waiting_for_port`: port src/port.rs as TASK.md says and call go again; finished steps are kept. Returns the stage (waiting_for_port, thin, mismatch, gate_failed, slower, on, passed), where `thin` means too few recorded cases to trust a port against and cases accepted through known-diffs.jsonl stop it at gate_failed;, the speedup, the pick, the steps and what to do next. TASK.md includes the repository's port rules (`rules`).
 
-Runs the original's code or commands.
+May overwrite files, runs the original's code or commands.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -137,14 +140,17 @@ Runs the original's code or commands.
 | `agent` | string |  | claude, codex, or a command that reads a prompt on stdin. Omit to port it yourself. |
 | `function` | string |  | Port this hot function instead of the profile's pick. |
 | `lang` | string |  | Detected from the repository when omitted. |
-| `count` | integer |  | Generated cases per function (default 200). |
+| `count` | integer |  | Generated cases per function (default 200); fewer come out for untyped parameters, and the outcome says how many were generated and how many captured. |
 | `rounds` | integer |  | Agent turns: the port, then one per failing diff or gate (default 3). |
+| `min_cases` | integer |  | Recorded cases that did not throw in the original, at least, before the port goes to the agent or is switched on (default 20); the stage is `thin` below it. |
 
 ## Switch a unit on
 
 Tool `enable` · CLI `rust-anything enable`
 
-Switch a ported TS/JS, Python or PowerShell unit on: one marked block in each original source file rebinds the unit's functions to the built Rust module, for every caller, with no import changed. `RUST_ANYTHING_MODE=old` or `RUST_ANYTHING_UNIT_<NAME>=original` runs the original for one run. Refuses while recorded cases differ unless `force`, `partial`, or `only` names functions that match.
+Switch a ported TS/JS, Python or PowerShell unit on: one marked block in each original source file rebinds the unit's functions to the built Rust module, for every caller, with no import changed. `RUST_ANYTHING_MODE=old` or `RUST_ANYTHING_UNIT_<NAME>=original` runs the original for one run. Refuses while recorded cases differ unless `force`, `partial`, or `only` names functions that match, and, as `gate` does, while the recording is stale, edited, empty or missing cases for an export, or the port runs the original or holds recorded values; `force` goes past those too and says so in the result `notes` and the audit log.
+
+May overwrite files.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -158,6 +164,8 @@ Switch a ported TS/JS, Python or PowerShell unit on: one marked block in each or
 Tool `disable` · CLI `rust-anything disable`
 
 Switch a unit off: removes exactly the lines enable added, leaving the source files byte for byte as they were.
+
+May overwrite files.
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -282,7 +290,7 @@ Lay out installable packages for a gated port; writes files only, never builds o
 
 Tool `gate` · CLI `rust-anything gate`
 
-Definition of done: fmt, clippy -D warnings, cargo test, unsafe with SAFETY comments only, no unimplemented functions, build, API present, recorded behavior matches, no recorded values hard-coded in the port, no tests or assertions removed since the last passing gate, and the recorded cases not edited.
+Definition of done: fmt, clippy -D warnings, cargo test, unsafe with SAFETY comments only, no unimplemented functions, build, API present, recorded behavior matches, no recorded values hard-coded in the port, the port neither runs the original nor reads the recording, no tests or assertions removed since the last passing gate, and a recording that is the one `record` wrote (fingerprint present, original unchanged, no case edited, removed, dropped or missing for an export). `comparison` and `notes` say what the verdict leaned on (float tolerance, key order, known differences, accept_* flags, escape-hatch comments). A failed gate sets isError and `verdict: "fail"`.
 
 Runs the original's code or commands.
 
@@ -290,6 +298,9 @@ Runs the original's code or commands.
 | --- | --- | --- | --- |
 | `crate` | string | yes | Folder of the generated crate (holds rust-anything.json). |
 | `node_args` | string[] |  | Extra arguments for node, e.g. ["--import=tsx"]. |
+| `accept_known_diffs` | integer |  | You have read the entries of known-diffs.jsonl (this many): cases they accept count as matches. Without it, entries added since the last passing gate, or more than a tenth of the cases, fail the gate. |
+| `accept_smaller_recording` | boolean |  | The recording has fewer cases than at the last passing gate, and that is meant. |
+| `accept_dropped` | integer |  | record could not record this many generated cases and you have looked at them. |
 
 ## Record whole app
 
@@ -322,7 +333,7 @@ Runs the original's code or commands.
 | `ready` | string |  | Servers: a request that says the app is ready once it answers 2xx, e.g. "GET /health", for a framework that opens its port before its routes work. Implies http; saved with the cases and used by replay and the front door. |
 | `float_tolerance` | number |  | Numeric output: numbers match when they differ by at most this times the larger magnitude (absolute below 1), e.g. 1e-9. Saved with the cases; 0 removes it. |
 | `float_file` | string[] |  | Written files of raw floats, compared value by value within float_tolerance: `PATH=f32le` or `PATH=f64le`. Saved with the cases. |
-| `sandbox` | boolean |  | Run the original with no network, the repository read-only and CPU and memory limits: bubblewrap on Linux, sandbox-exec on macOS. Fails when the tool is missing rather than recording unsandboxed. On macOS loopback stays open for http and effects; on Linux they do not combine with it. |
+| `sandbox` | boolean |  | Run the original with no network, the repository read-only and a CPU limit and, on Linux only, a memory limit: bubblewrap on Linux, sandbox-exec on macOS. Fails when the tool is missing rather than recording unsandboxed. On macOS loopback stays open for http and effects; on Linux they do not combine with it. |
 
 ## Replay app cases
 

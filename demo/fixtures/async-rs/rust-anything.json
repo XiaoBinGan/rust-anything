@@ -66,5 +66,6 @@
       "uses_instanceof": false
     }
   ],
-  "js_only": []
+  "js_only": [],
+  "legacy_recording": true
 }

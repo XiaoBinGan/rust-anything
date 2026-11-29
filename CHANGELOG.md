@@ -2,6 +2,96 @@
 
 ## Unreleased
 
+- Review fixes on the verification changes: a TS property key (`{ Name: string }`) is no longer
+  taken for a type name, and a quoted interface method (`"run"(x)`) counts as a method; bridging
+  one file of a unit is judged by that file's own syntax errors, and a forced bridge of a C or FFI
+  unit says its export list may be short; a UTF-16 file cut in the middle of a code unit is
+  flagged; code inside a string interpolation (Kotlin `${}`, Python f-strings, JS templates, Ruby
+  `#{}`, C#, PHP, Swift, PowerShell) is seen by the effects check; the Go driver's fallback encoder
+  follows `omitempty` and `,string` as `encoding/json` does and decodes NaN and infinity markers
+  inside `[]float64`; `comparison:` also names inputs `record` left out; `HashMap<K, java.lang.V>`
+  is found as unordered.
+- `record` warns (CLI and MCP `warning`) when more than half of the recorded cases threw: the
+  generated inputs probably do not fit the function, so the recording mostly checks error paths.
+- A recording can no longer be weakened without a word. A missing or unreadable
+  `recorded-from.json` fails `gate`, `diff`, `enable`, `report`, `go` and `map --check` (only
+  `"legacy_recording": true` skips it, and the verdict says so); `record` fails and keeps the old
+  recording when inputs it generated could not be recorded (`--allow-dropped N`; `gate` then needs
+  `--accept-dropped N`), and a recording that shrank fails `gate` (`--accept-smaller-recording`).
+  `diff` reads a fresh result file per run, so a port that exits 0 cannot reuse an earlier green
+  one. The recording's fingerprint covers the files the unit imports (TS/JS, Python, Ruby).
+- `known-diffs.jsonl` entries added since the last passing gate, or covering more than a tenth of
+  the cases, fail `gate` and `enable` until `--accept-known-diffs N`. `--float-tolerance` above
+  `1e-6` needs `--allow-large-tolerance`, and what a verdict loosens (tolerance, key order, known
+  differences) is its first line in `diff`, `gate`, `enable`, `report` and the card. `go` has
+  `--min-cases` (default 20) and never switches a port on over accepted differences.
+- `enable` runs `gate`'s recording, known-differences and cheat checks before it edits a file,
+  loads the module first, and prints and logs each check `--force` skipped. `gate` reads every
+  `.rs` file of the crate for hard-coded results (hidden folders, `lib.rs` and code after the
+  first `#[cfg(test)]` included), has a `runtime` check for a port that spawns a process, embeds
+  the original, includes files from outside the crate or has a `build.rs`, and counts
+  `// recorded-literal:` and `// INFALLIBLE:` marks (a marker excuses at most two values). A
+  `"lifted": true` flag no longer skips the checks.
+- The eight demo fixtures under `demo/fixtures/` were recorded before fingerprints, so they carry
+  `"legacy_recording": true` and their gate says "legacy recording: not verified". Re-recording
+  them with the current generator gives fewer cases (the async fixture: 661 against 900), so they
+  keep their committed cases until someone re-records them on purpose.
+- Errors: `diff` requires the recorded error's type (TS/JS class, Python exception class) and a
+  Rust panic never matches one, including a wasm `RuntimeError` and a Go panic on the JSON path.
+  Recordings made before the type was saved still pass, with a counted note.
+- `app lift` scans the front door for process spawns, embedded interpreters and paths into the
+  original, and runs its final replay with the original's files moved aside; it no longer prints a
+  fallback rate it did not measure. `app replay` compares bytes exactly (trailing newline, CRLF),
+  a literal `[..]` or `...` in the original's output is no longer a wildcard (the cases file lists
+  which fields are), files the build writes beyond the original's are compared, and skipped,
+  edited or removed cases fail. `app record` fails and keeps the old cases when a case timed out
+  or none were recorded. `package` replays the recorded cases through the written package with no
+  fallback to the original, and refuses a stub crate or a stale binary.
+- MCP results set `isError` for a failed verdict, and `diff` reports a stale or altered recording
+  as the CLI does. The `record` tool takes `allow_dropped`.
+- `bridge`, `analyze` and `profile` keep in the original every export whose effects `record`
+  cannot see, with the reason: it returns nothing, prints, changes an argument in place, reads the
+  environment or module state, or (with no arguments) reads the clock. The rule is one function
+  for every language (`lang::effects` and `bridge::js_only_reason`), `--force` does not bypass it,
+  and C still records its `out` and `buffer` arguments back. A function that returns only an `error`
+  (Go) is bridged: the error is recorded. Before, a no-op port of `sort_in_place(xs) -> None` passed
+  `diff` on every recorded case.
+- `bridge` keeps TS/JS exports whose parameters or results are a class, a library type, an
+  interface with methods, or an untyped parameter the body calls; classes with a rest parameter;
+  C functions that take an array pointer and its count, or a string and its length; Go functions
+  that take a named type the bridge cannot generate; Ruby `Symbol` parameters. Python parameters
+  used as `int(s)`, `float(s)` or `s * n` are no longer typed as numbers, so strings are recorded.
+- `analyze` lists the TS/JS traps it was silent on (`\d`, `\w`, `\s`, `\b` in a regex, `.sort()`
+  without a comparator, `==`, the `Math` functions whose last digit differs, `toString(radix)`,
+  local-time `Date` methods, `process.env` and module-level mutable state), finds Python and Java
+  risks however the module was imported, Go ranges over a map held in a variable, and
+  environment, clock and state reads in every language (new risk: state outside the arguments).
+  A unit with more than 25 high-severity hits is `caution`, string-offset operations no longer
+  raise a unit's priority, and a `caution` unit listed under start here says so.
+- A source file that is not UTF-8 is decoded (UTF-16 by its byte-order mark, otherwise with
+  replacement characters) and counted as a parse error instead of vanishing from `analyze`;
+  `bridge` refuses a unit with a parse error unless `--force`, and says so when forced.
+- `profile` counts sleeps, sockets, locks, queues and thread joins as waiting (Python), says when
+  a function hands work to threads, and no longer advises porting a function under 5% of the run
+  or any function of a run under 100 ms; the report says how short the run was and that cProfile
+  slows call-heavy code.
+- Docs: the risk table lists all 36 titles and `tests/risks_doc.rs` keeps it in step with
+  `src/risks.rs`; STATUS applies its own Verified rubric (go, shadow, `--batch`, `analyze` and the
+  whole-app rows), the "gate passes" rows say which crate they ran on and that they predate the
+  5.0.0 cheat checks; the Java 3x and Go 4x batch speedups are withdrawn everywhere; errors are
+  compared by type, not message (the FAQ says so); the sandbox has no memory limit on macOS;
+  `--redact` hashes are not anonymisation; SECURITY.md supports 5.x; the website no longer says
+  PHP and C# cannot be bridged; the skills no longer suggest editing `cases.jsonl`.
+- CI requires `swiftc` on macOS, `release.yml` runs clippy and the unit tests before it publishes,
+  and the GitHub Action fails when its `crates` input is empty.
+- `crates.toml`: `fit = "good"` is now `partial` for dayjs/moment, lodash, minimist/yargs,
+  fast-xml-parser, pino, marked and ora; PHP's `symfony/yaml` maps to `serde_yaml_ng`.
+- Fixed: a port could load another crate's library from the shared build cache. Cargo gives two
+  standalone crates with the same package name the same build fingerprint, so when one was deleted
+  and the other took over the name in the shared target folder, cargo called the old build fresh
+  and the second crate ran the first one's code. Taking over a name now drops that name's old
+  build there. This was the intermittent `fuzz_finds_a_mismatch...` CI failure: two tests bridge a
+  `calc.ts` into a `calc_rs` crate at once.
 - New apps in Rust, spec first (CLIs). `rust-anything new <dir>` starts a binary crate with
   `spec/`: SPEC.md (what the app does, what it does not, open questions), RULES.md and
   `spec/cases/`, trycmd cases in the format `app record` writes. The user approves the cases with

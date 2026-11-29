@@ -241,6 +241,19 @@ pub fn scan(source: &str) -> FileFacts {
                 dynamic: false,
             });
         }
+        // `new HashMap<>()` however it was imported (`java.util.*`, a full name).
+        "object_creation_expression"
+            if node.child_by_field_name("type").is_some_and(|t| {
+                // The name without its type arguments, then its last path component: the dots of
+                // `HashMap<String, java.lang.Integer>` are not part of the name.
+                let t = text(t, source);
+                let t = t.split('<').next().unwrap_or(t);
+                let t = t.rsplit('.').next().unwrap_or(t);
+                t.starts_with("HashMap") || t.starts_with("HashSet") || t.starts_with("Hashtable")
+            }) =>
+        {
+            add(&mut facts, Risk::UnorderedIteration, node)
+        }
         "synchronized_statement" => add(&mut facts, Risk::Concurrency, node),
         "modifiers"
             if text(node, source).contains("synchronized")
@@ -282,10 +295,17 @@ pub fn scan(source: &str) -> FileFacts {
                         .child_by_field_name("arguments")
                         .and_then(|a| named_children(a).into_iter().next())
                         .map(|a| text(a, source).to_string());
+                    // `"[" + chars + "]"` starts with a quote, but it is not a literal.
+                    let literal = node
+                        .child_by_field_name("arguments")
+                        .and_then(|a| named_children(a).into_iter().next())
+                        .is_some_and(|a| a.kind() == "string_literal");
                     match pattern {
-                        Some(p) if p.starts_with('"') => {
+                        Some(p) if literal => {
                             let unescaped = p.trim_matches('"').replace("\\\\", "\\");
-                            if regex_needs_fancy(&unescaped, "") {
+                            if regex_needs_fancy(&unescaped, "")
+                                || crate::risks::regex_classes_differ(&unescaped)
+                            {
                                 add(&mut facts, Risk::RegexSyntax, node);
                             }
                         }
@@ -627,6 +647,10 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
             if blocker.is_none() {
                 blocker = reads_environment(&calls)
                     .or_else(|| reads_static_field(method, source, &class_name, &fields));
+            }
+            if blocker.is_none() {
+                let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+                blocker = super::effects::reason(super::Lang::Java, &names, text(method, source));
             }
             out.push(ExportedFn {
                 name,
@@ -970,6 +994,29 @@ public class Totals {
                 .unwrap_or("")
                 .contains("values of any type")
         );
+    }
+
+    #[test]
+    fn a_hash_collection_with_a_qualified_type_argument_is_found() {
+        for creation in [
+            "new HashMap<String, java.lang.Integer>()",
+            "new java.util.HashMap<>()",
+            "new java.util.HashSet<java.util.List<String>>()",
+        ] {
+            let source = format!(
+                "package a;\npublic class A {{\n  void f() {{ Object m = {creation}; }}\n}}\n"
+            );
+            let facts = scan(&source);
+            assert!(
+                facts.risks.contains_key(&Risk::UnorderedIteration),
+                "{creation}: {:?}",
+                facts.risks
+            );
+        }
+        let ordered = scan(
+            "package a;\npublic class A {\n  void f() { Object m = new TreeMap<String, java.lang.Integer>(); }\n}\n",
+        );
+        assert!(!ordered.risks.contains_key(&Risk::UnorderedIteration));
     }
 
     #[test]

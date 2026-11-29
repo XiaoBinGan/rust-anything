@@ -686,6 +686,11 @@ const DRIVER_CS: &str = r#"namespace RustAnything.Driver
                         var converted = Arguments(m, args);
                         if (converted == null)
                         {
+                            // The arguments do not fit the parameter types: tell `record`, which lists it.
+                            if (!string.IsNullOrEmpty(progress))
+                            {
+                                File.AppendAllText(progress, index + " invalid\n");
+                            }
                             continue;
                         }
                         var r = Call(m, converted);

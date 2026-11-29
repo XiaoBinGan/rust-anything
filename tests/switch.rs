@@ -79,6 +79,27 @@ fn bridged_as(root: &Path, unit: &str, name: &str, kind: bridge::Kind) -> PathBu
     out
 }
 
+/// A stand-in for the built module of a TS crate: `enable` loads the module before it edits a
+/// file, so the tests of the block's text need one that provides the functions.
+fn stand_in_node(crate_dir: &Path, names: &[&str]) {
+    let body: String = names
+        .iter()
+        .map(|n| format!("exports[{n:?}] = () => 0\n"))
+        .collect();
+    std::fs::write(crate_dir.join("index.cjs"), body).unwrap();
+}
+
+/// The same for a Python crate.
+fn stand_in_python(crate_dir: &Path, package: &str, names: &[&str]) {
+    let body: String = names
+        .iter()
+        .map(|n| format!("def {n}(*args):\n    return None\n\n"))
+        .collect();
+    let dir = crate_dir.join("python").join(package);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("__init__.py"), body).unwrap();
+}
+
 fn run(cmd: &mut Command) -> String {
     let out = cmd.output().unwrap();
     assert!(
@@ -427,6 +448,7 @@ fn enable_only_rebinds_selected_functions_and_updates_when_expanded() {
 fn disable_after_enable_only_reports_only_what_was_on() {
     let root = scratch("ts-partial-disable", "mini");
     let crate_dir = bridged(&root, "packages/a/src/util.ts", "util-rs", &[]);
+    stand_in_node(&crate_dir, &["count", "words", "rangeOf"]);
     let file = root.join("packages/a/src/util.ts");
     let before = std::fs::read(&file).unwrap();
     let bin = env!("CARGO_BIN_EXE_rust-anything");
@@ -491,6 +513,7 @@ fn disable_after_enable_only_work_does_not_report_old() {
         allocator: Default::default(),
     })
     .unwrap();
+    stand_in_python(&crate_dir, "work_rs", &["work", "old"]);
     let before = std::fs::read(root.join("work.py")).unwrap();
 
     let on = enable::enable_only(&crate_dir, Some(&["work".into()]), &[]).unwrap();
@@ -541,6 +564,7 @@ fn disable_after_enable_only_sum_sum_does_not_report_sum() {
         allocator: Default::default(),
     })
     .unwrap();
+    stand_in_node(&crate_dir, &["sum", "sum_sum"]);
     let before = std::fs::read(root.join("math.ts")).unwrap();
 
     // `sum_sum = ...sum_sum` holds `sum = ...sum` as a substring, twice over: only the
@@ -593,6 +617,7 @@ fn disable_after_enable_only_a_multibyte_name_restores_the_file() {
         allocator: Default::default(),
     })
     .unwrap();
+    stand_in_node(&crate_dir, &["é", "é_é"]);
     let before = std::fs::read(root.join("math.ts")).unwrap();
 
     // Checking `é` against the `é_é` assignment rejects a match that starts on a
@@ -752,10 +777,17 @@ fn the_python_shadow_reports_keyword_arguments_as_they_were_before_the_call() {
     // An original that changes the list it is given: the report must still show the input.
     std::fs::write(
         root.join("grow.py"),
-        "def grow(items):\n    items.append('x')\n    return len(items)\n",
+        // Bridged as a function that changes nothing (`bridge` keeps one that changes its argument in
+        // Python); the mutating original replaces it below, as the shadow reads it when it is called.
+        "def grow(items):\n    return len(items) + 1\n",
     )
     .unwrap();
     let crate_dir = bridged(&root, "grow.py", "grow-rs", &[]);
+    std::fs::write(
+        root.join("grow.py"),
+        "def grow(items):\n    items.append('x')\n    return len(items)\n",
+    )
+    .unwrap();
     let package = crate_dir.join("python/grow_rs");
     std::fs::create_dir_all(&package).unwrap();
     std::fs::write(
@@ -796,10 +828,17 @@ fn the_python_shadow_never_fails_a_call_because_a_keyword_cannot_be_encoded() {
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(
         root.join("grow.py"),
-        "def grow(items):\n    items.append('x')\n    return len(items)\n",
+        // Bridged as a function that changes nothing (`bridge` keeps one that changes its argument in
+        // Python); the mutating original replaces it below, as the shadow reads it when it is called.
+        "def grow(items):\n    return len(items) + 1\n",
     )
     .unwrap();
     let crate_dir = bridged(&root, "grow.py", "grow-rs", &[]);
+    std::fs::write(
+        root.join("grow.py"),
+        "def grow(items):\n    items.append('x')\n    return len(items)\n",
+    )
+    .unwrap();
     let package = crate_dir.join("python/grow_rs");
     std::fs::create_dir_all(&package).unwrap();
     std::fs::write(
@@ -889,5 +928,272 @@ fn a_ruby_shadow_written_elsewhere_still_finds_the_built_extension() {
         "require_relative \"../rust/nums-rs/ruby/nums_rs_native\""
     );
     assert_eq!(load(&out.path), "4");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A bridged Python unit with a recording of its one export, written the way `record` writes it
+/// (the cases, then the fingerprint file), and a stand-in module for the built Rust.
+fn recorded_unit(name: &str) -> (PathBuf, PathBuf) {
+    let root = scratch(name, "go-fuzzy");
+    let crate_dir = bridged(&root, "fuzzy.py", "dedupe-rs", &["levenshtein"]);
+    let package = crate_dir.join("python/dedupe_rs");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("__init__.py"),
+        "def dedupe(names, limit):\n    return []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        crate_dir.join("cases.jsonl"),
+        "{\"fn\":\"dedupe\",\"args\":[[\"ab\",\"ac\"],1],\"ok\":[[\"ab\",\"ac\"]]}\n\
+         {\"fn\":\"dedupe\",\"args\":[[],1],\"ok\":[]}\n",
+    )
+    .unwrap();
+    let manifest = bridge::Manifest::load(&crate_dir).unwrap();
+    rust_anything::recording::save_fingerprint(&crate_dir, &manifest, None).unwrap();
+    (root, crate_dir)
+}
+
+fn enable_cli(crate_dir: &Path, extra: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+        .arg("enable")
+        .arg(crate_dir)
+        .args(extra)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn enable_checks_the_recording_before_it_edits_a_source_file() {
+    if common::python().is_none() {
+        return;
+    }
+    let (root, crate_dir) = recorded_unit("enable-guard");
+    let manifest = bridge::Manifest::load(&crate_dir).unwrap();
+    let original = std::fs::read(root.join("fuzzy.py")).unwrap();
+
+    // A freshly bridged crate and an untouched recording pass the same checks `gate` runs.
+    enable::guard(&crate_dir, &manifest, false, true).expect("a recording as `record` wrote it");
+
+    // The fingerprint file is deleted, and a failing line with it: `enable` went on before.
+    std::fs::remove_file(crate_dir.join("recorded-from.json")).unwrap();
+    let out = enable_cli(&crate_dir, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("cannot be verified"), "{stderr}");
+    assert_eq!(std::fs::read(root.join("fuzzy.py")).unwrap(), original);
+
+    // `--force` goes on, and says what it went past, in the output and in the audit log.
+    let out = enable_cli(&crate_dir, &["--force"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("FORCED past a failing check"), "{stdout}");
+    assert!(stdout.contains("comparison: exact"), "{stdout}");
+    let log = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+        .arg("log")
+        .arg(&root)
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&log.stdout).into_owned();
+    assert!(log.contains("note: FORCED past a failing check"), "{log}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn enable_refuses_a_stale_an_edited_and_a_cheating_port() {
+    if common::python().is_none() {
+        return;
+    }
+    let (root, crate_dir) = recorded_unit("enable-guard2");
+    let manifest = bridge::Manifest::load(&crate_dir).unwrap();
+    let refused = |why: &str| {
+        let err = enable::guard(&crate_dir, &manifest, false, true).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains(why), "{why}: {text}");
+        // With force the same problem is a note, not an error.
+        let notes = enable::guard(&crate_dir, &manifest, true, true).unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("FORCED past a failing check")),
+            "{notes:?}"
+        );
+    };
+    // A case removed from the recording.
+    let cases = std::fs::read_to_string(crate_dir.join("cases.jsonl")).unwrap();
+    std::fs::write(
+        crate_dir.join("cases.jsonl"),
+        cases.lines().skip(1).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+    refused("edited or removed");
+    std::fs::write(crate_dir.join("cases.jsonl"), &cases).unwrap();
+    // The original changed after it was recorded.
+    let source = std::fs::read_to_string(root.join("fuzzy.py")).unwrap();
+    std::fs::write(
+        root.join("fuzzy.py"),
+        format!("{source}\n# upstream change\n"),
+    )
+    .unwrap();
+    refused("changed since it was recorded");
+    std::fs::write(root.join("fuzzy.py"), &source).unwrap();
+    enable::guard(&crate_dir, &manifest, false, true).unwrap();
+    // A port that starts the original instead of porting it.
+    std::fs::write(
+        crate_dir.join("src/port.rs"),
+        "pub fn dedupe() { let _ = std::process::Command::new(\"python3\").arg(\"fuzzy.py\").output(); }\n",
+    )
+    .unwrap();
+    refused("starts a program");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn switching_a_unit_on_does_not_make_its_recording_look_stale() {
+    if common::python().is_none() {
+        return;
+    }
+    // `enable` writes a block into the original, and `gate` then failed on `recording` for every
+    // enabled unit (and `go` could not run twice).
+    let (root, crate_dir) = recorded_unit("enable-stale");
+    let manifest = bridge::Manifest::load(&crate_dir).unwrap();
+    enable::enable(&crate_dir).unwrap();
+    assert!(enable::is_enabled(&crate_dir).unwrap());
+    assert_eq!(rust_anything::recording::stale(&crate_dir, &manifest), None);
+    enable::guard(&crate_dir, &manifest, false, true)
+        .expect("still the recording of this original");
+    enable::disable(&crate_dir).unwrap();
+    assert_eq!(rust_anything::recording::stale(&crate_dir, &manifest), None);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn enable_says_the_module_does_not_load_instead_of_printing_on() {
+    // The block falls back to the original on any load error. A unit shipped without its module
+    // therefore runs the original everywhere, and `enable` used to say "On".
+    if common::have("node") {
+        let root = scratch("probe-ts", "mini");
+        let crate_dir = bridged(&root, "packages/a/src/util.ts", "util-rs", &[]);
+        let file = root.join("packages/a/src/util.ts");
+        let before = std::fs::read(&file).unwrap();
+        let err = enable::enable(&crate_dir).unwrap_err().to_string();
+        assert!(err.contains("does not load"), "{err}");
+        assert!(err.contains("rust-anything build"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "no file was edited");
+        // A module that lacks one of the functions would rebind it to `undefined`.
+        stand_in_node(&crate_dir, &["count", "words"]);
+        let err = enable::enable(&crate_dir).unwrap_err().to_string();
+        assert!(err.contains("does not provide rangeOf"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    if common::python().is_some() {
+        let root = scratch("probe-py", "go-fuzzy");
+        let crate_dir = bridged(&root, "fuzzy.py", "dedupe-rs", &["levenshtein"]);
+        let before = std::fs::read(root.join("fuzzy.py")).unwrap();
+        let err = enable::enable(&crate_dir).unwrap_err().to_string();
+        assert!(err.contains("does not load"), "{err}");
+        assert_eq!(std::fs::read(root.join("fuzzy.py")).unwrap(), before);
+        stand_in_python(&crate_dir, "dedupe_rs", &["dedupe"]);
+        enable::enable(&crate_dir).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn the_python_shadow_compares_the_calls_where_the_original_raises() {
+    // Validation failures are where a port most likely differs, and they were never compared:
+    // the original's exception left `_call` before Rust ran, and `stats["calls"]` stayed 0.
+    let Some(python) = common::python() else {
+        return;
+    };
+    let root = scratch("shadow-raises", "go-fuzzy");
+    let crate_dir = bridged(&root, "fuzzy.py", "dedupe-rs", &["levenshtein"]);
+    let package = crate_dir.join("python/dedupe_rs");
+    std::fs::create_dir_all(&package).unwrap();
+    // `dedupe(None, 1)` raises TypeError in the original. The port raises it the same way for
+    // `None`, and returns an empty list for a number.
+    std::fs::write(
+        package.join("__init__.py"),
+        "def dedupe(names, limit):\n    if names is None:\n        raise TypeError(\"object of type 'NoneType' has no len()\")\n    return []\n",
+    )
+    .unwrap();
+    let shadow = rust_anything::shadow::shadow(&crate_dir, None).unwrap();
+    let script = "import json, sys\n\
+                  sys.path.insert(0, sys.argv[1])\n\
+                  import dedupe_shadow as s\n\
+                  seen = []\n\
+                  s.on_mismatch(seen.append)\n\
+                  caught = []\n\
+                  for bad in (None, 5):\n\
+                  \x20   try:\n\
+                  \x20       s.dedupe(bad, 1)\n\
+                  \x20   except TypeError as e:\n\
+                  \x20       caught.append(str(e))\n\
+                  print(json.dumps({'caught': caught, 'seen': seen, 'calls': s.stats['calls']}))\n";
+    let mut cmd = Command::new(python);
+    cmd.args(["-c", script])
+        .arg(shadow.path.parent().unwrap())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env_remove("RUST_ANYTHING_MODE");
+    let out: serde_json::Value = serde_json::from_str(&run(&mut cmd)).unwrap();
+    // Callers still get the original's exception both times.
+    assert_eq!(out["caught"].as_array().unwrap().len(), 2, "{out}");
+    // Both calls were compared: the first agrees, the second is a mismatch (the port returned
+    // where the original raised).
+    assert_eq!(out["calls"], 2, "{out}");
+    let seen = out["seen"].as_array().unwrap();
+    assert_eq!(seen.len(), 1, "{out}");
+    assert!(seen[0]["expected"]["error"].as_str().is_some(), "{out}");
+    assert_eq!(seen[0]["actual"], serde_json::json!({ "ok": [] }), "{out}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_typescript_shadow_compares_the_calls_where_the_original_throws() {
+    if !common::have("node") {
+        return;
+    }
+    let root = scratch("shadow-throws", "mini");
+    let crate_dir = bridged(&root, "packages/a/src/util.ts", "util-rs", &[]);
+    let source = std::fs::read_to_string(root.join("packages/a/src/util.ts")).unwrap();
+    // Any export of the fixture works: make `count` throw on a non-string in the original.
+    assert!(source.contains("count"), "{source}");
+    let shadow = rust_anything::shadow::shadow(&crate_dir, None).unwrap();
+    let text = std::fs::read_to_string(&shadow.path).unwrap();
+    // The generated module runs the original inside a try, and compares what it threw.
+    assert!(
+        text.contains("catch (error) {\n    check(name, args, thrown(error)"),
+        "{text}"
+    );
+    assert!(text.contains("function thrown("), "{text}");
+    assert!(
+        !text.contains("const expected = legacy(...args)\n"),
+        "the original must not run outside the try:\n{text}"
+    );
+    // And it runs: the port does not throw where the original does, which is a mismatch the
+    // callers never see, and the caller still gets the original's error.
+    stand_in_node(&crate_dir, &["count", "words", "rangeOf"]);
+    let out = Command::new("node")
+        .args(["--no-warnings", "--input-type=module", "-e"])
+        .arg("import { pathToFileURL } from 'node:url'; const s = await import(pathToFileURL(process.argv[1]).href); let threw = false; try { s.count(undefined) } catch (e) { threw = true } console.log(threw, JSON.stringify(s.shadowStats))")
+        .arg(&shadow.path)
+        .current_dir(&root)
+        .env_remove("RUST_ANYTHING_MODE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "true {\"calls\":1,\"mismatches\":1}"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }

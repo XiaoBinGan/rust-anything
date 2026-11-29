@@ -142,6 +142,57 @@ fn spawn_call(
     (cancelled, worker)
 }
 
+/// The result of a tool that ran. A verdict that says no is a failed call, not a successful one
+/// with `passed: false` inside: clients that read `isError` see it, and `verdict` and `ok` say it
+/// in the structured result for the tools that have one.
+fn tool_result(name: &str, mut value: Value) -> Value {
+    let failed = verdict_failed(name, &value);
+    if let (Some(failed), Some(object)) = (failed, value.as_object_mut()) {
+        object.insert(
+            "verdict".into(),
+            json!(if failed {
+                "fail"
+            } else if name == "go"
+                && object.get("stage").and_then(Value::as_str) == Some("waiting_for_port")
+            {
+                // Nothing was checked yet: the port is still to be written.
+                "pending"
+            } else {
+                "pass"
+            }),
+        );
+        object.insert("ok".into(), json!(!failed));
+    }
+    json!({
+        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() }],
+        "structuredContent": value,
+        "isError": failed == Some(true),
+    })
+}
+
+/// Whether a tool that gives a verdict said no: `Some(true)` for a failed gate, a diff with
+/// failing cases or an untrustworthy recording, a replay with failures, a refused lift, drift, a
+/// `go` that stopped short of switching on; `None` for a tool with no verdict.
+fn verdict_failed(name: &str, value: &Value) -> Option<bool> {
+    Some(match name {
+        "gate" => value["passed"] == false,
+        "diff" => {
+            value["failed"].as_u64().is_some_and(|n| n > 0)
+                || value["recording"]["problems"]
+                    .as_array()
+                    .is_some_and(|p| !p.is_empty())
+        }
+        "app_replay" => value["failures"].as_array().is_some_and(|f| !f.is_empty()),
+        "app_lift" => value["lifted"] == false,
+        "app_drift" => value["drifted"] == true,
+        "go" => matches!(
+            value["stage"].as_str(),
+            Some("mismatch" | "gate_failed" | "slower" | "thin")
+        ),
+        _ => return None,
+    })
+}
+
 /// `params._meta.progressToken` when it is a string or an integer, as the spec requires.
 fn progress_token(request: &Value) -> Option<Value> {
     let token = &request["params"]["_meta"]["progressToken"];
@@ -183,11 +234,7 @@ pub fn handle(request: &Value) -> Option<Value> {
             let name = request["params"]["name"].as_str().unwrap_or_default();
             let args = &request["params"]["arguments"];
             match call(name, args) {
-                Ok(value) => json!({
-                    "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).unwrap_or_default() }],
-                    "structuredContent": value,
-                    "isError": false,
-                }),
+                Ok(value) => tool_result(name, value),
                 Err(e) => {
                     let text = format!("{e:#}");
                     json!({
@@ -407,7 +454,9 @@ const fn meta(
 }
 
 /// `[readOnly, destructive, idempotent, openWorld]` per tool. Tools that run the original's
-/// code, test commands or cargo are open-world; only app_lift rewrites files the user wrote.
+/// code, test commands or cargo are open-world; app_lift, enable, disable and go rewrite files
+/// the user wrote (enable puts a block in the original sources, go enables), so a client that
+/// approves non-destructive tools by itself still asks.
 const TOOL_META: &[ToolMeta] = &[
     meta("analyze", "Analyze repository", [true, false, true, false]),
     meta(
@@ -435,10 +484,10 @@ const TOOL_META: &[ToolMeta] = &[
     meta(
         "go",
         "Port the hot path end to end",
-        [false, false, false, true],
+        [false, true, false, true],
     ),
-    meta("enable", "Switch a unit on", [false, false, true, false]),
-    meta("disable", "Switch a unit off", [false, false, true, false]),
+    meta("enable", "Switch a unit on", [false, true, true, false]),
+    meta("disable", "Switch a unit off", [false, true, true, false]),
     meta("report", "Write a report card", [false, false, true, true]),
     meta("bench", "Benchmark port", [false, false, true, true]),
     meta(
@@ -550,14 +599,16 @@ fn tool_schemas() -> Value {
                 "inputs": { "type": "string", "description": "JSONL file of extra cases: {\"fn\": name, \"args\": [...]}, plus \"kwargs\": {...} for Python and Ruby arguments passed by keyword." },
                 "module": { "type": "string", "description": "JS only: import the original from this JS module instead of the TS source." },
                 "resolve_from": { "type": "string", "description": "Resolve npm packages from this folder's node_modules." },
-                "float_tolerance": { "type": "number", "description": "Numeric code: floats match when they differ by at most this times the larger magnitude (absolute below 1), e.g. 1e-9. Saved with the crate for diff and gate; 0 removes it." },
+                "float_tolerance": { "type": "number", "description": "Numeric code: floats match when they differ by at most this times the larger magnitude (absolute below 1), e.g. 1e-9. Saved with the crate for diff and gate; 0 removes it. Above 1e-6 needs allow_large_tolerance: it forgives differences that are not rounding." },
+                "allow_large_tolerance": { "type": "boolean", "description": "Allow a float_tolerance above 1e-6." },
                 "ignore_key_order": { "type": "boolean", "description": "Compare objects regardless of key order, now and in every later diff, gate, enable and report; false saves the opposite." },
                 "node_args": { "type": "array", "items": { "type": "string" }, "description": "Extra arguments for node, e.g. [\"--import=tsx\"]." },
                 "test_command": { "type": "array", "items": { "type": "string" }, "description": "TS/JS or Python: also record every call the original's own test suite makes to the unit's functions, e.g. [\"npx\", \"jest\"] or [\"pytest\"]. Runs in the original's folder." },
                 "profile": { "type": "string", "enum": ["host", "android"], "description": "Record on this machine (default) or on a connected Android device (JVM crates)." },
                 "device": { "type": "string", "description": "Android device serial; picked automatically when only one is connected." },
                 "pin_clock": { "type": "boolean", "description": "TS/JS (napi) and Python: true pins the clock and random numbers while recording and diffing (`Date.now()`, `new Date()`, `Math.random`; `time.time`, `datetime.now`, `random`) to the values in pinned.json, and writes src/port/pinned.rs for the port to read them (`mod pinned;` in port.rs). Kept for later runs; false stops pinning." },
-                "sandbox": { "type": "boolean", "description": "Run the original with no network, its repository read-only and CPU and memory limits: bubblewrap on Linux, sandbox-exec on macOS. Fails when the tool is missing rather than recording unsandboxed. Not with test_command or profile android." },
+                "sandbox": { "type": "boolean", "description": "Run the original with no network, its repository read-only and a CPU limit and, on Linux only, a memory limit: bubblewrap on Linux, sandbox-exec on macOS. Fails when the tool is missing rather than recording unsandboxed. Not with test_command or profile android." },
+                "allow_dropped": { "type": "integer", "description": "Let record leave out up to this many generated inputs it could not record (the original's result could not be encoded, or it ended the run). Default 0: record fails and keeps the old recording. gate then needs accept_dropped for the ones left out." },
             }, "required": ["crate"] },
         },
         {
@@ -574,7 +625,7 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "diff",
-            "description": "Replay cases.jsonl against the built Rust module and list mismatches. With `profile: \"android\"`, replay on the device against the .so built for its ABI.",
+            "description": "Replay cases.jsonl against the built Rust module and list mismatches. `comparison` says what was loosened (float tolerance, key order, known differences) and `recording` whether the recording can be trusted (changed original, edited cases, no fingerprint, dropped cases); a failed verdict sets isError and `verdict: \"fail\"`. With `profile: \"android\"`, replay on the device against the .so built for its ABI.",
             "inputSchema": { "type": "object", "properties": {
                 "crate": crate_dir,
                 "profile": { "type": "string", "enum": ["host", "android"], "description": "Diff on this machine (default) or on a connected Android device (JVM crates)." },
@@ -583,7 +634,8 @@ fn tool_schemas() -> Value {
                 "ignore_key_order": { "type": "boolean", "description": "Compare objects regardless of key order." },
                 "module": { "type": "string", "description": "Test this JS module instead of the crate's `index.cjs`." },
                 "node_args": { "type": "array", "items": { "type": "string" }, "description": "Extra arguments for node, e.g. [\"--import=tsx\"]." },
-                "float_tolerance": { "type": "number", "description": "Floats match within this tolerance for this run (the one saved by record otherwise)." },
+                "float_tolerance": { "type": "number", "description": "Floats match within this tolerance for this run (the one saved by record otherwise). Above 1e-6 needs allow_large_tolerance." },
+                "allow_large_tolerance": { "type": "boolean", "description": "Allow a float_tolerance above 1e-6." },
                 "redact": { "type": "boolean", "description": "Mismatches as shapes only: where they differ, types, lengths and hashes, never values or arguments; safe to paste into an issue or hand to another agent." },
             }, "required": ["crate"] },
         },
@@ -598,20 +650,21 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "go",
-            "description": "The hot-path loop in one call: profile the workload, pick the top portable function (the outermost loop; batched where profile says so), bridge it into `rust/<function>-rs`, record generated cases plus the calls the workload makes, write TASK.md, hand the port to `agent` (claude, codex, or a command reading the prompt on stdin), then build, diff and gate, and switch the unit on with `enable` only when every case matches, gate passes and `bench` shows it is not slower as its callers call it. Without `agent` it stops at `waiting_for_port`: port src/port.rs as TASK.md says and call go again; finished steps are kept. Returns the stage (waiting_for_port, mismatch, gate_failed, slower, on, passed), the speedup, the pick, the steps and what to do next. TASK.md includes the repository's port rules (`rules`).",
+            "description": "The hot-path loop in one call: profile the workload, pick the top portable function (the outermost loop; batched where profile says so), bridge it into `rust/<function>-rs`, record generated cases plus the calls the workload makes, write TASK.md, hand the port to `agent` (claude, codex, or a command reading the prompt on stdin), then build, diff and gate, and switch the unit on with `enable` only when every case matches, gate passes and `bench` shows it is not slower as its callers call it. Without `agent` it stops at `waiting_for_port`: port src/port.rs as TASK.md says and call go again; finished steps are kept. Returns the stage (waiting_for_port, thin, mismatch, gate_failed, slower, on, passed), where `thin` means too few recorded cases to trust a port against and cases accepted through known-diffs.jsonl stop it at gate_failed;, the speedup, the pick, the steps and what to do next. TASK.md includes the repository's port rules (`rules`).",
             "inputSchema": { "type": "object", "properties": {
                 "root": { "type": "string", "description": "Repository root." },
                 "command": { "type": "array", "items": { "type": "string" }, "description": "The workload, run in root: [\"python3\", \"app.py\"]." },
                 "agent": { "type": "string", "description": "claude, codex, or a command that reads a prompt on stdin. Omit to port it yourself." },
                 "function": { "type": "string", "description": "Port this hot function instead of the profile's pick." },
                 "lang": { "type": "string", "enum": ["ts", "python", "go", "java", "ruby"], "description": "Detected from the repository when omitted." },
-                "count": { "type": "integer", "description": "Generated cases per function (default 200)." },
+                "count": { "type": "integer", "description": "Generated cases per function (default 200); fewer come out for untyped parameters, and the outcome says how many were generated and how many captured." },
                 "rounds": { "type": "integer", "description": "Agent turns: the port, then one per failing diff or gate (default 3)." },
+                "min_cases": { "type": "integer", "description": "Recorded cases that did not throw in the original, at least, before the port goes to the agent or is switched on (default 20); the stage is `thin` below it." },
             }, "required": ["root", "command"] },
         },
         {
             "name": "enable",
-            "description": "Switch a ported TS/JS, Python or PowerShell unit on: one marked block in each original source file rebinds the unit's functions to the built Rust module, for every caller, with no import changed. `RUST_ANYTHING_MODE=old` or `RUST_ANYTHING_UNIT_<NAME>=original` runs the original for one run. Refuses while recorded cases differ unless `force`, `partial`, or `only` names functions that match.",
+            "description": "Switch a ported TS/JS, Python or PowerShell unit on: one marked block in each original source file rebinds the unit's functions to the built Rust module, for every caller, with no import changed. `RUST_ANYTHING_MODE=old` or `RUST_ANYTHING_UNIT_<NAME>=original` runs the original for one run. Refuses while recorded cases differ unless `force`, `partial`, or `only` names functions that match, and, as `gate` does, while the recording is stale, edited, empty or missing cases for an export, or the port runs the original or holds recorded values; `force` goes past those too and says so in the result `notes` and the audit log.",
             "inputSchema": { "type": "object", "properties": {
                 "crate": crate_dir,
                 "only": { "type": "array", "items": { "type": "string" }, "description": "Switch on only these exported functions." },
@@ -702,8 +755,14 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "gate",
-            "description": "Definition of done: fmt, clippy -D warnings, cargo test, unsafe with SAFETY comments only, no unimplemented functions, build, API present, recorded behavior matches, no recorded values hard-coded in the port, no tests or assertions removed since the last passing gate, and the recorded cases not edited.",
-            "inputSchema": { "type": "object", "properties": { "crate": crate_dir, "node_args": { "type": "array", "items": { "type": "string" }, "description": "Extra arguments for node, e.g. [\"--import=tsx\"]." } }, "required": ["crate"] },
+            "description": "Definition of done: fmt, clippy -D warnings, cargo test, unsafe with SAFETY comments only, no unimplemented functions, build, API present, recorded behavior matches, no recorded values hard-coded in the port, the port neither runs the original nor reads the recording, no tests or assertions removed since the last passing gate, and a recording that is the one `record` wrote (fingerprint present, original unchanged, no case edited, removed, dropped or missing for an export). `comparison` and `notes` say what the verdict leaned on (float tolerance, key order, known differences, accept_* flags, escape-hatch comments). A failed gate sets isError and `verdict: \"fail\"`.",
+            "inputSchema": { "type": "object", "properties": {
+                "crate": crate_dir,
+                "node_args": { "type": "array", "items": { "type": "string" }, "description": "Extra arguments for node, e.g. [\"--import=tsx\"]." },
+                "accept_known_diffs": { "type": "integer", "description": "You have read the entries of known-diffs.jsonl (this many): cases they accept count as matches. Without it, entries added since the last passing gate, or more than a tenth of the cases, fail the gate." },
+                "accept_smaller_recording": { "type": "boolean", "description": "The recording has fewer cases than at the last passing gate, and that is meant." },
+                "accept_dropped": { "type": "integer", "description": "record could not record this many generated cases and you have looked at them." },
+            }, "required": ["crate"] },
         },
         {
             "name": "app_record",
@@ -730,7 +789,7 @@ fn tool_schemas() -> Value {
                 "ready": { "type": "string", "description": "Servers: a request that says the app is ready once it answers 2xx, e.g. \"GET /health\", for a framework that opens its port before its routes work. Implies http; saved with the cases and used by replay and the front door." },
                 "float_tolerance": { "type": "number", "description": "Numeric output: numbers match when they differ by at most this times the larger magnitude (absolute below 1), e.g. 1e-9. Saved with the cases; 0 removes it." },
                 "float_file": { "type": "array", "items": { "type": "string" }, "description": "Written files of raw floats, compared value by value within float_tolerance: `PATH=f32le` or `PATH=f64le`. Saved with the cases." },
-                "sandbox": { "type": "boolean", "description": "Run the original with no network, the repository read-only and CPU and memory limits: bubblewrap on Linux, sandbox-exec on macOS. Fails when the tool is missing rather than recording unsandboxed. On macOS loopback stays open for http and effects; on Linux they do not combine with it." },
+                "sandbox": { "type": "boolean", "description": "Run the original with no network, the repository read-only and a CPU limit and, on Linux only, a memory limit: bubblewrap on Linux, sandbox-exec on macOS. Fails when the tool is missing rather than recording unsandboxed. On macOS loopback stays open for http and effects; on Linux they do not combine with it." },
             }, "required": ["repo"] },
         },
         {
@@ -1033,12 +1092,16 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             if profile == Profile::Host && !args["device"].is_null() {
                 anyhow::bail!("`device` needs profile `android`");
             }
+            let allow_large = opt_bool(args, "allow_large_tolerance")?.unwrap_or(false);
             let float_tolerance = opt_f64(args, "float_tolerance")?
-                .map(crate::tolerance::check)
+                .map(|t| crate::tolerance::check_bounded(t, allow_large))
                 .transpose()?;
             let ignore_key_order = opt_bool(args, "ignore_key_order")?;
             let pin_clock = opt_bool(args, "pin_clock")?;
             let sandbox = opt_bool(args, "sandbox")?.unwrap_or(false);
+            // A process-wide setting: set it on every call, so one call's allowance never leaks
+            // into the next one on this long-lived server.
+            crate::harness::set_allow_dropped(opt_usize(args, "allow_dropped")?.unwrap_or(0));
             let count = opt_usize(args, "count")?.unwrap_or(200);
             let mut inputs = opt_path("inputs")?;
             // Read before the test capture below, which runs the test command and writes files.
@@ -1089,10 +1152,15 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                 node_args: &node_args,
                 sandbox,
             };
-            let mut out = serde_json::to_value(match profile {
+            let recorded = match profile {
                 Profile::Host => harness::record(&opts)?,
                 Profile::Android => harness::record_android(&opts, device.as_deref())?,
-            })?;
+            };
+            let warning = recorded.mostly_threw();
+            let mut out = serde_json::to_value(recorded)?;
+            if let Some(warning) = warning {
+                out["warning"] = json!(warning);
+            }
             if let Some(c) = captured {
                 out["from_tests"] = c;
             }
@@ -1156,15 +1224,15 @@ fn call(name: &str, args: &Value) -> Result<Value> {
         "diff" => {
             let crate_dir = path("crate")?;
             let module = opt_path("module")?;
+            let allow_large = opt_bool(args, "allow_large_tolerance")?.unwrap_or(false);
             let opts = harness::DiffOptions {
                 crate_dir: &crate_dir,
                 module: module.as_deref(),
                 ignore_key_order: opt_bool(args, "ignore_key_order")?.unwrap_or(false),
                 node_args: &strings("node_args")?,
                 // Refused here, as `record` and the CLI do, not after the build check and the replay.
-                // Refused here, as `record` and the CLI do, not after the build check and the replay.
                 float_tolerance: opt_f64(args, "float_tolerance")?
-                    .map(crate::tolerance::check)
+                    .map(|t| crate::tolerance::check_bounded(t, allow_large))
                     .transpose()?,
             };
             let redact = opt_bool(args, "redact")?.unwrap_or(false);
@@ -1188,7 +1256,27 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             if redact {
                 crate::mismatch::redact_diff(&mut d);
             }
-            serde_json::to_value(d)?
+            // What the CLI's `diff` says: the recording can be trusted, and what was loosened.
+            let verified = bridge::Manifest::load(&crate_dir)
+                .ok()
+                .map(|m| {
+                    crate::recording::verify(
+                        &crate_dir,
+                        &m,
+                        crate::recording::VerifyOptions::default(),
+                    )
+                })
+                .unwrap_or_default();
+            let mut comparison = crate::recording::Loosening::read(&crate_dir);
+            if let Some(t) = opts.float_tolerance {
+                comparison.float_tolerance = (t > 0.0).then_some(t);
+            }
+            comparison.ignore_key_order |= opts.ignore_key_order;
+            let mut value = serde_json::to_value(d)?;
+            value["comparison"] = serde_json::to_value(&comparison)?;
+            value["comparison_line"] = json!(comparison.line());
+            value["recording"] = serde_json::to_value(&verified)?;
+            value
         }
         "bench" => {
             let crate_dir = path("crate")?;
@@ -1260,6 +1348,7 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             let root = path("root")?;
             let count = opt_usize(args, "count")?.unwrap_or(200);
             let rounds = opt_usize(args, "rounds")?;
+            let min_cases = opt_usize(args, "min_cases")?.unwrap_or(crate::go::DEFAULT_MIN_CASES);
             let agent = opt_string(args, "agent")?;
             let function = opt_string(args, "function")?;
             serde_json::to_value(crate::go::go(&crate::go::Options {
@@ -1270,6 +1359,7 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                 function: function.as_deref(),
                 count,
                 rounds,
+                min_cases,
             })?)?
         }
         "enable" => {
@@ -1283,6 +1373,9 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             );
             let manifest = bridge::Manifest::load(&crate_dir)?;
             crate::enable::supported(&manifest)?;
+            // The recording and the cheat guard first, as `gate` reads them.
+            let mut notes =
+                crate::enable::guard(&crate_dir, &manifest, force, !partial && only.is_empty())?;
             let diff_opts = harness::DiffOptions {
                 crate_dir: &crate_dir,
                 module: None,
@@ -1290,17 +1383,21 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                 node_args: &[],
                 float_tolerance: None,
             };
-            let on = if partial || (!only.is_empty() && !force) {
+            let mut on = if partial || (!only.is_empty() && !force) {
                 harness::build(&crate_dir)?;
                 let (d, counts) = harness::diff_full_with_counts(&diff_opts)?;
+                crate::enable::guard_cases(&crate_dir, d.accepted, d.total, force, &mut notes)?;
                 let manifest = bridge::Manifest::load(&crate_dir)?;
                 let (selected, skipped) =
                     crate::enable::select_matching(&manifest, &d, &counts, &only)?;
                 crate::enable::enable_only(&crate_dir, Some(&selected), &skipped)?
             } else if !only.is_empty() {
+                notes.push("forced: the recorded cases were not diffed first".into());
                 crate::enable::enable_only(&crate_dir, Some(&only), &[])?
             } else {
-                if !force {
+                if force {
+                    notes.push("forced: the recorded cases were not diffed first".into());
+                } else {
                     harness::build(&crate_dir)?;
                     let d = harness::diff(&diff_opts)?;
                     anyhow::ensure!(
@@ -1309,9 +1406,11 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                         d.passed,
                         d.total
                     );
+                    crate::enable::guard_cases(&crate_dir, d.accepted, d.total, force, &mut notes)?;
                 }
                 crate::enable::enable(&crate_dir)?
             };
+            on.notes = notes;
             let selection = if partial {
                 Some("partial")
             } else if only.is_empty() {
@@ -1319,13 +1418,13 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             } else {
                 Some("only")
             };
-            crate::audit::switched(&crate_dir, "enable", &on, selection, force);
+            crate::audit::switched(&crate_dir, "enable", &on, selection, force, &on.notes);
             serde_json::to_value(on)?
         }
         "disable" => {
             let crate_dir = std::path::absolute(path("crate")?)?;
             let off = crate::enable::disable(&crate_dir)?;
-            crate::audit::switched(&crate_dir, "disable", &off, None, false);
+            crate::audit::switched(&crate_dir, "disable", &off, None, false, &[]);
             serde_json::to_value(off)?
         }
         "report" => {
@@ -1339,9 +1438,15 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                 resolve_from: opt_path("resolve_from")?.as_deref(),
             })?)?
         }
-        "gate" => serde_json::to_value(gate::gate(
+        "gate" => serde_json::to_value(gate::gate_with(
             Path::new(&path("crate")?),
             &strings("node_args")?,
+            &gate::GateOptions {
+                accept_known_diffs: opt_usize(args, "accept_known_diffs")?,
+                accept_smaller_recording: opt_bool(args, "accept_smaller_recording")?
+                    .unwrap_or(false),
+                accept_dropped: opt_u64(args, "accept_dropped")?,
+            },
         )?)?,
         "app_record" => {
             let repo = path("repo")?;
@@ -1467,6 +1572,56 @@ fn call(name: &str, args: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_verdict_that_says_no_is_an_error_result() {
+        let gate_fail = tool_result(
+            "gate",
+            json!({ "passed": false, "checks": [{ "name": "behavior", "passed": false }] }),
+        );
+        assert_eq!(gate_fail["isError"], true);
+        assert_eq!(gate_fail["structuredContent"]["verdict"], "fail");
+        assert_eq!(gate_fail["structuredContent"]["ok"], false);
+        let gate_pass = tool_result("gate", json!({ "passed": true, "checks": [] }));
+        assert_eq!(gate_pass["isError"], false);
+        assert_eq!(gate_pass["structuredContent"]["verdict"], "pass");
+        // A diff with failing cases, or with a recording that cannot be trusted, fails.
+        let failing = json!({ "total": 3, "passed": 2, "failed": 1 });
+        assert_eq!(tool_result("diff", failing)["isError"], true);
+        let stale = tool_result(
+            "diff",
+            json!({ "total": 3, "passed": 3, "failed": 0,
+                    "recording": { "problems": ["lib.ts changed since it was recorded"] } }),
+        );
+        assert_eq!(
+            stale["isError"], true,
+            "a stale recording is not a green diff"
+        );
+        let clean =
+            json!({ "total": 3, "passed": 3, "failed": 0, "recording": { "problems": [] } });
+        assert_eq!(tool_result("diff", clean)["isError"], false);
+        for (tool, value) in [
+            ("app_replay", json!({ "failures": [{ "case": "a" }] })),
+            ("app_lift", json!({ "lifted": false })),
+            ("app_drift", json!({ "drifted": true })),
+            ("go", json!({ "stage": "gate_failed" })),
+            ("go", json!({ "stage": "thin" })),
+        ] {
+            assert_eq!(tool_result(tool, value)["isError"], true, "{tool}");
+        }
+        assert_eq!(
+            tool_result("go", json!({ "stage": "on" }))["isError"],
+            false
+        );
+        // Nothing was checked while the port is still to be written: not a pass.
+        let waiting = tool_result("go", json!({ "stage": "waiting_for_port" }));
+        assert_eq!(waiting["isError"], false);
+        assert_eq!(waiting["structuredContent"]["verdict"], "pending");
+        // A tool with no verdict adds none.
+        let log = tool_result("log", json!({ "entries": [] }));
+        assert_eq!(log["isError"], false);
+        assert!(log["structuredContent"].get("verdict").is_none());
+    }
 
     #[test]
     fn initialize_instructions_name_every_language_not_only_ts_js() {
@@ -1992,6 +2147,10 @@ mod tests {
             assert_eq!(by_name(n)["openWorldHint"], true, "{n}");
         }
         assert_eq!(by_name("app_lift")["destructiveHint"], true);
+        // Each tool that edits the user's own source files says so.
+        for n in ["enable", "disable", "go"] {
+            assert_eq!(by_name(n)["destructiveHint"], true, "{n}");
+        }
         assert_eq!(by_name("bridge")["destructiveHint"], false);
     }
 

@@ -38,6 +38,75 @@ pub struct Switched {
     pub skipped: Vec<String>,
     /// The variable that sends this unit back to the original for one run.
     pub switch: String,
+    /// What the switch leaned on besides a clean diff: a loosened comparison, cases accepted as
+    /// known differences, a recording without a fingerprint, and with `--force` every check it
+    /// went past. Also in the audit log.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// The checks of `gate` that read no build, before `enable` edits a source file: the recording is
+/// still the one `record` wrote from this original, every export has recorded cases, and the port
+/// does not start the original or read the recording (`whole`: all exports go on, so each needs a
+/// recorded case; false for `--partial` and `--only`). They fail the switch-on; `--force` goes
+/// past them, and the notes it returns say so, so the verdict and the audit log do too.
+pub fn guard(
+    crate_dir: &Path,
+    manifest: &Manifest,
+    force: bool,
+    whole: bool,
+) -> Result<Vec<String>> {
+    let pre = crate::gate::enable_preflight(crate_dir, manifest, whole);
+    let mut notes = pre.notes;
+    if !pre.problems.is_empty() {
+        if !force {
+            bail!(
+                "not switching {} on: `gate` fails these checks, and a unit that does not pass \
+                 them says nothing about the original:\n{}\nFix them and run `rust-anything gate {}`; \
+                 `--force` switches it on anyway and records that it did",
+                manifest.crate_name,
+                pre.problems.join("\n"),
+                crate_dir.display()
+            );
+        }
+        notes.extend(pre.problems.iter().map(|p| {
+            format!(
+                "FORCED past a failing check: {}",
+                p.lines().next().unwrap_or(p)
+            )
+        }));
+    }
+    let comparison = crate::recording::Loosening::read(crate_dir);
+    if !comparison.is_exact() {
+        notes.push(comparison.line());
+    }
+    Ok(notes)
+}
+
+/// After the diff: cases accepted through `known-diffs.jsonl` that nobody named at a gate, or
+/// more than a tenth of the recording, stop the switch-on (`--force` notes them instead).
+pub fn guard_cases(
+    crate_dir: &Path,
+    accepted: usize,
+    total: usize,
+    force: bool,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    if let Some(problem) = crate::gate::known_diffs_problem(crate_dir, accepted, total) {
+        if !force {
+            bail!("not switching on: {problem}");
+        }
+        notes.push(format!(
+            "FORCED past a failing check: {}",
+            problem.lines().next().unwrap_or(&problem)
+        ));
+    } else if accepted > 0 {
+        notes.push(format!(
+            "{accepted} of {total} cases accepted as known differences ({})",
+            crate::recording::KNOWN_DIFFS
+        ));
+    }
+    Ok(())
 }
 
 /// Whether `enable` left its block in any of the unit's files.
@@ -150,6 +219,7 @@ pub fn enable_only(
         functions: Vec::new(),
         skipped,
         switch: switch.clone(),
+        notes: Vec::new(),
     };
     let mut edits = Vec::new();
     for (file, names) in by_file {
@@ -204,11 +274,70 @@ pub fn enable_only(
             out.skipped.join("; ")
         );
     }
+    // The block falls back to the original on any load error, by design, so a module that does
+    // not load would leave every caller on the original while this command said "On". Load it
+    // the way the block will, before a file is edited.
+    probe(&manifest, &crate_dir, &out.functions)?;
     for (path, text) in edits {
         std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(out)
 }
+
+/// Loads the built Rust module as the switched-on block does and checks it provides each of
+/// `names`; PowerShell units are not probed (their wrapper is dot-sourced).
+fn probe(manifest: &Manifest, crate_dir: &Path, names: &[String]) -> Result<()> {
+    let (mut cmd, what) = match manifest.language {
+        Lang::Ts => {
+            let module = crate_dir.join("index.cjs");
+            let mut cmd = Command::new("node");
+            cmd.args(["-e", NODE_PROBE]).arg(&module).args(names);
+            (cmd, format!("{}", module.display()))
+        }
+        Lang::Python => {
+            let (package_dir, lib) = crate::harness_py::package(crate_dir, manifest);
+            let python = if Command::new("python3")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                "python3"
+            } else {
+                "python"
+            };
+            let mut cmd = Command::new(python);
+            cmd.args(["-c", PYTHON_PROBE])
+                .arg(&package_dir)
+                .arg(&lib)
+                .args(names)
+                .env("PYTHONDONTWRITEBYTECODE", "1");
+            (cmd, format!("{lib} in {}", package_dir.display()))
+        }
+        _ => return Ok(()),
+    };
+    cmd.env_remove("RUST_ANYTHING_MODE");
+    let out = crate::process::output(&mut cmd, crate::process::QUICK).with_context(|| {
+        format!("loading the Rust module {what} to check it before switching on")
+    })?;
+    if !out.success() {
+        bail!(
+            "the Rust module does not load, so every caller would keep running the original while \
+             this said it was on: {}. Build it first: `rust-anything build {}`",
+            out.stderr_text().trim(),
+            crate_dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// Run by `node -e`: `argv[1]` is the module, the rest the functions it must provide. The block
+/// loads it through `process.getBuiltinModule`, which older Nodes lack; there the block's own
+/// `catch` would hide the failure.
+const NODE_PROBE: &str = "if (typeof process.getBuiltinModule !== 'function') { console.error('this Node has no process.getBuiltinModule (Node 20.16 or 22.3 and later), which the switched-on block loads the module with'); process.exit(3) } let m; try { m = require(process.argv[1]) } catch (e) { console.error('cannot load ' + process.argv[1] + ': ' + (e && e.message)); process.exit(4) } const missing = process.argv.slice(2).filter((n) => typeof m[n] !== 'function'); if (missing.length) { console.error('the module does not provide ' + missing.join(', ')); process.exit(5) }";
+
+/// Run by `python -c`: `argv[1]` is the folder with the package, `argv[2]` its name, the rest the
+/// functions it must provide.
+const PYTHON_PROBE: &str = "import importlib, sys\nsys.path.insert(0, sys.argv[1])\ntry:\n    m = importlib.import_module(sys.argv[2])\nexcept Exception as e:\n    print('cannot import ' + sys.argv[2] + ': ' + str(e), file=sys.stderr)\n    sys.exit(4)\nmissing = [n for n in sys.argv[3:] if not hasattr(m, n)]\nif missing:\n    print('the module does not provide ' + ', '.join(missing), file=sys.stderr)\n    sys.exit(5)\n";
 
 /// Picks which exports to switch on from per-function diff counts.
 ///
@@ -332,6 +461,7 @@ pub fn disable(crate_dir: &Path) -> Result<Switched> {
         functions: Vec::new(),
         skipped: Vec::new(),
         switch: crate::front_door::kill_switch(&manifest.crate_name),
+        notes: Vec::new(),
     };
     for file in files(&manifest) {
         let path = manifest.root.join(file);
@@ -641,7 +771,7 @@ fn find_block(text: &str, crate_name: &str) -> Option<(usize, usize, bool)> {
     None
 }
 
-fn remove(text: &str, crate_name: &str) -> Option<String> {
+pub(crate) fn remove(text: &str, crate_name: &str) -> Option<String> {
     let (start, end, added) = find_block(text, crate_name)?;
     let start = if added && end == text.len() && start > 0 {
         start - 1
