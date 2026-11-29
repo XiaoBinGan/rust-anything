@@ -173,8 +173,8 @@ struct TypesByName<'a> {
     by_name: std::collections::HashMap<&'a str, &'a LocalType>,
 }
 
-/// How many `walk` steps a test ran: the count a timing test cannot give (issue #1058). Only built
-/// for tests, so production code carries no atomic.
+/// How many `walk` steps a test ran: the count a timing test cannot give (issue #1058). Only built for
+/// tests, so production code carries no atomic.
 #[cfg(test)]
 pub(crate) static WALK_STEPS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
@@ -2890,25 +2890,38 @@ mod tests {
     }
 
     #[test]
-    fn has_functions_stays_fast_when_thousands_of_types_mention_each_other() {
-        // 1,000 types each mentioning all the others, none with a function member: the whole graph
-        // is explored. A scan of the type list and of the visited list per step takes billions of
-        // comparisons; a lookup per step takes a couple of million.
-        let count = 1_000;
-        let names: Vec<String> = (0..count).map(|i| format!("T{i}")).collect();
-        let types: Vec<LocalType> = names
-            .iter()
-            .map(|n| {
-                let body: Vec<String> = names.iter().map(|m| format!("  f{m}: {m}")).collect();
-                local_type(n, &format!("interface {n} {{\n{}\n}}", body.join("\n")))
-            })
-            .collect();
-        let started = std::time::Instant::now();
-        assert!(!TypesByName::new(&types).has_functions("T0"));
+    fn has_functions_walks_each_type_once_per_size() {
+        // Issue #1058: this used to time itself against a 5 s limit, which cannot tell a slow machine
+        // from a slow algorithm. It now counts the steps the walk takes, which is what the quadratic
+        // version blew up.
+        let steps = |count: usize| {
+            let names: Vec<String> = (0..count).map(|i| format!("T{i}")).collect();
+            let types: Vec<LocalType> = names
+                .iter()
+                .map(|n| {
+                    let body: Vec<String> = names.iter().map(|m| format!("  f{m}: {m}")).collect();
+                    local_type(n, &format!("interface {n} {{\n{}\n}}", body.join("\n")))
+                })
+                .collect();
+            let by_name = TypesByName::new(&types);
+            take_walk_steps();
+            assert!(
+                !by_name.has_functions("T0"),
+                "no type has a function member"
+            );
+            take_walk_steps()
+        };
+        let small = steps(250);
+        let large = steps(1_000);
+        // One step per type: the graph is fully explored, so the count is the type count.
+        // Two steps per type: its own name, and the `f<i>` field names in its body that no type
+        // declares. Both are bounded by the input, so the count stays linear.
+        assert!(small <= 3 * 250, "250 types took {small} steps");
+        assert!(large <= 3 * 1_000, "1,000 types took {large} steps");
+        // Four times the input is four times the work, not sixteen.
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "took {:?}",
-            started.elapsed()
+            large <= 6 * small.max(1),
+            "1,000 types took {large} steps against {small} for 250: that is not linear"
         );
     }
 
