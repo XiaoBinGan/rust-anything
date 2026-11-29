@@ -9,7 +9,8 @@ const MAX_DEPTH: usize = 16;
 
 /// Parse a raw SMTP DATA payload into a stable, mailer-independent view:
 /// canonical decoded headers (`From`, `To`, `Cc`, `Subject`) followed by each
-/// leaf MIME part (`part <type>` + decoded body, or `attachment <name> (<type>, <size> bytes, sha256:<hex>)`).
+/// leaf MIME part (`part <type>` + decoded body, or `attachment <name> (<type>, <size>, sha256:<hex>)`, with the size
+/// counted like every other count: `1 byte`, `8 bytes`).
 pub fn format_email(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n");
     let (headers, body) = split_headers_body(&normalized);
@@ -55,8 +56,8 @@ pub fn format_email(raw: &str) -> String {
                 bytes,
             } => {
                 out.push_str(&format!(
-                    "attachment {filename} ({media_type}, {} bytes, sha256:{})\n",
-                    bytes.len(),
+                    "attachment {filename} ({media_type}, {}, sha256:{})\n",
+                    crate::report::count(bytes.len(), "byte"),
                     sha256_hex(&bytes),
                 ));
             }
