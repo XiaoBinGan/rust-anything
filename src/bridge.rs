@@ -202,11 +202,12 @@ fn has_functions(name: &str, local_types: &[LocalType], seen: &mut Vec<String>) 
 pub fn ts_functions(root: &Path, file: &str, text: &str, types: &[LocalType]) -> Vec<ExportedFn> {
     let mut functions = exported_functions(file, text);
     crate::ts::jsdoc::apply_declarations(root, file, &mut functions);
+    let aliases = AliasIndex::new(types);
     for f in &mut functions {
         for p in &mut f.params {
-            p.ts_type = resolve_aliases(&p.ts_type, types);
+            p.ts_type = resolve_aliases_with(&p.ts_type, &aliases);
         }
-        f.returns = resolve_aliases(&f.returns, types);
+        f.returns = resolve_aliases_with(&f.returns, &aliases);
         substitute_constraints(f, types);
     }
     functions
@@ -806,15 +807,57 @@ fn replace_word(text: &str, word: &str, with: &str) -> String {
     out
 }
 
+/// The `type X = …` aliases of a file, by name, so resolving a word is a lookup instead of a scan
+/// of every type in scope (issue #1032: a closure with thousands of types paid that per word).
+///
+/// The first alias of a name wins, like the scan it replaces: a later duplicate never shadows it,
+/// and a type that is not an alias is never in the map.
+pub struct AliasIndex<'a> {
+    by_name: std::collections::HashMap<&'a str, &'a LocalType>,
+}
+
+impl<'a> AliasIndex<'a> {
+    pub fn new(types: &'a [LocalType]) -> Self {
+        let mut by_name = std::collections::HashMap::new();
+        for t in types {
+            if t.alias {
+                by_name.entry(t.name.as_str()).or_insert(t);
+            }
+        }
+        Self { by_name }
+    }
+
+    fn get(&self, word: &str) -> Option<&'a LocalType> {
+        self.by_name.get(word).copied()
+    }
+
+    /// How many names resolve; a test uses it to show that non-alias types are left out.
+    pub fn len(&self) -> usize {
+        self.by_name.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_name.is_empty()
+    }
+}
+
 /// Replaces simple type aliases (`type KeyString = string`) by what they stand for.
+///
+/// Builds the index for one call; a caller that resolves many types against the same list (every
+/// function of a file) should build `AliasIndex::new(types)` once and call `resolve_aliases_with`.
 pub fn resolve_aliases(ts: &str, types: &[LocalType]) -> String {
+    resolve_aliases_with(ts, &AliasIndex::new(types))
+}
+
+/// `resolve_aliases` against an index built once, for the hot path.
+pub fn resolve_aliases_with(ts: &str, index: &AliasIndex<'_>) -> String {
     let mut out = ts.to_string();
     for _ in 0..4 {
         let mut changed = false;
         let mut next = String::with_capacity(out.len());
         let mut word = String::new();
         let flush = |word: &mut String, next: &mut String, changed: &mut bool| {
-            if let Some(t) = types.iter().find(|t| t.alias && t.name == *word) {
+            if let Some(t) = index.get(word) {
                 let text = t.text.trim();
                 if text.contains('|') {
                     next.push('(');
@@ -1432,6 +1475,7 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
             continue;
         }
         let types = types_in_scope(&root, file, &text);
+        let aliases = AliasIndex::new(&types);
         for mut class in exported_classes(file, &text) {
             let kept = keep_reason(&opts.keep, &class.name);
             match kept.or_else(|| class_reason(&class, &types, true)) {
@@ -1443,13 +1487,13 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
                 }),
                 None => {
                     for p in &mut class.constructor {
-                        p.ts_type = resolve_aliases(&p.ts_type, &types);
+                        p.ts_type = resolve_aliases_with(&p.ts_type, &aliases);
                     }
                     for m in &mut class.methods {
                         for p in &mut m.params {
-                            p.ts_type = resolve_aliases(&p.ts_type, &types);
+                            p.ts_type = resolve_aliases_with(&p.ts_type, &aliases);
                         }
-                        m.returns = resolve_aliases(&m.returns, &types);
+                        m.returns = resolve_aliases_with(&m.returns, &aliases);
                     }
                     classes.push(class);
                 }
@@ -2448,6 +2492,87 @@ mod tests {
                 "sortTree"
             ]
         );
+    }
+
+    /// The scan `resolve_aliases` used to run: kept so a test can prove the index answers the same.
+    fn resolve_aliases_by_scan(ts: &str, types: &[LocalType]) -> String {
+        let mut out = ts.to_string();
+        for _ in 0..4 {
+            let mut changed = false;
+            let mut next = String::with_capacity(out.len());
+            let mut word = String::new();
+            let flush = |word: &mut String, next: &mut String, changed: &mut bool| {
+                if let Some(t) = types.iter().find(|t| t.alias && t.name == *word) {
+                    let text = t.text.trim();
+                    if text.contains('|') {
+                        next.push('(');
+                        next.push_str(text);
+                        next.push(')');
+                    } else {
+                        next.push_str(text);
+                    }
+                    *changed = true;
+                } else {
+                    next.push_str(word);
+                }
+                word.clear();
+            };
+            for c in out.chars() {
+                if c.is_alphanumeric() || c == '_' || c == '$' {
+                    word.push(c);
+                } else {
+                    flush(&mut word, &mut next, &mut changed);
+                    next.push(c);
+                }
+            }
+            flush(&mut word, &mut next, &mut changed);
+            out = next;
+            if !changed {
+                break;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_index_answers_exactly_like_the_scan_it_replaces() {
+        // Issue #1032: the lookup has to stay the first alias of a name, over the same four passes,
+        // and must never substitute a type that is not an alias.
+        let types = local_types(
+            "m.ts",
+            "export type KeyString = string\n             export type Leaf = string | null\n             export type Wrapped = Leaf\n             export type Chain = Wrapped\n             export type Dup = number\n             export type Dup = string\n             export interface NotAlias { a: string }\n             export type Gen<T> = T\n",
+        );
+        let index = AliasIndex::new(&types);
+        for ts in [
+            "KeyString",
+            "readonly KeyString[]",
+            "Leaf",
+            "(Leaf | KeyString)",
+            "Chain",
+            "Wrapped | Chain",
+            "Dup",
+            "NotAlias",
+            "Gen<KeyString>",
+            "unknown",
+            "",
+            "a.b.KeyString",
+        ] {
+            assert_eq!(
+                resolve_aliases_with(ts, &index),
+                resolve_aliases_by_scan(ts, &types),
+                "{ts}"
+            );
+        }
+        // The index holds the aliases only, and a duplicated name once (the first one wins).
+        assert_eq!(index.len(), 5, "five alias names, `Dup` counted once");
+        assert!(!index.is_empty(), "the index is not empty for aliases");
+        assert!(AliasIndex::new(&[]).is_empty(), "and empty for none");
+        assert_eq!(
+            resolve_aliases_with("Dup", &index),
+            "number",
+            "the first `Dup` wins"
+        );
+        assert_eq!(resolve_aliases_with("NotAlias", &index), "NotAlias");
     }
 
     #[test]
