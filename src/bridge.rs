@@ -2893,14 +2893,21 @@ mod tests {
 
     #[test]
     fn the_walk_counter_belongs_to_the_thread_that_walked() {
-        // Issue #1058's review: a process-wide counter mixes in the steps of tests running beside this
-        // one, so the count has to be per thread.
+        // Issue #1058's review: the count has to be per thread, and the test has to show it even when
+        // the storage is shared — so the main thread leaves its count pending while the child walks.
         let types = vec![local_type("T0", "interface T0 {\n  f: number\n}")];
         let by_name = TypesByName::new(&types);
+        // How many steps this fixture costs in the main thread.
         take_walk_steps();
         assert!(!by_name.has_functions("T0"));
-        assert!(take_walk_steps() > 0, "this thread walked the name");
-        let other = std::thread::scope(|scope| {
+        let mine = take_walk_steps();
+        assert!(mine > 0, "the fixture walks something");
+
+        // Start again and leave the counter pending: a shared counter would then hold the child's
+        // steps as well, and the final read would be larger than `mine`.
+        take_walk_steps();
+        assert!(!by_name.has_functions("T0"));
+        let child = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     take_walk_steps();
@@ -2910,8 +2917,12 @@ mod tests {
                 .join()
                 .unwrap()
         });
-        assert!(other > 0, "another thread counts its own steps");
-        assert_eq!(take_walk_steps(), 0, "and this one's counter is untouched");
+        assert!(child > 0, "the child counts its own steps");
+        assert_eq!(
+            take_walk_steps(),
+            mine,
+            "the main thread's count is its own: the child's {child} steps are not in it"
+        );
     }
 
     #[test]
