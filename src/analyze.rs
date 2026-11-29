@@ -276,10 +276,14 @@ fn other_language_sources(root: &Path, lang: Lang) -> Vec<(Lang, usize)> {
                 continue;
             }
             // That language's own discovery skips its dependency tree and virtual environments, so
-            // counting those files would suggest a language that then finds nothing.
+            // counting those files would suggest a language that then finds nothing. Only components
+            // inside `root` count: a project that happens to live under a folder called `docs` is not
+            // skipped by discovery, which starts at `root`.
             let skipped = other.skip_dirs();
-            if entry
-                .path()
+            let Ok(rel) = entry.path().strip_prefix(root) else {
+                continue;
+            };
+            if rel
                 .components()
                 .any(|c| skipped.contains(&c.as_os_str().to_string_lossy().as_ref()))
             {
@@ -1347,6 +1351,24 @@ mod tests {
             dev_deps: Vec::new(),
             namespaces: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_root_below_a_skipped_name_is_still_counted() {
+        // Review on #1070: only components inside `root` count. A project that lives under a folder
+        // called `docs` is found by `--lang python`, so it has to be counted.
+        let outer = std::env::temp_dir().join(format!("rust-anything-docs-{}", std::process::id()));
+        let dir = outer.join("docs");
+        let _ = std::fs::remove_dir_all(&outer);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.py"), "x = 1\n").unwrap();
+        let others = other_language_sources(&dir, Lang::Ts);
+        let _ = std::fs::remove_dir_all(&outer);
+        assert_eq!(
+            others,
+            vec![(Lang::Python, 1)],
+            "the root's own name does not count"
+        );
     }
 
     #[test]
