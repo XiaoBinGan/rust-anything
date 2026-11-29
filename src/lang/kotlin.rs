@@ -1259,7 +1259,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[test]
     fn this_state_and_calls_are_told_apart_from_plain_reads() {
         // Third review of #1065: `this.token` inside the object, and `count()` not being a read.
         let source = "package a\n\
@@ -1290,6 +1289,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn a_package_qualified_name_and_a_annotation_resolve_to_the_same_var() {
         // The three points of #1065's second review: `a.count`, a function named like a var, and a
         // name taken from an annotation instead of the declaration.
