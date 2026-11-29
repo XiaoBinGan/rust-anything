@@ -148,5 +148,6 @@
     }
   ],
   "classes": [],
-  "js_only": []
+  "js_only": [],
+  "legacy_recording": true
 }

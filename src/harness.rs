@@ -7,6 +7,7 @@
 
 use crate::walk::Canonical;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -82,6 +83,18 @@ pub struct RecordOutcome {
     /// The clock and seed the original ran with (`--pin-clock`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pinned: Option<crate::pin::Pin>,
+    /// Inputs the generator asked for (recorded, timed out or dropped); 0 when not counted.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub generated: usize,
+    /// Inputs that were generated but are not in the recording, other than by the time limit,
+    /// allowed with `--allow-dropped`: the driver could not encode or decode them, or the
+    /// original ended the run before them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<DroppedCase>,
+    /// Generated inputs whose arguments do not fit the original's parameter types: not in the
+    /// recording, and no loss, since the original cannot be called with them.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub inapplicable: usize,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -106,6 +119,17 @@ pub struct DiffOutcome {
     /// first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<crate::mismatch::Group>,
+    /// Recorded errors that carry no error class (a recording from before classes were kept):
+    /// for these the port only has to throw, not to throw the same class.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub untyped_errors: usize,
+    /// Recorded cases the original crashed on (C): counted in `passed` without running the port.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub not_rerun: usize,
+    /// What loosened this verdict, one sentence each: the float tolerance, ignored key order,
+    /// errors compared without their class, crash cases not re-run. Show them next to the count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Version of this JSON ([`crate::state::schema`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
@@ -148,7 +172,7 @@ pub struct RecordOptions<'a> {
     /// Resolve npm packages the original imports from this folder's `node_modules`.
     pub resolve_from: Option<&'a Path>,
     pub node_args: &'a [String],
-    /// Run the original with no network, its repository read-only and CPU and memory limits
+    /// Run the original with no network, its repository read-only and a CPU limit and, on Linux only, a memory limit
     /// ([`crate::process::Sandbox`]).
     pub sandbox: bool,
 }
@@ -566,14 +590,136 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     let _ = std::fs::remove_file(&timed_out_path);
     let coverage_dir = opts.crate_dir.join(WORK_DIR).join(COVERAGE_DIR);
     let _ = std::fs::remove_dir_all(&coverage_dir);
+    let dropped_path = opts.crate_dir.join(WORK_DIR).join(DROPPED);
+    let _ = std::fs::remove_file(&dropped_path);
+    // The drivers write `cases.jsonl` as they go; the recording that was there is put back unless
+    // this run turns out complete.
+    let previous = std::fs::read(opts.crate_dir.join(CASES)).ok();
     let out = record_with(opts, &manifest, &cases)?;
+    let (generated, counted) = match drops(opts.crate_dir, &out, cases.len()) {
+        Ok(found) => found,
+        Err(error) => {
+            restore_recording(&out, previous);
+            return Err(error);
+        }
+    };
+    let (inapplicable, dropped): (Vec<DroppedCase>, Vec<DroppedCase>) =
+        counted.into_iter().partition(|d| d.kind == INAPPLICABLE);
+    if dropped.len() > allow_dropped() {
+        restore_recording(&out, previous);
+        bail!("{}", dropped_message(generated, &dropped));
+    }
+    if !dropped.is_empty() {
+        eprintln!("{}", dropped_message(generated, &dropped));
+    }
+    if !inapplicable.is_empty() {
+        eprintln!(
+            "{} of {generated} generated inputs do not fit the original's parameter types, so it \
+             cannot be called with them: they are not in the recording",
+            inapplicable.len()
+        );
+    }
     refuse_recorded_secrets(&out)?;
     let coverage = crate::recording::node_coverage(&coverage_dir, &manifest);
     crate::recording::save_fingerprint(opts.crate_dir, &manifest, coverage.as_ref())?;
+    add_record_counts(opts.crate_dir, generated, dropped.len(), inapplicable.len());
     let mut outcome = summarize(opts, &out, traps, regex_functions, coverage)?;
     outcome.nested = nested;
     outcome.pinned = crate::pin::load(opts.crate_dir)?.filter(|_| crate::pin::supported(&manifest));
+    outcome.generated = generated;
+    outcome.dropped = dropped;
+    outcome.inapplicable = inapplicable.len();
     Ok(outcome)
+}
+
+static ALLOW_DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many generated inputs `record` may leave out of the recording (`--allow-dropped N`); also
+/// read from `RUST_ANYTHING_ALLOW_DROPPED`. 0 by default: a recording that lost an input fails.
+pub fn set_allow_dropped(n: usize) {
+    ALLOW_DROPPED.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn allow_dropped() -> usize {
+    let flag = ALLOW_DROPPED.load(std::sync::atomic::Ordering::Relaxed);
+    let env = std::env::var("RUST_ANYTHING_ALLOW_DROPPED")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    flag.max(env)
+}
+
+/// What the drivers left out of the recording: what they counted themselves, or, when a path
+/// counted nothing, the inputs that are missing from `cases.jsonl` without a timeout.
+fn drops(crate_dir: &Path, recorded: &Path, asked: usize) -> Result<(usize, Vec<DroppedCase>)> {
+    let work = crate_dir.join(WORK_DIR);
+    if let Some(counted) = read_dropped(&work) {
+        return Ok(counted);
+    }
+    let lines = std::fs::read_to_string(recorded)
+        .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0);
+    let timed_out = std::fs::read_to_string(work.join(TIMED_OUT))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
+        .map_or(0, |t| t.len());
+    let missing = asked.saturating_sub(lines + timed_out);
+    let unknown = DroppedCase {
+        kind: NOT_ENCODED.to_string(),
+        function: "?".to_string(),
+        input: String::new(),
+    };
+    Ok((asked, vec![unknown; missing]))
+}
+
+fn restore_recording(path: &Path, previous: Option<Vec<u8>>) {
+    let _ = match previous {
+        Some(bytes) => std::fs::write(path, bytes),
+        None => std::fs::remove_file(path),
+    };
+}
+
+fn dropped_message(generated: usize, dropped: &[DroppedCase]) -> String {
+    let mut text = format!(
+        "{} of {generated} generated inputs are not in the recording, so no port is ever checked          against them:",
+        dropped.len()
+    );
+    for d in dropped.iter().take(20) {
+        let _ = write!(text, "\n  - {} (input {}): {}", d.function, d.input, d.kind);
+    }
+    if dropped.len() > 20 {
+        let _ = write!(text, "\n  ... and {} more", dropped.len() - 20);
+    }
+    text.push_str(
+        "\nChange the original or the inputs so each one records. To accept the loss, run \
+         `record --allow-dropped N` (N = the number of inputs above). The previous cases.jsonl \
+         was kept.",
+    );
+    text
+}
+
+/// Writes `"generated"` and `"dropped"` into the `recorded-from.json` this `record` just saved.
+fn add_record_counts(crate_dir: &Path, generated: usize, dropped: usize, inapplicable: usize) {
+    let path = crate_dir.join(crate::recording::RECORDED_FROM);
+    let Some(mut saved) = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+    else {
+        return;
+    };
+    let lines = std::fs::read_to_string(crate_dir.join(CASES))
+        .map(|t| t.lines().count())
+        .unwrap_or(0);
+    // Only the file `save_fingerprint` wrote for this recording.
+    if saved["cases"].as_u64() != Some(lines as u64) {
+        return;
+    }
+    saved["generated"] = serde_json::json!(generated);
+    saved["dropped"] = serde_json::json!(dropped);
+    saved["inapplicable"] = serde_json::json!(inapplicable);
+    if let Ok(text) = serde_json::to_string_pretty(&saved) {
+        let _ = std::fs::write(&path, text + "\n");
+    }
 }
 
 /// Runs `cases` through the original with the language's driver and writes `cases.jsonl`.
@@ -676,6 +822,9 @@ fn summarize(
             .collect(),
         coverage,
         pinned: None,
+        generated: 0,
+        dropped: Vec::new(),
+        inapplicable: 0,
     })
 }
 
@@ -691,7 +840,10 @@ fn record_node(
     let script = work.join("record.mjs");
     std::fs::write(
         &script,
-        format!("{CODEC_JS}\n{}\n{RECORD_JS}", crate::pin::PIN_JS),
+        format!(
+            "{CODEC_JS}\n{ERROR_JS}\n{}\n{RECORD_JS}",
+            crate::pin::PIN_JS
+        ),
     )?;
     let out = opts.crate_dir.join(CASES);
     // TS sources often import the way bundlers resolve (`./errors`, `./types`): a resolve hook
@@ -783,9 +935,16 @@ fn transform_flag() -> Option<&'static str> {
 
 /// Copies a freshly built library into place by renaming, so a process that has the old one
 /// loaded keeps a valid file.
+///
+/// The installed file is dated now, whatever the file it came from was: a copy that keeps its
+/// source's time (a clone on macOS) would look older than a port written after the library it
+/// came from was built, and `stale_build` would refuse a build that is current.
 pub(crate) fn install(built: &Path, dest: &Path) -> Result<()> {
     let tmp = dest.with_extension(format!("tmp-{}", std::process::id()));
     std::fs::copy(built, &tmp).with_context(|| format!("copying {}", built.display()))?;
+    if let Ok(copy) = std::fs::File::options().write(true).open(&tmp) {
+        let _ = copy.set_modified(std::time::SystemTime::now());
+    }
     std::fs::rename(&tmp, dest).with_context(|| format!("installing {}", dest.display()))
 }
 
@@ -893,26 +1052,82 @@ fn stale_build(crate_dir: &Path, manifest: &Manifest) -> Option<PathBuf> {
         Kind::Ffi if manifest.language == crate::lang::Lang::Swift => {
             crate::harness_swift::built_file(crate_dir, manifest)?
         }
+        // The libraries Go, Java, Kotlin and C load from `target/release`, the Ruby extension
+        // beside its wrapper, and the wasm module in `pkg/`.
+        Kind::CAbi => crate::harness_c::built_library(crate_dir, manifest).ok()?,
+        Kind::Ffi
+            if matches!(
+                manifest.language,
+                crate::lang::Lang::Go | crate::lang::Lang::Java | crate::lang::Lang::Kotlin
+            ) =>
+        {
+            crate::harness_c::built_library(crate_dir, manifest).ok()?
+        }
+        Kind::Ffi if manifest.language == crate::lang::Lang::Ruby => ["so", "bundle"]
+            .iter()
+            .map(|ext| crate_dir.join(format!("ruby/{}_native.{ext}", manifest.lib_name())))
+            .find(|p| p.exists())?,
+        Kind::Wasm => {
+            let pkg = crate_dir.join("pkg");
+            let wasm = pkg.join(format!("{}_bg.wasm", manifest.lib_name()));
+            if wasm.exists() {
+                wasm
+            } else {
+                pkg.join(format!("{}.js", manifest.lib_name()))
+            }
+        }
         _ => return None,
     };
     sources_newer_than(crate_dir, &built).then_some(built)
 }
 
-/// True when `Cargo.toml` or any `.rs` file under `src/` is newer than `built`.
+/// True when the crate's `Cargo.toml`, `Cargo.lock`, `build.rs` or any `.rs` file under `src/`,
+/// or the same of a crate it depends on by `path` (a split port, the crates a front door wires
+/// in), is newer than `built`.
 pub(crate) fn sources_newer_than(crate_dir: &Path, built: &Path) -> bool {
     let Ok(built_at) = std::fs::metadata(built).and_then(|m| m.modified()) else {
         return false;
     };
-    let mut sources = vec![crate_dir.join("Cargo.toml")];
-    sources.extend(
-        walkdir_rs(&crate_dir.join("src"))
-            .into_iter()
-            .filter(|p| p.extension().is_some_and(|e| e == "rs")),
+    let mut sources = Vec::new();
+    crate_sources(
+        crate_dir,
+        &mut std::collections::BTreeSet::new(),
+        &mut sources,
     );
     sources
         .iter()
         .filter_map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
         .any(|changed| changed > built_at)
+}
+
+/// The files a crate is built from: its manifest, lockfile, build script and sources, then those
+/// of each path dependency.
+fn crate_sources(
+    dir: &Path,
+    seen: &mut std::collections::BTreeSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) {
+    let key = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if !seen.insert(key) {
+        return;
+    }
+    out.extend(["Cargo.toml", "Cargo.lock", "build.rs"].map(|f| dir.join(f)));
+    out.extend(
+        walkdir_rs(&dir.join("src"))
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "rs")),
+    );
+    let Ok(manifest) = std::fs::read_to_string(dir.join("Cargo.toml")) else {
+        return;
+    };
+    static PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let path = PATH.get_or_init(|| regex::Regex::new(r#"\bpath\s*=\s*"([^"]+)""#).unwrap());
+    for found in path.captures_iter(&manifest) {
+        let dependency = dir.join(&found[1]);
+        if dependency.join("Cargo.toml").is_file() {
+            crate_sources(&dependency, seen, out);
+        }
+    }
 }
 
 fn walkdir_rs(dir: &Path) -> Vec<PathBuf> {
@@ -1333,6 +1548,8 @@ fn time_functions(opts: &BenchOptions) -> Result<Vec<BenchRow>> {
     let script = work.join("bench.mjs");
     std::fs::write(&script, format!("{CODEC_JS}\n{BENCH_JS}"))?;
     let out = work.join("bench.json");
+    // A run that ends early must not leave the previous timings to be read as its own.
+    let _ = std::fs::remove_file(&out);
     let native = opts.crate_dir.join("index.cjs").canonical()?;
     let register = work.canonical()?.join("register.mjs");
     let mut cmd = Command::new("node");
@@ -1512,11 +1729,49 @@ pub(crate) fn settle(opts: &DiffOptions, exact: DiffOutcome) -> Result<DiffOutco
                     crate::lang::Lang::Ts | crate::lang::Lang::Python
                 )
             });
+        let before = outcome.passed;
         outcome = crate::tolerance::apply(
             outcome,
             crate::tolerance::check(t)?,
             ignores_key_order(opts) || !preserve_key_order,
         );
+        let forgiven = outcome.passed - before;
+        outcome.notes.push(format!(
+            "float tolerance {t} is on ({}): {forgiven} case{} matched only within it",
+            if opts.float_tolerance.is_some() {
+                "this run's `--float-tolerance`"
+            } else {
+                "saved by `record --float-tolerance`"
+            },
+            if forgiven == 1 { "" } else { "s" },
+        ));
+        if !ignores_key_order(opts) && !preserve_key_order {
+            outcome.notes.push(
+                "with a float tolerance on, the order of an object's keys is not compared for \
+                 this language"
+                    .to_string(),
+            );
+        }
+    }
+    if ignores_key_order(opts) {
+        outcome.notes.push(
+            "object key order is ignored (`--ignore-key-order`, saved by `record`)".to_string(),
+        );
+    }
+    if outcome.untyped_errors > 0 {
+        outcome.notes.push(format!(
+            "{} recorded error{} carry no error class (recorded by an older version): for them \
+             the port only has to throw. Run `rust-anything record` again to compare the class",
+            outcome.untyped_errors,
+            if outcome.untyped_errors == 1 { "" } else { "s" }
+        ));
+    }
+    if outcome.not_rerun > 0 {
+        outcome.notes.push(format!(
+            "{} of the matched cases are cases the original crashed on: they were not re-run \
+             against the port",
+            outcome.not_rerun
+        ));
     }
     Ok(crate::recording::apply_known(
         outcome,
@@ -1628,9 +1883,9 @@ pub(crate) fn diff_exact(opts: &DiffOptions) -> Result<DiffOutcome> {
     let script = work.join("diff.mjs");
     std::fs::write(
         &script,
-        format!("{CODEC_JS}\n{}\n{DIFF_JS}", crate::pin::PIN_JS),
+        format!("{CODEC_JS}\n{ERROR_JS}\n{}\n{DIFF_JS}", crate::pin::PIN_JS),
     )?;
-    let out = work.join("diff.json");
+    let out = fresh_result(opts.crate_dir, "diff")?;
     let flag = if ignores_key_order(opts) {
         "sort"
     } else {
@@ -1644,9 +1899,137 @@ pub(crate) fn diff_exact(opts: &DiffOptions) -> Result<DiffOutcome> {
         .arg(flag);
     crate::pin::apply(&mut cmd, opts.crate_dir)?;
     crate::enable::original_only(&mut cmd, &Manifest::load(opts.crate_dir)?);
+    if opts.module.is_some() {
+        // A package's loader falls back to the original JS when its native module will not load;
+        // `new` makes it throw instead, so a diff through a package never passes without Rust
+        // running. Set after `original_only`, which removes the variable, and harmless to the
+        // original's side: an enabled unit there is switched off by its own `UNIT` variable.
+        cmd.env("RUST_ANYTHING_MODE", "new");
+    }
     run(&mut cmd, "node")?;
-    let text = std::fs::read_to_string(&out)?;
-    Ok(serde_json::from_str(&text)?)
+    read_result(opts.crate_dir, &out, "node")
+}
+
+/// The unit's files and the repository files they import, directly or not: what a recording
+/// depends on. A change to a helper the unit calls changes what the original does, so the
+/// recording's fingerprint covers these too (TS/JS imports, Python imports, Ruby `require_relative`).
+pub(crate) fn imported_closure(m: &Manifest, files: Vec<PathBuf>) -> Vec<PathBuf> {
+    match m.language {
+        crate::lang::Lang::Ts => crate::gate::with_local_imports(&m.root, files),
+        crate::lang::Lang::Python => python_closure(&m.root, files),
+        crate::lang::Lang::Ruby => ruby_closure(&m.root, files),
+        _ => files,
+    }
+}
+
+fn closure(
+    root: &Path,
+    files: Vec<PathBuf>,
+    imports: impl Fn(&Path, &str) -> Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut seen: std::collections::BTreeSet<PathBuf> = files.into_iter().collect();
+    let mut todo: Vec<PathBuf> = seen.iter().cloned().collect();
+    while let Some(file) = todo.pop() {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        for found in imports(&file, &text) {
+            if found.starts_with(root)
+                && !found.components().any(|c| {
+                    matches!(
+                        c.as_os_str().to_str(),
+                        Some("node_modules" | ".git" | "site-packages" | "__pycache__")
+                    )
+                })
+                && seen.insert(found.clone())
+            {
+                todo.push(found);
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
+fn python_closure(root: &Path, files: Vec<PathBuf>) -> Vec<PathBuf> {
+    static IMPORT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let import = IMPORT.get_or_init(|| {
+        regex::Regex::new(
+            r"(?m)^[ \t]*(?:from[ \t]+(\.*)([\w.]*)[ \t]+import[ \t]+\(?([\w, \t]+)|import[ \t]+([\w., \t]+))",
+        )
+        .unwrap()
+    });
+    let root = root.to_path_buf();
+    closure(&root.clone(), files, move |file, text| {
+        let here = file.parent().unwrap_or(&root).to_path_buf();
+        let module_files = |base: &Path, dotted: &str| -> Vec<PathBuf> {
+            if dotted.split('.').all(str::is_empty) {
+                return Vec::new();
+            }
+            let mut path = base.to_path_buf();
+            for part in dotted.split('.').filter(|p| !p.is_empty()) {
+                path.push(part);
+            }
+            [path.with_extension("py"), path.join("__init__.py")]
+                .into_iter()
+                .filter(|p| p.is_file())
+                .collect()
+        };
+        let mut found = Vec::new();
+        for c in import.captures_iter(text) {
+            if let Some(modules) = c.get(4) {
+                for module in modules.as_str().split(',') {
+                    let module = module.split_whitespace().next().unwrap_or_default();
+                    found.extend(module_files(&here, module));
+                    found.extend(module_files(&root, module));
+                }
+                continue;
+            }
+            let dots = c.get(1).map_or(0, |d| d.as_str().len());
+            let module = c.get(2).map_or("", |m| m.as_str());
+            let bases: Vec<PathBuf> = if dots > 0 {
+                let mut base = here.clone();
+                for _ in 1..dots {
+                    base = base.parent().unwrap_or(&root).to_path_buf();
+                }
+                vec![base]
+            } else {
+                vec![here.clone(), root.clone()]
+            };
+            for base in bases {
+                found.extend(module_files(&base, module));
+                // `from pkg import sub`: a name that is itself a module.
+                for name in c.get(3).map_or("", |n| n.as_str()).split(',') {
+                    let name = name.split_whitespace().next().unwrap_or_default();
+                    if !name.is_empty() {
+                        found.extend(module_files(&base, &format!("{module}.{name}")));
+                    }
+                }
+            }
+        }
+        found
+    })
+}
+
+fn ruby_closure(root: &Path, files: Vec<PathBuf>) -> Vec<PathBuf> {
+    static REQUIRE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let require = REQUIRE.get_or_init(|| {
+        regex::Regex::new(r#"(?m)^[ \t]*require_relative[ \t(]+['"]([^'"]+)['"]"#).unwrap()
+    });
+    closure(root, files, |file, text| {
+        let here = file.parent().unwrap_or(Path::new("")).to_path_buf();
+        require
+            .captures_iter(text)
+            .map(|c| {
+                let target = here.join(&c[1]);
+                if target.extension().is_some() {
+                    target
+                } else {
+                    target.with_extension("rb")
+                }
+            })
+            .filter(|p| p.is_file())
+            .collect()
+    })
 }
 
 /// The version of `package` in a Cargo.lock.
@@ -2312,6 +2695,7 @@ pub(crate) fn record_cases(
     let stderr_path = work.join("record-stderr");
     let mut recorded = String::new();
     let mut timed_out = Vec::new();
+    let mut dropped = Vec::new();
     let mut start = 0;
     while start < cases.len() {
         std::fs::write(&inputs, serde_json::to_string(&cases[start..])?)?;
@@ -2348,7 +2732,8 @@ pub(crate) fn record_cases(
             let started = std::fs::read_to_string(&progress).ok().and_then(|p| {
                 p.lines()
                     .last()
-                    .and_then(|l| l.trim().parse::<usize>().ok())
+                    .and_then(|l| l.split_whitespace().next())
+                    .and_then(|l| l.parse::<usize>().ok())
             });
             match (started, current) {
                 (Some(i), Some((j, _))) if i == j => {}
@@ -2374,8 +2759,27 @@ pub(crate) fn record_cases(
         let written = std::fs::read_to_string(&part).unwrap_or_default();
         let complete = written.rfind('\n').map_or("", |end| &written[..=end]);
         recorded.push_str(complete);
+        // A driver writes `N` as it starts input N, and `N invalid` when the arguments do not fit
+        // the parameter types the original declares: it cannot be called with them.
+        let progress_text = std::fs::read_to_string(&progress).unwrap_or_default();
+        let reached = progress_text
+            .lines()
+            .filter_map(|l| l.split_whitespace().next()?.parse::<usize>().ok())
+            .max()
+            .map_or(0, |i| i + 1);
+        let invalid: std::collections::BTreeSet<usize> = progress_text
+            .lines()
+            .filter_map(|l| {
+                let mut words = l.split_whitespace();
+                let index = words.next()?.parse::<usize>().ok()?;
+                (words.next() == Some("invalid")).then_some(index)
+            })
+            .collect();
         match (status, current) {
-            (Some(status), _) if status.success() => break,
+            (Some(status), _) if status.success() => {
+                account_for(&cases[start..], complete, reached, &invalid, &mut dropped);
+                break;
+            }
             (Some(status), _) => {
                 let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
                 let tail: Vec<&str> = stderr.lines().rev().take(25).collect();
@@ -2385,6 +2789,13 @@ pub(crate) fn record_cases(
                 );
             }
             (None, Some((i, _))) => {
+                account_for(
+                    &cases[start..start + i],
+                    complete,
+                    i,
+                    &invalid,
+                    &mut dropped,
+                );
                 timed_out.push(cases[start + i].clone());
                 start += i + 1;
             }
@@ -2393,11 +2804,242 @@ pub(crate) fn record_cases(
     }
     std::fs::write(out, recorded)?;
     std::fs::write(work.join(TIMED_OUT), serde_json::to_string(&timed_out)?)?;
+    write_dropped(work, cases.len(), &dropped)?;
     Ok(timed_out)
+}
+
+/// Inputs the last `record` could not record, other than by the time limit.
+pub(crate) const DROPPED: &str = "dropped.json";
+
+/// An input the generator asked for that the driver did not record: it is not in `cases.jsonl`,
+/// so no port is ever checked against it. Inputs are named by function and a hash, never by
+/// value, so a listing cannot carry a secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DroppedCase {
+    /// Why it is missing.
+    pub kind: String,
+    pub function: String,
+    /// FNV-1a of the case's JSON, to find it again in the inputs.
+    pub input: String,
+}
+
+impl RecordOutcome {
+    /// Said when most of the recorded cases threw: the generated inputs probably do not fit the
+    /// function (an untyped parameter is given values of every type), so `diff` would mostly check
+    /// an error path and a port that gets the normal path wrong could still match.
+    pub fn mostly_threw(&self) -> Option<String> {
+        mostly_threw(self.cases, self.errors)
+    }
+}
+
+fn mostly_threw(cases: usize, errors: usize) -> Option<String> {
+    (cases >= 5 && errors * 2 > cases).then(|| {
+        format!(
+            "{errors} of {cases} recorded cases threw: the generated inputs probably do not fit the \
+             function's parameters, so the recording mostly checks error paths. Add real inputs \
+             with --inputs, annotate the parameter types, or record the original's own tests \
+             with --from-tests"
+        )
+    })
+}
+
+pub(crate) const NOT_ENCODED: &str = "not recorded: the driver skipped it (its result could not be encoded as JSON, or the arguments did not decode)";
+const NOT_RUN: &str = "not run: the original ended the run early (exit, abort)";
+/// Arguments that do not fit the parameter types the original declares (a value out of the range
+/// of its `int`, a non-finite float inside a slice): the original cannot be called with them, so
+/// no behavior is lost. Listed, but not a failure.
+pub(crate) const INAPPLICABLE: &str = "not recorded: the arguments do not fit the original's parameter types, so it cannot be called with them";
+
+fn case_name(case: &Value) -> &str {
+    case["fn"]
+        .as_str()
+        .or_else(|| case["class"].as_str())
+        .unwrap_or("?")
+}
+
+pub(crate) fn dropped_case(kind: &str, case: &Value) -> DroppedCase {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in case.to_string().bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    DroppedCase {
+        kind: kind.to_string(),
+        function: case_name(case).to_string(),
+        input: format!("{hash:016x}"),
+    }
+}
+
+/// Whether `line` (a recorded case) is the record of `case`: the same function or class with
+/// the same arguments.
+fn line_is(case: &Value, line: &Value) -> bool {
+    if case_name(case) != case_name(line) {
+        return false;
+    }
+    if case.get("class").is_some() {
+        return case["ctor"] == line["ctor"] && case["calls"] == line["calls"];
+    }
+    case["args"] == line["args"] && case["kwargs"] == line["kwargs"]
+}
+
+/// Compares what a driver was given (`cases`, of which it started the first `reached`) with the
+/// lines it wrote, and adds each input it neither recorded nor was stopped on to `dropped`.
+fn account_for(
+    cases: &[Value],
+    written: &str,
+    reached: usize,
+    invalid: &std::collections::BTreeSet<usize>,
+    dropped: &mut Vec<DroppedCase>,
+) {
+    let reached = reached.min(cases.len());
+    let lines: Vec<&str> = written.lines().filter(|l| !l.is_empty()).collect();
+    for case in &cases[reached..] {
+        dropped.push(dropped_case(NOT_RUN, case));
+    }
+    for index in invalid.iter().filter(|i| **i < reached) {
+        dropped.push(dropped_case(INAPPLICABLE, &cases[*index]));
+    }
+    let skipped = invalid.iter().filter(|i| **i < reached).count();
+    // A driver writes one line for each input it starts, except those it marked invalid.
+    if lines.len() + skipped >= reached {
+        return;
+    }
+    let parsed: Vec<Value> = lines.iter().filter_map(|l| parse_deep(l).ok()).collect();
+    let mut found = Vec::new();
+    let mut at = 0;
+    for (k, case) in cases[..reached].iter().enumerate() {
+        if invalid.contains(&k) {
+            continue;
+        }
+        let Some(line) = parsed.get(at) else {
+            found.push(dropped_case(NOT_ENCODED, case));
+            continue;
+        };
+        let later = cases[k + 1..reached.min(k + 257)]
+            .iter()
+            .enumerate()
+            .any(|(n, c)| !invalid.contains(&(k + 1 + n)) && line_is(c, line));
+        if line_is(case, line) || (!later && case_name(case) == case_name(line)) {
+            at += 1;
+        } else {
+            found.push(dropped_case(NOT_ENCODED, case));
+        }
+    }
+    // The alignment is exact only when the lines echo their inputs; the count is always right.
+    let missing = reached - skipped - lines.len();
+    found.truncate(missing);
+    while found.len() < missing {
+        found.push(DroppedCase {
+            kind: NOT_ENCODED.to_string(),
+            function: "?".to_string(),
+            input: String::new(),
+        });
+    }
+    dropped.extend(found);
+}
+
+pub(crate) fn write_dropped(work: &Path, generated: usize, dropped: &[DroppedCase]) -> Result<()> {
+    std::fs::write(
+        work.join(DROPPED),
+        serde_json::to_string(&serde_json::json!({ "generated": generated, "dropped": dropped }))?,
+    )?;
+    Ok(())
+}
+
+/// How many inputs the last driver run could not record (not counting arguments that do not fit
+/// the parameter types).
+pub(crate) fn last_dropped(crate_dir: &Path) -> usize {
+    read_dropped(&crate_dir.join(WORK_DIR)).map_or(0, |(_, dropped)| {
+        dropped.iter().filter(|d| d.kind != INAPPLICABLE).count()
+    })
+}
+
+/// `(generated, dropped)` as the last record driver run wrote them; `None` when it wrote nothing.
+fn read_dropped(work: &Path) -> Option<(usize, Vec<DroppedCase>)> {
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(work.join(DROPPED)).ok()?).ok()?;
+    Some((
+        usize::try_from(saved["generated"].as_u64()?).ok()?,
+        serde_json::from_value(saved["dropped"].clone()).ok()?,
+    ))
 }
 
 /// Inputs the last `record` left out because the original ran past the time limit on them.
 pub(crate) const TIMED_OUT: &str = "timed-out.json";
+
+/// Where one driver run writes its result: a path no earlier run used (it carries a nonce), with
+/// every older result of that kind removed. A port or an original that ends the process with
+/// exit status 0 before the driver writes its verdict then leaves no file, instead of leaving the
+/// previous green one to be read as this run's.
+pub(crate) fn fresh_result(crate_dir: &Path, stem: &str) -> Result<PathBuf> {
+    static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let work = crate_dir.join(WORK_DIR);
+    std::fs::create_dir_all(&work)?;
+    let own = format!("{stem}.json");
+    let prefix = format!("{stem}-");
+    if let Ok(entries) = std::fs::read_dir(&work) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Only results from earlier runs go: another diff may be running in this crate now,
+            // and its file is not ours to delete.
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(600));
+            if name == own || (old && name.starts_with(&prefix) && name.ends_with(".json")) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let count = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(work.join(format!(
+        "{stem}-{:x}-{:x}-{count}.json",
+        std::process::id(),
+        nanos
+    )))
+}
+
+/// Reads the verdict a driver wrote to the [`fresh_result`] path `out`, and checks it counts the
+/// recorded cases: a missing file, or a verdict that does not add up to the recording, is an
+/// error and never a pass.
+pub(crate) fn read_result(crate_dir: &Path, out: &Path, what: &str) -> Result<DiffOutcome> {
+    let text = std::fs::read_to_string(out).map_err(|_| {
+        anyhow::anyhow!(
+            "{what} wrote no result this run, so nothing was compared. The port or the original \
+             probably ended the process (exit, abort) before the driver finished; run \
+             `rust-anything diff {}` again after fixing it",
+            crate_dir.display()
+        )
+    })?;
+    let _ = std::fs::remove_file(out);
+    let outcome: DiffOutcome = serde_json::from_str(&text)
+        .with_context(|| format!("reading the result of {what} ({})", out.display()))?;
+    check_counts(crate_dir, &outcome, what)?;
+    Ok(outcome)
+}
+
+/// The driver must have counted every recorded case, each once.
+pub(crate) fn check_counts(crate_dir: &Path, outcome: &DiffOutcome, what: &str) -> Result<()> {
+    let Ok(text) = std::fs::read_to_string(crate_dir.join(CASES)) else {
+        return Ok(());
+    };
+    let lines = text.lines().filter(|l| !l.trim().is_empty()).count();
+    anyhow::ensure!(
+        outcome.total == lines && outcome.passed + outcome.failed == outcome.total,
+        "{what} counted {} passed and {} failed of {} cases, but {CASES} holds {lines}; the \
+         verdict is not trusted. Run `rust-anything diff {}` again",
+        outcome.passed,
+        outcome.failed,
+        outcome.total,
+        crate_dir.display()
+    );
+    Ok(())
+}
 
 pub(crate) struct Scratch(PathBuf);
 
@@ -2754,6 +3396,28 @@ const canon = (v, sort) => {
 const same = (a, b, sort = false) => JSON.stringify(canon(a, sort)) === JSON.stringify(canon(b, sort))
 "#;
 
+/// How a thrown error is named and told from a Rust panic, for the record and diff scripts.
+/// A recording keeps the class of each error the original threw (`error_type`); `diff` requires
+/// the port's error to be that class where the port can raise it (the built-in ones: the glue turns
+/// `Err("RangeError: ...")` into a `RangeError`), and a plain `Error` for a class of the original's
+/// own, which the port cannot create. A throw of anything but an `Error` counts as `Error`.
+const ERROR_JS: &str = r#"
+const errorType = (e) => {
+  if (!(e instanceof Error)) return 'Error'
+  const name = e.constructor?.name
+  return name && name !== 'Error' ? name : (typeof e.name === 'string' && e.name ? e.name : 'Error')
+}
+const BUILT_IN_ERRORS = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError', 'AggregateError']
+// A WebAssembly trap is how a Rust panic reaches JS under wasm32 (panic=abort).
+const isPanic = (e) => e?.code === 'RUST_PANIC' || (typeof WebAssembly !== 'undefined' && e instanceof WebAssembly.RuntimeError) || String(e?.message ?? '').startsWith('Rust panic:')
+const portThrown = (e) => {
+  const message = String(e?.message ?? e)
+  return { error: isPanic(e) && !message.startsWith('Rust panic:') ? `Rust panic: ${message}` : message, error_type: e instanceof Error && e.name ? e.name : 'Error' }
+}
+// Whether the port's error class `got` agrees with the recorded `want` (absent in old recordings).
+const errorTypeOk = (want, got) => want === undefined || (BUILT_IN_ERRORS.includes(want) ? got === want : got === 'Error' || got === want)
+"#;
+
 const RECORD_JS: &str = r#"
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
@@ -2773,7 +3437,7 @@ const runScenario = async (Class, c) => {
     results.push({ ok: true })
   }
   catch (error) {
-    results.push({ error: String(error?.message ?? error) })
+    results.push({ error: String(error?.message ?? error), error_type: errorType(error) })
     return results
   }
   for (const call of c.calls) {
@@ -2781,7 +3445,7 @@ const runScenario = async (Class, c) => {
       results.push({ ok: enc(await instance[call.method](...call.args.map(dec))) })
     }
     catch (error) {
-      results.push({ error: String(error?.message ?? error) })
+      results.push({ error: String(error?.message ?? error), error_type: errorType(error) })
     }
   }
   return results
@@ -2814,7 +3478,7 @@ for (const [index, c] of inputs.entries()) {
     lines.push(JSON.stringify({ fn: c.fn, args: c.args, ok: enc(value) }))
   }
   catch (error) {
-    lines.push(JSON.stringify({ fn: c.fn, args: c.args, error: String(error?.message ?? error) }))
+    lines.push(JSON.stringify({ fn: c.fn, args: c.args, error: String(error?.message ?? error), error_type: errorType(error) }))
   }
 }
 "#;
@@ -2910,7 +3574,7 @@ const [modulePath, casesPath, outPath, keyOrder] = process.argv.slice(2)
 const loaded = await import(pathToFileURL(modulePath).href)
 const mod = { ...(loaded.default && typeof loaded.default === 'object' ? loaded.default : {}), ...loaded }
 const cases = readFileSync(casesPath, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
-const summary = { total: cases.length, passed: 0, failed: 0, missing: [], mismatches: [] }
+const summary = { total: cases.length, passed: 0, failed: 0, missing: [], mismatches: [], untyped_errors: 0 }
 const scenario = async (Class, c) => {
   const results = []
   let instance
@@ -2919,7 +3583,7 @@ const scenario = async (Class, c) => {
     results.push({ ok: true })
   }
   catch (error) {
-    results.push({ error: String(error?.message ?? error) })
+    results.push(portThrown(error))
     return results
   }
   for (const call of c.calls) {
@@ -2927,13 +3591,19 @@ const scenario = async (Class, c) => {
       results.push({ ok: enc(await instance[call.method](...call.args.map(dec))) })
     }
     catch (error) {
-      results.push({ error: String(error?.message ?? error) })
+      results.push(portThrown(error))
     }
   }
   return results
 }
+// A recorded error without a class (a recording from before classes were kept) agrees with any
+// non-panic error; those cases are counted, so the verdict can say so.
+const errorsAgree = (want, got) => {
+  if (want.error_type === undefined) summary.untyped_errors++
+  return !got.error.startsWith('Rust panic:') && errorTypeOk(want.error_type, got.error_type)
+}
 const stepsMatch = (want, got) => want.length === got.length && want.every((w, i) =>
-  ('error' in w && 'error' in got[i] && !got[i].error.startsWith('Rust panic:')) || ('ok' in w && 'ok' in got[i] && same(w.ok, got[i].ok, keyOrder === 'sort')))
+  ('error' in w && 'error' in got[i] && errorsAgree(w, got[i])) || ('ok' in w && 'ok' in got[i] && same(w.ok, got[i].ok, keyOrder === 'sort')))
 for (const [index, c] of cases.entries()) {
   pinCase(index)
   if (c.class) {
@@ -2964,13 +3634,13 @@ for (const [index, c] of cases.entries()) {
       actual = { ok: enc(await fn(...c.args.map(dec))) }
     }
     catch (error) {
-      actual = { error: String(error?.message ?? error) }
+      actual = portThrown(error)
     }
   }
-  const expected = 'error' in c ? { error: c.error } : { ok: c.ok }
-  // Both sides throwing counts as agreement: error messages are not part of the contract.
-  const panicked = 'error' in actual && actual.error.startsWith('Rust panic:')
-  const pass = !panicked && ('error' in expected && 'error' in actual) || ('ok' in expected && 'ok' in actual && same(expected.ok, actual.ok, keyOrder === 'sort'))
+  const expected = 'error' in c ? { error: c.error, ...('error_type' in c ? { error_type: c.error_type } : {}) } : { ok: c.ok }
+  // Both sides throwing counts as agreement when the error classes agree: messages are not part
+  // of the contract, a Rust panic is never an agreeing error.
+  const pass = ('error' in expected && 'error' in actual && errorsAgree(expected, actual)) || ('ok' in expected && 'ok' in actual && same(expected.ok, actual.ok, keyOrder === 'sort'))
   if (pass) {
     summary.passed++
   }
@@ -2984,6 +3654,98 @@ writeFileSync(outPath, JSON.stringify(summary, null, 2))
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_installed_library_is_dated_now_not_like_the_file_it_was_copied_from() {
+        let dir = crate::app::temp_dir("install-dated").unwrap();
+        let built = dir.join("built.node");
+        std::fs::write(&built, b"library").unwrap();
+        // A library from an earlier build, as a shared cache hands it out.
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(&built)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let dest = dir.join("out.node");
+        install(&built, &dest).unwrap();
+        let installed = std::fs::metadata(&dest).unwrap().modified().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            installed > old + std::time::Duration::from_secs(86_400 * 365),
+            "installed library carries its source's old date: {installed:?}"
+        );
+    }
+
+    #[test]
+    fn a_recording_that_mostly_threw_says_so() {
+        let warning = super::mostly_threw(12, 11).expect("11 of 12 threw");
+        assert!(
+            warning.starts_with("11 of 12 recorded cases threw"),
+            "{warning}"
+        );
+        assert!(warning.contains("--inputs"), "{warning}");
+        // Half or fewer, or too few cases to say anything, stay quiet.
+        assert_eq!(super::mostly_threw(12, 6), None);
+        assert_eq!(super::mostly_threw(4, 4), None);
+        assert_eq!(super::mostly_threw(0, 0), None);
+    }
+
+    #[test]
+    fn inputs_a_driver_did_not_record_are_named_by_function_and_hash_only() {
+        let case = |n: i64| serde_json::json!({ "fn": "f", "args": [n, "secret-value"] });
+        let cases: Vec<_> = (1..=5).map(case).collect();
+        let line = |n: i64| {
+            format!(
+                "{}\n",
+                serde_json::json!({ "fn": "f", "args": [n, "secret-value"], "ok": n })
+            )
+        };
+        // Inputs 2 and 4 got no line, input 3 was marked as not fitting the parameter types, and
+        // the driver stopped after starting 5 of the 6 it was given (the sixth was never run).
+        let mut cases = cases;
+        cases.push(case(6));
+        let written = format!("{}{}", line(1), line(5));
+        let mut dropped = Vec::new();
+        let invalid = std::collections::BTreeSet::from([2]);
+        super::account_for(&cases, &written, 5, &invalid, &mut dropped);
+        let by_kind = |kind: &str| -> Vec<&super::DroppedCase> {
+            dropped.iter().filter(|d| d.kind == kind).collect()
+        };
+        assert_eq!(by_kind(super::NOT_RUN).len(), 1, "{dropped:?}");
+        assert_eq!(by_kind(super::INAPPLICABLE).len(), 1, "{dropped:?}");
+        let lost = by_kind(super::NOT_ENCODED);
+        assert_eq!(lost.len(), 2, "{dropped:?}");
+        assert!(
+            lost.iter()
+                .all(|d| d.function == "f" && d.input.len() == 16)
+        );
+        // The listing carries no argument value.
+        assert!(!format!("{dropped:?}").contains("secret-value"));
+        // Which inputs they were: 2 and 4 (the hash is of the case's JSON).
+        let hashes: Vec<&str> = lost.iter().map(|d| d.input.as_str()).collect();
+        assert_eq!(hashes[0], super::dropped_case("", &case(2)).input);
+        assert_eq!(hashes[1], super::dropped_case("", &case(4)).input);
+    }
+
+    #[test]
+    fn a_driver_that_recorded_every_input_drops_nothing() {
+        let cases: Vec<_> = (1..=3)
+            .map(|n| serde_json::json!({ "fn": "f", "args": [n] }))
+            .collect();
+        let written: String = (1..=3)
+            .map(|n| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({ "fn": "f", "args": [n], "ok": n })
+                )
+            })
+            .collect();
+        let mut dropped = Vec::new();
+        super::account_for(&cases, &written, 3, &Default::default(), &mut dropped);
+        assert!(dropped.is_empty(), "{dropped:?}");
+    }
+
     #[test]
     fn a_recorded_secret_is_found_by_the_variable_that_holds_it() {
         let canary = ["EXAMPLE", "0000", "fake"].join("-");

@@ -32,12 +32,16 @@ where the language allows it:
 | PowerShell | a .NET type name | `-as [type]`, and it must be an `Exception` | `RuntimeException` |
 | Swift | a name, kept as text | not looked up: always thrown as `<Crate>Error` (`foo-rs` gives `FooRsError`) with the name as `typeName` and the message as `message` | — |
 
-The names matter beyond the message: several drivers compare the error type as well as the text,
-so `Err("ParseError: bad")` against an original that raises `Acme.Errors.ParseError` fails those
-cases even though the text matches. If the Rust code panics anyway, the bridge catches it at the boundary and returns an error
-("Rust panic: ..."). `gate` fails a port that uses `unwrap`, `expect` or `panic!` where the original
-throws, and needs a recorded failing case for every error path, so errors are checked against the
-original like any other output.
+What `diff` compares for an error is its **type**: a recorded case where the original threw
+`Acme.Errors.ParseError` needs a port that returns `Err("ParseError: ...")`, and a different type,
+or a value where the original threw, fails the case. The **message text is not compared** (a
+message often holds a path, a line number or a library's wording), so a port can differ from the
+original there without `diff` noticing; check the messages callers read by hand. Where a driver
+cannot tell types apart (Go's `error` values are strings), only "threw or returned" is compared.
+If the Rust code panics anyway, the bridge catches it at the boundary and returns an error
+("Rust panic: ..."), and a panic never counts as the original's error. `gate` fails a port that
+uses `unwrap`, `expect` or `panic!` where the original throws, and needs a recorded failing case
+for every error path.
 
 **Will my app's API change?** No. Callers import the same functions (or the shadow module, which
 runs both and returns the original's result while you build confidence).
@@ -112,7 +116,7 @@ does, or handling cases one by one. `analyze` lists the crates to use.
 side by side. The recordings check behavior at the app's edges (a CLI's output, a server's
 responses, a module's exported functions), not its internals. Mirror the old structure while
 units still cross the bridge; once `app lift` has removed the original, restructure the Rust
-freely, and `app replay` still proves the behavior. Nothing calls back into the original either:
+freely, and `app replay` still checks the behavior. Nothing calls back into the original either:
 the front door runs it as a separate process (or forwards HTTP to it), bridged units are called
 by the original and never the other way round, and callbacks stay in the source language.
 

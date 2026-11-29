@@ -5,7 +5,7 @@ Real modules ported with rust-anything, with the commands and the numbers. Back 
 ## Case study: x18n's core
 
 All 29 functions of x18n's core that can move without an API change were ported with rust-anything:
-every gate passes and 7,925 recorded cases match exactly. `rust-anything bench` then showed the ports
+every gate passes and 9,582 recorded cases match exactly. `rust-anything bench` then showed the ports
 are slower than the TS as called from JS, because the bridge costs more than the work. Full report:
 [`demo/x18n-core`](../demo/x18n-core/README.md). The lesson is built in: measure with `bench` before
 shipping a port.
@@ -17,7 +17,8 @@ facades: every port passes its gate, 13,010 recorded cases in all. The runs foun
 bugs in rust-anything (floats off by one ULP through `serde_json`, C crashes during recording,
 untyped code getting garbage inputs). Called per function, the Ruby port runs 4.4x faster than
 Ruby and the Python port 1.35x faster than CPython, while Go and Java leaf functions stay faster
-in their own language; as batches, all of them win (see the per-language table in
+in their own language. The Go and Java batch speedups first published here were withdrawn: the
+Java original measured faster than the Rust batch under JMH (see the correction in
 [`docs/real-world-languages.md`](real-world-languages.md)).
 Report: [`docs/real-world-languages.md`](real-world-languages.md).
 

@@ -30,7 +30,7 @@ Options:
 | Ruby | a magnus extension under the original modules |
 | Java | typed JNI and a generated binary wire, in wrapper classes with the original methods |
 
-PHP and C# units cannot be bridged yet; see [PHP](/docs/languages/php) and [C#](/docs/languages/csharp).
+PHP and C# units are bridged through a JSON dispatcher over `ext-ffi` and P/Invoke; Kotlin goes through the Java bridge and PowerShell and Swift through their own dispatchers. See [PHP](/docs/languages/php), [C#](/docs/languages/csharp) and [the status table](https://github.com/erkamyaman/rust-anything/blob/main/docs/STATUS.md).
 
 ## What bridge decides
 

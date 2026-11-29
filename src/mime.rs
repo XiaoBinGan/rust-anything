@@ -15,11 +15,22 @@ pub fn format_email(raw: &str) -> String {
     let (headers, body) = split_headers_body(&normalized);
     let mut out = String::new();
 
+    // What a reader sees or a reply goes by. `Date`, `Message-ID` and the mailer's own
+    // `X-Mailer` differ on every send, so they are left out.
     for (key, label) in [
         ("from", "From"),
+        ("sender", "Sender"),
         ("to", "To"),
         ("cc", "Cc"),
+        ("reply-to", "Reply-To"),
         ("subject", "Subject"),
+        ("in-reply-to", "In-Reply-To"),
+        ("references", "References"),
+        ("list-unsubscribe", "List-Unsubscribe"),
+        ("list-id", "List-Id"),
+        ("x-priority", "X-Priority"),
+        ("importance", "Importance"),
+        ("priority", "Priority"),
     ] {
         let values: Vec<String> = headers
             .iter()
@@ -525,9 +536,22 @@ fn decode_charset(bytes: &[u8], charset: &str) -> String {
         "iso-8859-1" | "iso8859-1" | "latin1" | "latin-1"
     ) {
         bytes.iter().map(|&b| b as char).collect()
+    } else if matches!(cs.as_str(), "utf-8" | "utf8" | "us-ascii" | "ascii") {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => text.to_string(),
+            Err(_) => undecoded(bytes, "utf-8"),
+        }
     } else {
-        String::from_utf8_lossy(bytes).into_owned()
+        // A charset this parser has no table for (windows-1251, ISO-8859-2, Shift_JIS...): the
+        // bytes themselves, so two different texts never read as the same one.
+        undecoded(bytes, &cs)
     }
+}
+
+/// Bytes that could not be turned into text, as hex with the charset they were declared in.
+fn undecoded(bytes: &[u8], charset: &str) -> String {
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("[{charset} bytes: {hex}]")
 }
 
 /// FIPS 180-4 SHA-256 hex digest (zero dependencies, safe Rust).

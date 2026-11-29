@@ -1,0 +1,1235 @@
+//! Effects of an export that `record` cannot see: it compares return values only, so a function
+//! that changes its argument in place, prints, or returns nothing is "matched" by a port that does
+//! nothing. One rule, shared by every language plugin and by `bridge`, `analyze` and `profile`
+//! (through [`crate::bridge::js_only_reason`]), so the three commands cannot disagree.
+
+use super::Lang;
+
+/// The reason an export that returns nothing stays in the source language.
+pub const RETURNS_NOTHING: &str = "returns nothing: the recording only compares return values, \
+     so a port that does nothing would pass";
+
+/// Whether the return type, as the plugins write it in the type dialect, is "no value".
+pub fn returns_nothing(returns: &str) -> bool {
+    let r = returns.trim();
+    let inner = r
+        .strip_prefix("Promise<")
+        .and_then(|r| r.strip_suffix('>'))
+        .unwrap_or(r)
+        .trim();
+    matches!(inner, "void" | "undefined" | "null" | "never")
+}
+
+/// Mutating methods of containers, in every language the bridge reads, lower case. A method of
+/// this name called on a parameter changes the caller's object.
+const MUTATORS: &[&str] = &[
+    "push",
+    "pop",
+    "shift",
+    "unshift",
+    "splice",
+    "sort",
+    "reverse",
+    "fill",
+    "copywithin",
+    "set",
+    "add",
+    "delete",
+    "clear",
+    "append",
+    "extend",
+    "insert",
+    "remove",
+    "discard",
+    "update",
+    "setdefault",
+    "popitem",
+    "popleft",
+    "appendleft",
+    "extendleft",
+    "put",
+    "putall",
+    "putifabsent",
+    "addall",
+    "removeall",
+    "retainall",
+    "removeif",
+    "offer",
+    "poll",
+    "addfirst",
+    "addlast",
+    "removefirst",
+    "removelast",
+    "addrange",
+    "removeat",
+    "removerange",
+    "removeall",
+    "setlength",
+    "sortby",
+    "sortwith",
+    "shuffle",
+    "swap",
+    "prepend",
+    "delete_at",
+    "delete_if",
+    "keep_if",
+    "store",
+    "write",
+];
+
+/// Print calls: output the recording does not capture.
+fn prints(lang: Lang) -> &'static [&'static str] {
+    match lang {
+        Lang::Ts => &[
+            "console.log(",
+            "console.error(",
+            "console.warn(",
+            "console.info(",
+            "console.debug(",
+            "console.table(",
+            "process.stdout.write(",
+            "process.stderr.write(",
+        ],
+        Lang::Python => &["print(", "sys.stdout.write(", "sys.stderr.write("],
+        Lang::C => &[
+            "printf(", "puts(", "putchar(", "fputs(", "fprintf(", "fwrite(", "perror(",
+        ],
+        Lang::Go => &[
+            "fmt.Print",
+            "fmt.Fprint",
+            "os.Stdout",
+            "os.Stderr",
+            "println(",
+            "log.Print",
+            "log.Fatal",
+            "log.Panic",
+        ],
+        Lang::Java => &["System.out.", "System.err."],
+        Lang::Kotlin => &["println(", "print(", "System.out.", "System.err."],
+        Lang::Ruby => &[
+            "puts ", "puts(", "print ", "print(", "$stdout", "$stderr", "STDOUT", "STDERR",
+            "warn ", "warn(", "pp ", "pp(",
+        ],
+        Lang::Php => &[
+            "echo ",
+            "print ",
+            "print(",
+            "printf(",
+            "var_dump(",
+            "print_r(",
+            "error_log(",
+        ],
+        Lang::Csharp => &[
+            "Console.Write",
+            "Console.Error",
+            "Debug.Write",
+            "Trace.Write",
+        ],
+        Lang::Powershell => &[
+            "write-host",
+            "write-error",
+            "write-warning",
+            "write-verbose",
+            "write-information",
+            "write-debug",
+            "out-host",
+            "out-file",
+            "[console]::",
+        ],
+        Lang::Swift => &["print(", "debugPrint(", "dump(", "NSLog(", "fputs("],
+    }
+}
+
+/// Reads of the environment, working directory or home: the recording would hold this machine's
+/// value (`ENV["HOME"]` was recorded as `/root`), and the port must read the same variable.
+fn environment(lang: Lang) -> &'static [&'static str] {
+    match lang {
+        Lang::Ts => &["process.env", "process.cwd(", "os.homedir(", "os.hostname("],
+        Lang::Python => &[
+            "os.environ",
+            "os.getenv(",
+            "environ[",
+            "environ.get(",
+            "getenv(",
+            "os.getcwd(",
+            "Path.home(",
+            "Path.cwd(",
+            "expanduser(",
+            "socket.gethostname(",
+        ],
+        Lang::Go => &[
+            "os.Getenv(",
+            "os.LookupEnv(",
+            "os.Environ(",
+            "os.Getwd(",
+            "os.UserHomeDir(",
+            "os.Hostname(",
+        ],
+        Lang::Java | Lang::Kotlin => &[
+            "System.getenv(",
+            "System.getProperty(",
+            "System.getProperties(",
+            "InetAddress.getLocalHost(",
+        ],
+        Lang::Ruby => &["ENV[", "ENV.", "Dir.pwd", "Dir.home", "Etc."],
+        Lang::Php => &["getenv(", "$_ENV", "$_SERVER", "getcwd(", "gethostname("],
+        Lang::Csharp => &[
+            "Environment.GetEnvironmentVariable",
+            "Environment.CurrentDirectory",
+            "Environment.MachineName",
+            "Environment.UserName",
+            "Environment.GetFolderPath",
+        ],
+        Lang::Powershell => &["$env:", "[environment]::", "get-location", "$pwd", "$home"],
+        Lang::Swift => &["ProcessInfo", "FileManager.default.currentDirectoryPath"],
+        Lang::C => &["getenv(", "getcwd("],
+    }
+}
+
+/// Clock and random calls: a function that takes nothing and reads one gives a different answer
+/// each call, and the single recorded case is one moment.
+fn clock_and_random(lang: Lang) -> &'static [&'static str] {
+    match lang {
+        Lang::Ts => &[
+            "Date.now(",
+            "new Date(",
+            "Math.random(",
+            "performance.now(",
+            "crypto.randomUUID(",
+            "crypto.getRandomValues(",
+            "crypto.randomBytes(",
+        ],
+        Lang::Python => &[
+            "time.time(",
+            "time.monotonic(",
+            "datetime.now(",
+            "datetime.utcnow(",
+            "date.today(",
+            "random.",
+            "uuid.uuid",
+            "secrets.",
+        ],
+        Lang::Go => &["time.Now(", "rand.", "time.Since("],
+        Lang::Java | Lang::Kotlin => &[
+            "System.currentTimeMillis(",
+            "System.nanoTime(",
+            ".now(",
+            "new Random(",
+            "Math.random(",
+            "UUID.randomUUID(",
+            "Random.",
+        ],
+        Lang::Ruby => &[
+            "Time.now",
+            "Time.new",
+            "Date.today",
+            "rand(",
+            "Random.",
+            "SecureRandom",
+        ],
+        Lang::Php => &[
+            "time(",
+            "date(",
+            "rand(",
+            "mt_rand(",
+            "microtime(",
+            "random_int(",
+            "uniqid(",
+        ],
+        Lang::Csharp => &[
+            "DateTime.Now",
+            "DateTime.UtcNow",
+            "DateTime.Today",
+            "Random",
+            "Guid.NewGuid",
+        ],
+        Lang::Powershell => &["get-date", "get-random", "new-guid", "[datetime]::"],
+        Lang::Swift => &[
+            "Date()",
+            "Date.now",
+            ".random",
+            "UUID()",
+            "randomElement(",
+            "shuffled(",
+        ],
+        Lang::C => &["time(", "rand(", "clock("],
+    }
+}
+
+/// Module-level state read or written from inside an export: `global counter`, `static $n`, a
+/// Ruby instance variable of the module. A port owns a second copy of it.
+fn shared_state(lang: Lang) -> &'static [&'static str] {
+    match lang {
+        Lang::Python => &["global "],
+        Lang::Php => &["global ", "static $"],
+        Lang::Ruby => &["@"],
+        Lang::Powershell => &["$script:", "$global:"],
+        _ => &[],
+    }
+}
+
+/// `code` with comments and the insides of string literals blanked, so a docstring that says
+/// `print(x)` is not a print. Offsets and line breaks stay.
+pub fn blank(lang: Lang, code: &str) -> String {
+    let b = code.as_bytes();
+    let hash = matches!(
+        lang,
+        Lang::Python | Lang::Ruby | Lang::Php | Lang::Powershell
+    );
+    let slash = !matches!(lang, Lang::Python | Lang::Ruby | Lang::Powershell);
+    let mut out = b.to_vec();
+    let blank_range = |out: &mut Vec<u8>, from: usize, to: usize| {
+        for byte in out.iter_mut().take(to).skip(from) {
+            if *byte != b'\n' && *byte < 0x80 {
+                *byte = b' ';
+            } else if *byte >= 0x80 {
+                *byte = b'?';
+            }
+        }
+    };
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        let rest = &b[i..];
+        if slash && rest.starts_with(b"//") {
+            let end = rest
+                .iter()
+                .position(|&x| x == b'\n')
+                .map_or(b.len(), |p| i + p);
+            blank_range(&mut out, i, end);
+            i = end;
+        } else if slash && rest.starts_with(b"/*") {
+            let end = code[i + 2..].find("*/").map_or(b.len(), |p| i + 2 + p + 2);
+            blank_range(&mut out, i, end);
+            i = end;
+        } else if lang == Lang::Powershell && rest.starts_with(b"<#") {
+            let end = code[i + 2..].find("#>").map_or(b.len(), |p| i + 2 + p + 2);
+            blank_range(&mut out, i, end);
+            i = end;
+        } else if hash && c == b'#' && !(lang == Lang::Php && rest.starts_with(b"#[")) {
+            let end = rest
+                .iter()
+                .position(|&x| x == b'\n')
+                .map_or(b.len(), |p| i + p);
+            blank_range(&mut out, i, end);
+            i = end;
+        } else if c == b'"' || c == b'\'' || c == b'`' {
+            // Python and Swift/Kotlin triple quotes run to the matching triple.
+            let triple = [c; 3];
+            let long = rest.starts_with(&triple) && c != b'`';
+            let quote_len = if long { 3 } else { 1 };
+            let mut j = i + quote_len;
+            // Code inside an interpolation (`"${System.getenv("HOME")}"`, `f"{os.environ['X']}"`)
+            // runs, so it stays visible to the checks; only the literal text around it is blanked.
+            let mut kept: Vec<(usize, usize)> = Vec::new();
+            while j < b.len() {
+                if let Some(end) = interpolation_end(lang, c, b, i, j) {
+                    kept.push((j, end));
+                    j = end;
+                    continue;
+                }
+                if long {
+                    if b[j..].starts_with(&triple) {
+                        break;
+                    }
+                } else if b[j] == b'\n' && c != b'`' {
+                    // An unterminated quote (an apostrophe in a comment-like text): stop at the line.
+                    break;
+                } else if b[j] == c {
+                    break;
+                }
+                if b[j] == b'\\' && lang != Lang::Powershell {
+                    j += 1;
+                }
+                j += 1;
+            }
+            let end = j.min(b.len());
+            let mut from = i + quote_len;
+            for (keep_from, keep_to) in kept {
+                blank_range(&mut out, from, keep_from);
+                from = keep_to;
+            }
+            blank_range(&mut out, from, end);
+            i = (end + quote_len).min(b.len());
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Where the interpolation that starts at `at` inside the string literal opened at `open` ends
+/// (the byte after its closing bracket), when the language has one there: Kotlin and JS template
+/// `${`, Ruby `#{`, Python f-string and C# `$"` `{`, PHP `{$`, Swift `\(`, PowerShell `$(`.
+/// `None` when there is none, or when it never closes (the text is then left blanked).
+fn interpolation_end(lang: Lang, quote: u8, b: &[u8], open: usize, at: usize) -> Option<usize> {
+    let rest = &b[at..];
+    let before = |n: usize| (open >= n).then(|| b[open - n]);
+    let (code_from, close) = match lang {
+        Lang::Kotlin if quote == b'"' && rest.starts_with(b"${") => (at + 2, b'}'),
+        Lang::Ts if quote == b'`' && rest.starts_with(b"${") => (at + 2, b'}'),
+        Lang::Ruby if quote != b'\'' && rest.starts_with(b"#{") => (at + 2, b'}'),
+        Lang::Python | Lang::Csharp if quote == b'"' || quote == b'\'' => {
+            let formatted = if lang == Lang::Python {
+                // A prefix of letters before the quote that includes an `f` (`f`, `rf`, `Fr`).
+                let mut k = open;
+                while k > 0 && b[k - 1].is_ascii_alphabetic() && open - k < 3 {
+                    k -= 1;
+                }
+                b[k..open].iter().any(|x| matches!(x, b'f' | b'F'))
+            } else {
+                before(1) == Some(b'$')
+                    || (before(1) == Some(b'@') && before(2) == Some(b'$'))
+                    || (before(1) == Some(b'$') && before(2) == Some(b'@'))
+            };
+            if formatted && rest.starts_with(b"{") && !rest.starts_with(b"{{") {
+                (at + 1, b'}')
+            } else {
+                return None;
+            }
+        }
+        Lang::Php if quote == b'"' && (rest.starts_with(b"{$") || rest.starts_with(b"${")) => {
+            (at + 1, b'}')
+        }
+        Lang::Swift if quote == b'"' && rest.starts_with(b"\\(") => (at + 2, b')'),
+        Lang::Powershell if quote == b'"' && rest.starts_with(b"$(") => (at + 2, b')'),
+        _ => return None,
+    };
+    let open_bracket = if close == b'}' { b'{' } else { b'(' };
+    // Comments inside the expression (`${ /* } */ process.env.HOME }`): a bracket in one does not
+    // close it.
+    let slash_comments = matches!(
+        lang,
+        Lang::Kotlin | Lang::Ts | Lang::Csharp | Lang::Php | Lang::Swift
+    );
+    let mut depth = 1;
+    let mut k = code_from;
+    while k < b.len() {
+        if slash_comments && b[k] == b'/' && b.get(k + 1) == Some(&b'*') {
+            // To the end of the comment; an unterminated one never closes the interpolation.
+            // Kotlin and Swift nest block comments (`/* a /* b */ c */`).
+            let nests = matches!(lang, Lang::Kotlin | Lang::Swift);
+            let mut level = 1;
+            k += 2;
+            while level > 0 {
+                match b.get(k..k + 2)? {
+                    b"*/" => {
+                        level -= 1;
+                        k += 2;
+                    }
+                    b"/*" if nests => {
+                        level += 1;
+                        k += 2;
+                    }
+                    _ => k += 1,
+                }
+            }
+            continue;
+        }
+        if slash_comments && b[k] == b'/' && b.get(k + 1) == Some(&b'/') {
+            k += b[k..]
+                .iter()
+                .position(|&c| c == b'\n')
+                .unwrap_or(b.len() - k);
+            continue;
+        }
+        match b[k] {
+            q @ (b'"' | b'\'') if q != quote || depth > 0 => {
+                // A string inside the interpolation: skip it whole.
+                k += 1;
+                while k < b.len() && b[k] != q && b[k] != b'\n' {
+                    if b[k] == b'\\' {
+                        k += 1;
+                    }
+                    k += 1;
+                }
+            }
+            c if c == open_bracket => depth += 1,
+            c if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(k + 1);
+                }
+            }
+            b'\n' if quote != b'`' && quote != b'"' => return None,
+            _ => {}
+        }
+        k += 1;
+    }
+    None
+}
+
+fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Positions of `needle` in `hay` that do not continue a longer name before them.
+fn find_all<'a>(hay: &'a str, needle: &'a str) -> impl Iterator<Item = usize> + 'a {
+    hay.match_indices(needle).filter_map(move |(i, _)| {
+        let before = hay[..i].chars().next_back();
+        let first = needle.chars().next().unwrap_or(' ');
+        // `pprint(` is not `print(`, `x.print(` is not a global print.
+        let continues = before.is_some_and(|c| (is_ident(first) && is_ident(c)) || c == '.');
+        (!continues || needle.starts_with('$')).then_some(i)
+    })
+}
+
+fn assigns(after: &str, lang: Lang) -> bool {
+    let a = after.trim_start_matches([' ', '\t']);
+    let mut chars = a.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let second = chars.next();
+    match first {
+        '=' => !matches!(second, Some('=' | '>' | '~')),
+        '+' | '-' => matches!(second, Some('=')) || second == Some(first),
+        '*' | '/' | '%' | '|' | '&' | '^' => second == Some('='),
+        '<' | '>' => {
+            a.starts_with("<<=")
+                || a.starts_with(">>=")
+                || (lang == Lang::Ruby && a.starts_with("<<"))
+        }
+        ':' => lang == Lang::Go && second == Some('='),
+        _ => false,
+    }
+}
+
+/// The part of `s` after a balanced `[ ... ]` that starts at `s[0]`.
+fn after_brackets(s: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[i + 1..]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The parameter whose object `code` changes in place, if any.
+fn mutated_param(lang: Lang, params: &[&str], code: &str) -> Option<String> {
+    let sigil = matches!(lang, Lang::Php | Lang::Powershell);
+    let fold = lang == Lang::Powershell;
+    let hay = if fold {
+        code.to_ascii_lowercase()
+    } else {
+        code.to_string()
+    };
+    for &p in params {
+        if p.is_empty() {
+            continue;
+        }
+        let name = p.trim_start_matches('$');
+        let needle = match (sigil, fold) {
+            (true, true) => format!("${}", name.to_ascii_lowercase()),
+            (true, false) => format!("${name}"),
+            (false, _) => name.to_string(),
+        };
+        let found = |what: String| Some(format!("mutates its argument `{p}` in place ({what})"));
+        for at in find_all(&hay, &needle) {
+            let after = &hay[at + needle.len()..];
+            if after.chars().next().is_some_and(is_ident) {
+                continue;
+            }
+            // `p.method(`, `p->field =`, `p.field =`, `p.a.b +=`
+            let member = after
+                .strip_prefix('.')
+                .or_else(|| after.strip_prefix("->"))
+                .or_else(|| after.strip_prefix("?."));
+            if let Some(m) = member {
+                let end = m.find(|c: char| !is_ident(c)).unwrap_or(m.len());
+                let method = &m[..end];
+                let tail = &m[end..];
+                if tail.starts_with('(') || tail.starts_with('!') {
+                    let lower = method.to_ascii_lowercase();
+                    let ruby_pure = lang == Lang::Ruby
+                        && matches!(
+                            lower.as_str(),
+                            "sort"
+                                | "reverse"
+                                | "set"
+                                | "write"
+                                | "sortby"
+                                | "shuffle"
+                                | "swap"
+                                | "remove"
+                        );
+                    if (MUTATORS.contains(&lower.as_str()) && !ruby_pure)
+                        || (lang == Lang::Ruby && tail.starts_with('!'))
+                        || (lower.starts_with("set") && method.len() > 3 && lang != Lang::Ts)
+                        || (lang == Lang::Ts
+                            && method.starts_with("set")
+                            && method[3..].starts_with(|c: char| c.is_ascii_uppercase()))
+                    {
+                        return found(format!(".{method}()"));
+                    }
+                } else if assigns(tail, lang) {
+                    return found(format!("assigns `{method}`"));
+                }
+                // `p.a.b = x` and `p.a[0] = x`
+                let mut rest = tail;
+                while let Some(r) = rest.strip_prefix('.') {
+                    let e = r.find(|c: char| !is_ident(c)).unwrap_or(r.len());
+                    rest = &r[e..];
+                }
+                if rest.len() != tail.len() && assigns(rest, lang) {
+                    return found("assigns a field".into());
+                }
+                if let Some(rest) = rest
+                    .starts_with('[')
+                    .then(|| after_brackets(rest))
+                    .flatten()
+                    && assigns(rest, lang)
+                {
+                    return found("assigns an element".into());
+                }
+            } else if after.starts_with('[')
+                && let Some(rest) = after_brackets(after)
+                && assigns(rest, lang)
+            {
+                return found("assigns an element".into());
+            } else if lang == Lang::Ruby
+                && assigns(after, lang)
+                && after.trim_start().starts_with("<<")
+            {
+                return found("`<<`".into());
+            }
+        }
+        // `del p[0]`, `delete p.x`, `unset($p[0])`
+        for pat in [format!("del {needle}"), format!("delete {needle}")] {
+            if hay.contains(&pat) {
+                return found("deletes from it".into());
+            }
+        }
+    }
+    // `Collections.sort(p)`, `sort.Ints(p)`, `slices.Reverse(p)`, `Arrays.fill(p, ..)`
+    const FUNCTIONS: &[(Lang, &str)] = &[
+        (Lang::Java, "Collections.sort("),
+        (Lang::Java, "Collections.reverse("),
+        (Lang::Java, "Collections.shuffle("),
+        (Lang::Java, "Collections.swap("),
+        (Lang::Java, "Collections.fill("),
+        (Lang::Java, "Arrays.sort("),
+        (Lang::Java, "Arrays.fill("),
+        (Lang::Java, "Arrays.setAll("),
+        (Lang::Kotlin, "Collections.sort("),
+        (Lang::Kotlin, "Collections.reverse("),
+        (Lang::Kotlin, "Collections.shuffle("),
+        (Lang::Go, "sort.Ints("),
+        (Lang::Go, "sort.Strings("),
+        (Lang::Go, "sort.Float64s("),
+        (Lang::Go, "sort.Slice("),
+        (Lang::Go, "sort.SliceStable("),
+        (Lang::Go, "sort.Sort("),
+        (Lang::Go, "slices.Sort("),
+        (Lang::Go, "slices.SortFunc("),
+        (Lang::Go, "slices.Reverse("),
+        (Lang::Go, "copy("),
+        (Lang::Php, "array_push("),
+        (Lang::Php, "array_pop("),
+        (Lang::Php, "array_shift("),
+        (Lang::Php, "array_unshift("),
+        (Lang::Php, "array_splice("),
+        (Lang::Php, "sort("),
+        (Lang::Php, "rsort("),
+        (Lang::Php, "usort("),
+        (Lang::Php, "ksort("),
+        (Lang::Php, "shuffle("),
+        (Lang::Csharp, "Array.Sort("),
+        (Lang::Csharp, "Array.Reverse("),
+        (Lang::Csharp, "Array.Fill("),
+        (Lang::Csharp, "Array.Copy("),
+    ];
+    for (_, f) in FUNCTIONS.iter().filter(|(l, _)| *l == lang) {
+        for at in find_all(code, f) {
+            let args = &code[at + f.len()..];
+            let first: String = args
+                .trim_start()
+                .trim_start_matches('&')
+                .chars()
+                .take_while(|c| is_ident(*c))
+                .collect();
+            if let Some(p) = params.iter().find(|p| {
+                p.trim_start_matches('$') == first.trim_start_matches('$') && !p.is_empty()
+            }) {
+                return Some(format!(
+                    "mutates its argument `{p}` in place ({})",
+                    f.trim_end_matches('(')
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Why an export with these parameters and this body cannot be checked by its return value:
+/// it prints, or changes an argument in place. `None` when it does neither as far as a text
+/// scan of the body can tell (comments and string contents are ignored).
+pub fn reason(lang: Lang, params: &[&str], code: &str) -> Option<String> {
+    let code = blank(lang, code);
+    // C records its arguments back after the call (`out` and `buffer` parameters), so only
+    // printing is invisible there.
+    if lang != Lang::C
+        && let Some(why) = mutated_param(lang, params, &code)
+    {
+        return Some(format!(
+            "{why}: the recording only compares return values, not the arguments after the call"
+        ));
+    }
+    let lowered;
+    let lower_hay = code.to_ascii_lowercase();
+    let state_hay = if lang == Lang::Powershell {
+        &lower_hay
+    } else {
+        &code
+    };
+    let find = |hay: &str, needles: &[&str]| -> Option<String> {
+        needles.iter().find_map(|n| {
+            let n = if lang == Lang::Powershell {
+                n.to_ascii_lowercase()
+            } else {
+                n.to_string()
+            };
+            find_all(hay, &n)
+                .next()
+                .map(|_| n.trim_end_matches(['(', ' ', '.']).to_string())
+        })
+    };
+    if let Some(what) = find(state_hay, environment(lang)) {
+        return Some(format!(
+            "reads the environment (`{what}`): the recording would hold this machine's value"
+        ));
+    }
+    if let Some(what) = find(state_hay, shared_state(lang)) {
+        return Some(format!(
+            "uses state outside its arguments (`{what}`): a port would own a second copy"
+        ));
+    }
+    if params.is_empty()
+        && let Some(what) = find(state_hay, clock_and_random(lang))
+    {
+        return Some(format!(
+            "takes nothing and reads the clock or randomness (`{what}`): one recorded case is one moment"
+        ));
+    }
+    let hay = if lang == Lang::Powershell {
+        lowered = code.to_ascii_lowercase();
+        &lowered
+    } else {
+        &code
+    };
+    for p in prints(lang) {
+        if find_all(hay, p).next().is_some() {
+            return Some(format!(
+                "prints (`{}`): the recording only compares return values, not output",
+                p.trim_end_matches(['(', ' ', '.'])
+            ));
+        }
+    }
+    None
+}
+
+/// Adds the clock, randomness, environment and shared-state risks to a file's facts, by the
+/// names each language reads them with (`System.getenv`, `time.Now`, `ENV[`, `$env:`), so that a
+/// function that reads the machine is not "ready" with no risk listed. Python and TS/JS have their
+/// own scans.
+pub fn scan_risks(lang: Lang, source: &str, facts: &mut crate::ts::scan::FileFacts) {
+    use crate::risks::Risk;
+    if matches!(lang, Lang::Python | Lang::Ts) {
+        return;
+    }
+    let code = blank(lang, source);
+    let code = if lang == Lang::Powershell {
+        code.to_ascii_lowercase()
+    } else {
+        code
+    };
+    // A Ruby `@name` is the instance state of a class, ordinary in a file: only an export of a
+    // module (a `def self.`) reading one is shared state, which `reason` judges.
+    let state: &[&str] = if lang == Lang::Ruby {
+        &[]
+    } else {
+        shared_state(lang)
+    };
+    let lists: [(&[&str], Risk); 3] = [
+        (environment(lang), Risk::SharedState),
+        (state, Risk::SharedState),
+        (clock_and_random(lang), Risk::ClockAndRandom),
+    ];
+    for (n, line) in code.lines().enumerate() {
+        let line_no = u32::try_from(n + 1).unwrap_or(u32::MAX);
+        for (needles, risk) in &lists {
+            let hit = needles.iter().any(|needle| {
+                let needle = if lang == Lang::Powershell {
+                    needle.to_ascii_lowercase()
+                } else {
+                    (*needle).to_string()
+                };
+                find_all(line, &needle).next().is_some()
+            });
+            if hit {
+                facts.risks.entry(*risk).or_default().push(line_no);
+            }
+        }
+    }
+}
+
+/// The untyped parameter that the body calls (`plugin(1)`): a function value, which a Rust port
+/// can neither take nor call. Judged from the text, so only a call of the bare name counts.
+pub fn called_param(lang: Lang, untyped: &[&str], code: &str) -> Option<String> {
+    let code = blank(lang, code);
+    // `items.map(fn)`: the callback is called by the method it is handed to.
+    const HANDED_TO: &[&str] = &[
+        ".map(",
+        ".forEach(",
+        ".filter(",
+        ".reduce(",
+        ".some(",
+        ".every(",
+        ".find(",
+        ".findIndex(",
+        ".flatMap(",
+        ".sort(",
+        ".then(",
+        ".catch(",
+        ".replace(",
+        ".replaceAll(",
+    ];
+    untyped.iter().find_map(|name| {
+        let handed = HANDED_TO.iter().any(|m| {
+            code.match_indices(m).any(|(i, _)| {
+                let arg = &code[i + m.len()..];
+                arg.trim_start().starts_with(name)
+                    && !arg.trim_start()[name.len()..].starts_with(is_ident)
+            })
+        });
+        if handed {
+            return Some(format!(
+                "hands its parameter `{name}` to a method that calls it: a function value cannot cross the bridge"
+            ));
+        }
+        let at = find_all(&code, name).find(|&at| {
+            let after = &code[at + name.len()..];
+            after.trim_start_matches([' ', '\t']).starts_with('(')
+                && !after.chars().next().is_some_and(is_ident)
+        })?;
+        // `function f(plugin)` is the declaration, not a call.
+        let line_start = code[..at].rfind('\n').map_or(0, |n| n + 1);
+        let head = code[line_start..at].trim_end();
+        (!head.ends_with("function") && !head.ends_with("function*")).then(|| {
+            format!("calls its parameter `{name}`: a function value cannot cross the bridge")
+        })
+    })
+}
+
+/// Whether the text of a function body has a `return` that gives a value (`return x`, not a bare
+/// `return;`). Used for languages where an unannotated function that never returns a value
+/// returns nothing.
+pub fn has_value_return(lang: Lang, body: &str) -> bool {
+    let code = blank(lang, body);
+    code.match_indices("return").any(|(i, _)| {
+        let before = code[..i].chars().next_back();
+        if before.is_some_and(is_ident) {
+            return false;
+        }
+        let after = &code[i + "return".len()..];
+        if after.chars().next().is_some_and(is_ident) {
+            return false;
+        }
+        let rest = after.trim_start_matches([' ', '\t']);
+        !(rest.is_empty() || rest.starts_with([';', '\n', '\r', '}']))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_inside_an_interpolation_stays_visible_and_the_text_around_it_does_not() {
+        // The environment read is in the interpolation, not in the literal text: it must be seen.
+        for (lang, code) in [
+            (
+                Lang::Kotlin,
+                "fun home(x: Int): String = \"${System.getenv(\"HOME\")}:$x\"",
+            ),
+            (Lang::Ts, "const f = (x) => `${process.env.HOME}/${x}`"),
+            (
+                Lang::Ruby,
+                "def home(x)\n  \"#{ENV.fetch('HOME')}/#{x}\"\nend",
+            ),
+            (
+                Lang::Python,
+                "def home(x):\n    return f\"{os.environ['HOME']}/{x}\"",
+            ),
+            (
+                Lang::Csharp,
+                "string Home(int x) => $\"{Environment.GetEnvironmentVariable(\"HOME\")}/{x}\";",
+            ),
+            (
+                Lang::Php,
+                "function home($x) { return \"{$_SERVER['HOME']}/$x\"; }",
+            ),
+            (
+                Lang::Swift,
+                "func home(_ x: Int) -> String { \"\\(ProcessInfo.processInfo.environment[\"HOME\"]!)/\\(x)\" }",
+            ),
+            (
+                Lang::Powershell,
+                "function Home($x) { \"$($env:HOME)/$x\" }",
+            ),
+        ] {
+            let blanked = blank(lang, code);
+            let env = environment(lang).iter().any(|e| blanked.contains(e));
+            assert!(
+                env,
+                "{lang:?}: the environment read was blanked: {blanked:?}"
+            );
+        }
+        // Text that only looks like code, outside an interpolation, is still blanked, and a
+        // plain Python string is not an f-string.
+        let plain = blank(
+            Lang::Python,
+            "x = \"os.environ {os.environ}\"\nf = f\"os.environ {1}\"",
+        );
+        assert!(!plain.contains("os.environ"), "{plain:?}");
+        // A bracket inside a comment in the expression does not close it, and the code after the
+        // comment stays visible.
+        for (lang, code) in [
+            (
+                Lang::Ts,
+                "const f = (x) => `${ /* } */ process.env.HOME }/${x}`",
+            ),
+            (
+                Lang::Kotlin,
+                "fun f(x: Int) = \"${ /* } */ System.getenv(\"HOME\") }:$x\"",
+            ),
+            (
+                Lang::Ts,
+                "const f = (x) => `${ // }\n process.env.HOME }/${x}`",
+            ),
+            // Kotlin and Swift nest block comments: the first `*/` does not end this one.
+            (
+                Lang::Kotlin,
+                "fun f(x: Int) = \"${ /* a /* b */ } */ System.getenv(\"HOME\") }:$x\"",
+            ),
+            (
+                Lang::Swift,
+                "func f(_ x: Int) -> String { \"\\( /* a /* b */ ) */ ProcessInfo.processInfo.environment[\"HOME\"]! )/\\(x)\" }",
+            ),
+        ] {
+            let blanked = blank(lang, code);
+            let env = environment(lang).iter().any(|e| blanked.contains(e));
+            assert!(
+                env,
+                "{lang:?}: a comment closed the interpolation: {blanked:?}"
+            );
+        }
+        // An interpolation that never closes leaves the rest of the literal blanked.
+        let open = blank(
+            Lang::Kotlin,
+            "val s = \"${System.getenv(\"HOME\"\nval t = 1",
+        );
+        assert!(open.contains("val t = 1"), "{open:?}");
+    }
+
+    #[test]
+    fn void_returns_are_nothing() {
+        for r in ["void", "undefined", "Promise<void>", " null "] {
+            assert!(returns_nothing(r), "{r}");
+        }
+        for r in ["number", "unknown", "string | undefined", "void[]"] {
+            assert!(!returns_nothing(r), "{r}");
+        }
+    }
+
+    #[test]
+    fn mutation_spellings() {
+        let cases: &[(Lang, &str, &str)] = &[
+            (Lang::Ts, "a", "function f(a){ a.push(1); return 1 }"),
+            (Lang::Ts, "o", "function f(o){ o.n = 99; return 1 }"),
+            (Lang::Ts, "o", "function f(o){ o.a.b += 1; return 1 }"),
+            (Lang::Ts, "a", "function f(a){ a[0] = 1; return 1 }"),
+            (Lang::Ts, "d", "function f(d){ d.setHours(1); return 1 }"),
+            (
+                Lang::Python,
+                "xs",
+                "def f(xs):\n    xs.sort()\n    return 1",
+            ),
+            (
+                Lang::Python,
+                "xs",
+                "def f(xs):\n    xs[0] += 1\n    return 1",
+            ),
+            (Lang::Python, "d", "def f(d):\n    del d['k']\n    return 1"),
+            (
+                Lang::Java,
+                "xs",
+                "int f(List<Integer> xs){ Collections.sort(xs); return 1; }",
+            ),
+            (
+                Lang::Go,
+                "xs",
+                "func F(xs []int) int { sort.Ints(xs); return 1 }",
+            ),
+            (Lang::Ruby, "s", "def f(s)\n  s << \"!\"\n  1\nend"),
+            (Lang::Ruby, "xs", "def f(xs)\n  xs.sort!\n  1\nend"),
+            (
+                Lang::Powershell,
+                "List",
+                "function F { param($List) $list.Add(1); 1 }",
+            ),
+            (Lang::Php, "o", "function f($o) { $o->x = 1; return 1; }"),
+        ];
+        for (lang, param, code) in cases {
+            let why = reason(*lang, &[param], code);
+            assert!(
+                why.as_deref().is_some_and(|w| w.contains("mutates")),
+                "{lang:?} {code}: {why:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pure_code_has_no_effect() {
+        let cases: &[(Lang, &str, &str)] = &[
+            (
+                Lang::Ts,
+                "a",
+                "function f(a){ const b = [...a]; b.sort(); return b }",
+            ),
+            (
+                Lang::Ts,
+                "a",
+                "function f(a){ a = a.slice(); return a.length == 1 }",
+            ),
+            (
+                Lang::Ts,
+                "s",
+                "function f(s){ return s.replace('a', 'b') } // console.log(s)",
+            ),
+            (
+                Lang::Python,
+                "xs",
+                "def f(xs):\n    \"\"\"print(xs)\"\"\"\n    return sorted(xs)",
+            ),
+            (
+                Lang::Python,
+                "xs",
+                "def f(xs):\n    ys = list(xs)\n    ys.append(1)\n    return ys",
+            ),
+            (Lang::Java, "x", "int f(int x){ int y = x << 2; return y; }"),
+        ];
+        for (lang, param, code) in cases {
+            assert_eq!(reason(*lang, &[param], code), None, "{lang:?} {code}");
+        }
+    }
+
+    #[test]
+    fn prints_are_found_but_not_look_alikes() {
+        assert!(reason(Lang::Ts, &[], "function f(){ console.log(1); return 2 }").is_some());
+        assert!(reason(Lang::Python, &[], "def f():\n    print(1)\n    return 2").is_some());
+        assert!(reason(Lang::Python, &[], "def f():\n    pprint(1)\n    return 2").is_none());
+        assert!(
+            reason(
+                Lang::Java,
+                &[],
+                "int f(){ System.out.println(1); return 2; }"
+            )
+            .is_some()
+        );
+        assert!(reason(Lang::Go, &[], "func F() int { fmt.Println(1); return 2 }").is_some());
+        assert!(reason(Lang::Ruby, &[], "def f\n  puts 1\n  2\nend").is_some());
+        assert!(reason(Lang::Php, &[], "function f() { echo 1; return 2; }").is_some());
+        assert!(reason(Lang::Powershell, &[], "function F { Write-Host 1; 2 }").is_some());
+    }
+
+    #[test]
+    fn environment_clock_and_state_are_found() {
+        let env: &[(Lang, &str)] = &[
+            (
+                Lang::Python,
+                "def f(x):\n    return os.environ.get('HOME', '') + x",
+            ),
+            (Lang::Ts, "function f(x){ return process.env.HOME + x }"),
+            (
+                Lang::Go,
+                "func F(x string) string { return os.Getenv(\"HOME\") + x }",
+            ),
+            (
+                Lang::Java,
+                "String f(String x){ return System.getenv(\"HOME\") + x; }",
+            ),
+            (Lang::Ruby, "def self.f(x)\n  ENV.fetch('HOME') + x\nend"),
+            (Lang::Php, "function f($x) { return getenv('HOME') . $x; }"),
+            (Lang::Powershell, "function F { param($X) $env:HOME + $X }"),
+        ];
+        for (lang, code) in env {
+            let why = reason(*lang, &["x"], code);
+            assert!(
+                why.as_deref().is_some_and(|w| w.contains("environment")),
+                "{lang:?}: {why:?}"
+            );
+        }
+        // The clock matters when nothing is passed: one recorded case is one moment.
+        assert!(reason(Lang::Python, &[], "def f():\n    return time.time()").is_some());
+        assert_eq!(
+            reason(
+                Lang::Python,
+                &["t"],
+                "def f(t):\n    return t + time.time()"
+            ),
+            None
+        );
+        let state = reason(
+            Lang::Python,
+            &[],
+            "def counter():\n    global n\n    n += 1\n    return n",
+        );
+        assert!(state.is_some_and(|w| w.contains("state")));
+        assert!(reason(Lang::Ruby, &[], "def self.bump\n  @count += 1\nend").is_some());
+        // Comments and strings mention the words without reading anything.
+        assert_eq!(
+            reason(
+                Lang::Python,
+                &["x"],
+                "def f(x):\n    # os.environ\n    return 'os.environ' + x"
+            ),
+            None
+        );
+    }
+
+    /// The same risk written the way each language spells it: listed, not silent.
+    #[test]
+    fn scans_list_environment_clock_and_hash_order_in_every_spelling() {
+        use crate::risks::Risk;
+        let cases: &[(Lang, &str, &str, Risk)] = &[
+            (
+                Lang::Go,
+                "x.go",
+                "package x\nfunc F() string { return os.Getenv(\"A\") }\n",
+                Risk::SharedState,
+            ),
+            (
+                Lang::Go,
+                "x.go",
+                "package x\nfunc F() int64 { return time.Now().Unix() }\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Go,
+                "x.go",
+                "package x\nfunc F() int {\n\tcounts := map[string]int{}\n\tn := 0\n\tfor k, v := range counts {\n\t\tn += len(k) + v\n\t}\n\treturn n\n}\n",
+                Risk::UnorderedIteration,
+            ),
+            (
+                Lang::Java,
+                "X.java",
+                "class X { static String f() { return System.getenv(\"A\"); } }",
+                Risk::SharedState,
+            ),
+            (
+                Lang::Java,
+                "X.java",
+                "class X { static long f() { return System.currentTimeMillis(); } }",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Java,
+                "X.java",
+                "import java.util.*;\nclass X { static Map<String,Integer> f() { Map<String,Integer> m = new HashMap<>(); return m; } }",
+                Risk::UnorderedIteration,
+            ),
+            (
+                Lang::Java,
+                "X.java",
+                "class X { static String f(String c) { return c.replaceAll(\"[\" + c + \"]\", \"\"); } }",
+                Risk::DynamicRegex,
+            ),
+            (
+                Lang::Ruby,
+                "x.rb",
+                "module M\n  def self.f\n    ENV['A']\n  end\nend\n",
+                Risk::SharedState,
+            ),
+            (
+                Lang::Ruby,
+                "x.rb",
+                "module M\n  def self.f\n    Time.now.year\n  end\nend\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Php,
+                "x.php",
+                "<?php\nfunction f() { return getenv('A'); }\n",
+                Risk::SharedState,
+            ),
+            (
+                Lang::Php,
+                "x.php",
+                "<?php\nfunction f() { return date('Y'); }\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Csharp,
+                "X.cs",
+                "class X { static int F() { return DateTime.Now.Year; } }",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Kotlin,
+                "X.kt",
+                "fun f(): String? = System.getenv(\"A\")\n",
+                Risk::SharedState,
+            ),
+            (
+                Lang::Powershell,
+                "x.ps1",
+                "function F { $env:HOME }\n",
+                Risk::SharedState,
+            ),
+            (
+                Lang::Swift,
+                "x.swift",
+                "func f() -> Date { return Date() }\n",
+                Risk::ClockAndRandom,
+            ),
+        ];
+        for (lang, path, code, risk) in cases {
+            let facts = crate::lang::scan(*lang, path, code);
+            assert!(
+                facts.risks.contains_key(risk),
+                "{lang:?} {code}: {:?}",
+                facts.risks
+            );
+        }
+        // An instance variable is a class's own state, not a risk of the file.
+        let facts = crate::lang::scan(Lang::Ruby, "x.rb", "class A\n  def f\n    @x\n  end\nend\n");
+        assert!(!facts.risks.contains_key(&Risk::SharedState));
+    }
+
+    #[test]
+    fn value_returns() {
+        assert!(has_value_return(Lang::Ts, "function f(){ return 1 }"));
+        assert!(!has_value_return(
+            Lang::Ts,
+            "function f(){ if (x) { return; } g() }"
+        ));
+        assert!(!has_value_return(
+            Lang::Ts,
+            "function f(){ g() // return 1\n}"
+        ));
+        assert!(!has_value_return(Lang::Python, "def f():\n    return\n"));
+        assert!(has_value_return(
+            Lang::Python,
+            "def f():\n    return None\n"
+        ));
+    }
+}

@@ -766,6 +766,20 @@ fn classify_params(types: &[(String, Option<String>)]) -> Vec<Result<String, Str
     let lens = |out: &[Option<Result<String, String>>], i: usize| -> bool {
         out[i].is_none() && is_integer(&types[i].0)
     };
+    // A parameter named like a count right after the pointer: `(int *xs, int n)`.
+    let length_follows = |i: usize| {
+        i + 1 < types.len()
+            && is_integer(&types[i + 1].0)
+            && types[i + 1].1.as_deref().is_some_and(|len| {
+                // `n` is a count only after something that is plainly an array (`xs`, `buf`):
+                // `(int *num, int *den, int64_t n, int64_t d)` has no array in it.
+                lengthy(len)
+                    || (matches!(
+                        len.to_ascii_lowercase().as_str(),
+                        "n" | "cap" | "num" | "total"
+                    ) && types[i].1.as_deref().is_some_and(arrayish))
+            })
+    };
     for (i, (ty, _)) in types.iter().enumerate() {
         if let Some((base, true)) = pointee(ty)
             && base == "char"
@@ -811,6 +825,20 @@ fn classify_params(types: &[(String, Option<String>)]) -> Vec<Result<String, Str
             out[j] = Some(Ok(format!("len:{i}")));
         }
     }
+    // A string and its length (`const char *s, size_t len`), the length not belonging to a buffer
+    // before it: the original reads `len` bytes, which need not end at the NUL, and an
+    // independent random length reads past the literal.
+    for (i, (ty, _)) in types.iter().enumerate() {
+        if matches!(&out[i], Some(Ok(k)) if k == "string")
+            && length_follows(i)
+            && out[i + 1].is_none()
+        {
+            out[i] = Some(Err(format!(
+                "passes a string (`{ty}`) and its length (`{}`) as separate parameters",
+                types[i + 1].1.as_deref().unwrap_or("len")
+            )));
+        }
+    }
     for (i, (ty, _)) in types.iter().enumerate() {
         if out[i].is_some() || !is_char_pointer_pointer(ty) {
             continue;
@@ -839,13 +867,37 @@ fn classify_params(types: &[(String, Option<String>)]) -> Vec<Result<String, Str
                 Some((base, false)) if BYTE_TYPES.contains(&base.as_str()) => Err(format!(
                     "writes to a buffer (`{ty}`) whose size is not a parameter"
                 )),
+                // `(int *xs, int n)` is an array and its length, not one cell the function writes.
                 Some((base, false)) if scalar(&base).is_some_and(|(d, ..)| d != "void") => {
-                    Ok("out".into())
+                    match types.iter().position(|(t, _)| std::ptr::eq(t, ty)) {
+                        Some(i) if length_follows(i) => Err(format!(
+                            "passes an array (`{ty}`) and its length (`{}`) as separate parameters",
+                            types[i + 1].1.as_deref().unwrap_or("n")
+                        )),
+                        _ => Ok("out".into()),
+                    }
                 }
                 _ => classify(ty),
             })
         })
         .collect()
+}
+
+/// Whether a parameter name says it holds a count of elements or bytes.
+fn lengthy(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == "nmemb" || n.contains("len") || n.contains("size") || n.contains("count")
+}
+
+/// Whether a pointer parameter's name says it is an array or a buffer.
+fn arrayish(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    (n.len() > 1 && n.ends_with('s'))
+        || [
+            "arr", "buf", "data", "list", "vec", "elem", "items", "values", "src", "dst",
+        ]
+        .iter()
+        .any(|k| n.contains(k))
 }
 
 /// Whether `c_type` is `char **` or `const char **`.
@@ -1014,6 +1066,10 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
                 "unknown".into()
             }),
         };
+        if blocker.is_none() {
+            let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+            blocker = super::effects::reason(super::Lang::C, &names, text(node, source));
+        }
         out.push(ExportedFn {
             name,
             file: path.to_string(),
@@ -1193,6 +1249,30 @@ mod tests {
         assert!(found[4].blocker.as_deref().unwrap().contains("pointer"));
         assert!(found[5].blocker.as_deref().unwrap().contains("variadic"));
         assert!(defines_main(source));
+    }
+
+    #[test]
+    fn an_array_pointer_and_a_string_with_a_length_stay_in_c() {
+        // One-cell outs for an array read out of bounds, and a random length over a literal reads
+        // past it: both recorded as garbage and `SIGSEGV`, so the functions are kept.
+        let found = exports(
+            "a.c",
+            "int sum_arr(int *xs, int n) { return xs[0] + n; }\n\
+             void double_all(int *xs, int n) { xs[0] *= 2; }\n\
+             int count_a(const char *s, size_t len) { return (int)len; }\n\
+             void swap(int *a, int *b) { int t = *a; *a = *b; *b = t; }\n",
+        );
+        for f in &found[..3] {
+            assert!(
+                f.blocker
+                    .as_deref()
+                    .is_some_and(|b| b.contains("separate parameters")),
+                "{}: {:?}",
+                f.name,
+                f.blocker
+            );
+        }
+        assert_eq!(found[3].blocker, None);
     }
 
     #[test]

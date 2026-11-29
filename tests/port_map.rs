@@ -332,6 +332,13 @@ fn unrecorded_port_is_marked_not_recorded() {
     assert!(md.contains("none recorded yet."), "{md}");
 
     let m = Manifest::load(&crate_dir).unwrap();
+    // A recording is its cases plus the fingerprint over them; the fingerprint alone, with the
+    // cases gone, is a recording that cannot be trusted.
+    std::fs::write(
+        crate_dir.join(rust_anything::harness::CASES),
+        "{\"fn\":\"words\",\"args\":[\"a b\"],\"ok\":[\"a\",\"b\"]}\n",
+    )
+    .unwrap();
     recording::save_fingerprint(&crate_dir, &m, None).unwrap();
     let map = port_map::map(&repo, &[]).unwrap();
     assert!(map.ports[0].recorded);
@@ -393,4 +400,56 @@ fn map_footer_includes_passed_root_and_omits_commit_hint_on_stdout() {
     );
 
     let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn map_check_fails_for_a_recording_whose_fingerprint_file_is_gone() {
+    // Deleting recorded-from.json used to read as "recorded before fingerprints": `map --check`
+    // said nothing changed, while the stale and edited-recording checks were off.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mini");
+    let repo = std::env::temp_dir().join(format!("rust-anything-map-gone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    copy_dir(&fixture, &repo);
+    let crate_dir = repo.join("rust/util-rs");
+    bridge::bridge(&bridge::Options {
+        root: &repo,
+        unit: "packages/a/src/util.ts",
+        kind: None,
+        out: Some(crate_dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    std::fs::write(
+        crate_dir.join("cases.jsonl"),
+        "{\"fn\":\"count\",\"args\":[\"a b\"],\"ok\":1}\n",
+    )
+    .unwrap();
+    let m = Manifest::load(&crate_dir).unwrap();
+    recording::save_fingerprint(&crate_dir, &m, None).unwrap();
+    let map = port_map::map(&repo, &[]).unwrap();
+    assert_eq!((map.changed(), map.untrusted()), (0, 0), "{map:#?}");
+
+    std::fs::remove_file(crate_dir.join("recorded-from.json")).unwrap();
+    let map = port_map::map(&repo, &[]).unwrap();
+    assert_eq!(map.changed(), 0, "the original did not change");
+    assert_eq!(map.untrusted(), 1, "{map:#?}");
+    let md = port_map::markdown(&map);
+    assert!(md.contains("1 recording cannot be trusted"), "{md}");
+    assert!(
+        md.contains("**cannot be trusted**: `rust-anything record rust/util-rs`"),
+        "{md}"
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+        .args(["map", "--check"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "map --check must fail");
+    std::fs::remove_dir_all(&repo).unwrap();
 }

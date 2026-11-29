@@ -72,7 +72,7 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     runs-on: macos-latest
     env:
-      RUST_ANYTHING_REQUIRE: node,python3,go,ruby,java,cc,cargo,pwsh
+      RUST_ANYTHING_REQUIRE: node,python3,go,ruby,java,cc,cargo,pwsh,swiftc
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

@@ -177,5 +177,6 @@
       "function": "word_count",
       "param": "text"
     }
-  ]
+  ],
+  "legacy_recording": true
 }
