@@ -608,12 +608,143 @@ fn is_type_node(kind: &str) -> bool {
 }
 
 /// Collect the exports of one Kotlin declaration container (top level or an `object`).
+/// The mutable global state a Kotlin file declares: a top-level `var`, and a `var` inside an
+/// `object` (a singleton) or a `companion object`. Both are one value the original owns and
+/// changes, which a port cannot share with it (issue #745's remaining part).
+///
+/// A file-level `val` and an `object`'s `val` are not state: they cannot change after the file
+/// initialises them.
+struct MutableState {
+    /// Names usable without an owner: a top-level `var`, and an `object`'s `var` inside that object.
+    bare: Vec<String>,
+    /// `Object.name`, for a `var` of a named `object`.
+    qualified: Vec<String>,
+}
+
+impl MutableState {
+    fn of(root: Node<'_>, source: &str) -> Self {
+        let mut bare = Vec::new();
+        let mut qualified = Vec::new();
+        for child in named_children(root) {
+            match child.kind() {
+                "property_declaration" if is_var(child, source) => {
+                    if let Some(name) = declared_name(child, source) {
+                        bare.push(name);
+                    }
+                }
+                "object_declaration" => {
+                    let Some(name) = child.child_by_field_name("name") else {
+                        continue;
+                    };
+                    let object = text(name, source).to_string();
+                    for member in named_children(child) {
+                        if member.kind() != "class_body" {
+                            continue;
+                        }
+                        for field in named_children(member) {
+                            if field.kind() != "property_declaration" || !is_var(field, source) {
+                                continue;
+                            }
+                            let Some(field_name) = declared_name(field, source) else {
+                                continue;
+                            };
+                            qualified.push(format!("{object}.{field_name}"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Self { bare, qualified }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bare.is_empty() && self.qualified.is_empty()
+    }
+
+    /// Why a function that reads or writes this state stays in the original.
+    ///
+    /// A local declaration or a parameter of the same name hides it, so those names are collected
+    /// first and never count as a read of the file's state.
+    fn touched_by(&self, function: Node<'_>, source: &str) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut hidden: Vec<String> = Vec::new();
+        syntax::walk(function, |node| match node.kind() {
+            "parameter" | "property_declaration" | "variable_declaration" => {
+                if let Some(name) = declared_name(node, source) {
+                    hidden.push(name);
+                }
+            }
+            "lambda_parameters" => {
+                syntax::walk(node, |p| {
+                    if p.kind() == "identifier" {
+                        hidden.push(text(p, source).to_string());
+                    }
+                });
+            }
+            _ => {}
+        });
+        let mut hit = None;
+        syntax::walk(function, |node| {
+            if hit.is_some() {
+                return;
+            }
+            match node.kind() {
+                "navigation_expression" => {
+                    let written: String = text(node, source).split_whitespace().collect();
+                    if let Some(name) = self.qualified.iter().find(|q| **q == written) {
+                        hit = Some(format!("touches the object variable `{name}`"));
+                    }
+                }
+                "identifier" => {
+                    let name = text(node, source);
+                    if hidden.iter().any(|h| h == name) {
+                        return;
+                    }
+                    if self.bare.iter().any(|b| b == name) {
+                        hit = Some(format!("touches the top-level variable `{name}`"));
+                    }
+                }
+                _ => {}
+            }
+        });
+        hit
+    }
+}
+
+/// Whether a `property_declaration` starts with `var`; `val` cannot change.
+fn is_var(property: Node<'_>, source: &str) -> bool {
+    text(property, source)
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word == "var")
+}
+
+/// The name a `property_declaration`, `variable_declaration` or `parameter` declares: its `name`
+/// field when the grammar sets one, else the first identifier below it (`var topCount = 0` keeps
+/// the name in a `variable_declaration`, not in a field).
+fn declared_name(node: Node<'_>, source: &str) -> Option<String> {
+    if let Some(name) = node.child_by_field_name("name") {
+        return Some(text(name, source).to_string());
+    }
+    let mut found = None;
+    syntax::walk(node, |n| {
+        if found.is_none() && matches!(n.kind(), "identifier" | "simple_identifier") {
+            found = Some(text(n, source).to_string());
+        }
+    });
+    found
+}
+
 fn collect(
     container: Node<'_>,
     source: &str,
     owner: &str,
     path: &str,
     default_static: bool,
+    state: &MutableState,
     out: &mut Vec<ExportedFn>,
 ) {
     let children = named_children(container);
@@ -757,6 +888,9 @@ fn collect(
         if blocker.is_none() {
             blocker = super::reads_singleton(&calls);
         }
+        if blocker.is_none() {
+            blocker = state.touched_by(function, source);
+        }
         out.push(ExportedFn {
             name,
             file: path.to_string(),
@@ -854,11 +988,20 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
         None => class.to_string(),
     };
     let mut out = Vec::new();
+    let state = MutableState::of(root, source);
     for child in named_children(root) {
         match child.kind() {
             "function_declaration" => {
                 // Top-level function: JVM owner is `<File>Kt`, or `@file:JvmName`.
-                collect(child, source, &owner(&top_class), path, true, &mut out);
+                collect(
+                    child,
+                    source,
+                    &owner(&top_class),
+                    path,
+                    true,
+                    &state,
+                    &mut out,
+                );
             }
             "object_declaration" => {
                 let Some(name) = child.child_by_field_name("name") else {
@@ -870,6 +1013,7 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
                     &owner(text(name, source)),
                     path,
                     false,
+                    &state,
                     &mut out,
                 );
             }
@@ -891,11 +1035,12 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
                                         &owner(text(nested, source)),
                                         path,
                                         false,
+                                        &state,
                                         &mut out,
                                     );
                                 }
                             } else if decl.kind() == "companion_object" {
-                                collect(decl, source, &class_owner, path, false, &mut out);
+                                collect(decl, source, &class_owner, path, false, &state, &mut out);
                             }
                         }
                     }
@@ -935,6 +1080,46 @@ pub fn receiver(f: &ExportedFn) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_function_that_touches_a_top_level_or_object_var_stays_in_kotlin() {
+        // Issue #745, remaining part: Kotlin top-level and `object` vars (amended by the
+        // maintainer's update on the issue).
+        let source = "package a\n\
+             \n\
+             var topCount = 0\n\
+             val fixed = 1\n\
+             \n\
+             object Config {\n\
+             var token = \"\"\n\
+             val name = \"x\"\n\
+             }\n\
+             \n\
+             fun bump(): Int { topCount = topCount + 1; return topCount }\n\
+             fun stamp(): String { Config.token = \"t\"; return Config.token }\n\
+             fun plain(n: Int): Int { val topCount = n; return topCount + fixed }\n";
+        let fns = exports("src/a/Store.kt", source);
+        let reason = |name: &str| {
+            fns.iter()
+                .find(|f| f.name == name)
+                .and_then(|f| f.blocker.clone())
+        };
+        assert_eq!(
+            reason("bump").as_deref(),
+            Some("touches the top-level variable `topCount`"),
+            "{fns:?}"
+        );
+        assert_eq!(
+            reason("stamp").as_deref(),
+            Some("touches the object variable `Config.token`"),
+            "{fns:?}"
+        );
+        assert_eq!(
+            reason("plain"),
+            None,
+            "a local `val` of the same name hides the top-level var, and a `val` is not state"
+        );
+    }
 
     #[test]
     fn a_primitive_array_is_named_with_the_reason_the_wire_gives() {
