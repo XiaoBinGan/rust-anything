@@ -537,8 +537,9 @@ enum Cmd {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum AppCmd {
-    /// Run the original CLI on cases (its own examples, `--inputs`, semantic traps), twice
-    /// each, and store them as trycmd files in `<repo>/rust/app-cases/`.
+    /// Run the original CLI or server on cases (its own examples, `--inputs`, semantic traps),
+    /// twice each, and store them in `<repo>/rust/app-cases/`: trycmd files for a CLI, HTTP
+    /// cases in `http/` for a server.
     /// `rust-anything app record . -- python3 cli.py`
     Record {
         /// Repository root.
@@ -731,9 +732,11 @@ enum AppCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Scaffold `<repo>/rust/app`, the Rust binary that owns the CLI's entry point: a clap parser
-    /// for the recorded commands and flags, every command running the original until a unit is
-    /// wired. Builds it and replays the cases (100% passed, 100% fallback).
+    /// Scaffold `<repo>/rust/app`, the Rust entry point for a CLI, server or library. A CLI gets
+    /// a clap parser for the recorded commands and flags, every command running the original
+    /// until a unit is wired; a server gets an axum app that starts the original and proxies
+    /// every route no unit answers; a library gets a crate re-exporting each wired unit's port.
+    /// Builds it and replays the cases (100% passed, 100% fallback).
     FrontDoor {
         /// Repository root.
         #[arg(default_value = ".")]
@@ -1380,13 +1383,16 @@ fn run() -> Result<ExitCode> {
                 say!("{}", serde_json::to_string_pretty(&f)?);
             } else {
                 say!("Seed {} (replay with --seed {})", f.seed, f.seed);
-                say!(
-                    "{}/{} fresh cases match ({} round{})",
-                    f.passed,
-                    f.cases,
-                    f.rounds,
-                    if f.rounds == 1 { "" } else { "s" }
-                );
+                let rounds = format!("{} round{}", f.rounds, if f.rounds == 1 { "" } else { "s" });
+                if f.cases == 0 {
+                    // "0/0 fresh cases match" reads as a pass, and nothing was tested.
+                    say!(
+                        "No fresh cases ({rounds}): every case it generated is already in the \
+                         recording. Try a larger --cases or another --seed."
+                    );
+                } else {
+                    say!("{}/{} fresh cases match ({rounds})", f.passed, f.cases);
+                }
                 if !f.missing.is_empty() {
                     say!("Missing exports: {}", f.missing.join(", "));
                 }
@@ -1566,15 +1572,20 @@ fn run() -> Result<ExitCode> {
             if json {
                 say!("{}", serde_json::to_string_pretty(&on)?);
             } else {
-                say!(
-                    "On: {} {} in Rust",
-                    on.functions.join(", "),
-                    if on.functions.len() == 1 {
-                        "runs"
-                    } else {
-                        "run"
-                    }
-                );
+                if on.files.is_empty() {
+                    // As `disable` says for a unit that was not on: nothing was written.
+                    say!("{} was already on; nothing changed", on.crate_name);
+                } else {
+                    say!(
+                        "On: {} {} in Rust",
+                        on.functions.join(", "),
+                        if on.functions.len() == 1 {
+                            "runs"
+                        } else {
+                            "run"
+                        }
+                    );
+                }
                 for f in &on.files {
                     say!("  {}", f.display());
                 }
