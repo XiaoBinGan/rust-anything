@@ -1092,6 +1092,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_binary_body_counts_its_bytes_in_the_singular_for_one() {
+        // A one-byte binary body used to read "1 bytes" in the recording.
+        assert_eq!(body_text(&[0xff]), "(1 byte)");
+        assert_eq!(body_text(&[0xff, 0xfe]), "(2 bytes)");
+        // Text stays text, whatever its length.
+        assert_eq!(body_text(b"hi"), "hi");
+        assert_eq!(body_text(b""), "");
+    }
+
+    #[test]
     fn db_dump_lines_end_with_a_newline_on_every_os() {
         assert_eq!(dump_text(b"1 dave\r\n2 erin\r\n"), "1 dave\n2 erin\n");
         assert_eq!(dump_text(b"1 dave\n"), "1 dave\n");
