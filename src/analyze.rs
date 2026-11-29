@@ -257,6 +257,27 @@ fn compiled_hint() -> &'static str {
      visible behavior is a separate project"
 }
 
+/// The source files of *other* supported languages under `root`, by language: a repository is analysed
+/// as one language, and a file of another one is not a source file here. Counting them lets the plan
+/// say why a mixed folder came out empty instead of saying nothing.
+fn other_language_sources(root: &Path, lang: Lang) -> Vec<(Lang, usize)> {
+    use clap::ValueEnum;
+    let mut counts: BTreeMap<&'static str, (Lang, usize)> = BTreeMap::new();
+    for entry in crate::walk::builder(root).build().flatten() {
+        let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        for other in Lang::value_variants() {
+            if *other == lang || !other.extensions().contains(&ext) {
+                continue;
+            }
+            let slot = counts.entry(other.name()).or_insert((*other, 0));
+            slot.1 += 1;
+        }
+    }
+    counts.into_values().collect()
+}
+
 pub fn analyze(root: &Path) -> Result<Report> {
     analyze_opts(root, None)
 }
@@ -690,8 +711,27 @@ fn build(
                 if hidden == 1 { "is" } else { "are" },
             ));
         }
+        // A mixed folder: files of another language are there, but this plan is for `lang`, so they
+        // are not sources here. Saying so beats "No unit to port was found" with no reason.
+        let others = other_language_sources(root, lang);
+        if !others.is_empty() {
+            let listed: Vec<String> = others
+                .iter()
+                .map(|(other, n)| {
+                    format!("{} of {}", crate::report::count(*n, "file"), other.name())
+                })
+                .collect();
+            warnings.push(format!(
+                "no {} source file was analyzed, but {} under {}: one repository is analyzed as one \
+                 language, and passing `--lang` picks another",
+                lang.name(),
+                listed.join(", "),
+                root.display()
+            ));
+        }
         if hidden == 0
             && compiled == 0
+            && others.is_empty()
             && requested_lang.is_none()
             && Lang::detect_optional(root).is_none()
         {
