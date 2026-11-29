@@ -1279,7 +1279,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[test]
     fn a_parenthesised_receiver_and_a_type_name_are_told_apart() {
         // Fourth review of #1065: `(Config).token` reads the object's variable, and a return type is
         // not a read of a property with the same name.
@@ -1307,6 +1306,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn this_state_and_calls_are_told_apart_from_plain_reads() {
         // Third review of #1065: `this.token` inside the object, and `count()` not being a read.
         let source = "package a\n\
