@@ -629,7 +629,7 @@ struct MutVar {
 }
 
 impl MutableState {
-    fn of(root: Node<'_>, source: &str) -> Self {
+    fn of(root: Node<'_>, source: &str, package: Option<&str>) -> Self {
         let mut vars = Vec::new();
         for child in named_children(root) {
             match child.kind() {
@@ -640,6 +640,17 @@ impl MutableState {
                             name,
                             owner: None,
                         });
+                        if let Some(pkg) = package {
+                            // Kotlin also resolves a top-level property by its fully qualified name.
+                            vars.push(MutVar {
+                                qualified: format!(
+                                    "{pkg}.{}",
+                                    vars.last().map(|v| v.name.clone()).unwrap_or_default()
+                                ),
+                                name: String::new(),
+                                owner: None,
+                            });
+                        }
                     }
                 }
                 "object_declaration" => {
@@ -662,9 +673,16 @@ impl MutableState {
                             };
                             vars.push(MutVar {
                                 qualified: format!("{object}.{field_name}"),
-                                name: field_name,
+                                name: field_name.clone(),
                                 owner: Some(object.clone()),
                             });
+                            if let Some(pkg) = package {
+                                vars.push(MutVar {
+                                    qualified: format!("{pkg}.{object}.{field_name}"),
+                                    name: String::new(),
+                                    owner: Some(object.clone()),
+                                });
+                            }
                         }
                     }
                 }
@@ -701,8 +719,9 @@ impl MutableState {
         // Locals declared inside the body: they hide the file's value from their own offset on.
         let mut locals: Vec<(String, usize)> = Vec::new();
         syntax::walk(function, |node| match node.kind() {
-            "property_declaration" | "variable_declaration" if node != function => {
-                if let Some(name) = declared_name(node, source) {
+            // Only the declaration: walking its identifier would also collect the initializer's reads.
+            "property_declaration" => {
+                if let Some(name) = property_name(node, source) {
                     locals.push((name, node.start_byte()));
                 }
             }
@@ -741,6 +760,10 @@ impl MutableState {
                     }
                 }
                 "identifier" => {
+                    // A declaration's own name is not a read of a same-named property.
+                    if is_declaration_name(node) {
+                        return;
+                    }
                     // A selector inside `x.name` is not a bare reference to `name`.
                     if node
                         .parent()
@@ -766,6 +789,50 @@ impl MutableState {
             }
         });
         hit
+    }
+}
+
+/// The name a `property_declaration` declares: its `variable_declaration`'s first identifier.
+fn property_name(property: Node<'_>, source: &str) -> Option<String> {
+    for child in named_children(property) {
+        if child.kind() != "variable_declaration" {
+            continue;
+        }
+        return named_children(child)
+            .into_iter()
+            .find(|c| matches!(c.kind(), "identifier" | "simple_identifier"))
+            .map(|n| text(n, source).to_string());
+    }
+    // With an annotation the grammar nests the declaration differently; the name is still the first
+    // identifier that is not inside the annotation.
+    let mut found = None;
+    syntax::walk(property, |n| {
+        if found.is_some() || n.kind() == "annotation" {
+            return;
+        }
+        if matches!(n.kind(), "identifier" | "simple_identifier") {
+            found = Some(text(n, source).to_string());
+        }
+    });
+    found
+}
+
+/// Whether `node` is the name a declaration gives its subject: `fun count()`, `var count`, or a
+/// parameter. Reading such a name is not a read of a property that happens to share it.
+fn is_declaration_name(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        "function_declaration" | "parameter" => parent
+            .child_by_field_name("name")
+            .is_some_and(|name| name == node),
+        // `variable_declaration` carries no `name` field: its first identifier is the name.
+        "variable_declaration" => named_children(parent)
+            .into_iter()
+            .find(|c| matches!(c.kind(), "identifier" | "simple_identifier"))
+            .is_some_and(|first| first == node),
+        _ => false,
     }
 }
 
@@ -798,9 +865,25 @@ fn declared_name(node: Node<'_>, source: &str) -> Option<String> {
     if let Some(name) = node.child_by_field_name("name") {
         return Some(text(name, source).to_string());
     }
+    // `@JvmField var count = 0`: the first identifier of the line is inside the annotation, so the
+    // name comes from the declaration itself. Modifiers and annotations carry no name.
+    for child in named_children(node) {
+        if matches!(child.kind(), "annotation" | "modifiers") {
+            continue;
+        }
+        if let Some(name) = child.child_by_field_name("name") {
+            return Some(text(name, source).to_string());
+        }
+        if matches!(child.kind(), "identifier" | "simple_identifier") {
+            return Some(text(child, source).to_string());
+        }
+    }
     let mut found = None;
     syntax::walk(node, |n| {
-        if found.is_none() && matches!(n.kind(), "identifier" | "simple_identifier") {
+        if found.is_some() || matches!(n.kind(), "annotation") {
+            return;
+        }
+        if matches!(n.kind(), "identifier" | "simple_identifier") {
             found = Some(text(n, source).to_string());
         }
     });
@@ -1061,7 +1144,8 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
         None => class.to_string(),
     };
     let mut out = Vec::new();
-    let state = MutableState::of(root, source);
+    let package = package_name_in(root, source);
+    let state = MutableState::of(root, source, package.as_deref());
     for child in named_children(root) {
         match child.kind() {
             "function_declaration" => {
@@ -1155,6 +1239,35 @@ mod tests {
     use super::*;
 
     #[test]
+    #[test]
+    fn a_package_qualified_name_and_a_annotation_resolve_to_the_same_var() {
+        // The three points of #1065's second review: `a.count`, a function named like a var, and a
+        // name taken from an annotation instead of the declaration.
+        let source = "package a\n\
+             \n\
+             var count = 0\n\
+             \n\
+             fun qualified(): Int = a.count\n\
+             fun named(): Int { return count }\n\
+";
+        let fns = exports("src/a/Pkg.kt", source);
+        let reason = |name: &str| {
+            fns.iter()
+                .find(|f| f.name == name)
+                .and_then(|f| f.blocker.clone())
+        };
+        assert_eq!(
+            reason("qualified").as_deref(),
+            Some("reads app state (`a.count`)"),
+            "a package-qualified top-level var: {fns:?}"
+        );
+        assert_eq!(
+            reason("named").as_deref(),
+            Some("reads app state (`count`)"),
+            "a function named like a var still reads it: {fns:?}"
+        );
+    }
+
     fn state_is_matched_the_way_kotlin_scopes_it() {
         // The six points of #1065's review, one case each.
         let source = "package a\n\
