@@ -750,6 +750,16 @@ impl MutableState {
                     let Some(receiver) = written.split_once('.').map(|(r, _)| r) else {
                         return;
                     };
+                    // `this.token` inside `object Config` is that object's own variable.
+                    if receiver == "this"
+                        && let Some(field) = written.split_once('.').map(|(_, f)| f)
+                        && let Some(var) = self.vars.iter().find(|v| {
+                            v.name == field && v.owner.is_some() && v.owner.as_deref() == owner
+                        })
+                    {
+                        hit = Some(super::reads_app_state(&format!("`{}`", var.qualified)));
+                        return;
+                    }
                     // `local.token` is not the object's variable when `local` is a parameter or a
                     // local declared above it.
                     if hides(receiver, node.start_byte()) {
@@ -761,7 +771,7 @@ impl MutableState {
                 }
                 "identifier" => {
                     // A declaration's own name is not a read of a same-named property.
-                    if is_declaration_name(node) {
+                    if is_declaration_name(node) || is_call_name(node) {
                         return;
                     }
                     // A selector inside `x.name` is not a bare reference to `name`.
@@ -815,6 +825,16 @@ fn property_name(property: Node<'_>, source: &str) -> Option<String> {
         }
     });
     found
+}
+
+/// Whether `node` is what a call calls: `count()` is a function, not a read of a `var count`.
+fn is_call_name(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|parent| {
+        matches!(parent.kind(), "call_expression")
+            && named_children(parent)
+                .first()
+                .is_some_and(|callee| *callee == node)
+    })
 }
 
 /// Whether `node` is the name a declaration gives its subject: `fun count()`, `var count`, or a
@@ -1239,6 +1259,37 @@ mod tests {
     use super::*;
 
     #[test]
+    #[test]
+    fn this_state_and_calls_are_told_apart_from_plain_reads() {
+        // Third review of #1065: `this.token` inside the object, and `count()` not being a read.
+        let source = "package a\n\
+             \n\
+             var count = 0\n\
+             \n\
+             object Config {\n\
+             var token = \"\"\n\
+             @JvmStatic fun own(): String = this.token\n\
+             @JvmStatic fun call(): Int = sizeOf()\n\
+             private fun sizeOf(): Int = 1\n\
+             }\n";
+        let fns = exports("src/a/Third.kt", source);
+        let reason = |name: &str| {
+            fns.iter()
+                .find(|f| f.name == name)
+                .and_then(|f| f.blocker.clone())
+        };
+        assert_eq!(
+            reason("own").as_deref(),
+            Some("reads app state (`Config.token`)"),
+            "`this.token` is the object's variable: {fns:?}"
+        );
+        let call = reason("call").unwrap_or_default();
+        assert!(
+            !call.contains("reads app state"),
+            "a call is not a read of a `var` of the same name: {call}"
+        );
+    }
+
     fn a_package_qualified_name_and_a_annotation_resolve_to_the_same_var() {
         // The three points of #1065's second review: `a.count`, a function named like a var, and a
         // name taken from an annotation instead of the declaration.
