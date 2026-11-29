@@ -615,28 +615,40 @@ fn is_type_node(kind: &str) -> bool {
 /// A file-level `val` and an `object`'s `val` are not state: they cannot change after the file
 /// initialises them.
 struct MutableState {
-    /// Names usable without an owner: a top-level `var`, and an `object`'s `var` inside that object.
-    bare: Vec<String>,
-    /// `Object.name`, for a `var` of a named `object`.
-    qualified: Vec<String>,
+    /// A top-level `var`, or an `object`'s `var` (with the object that owns it so a bare name only
+    /// counts inside that object).
+    vars: Vec<MutVar>,
+}
+
+struct MutVar {
+    /// The name as written, and `Object.name` for the qualified form.
+    name: String,
+    qualified: String,
+    /// The `object` that owns it, when it is not a top-level `var`.
+    owner: Option<String>,
 }
 
 impl MutableState {
     fn of(root: Node<'_>, source: &str) -> Self {
-        let mut bare = Vec::new();
-        let mut qualified = Vec::new();
+        let mut vars = Vec::new();
         for child in named_children(root) {
             match child.kind() {
                 "property_declaration" if is_var(child, source) => {
                     if let Some(name) = declared_name(child, source) {
-                        bare.push(name);
+                        vars.push(MutVar {
+                            qualified: name.clone(),
+                            name,
+                            owner: None,
+                        });
                     }
                 }
                 "object_declaration" => {
-                    let Some(name) = child.child_by_field_name("name") else {
+                    let Some(object) = child
+                        .child_by_field_name("name")
+                        .map(|n| text(n, source).to_string())
+                    else {
                         continue;
                     };
-                    let object = text(name, source).to_string();
                     for member in named_children(child) {
                         if member.kind() != "class_body" {
                             continue;
@@ -648,44 +660,66 @@ impl MutableState {
                             let Some(field_name) = declared_name(field, source) else {
                                 continue;
                             };
-                            qualified.push(format!("{object}.{field_name}"));
+                            vars.push(MutVar {
+                                qualified: format!("{object}.{field_name}"),
+                                name: field_name,
+                                owner: Some(object.clone()),
+                            });
                         }
                     }
                 }
                 _ => {}
             }
         }
-        Self { bare, qualified }
+        Self { vars }
     }
 
     fn is_empty(&self) -> bool {
-        self.bare.is_empty() && self.qualified.is_empty()
+        self.vars.is_empty()
     }
 
-    /// Why a function that reads or writes this state stays in the original.
+    /// Why a function that reads or writes this state stays in the original, in the shared
+    /// `reads app state (…)` form the other languages use.
     ///
-    /// A local declaration or a parameter of the same name hides it, so those names are collected
-    /// first and never count as a read of the file's state.
-    fn touched_by(&self, function: Node<'_>, source: &str) -> Option<String> {
+    /// A parameter hides the file's value for the whole body; a local declaration hides it from its
+    /// own line onwards. `owner` is the `object` the function is declared in, where the object's own
+    /// `var`s are reachable by bare name.
+    fn touched_by(&self, function: Node<'_>, source: &str, owner: Option<&str>) -> Option<String> {
         if self.is_empty() {
             return None;
         }
-        let mut hidden: Vec<String> = Vec::new();
+        let mut parameters: Vec<String> = Vec::new();
+        if let Some(list) = function.child_by_field_name("parameters") {
+            syntax::walk(list, |node| {
+                if node.kind() == "parameter"
+                    && let Some(name) = declared_name(node, source)
+                {
+                    parameters.push(name);
+                }
+            });
+        }
+        // Locals declared inside the body: they hide the file's value from their own offset on.
+        let mut locals: Vec<(String, usize)> = Vec::new();
         syntax::walk(function, |node| match node.kind() {
-            "parameter" | "property_declaration" | "variable_declaration" => {
+            "property_declaration" | "variable_declaration" if node != function => {
                 if let Some(name) = declared_name(node, source) {
-                    hidden.push(name);
+                    locals.push((name, node.start_byte()));
                 }
             }
             "lambda_parameters" => {
                 syntax::walk(node, |p| {
                     if p.kind() == "identifier" {
-                        hidden.push(text(p, source).to_string());
+                        locals.push((text(p, source).to_string(), p.start_byte()));
                     }
                 });
             }
             _ => {}
         });
+        let hides = |name: &str, at: usize| {
+            parameters.iter().any(|p| p == name)
+                || locals.iter().any(|(l, offset)| l == name && *offset < at)
+        };
+
         let mut hit = None;
         syntax::walk(function, |node| {
             if hit.is_some() {
@@ -694,17 +728,38 @@ impl MutableState {
             match node.kind() {
                 "navigation_expression" => {
                     let written: String = text(node, source).split_whitespace().collect();
-                    if let Some(name) = self.qualified.iter().find(|q| **q == written) {
-                        hit = Some(format!("touches the object variable `{name}`"));
+                    let Some(receiver) = written.split_once('.').map(|(r, _)| r) else {
+                        return;
+                    };
+                    // `local.token` is not the object's variable when `local` is a parameter or a
+                    // local declared above it.
+                    if hides(receiver, node.start_byte()) {
+                        return;
+                    }
+                    if let Some(var) = self.vars.iter().find(|v| v.qualified == written) {
+                        hit = Some(super::reads_app_state(&format!("`{}`", var.qualified)));
                     }
                 }
                 "identifier" => {
-                    let name = text(node, source);
-                    if hidden.iter().any(|h| h == name) {
+                    // A selector inside `x.name` is not a bare reference to `name`.
+                    if node
+                        .parent()
+                        .is_some_and(|p| p.kind() == "navigation_expression")
+                        && node
+                            .parent()
+                            .and_then(|p| named_children(p).into_iter().nth(1))
+                            .is_some_and(|second| second == node)
+                    {
                         return;
                     }
-                    if self.bare.iter().any(|b| b == name) {
-                        hit = Some(format!("touches the top-level variable `{name}`"));
+                    let name = text(node, source);
+                    if hides(name, node.start_byte()) {
+                        return;
+                    }
+                    if let Some(var) = self.vars.iter().find(|v| {
+                        v.name == name && (v.owner.is_none() || v.owner.as_deref() == owner)
+                    }) {
+                        hit = Some(super::reads_app_state(&format!("`{}`", var.name)));
                     }
                 }
                 _ => {}
@@ -714,12 +769,26 @@ impl MutableState {
     }
 }
 
-/// Whether a `property_declaration` starts with `var`; `val` cannot change.
+/// The `object` a container declares its functions in, when it is one: `object Config { fun f() }`
+/// reaches `Config`'s own `var`s by bare name.
+fn owner_of<'s>(container: Node<'_>, source: &'s str) -> Option<&'s str> {
+    match container.kind() {
+        "object_declaration" | "companion_object" => container
+            .child_by_field_name("name")
+            .map(|n| text(n, source)),
+        _ => None,
+    }
+}
+
+/// Whether a `property_declaration` declares a `var`: the keyword comes after any modifiers and
+/// annotations, so the whole line is checked, and a lone `val` is what says it cannot change.
 fn is_var(property: Node<'_>, source: &str) -> bool {
-    text(property, source)
-        .split_whitespace()
-        .next()
-        .is_some_and(|word| word == "var")
+    let line = text(property, source).lines().next().unwrap_or_default();
+    let words: Vec<&str> = line
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.contains(&"var") && !words.contains(&"val")
 }
 
 /// The name a `property_declaration`, `variable_declaration` or `parameter` declares: its `name`
@@ -889,7 +958,7 @@ fn collect(
             blocker = super::reads_singleton(&calls);
         }
         if blocker.is_none() {
-            blocker = state.touched_by(function, source);
+            blocker = state.touched_by(function, source, owner_of(container, source));
         }
         out.push(ExportedFn {
             name,
@@ -1082,6 +1151,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn state_is_matched_the_way_kotlin_scopes_it() {
+        // The six points of #1065's review, one case each.
+        let source = "package a\n\
+             \n\
+             var topCount = 0\n\
+             private var hidden = 1\n\
+             \n\
+             object Config {\n\
+             var token = \"\"\n\
+             @JvmStatic fun stamp(): String { token = \"t\"; return token }\n\
+             }\n\
+             \n\
+             fun later(): Int { val y = topCount; val topCount = 1; return y }\n\
+             fun shadowed(): Int { val topCount = 1; return topCount }\n\
+             fun other(c: Config): String { return c.token }\n\
+             fun selector(): Int { return listOf(topCount).size }\n\
+             fun modifier(): Int { return hidden }\n";
+        let fns = exports("src/a/Scope.kt", source);
+        let reason = |name: &str| {
+            fns.iter()
+                .find(|f| f.name == name)
+                .and_then(|f| f.blocker.clone())
+        };
+        assert_eq!(
+            reason("stamp").as_deref(),
+            Some("reads app state (`token`)"),
+            "a bare name inside the owning object: {fns:?}"
+        );
+        assert_eq!(
+            reason("later").as_deref(),
+            Some("reads app state (`topCount`)"),
+            "a local declared after the read does not hide it: {fns:?}"
+        );
+        assert_eq!(
+            reason("shadowed"),
+            None,
+            "a local declared before the read hides it: {fns:?}"
+        );
+        let other = reason("other").unwrap_or_default();
+        assert!(
+            !other.contains("reads app state"),
+            "`c.token` is a parameter's field, not the object's variable: {other}"
+        );
+        assert_eq!(
+            reason("modifier").as_deref(),
+            Some("reads app state (`hidden`)"),
+            "`private var` is still a var: {fns:?}"
+        );
+    }
+
+    #[test]
     fn a_function_that_touches_a_top_level_or_object_var_stays_in_kotlin() {
         // Issue #745, remaining part: Kotlin top-level and `object` vars (amended by the
         // maintainer's update on the issue).
@@ -1106,12 +1226,12 @@ mod tests {
         };
         assert_eq!(
             reason("bump").as_deref(),
-            Some("touches the top-level variable `topCount`"),
+            Some("reads app state (`topCount`)"),
             "{fns:?}"
         );
         assert_eq!(
             reason("stamp").as_deref(),
-            Some("touches the object variable `Config.token`"),
+            Some("reads app state (`Config.token`)"),
             "{fns:?}"
         );
         assert_eq!(
