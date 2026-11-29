@@ -275,6 +275,16 @@ fn other_language_sources(root: &Path, lang: Lang) -> Vec<(Lang, usize)> {
             if *other == lang || !other.extensions().contains(&ext) {
                 continue;
             }
+            // That language's own discovery skips its dependency tree and virtual environments, so
+            // counting those files would suggest a language that then finds nothing.
+            let skipped = other.skip_dirs();
+            if entry
+                .path()
+                .components()
+                .any(|c| skipped.contains(&c.as_os_str().to_string_lossy().as_ref()))
+            {
+                continue;
+            }
             let slot = counts.entry(other.name()).or_insert((*other, 0));
             slot.1 += 1;
         }
@@ -1337,6 +1347,22 @@ mod tests {
             dev_deps: Vec::new(),
             namespaces: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_virtual_environment_is_not_counted_as_python_sources() {
+        // Found by reviewing #1070: Python discovery skips `venv`, so counting `venv/lib/a.py` would
+        // tell a reader to pick Python, which then finds no source files at all.
+        let dir = std::env::temp_dir().join(format!("rust-anything-venv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("venv/lib")).unwrap();
+        std::fs::write(dir.join("venv/lib/a.py"), "x = 1\n").unwrap();
+        let others = other_language_sources(&dir, Lang::Ts);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            others.is_empty(),
+            "a virtual environment is not a source folder: {others:?}"
+        );
     }
 
     #[test]
