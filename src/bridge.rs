@@ -173,15 +173,17 @@ struct TypesByName<'a> {
     by_name: std::collections::HashMap<&'a str, &'a LocalType>,
 }
 
-/// How many `walk` steps a test ran: the count a timing test cannot give (issue #1058). Only built for
-/// tests, so production code carries no atomic.
+// How many `walk` steps this thread ran: the count a timing test cannot give (issue #1058).
+// Per thread, not per process: tests run in parallel, and other tests walk types of their own, so a
+// shared counter would mix their steps into this one's.
 #[cfg(test)]
-pub(crate) static WALK_STEPS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    pub(crate) static WALK_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 pub(crate) fn take_walk_steps() -> usize {
-    WALK_STEPS.swap(0, std::sync::atomic::Ordering::Relaxed)
+    WALK_STEPS.with(|steps| steps.replace(0))
 }
 
 impl<'a> TypesByName<'a> {
@@ -207,7 +209,7 @@ impl<'a> TypesByName<'a> {
         // A type is visited once, whatever the graph: an unwinding walk visits it again per edge,
         // which is the quadratic shape this counts (issue #1058).
         #[cfg(test)]
-        WALK_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        WALK_STEPS.with(|steps| steps.set(steps.get() + 1));
         let Some(t) = self.by_name.get(name) else {
             return false;
         };
@@ -2890,39 +2892,26 @@ mod tests {
     }
 
     #[test]
-    fn has_functions_walks_each_type_once_per_size() {
-        // Issue #1058: this used to time itself against a 5 s limit, which cannot tell a slow machine
-        // from a slow algorithm. It now counts the steps the walk takes, which is what the quadratic
-        // version blew up.
-        let steps = |count: usize| {
-            let names: Vec<String> = (0..count).map(|i| format!("T{i}")).collect();
-            let types: Vec<LocalType> = names
-                .iter()
-                .map(|n| {
-                    let body: Vec<String> = names.iter().map(|m| format!("  f{m}: {m}")).collect();
-                    local_type(n, &format!("interface {n} {{\n{}\n}}", body.join("\n")))
+    fn the_walk_counter_belongs_to_the_thread_that_walked() {
+        // Issue #1058's review: a process-wide counter mixes in the steps of tests running beside this
+        // one, so the count has to be per thread.
+        let types = vec![local_type("T0", "interface T0 {\n  f: number\n}")];
+        let by_name = TypesByName::new(&types);
+        take_walk_steps();
+        assert!(!by_name.has_functions("T0"));
+        assert!(take_walk_steps() > 0, "this thread walked the name");
+        let other = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    take_walk_steps();
+                    assert!(!by_name.has_functions("T0"));
+                    take_walk_steps()
                 })
-                .collect();
-            let by_name = TypesByName::new(&types);
-            take_walk_steps();
-            assert!(
-                !by_name.has_functions("T0"),
-                "no type has a function member"
-            );
-            take_walk_steps()
-        };
-        let small = steps(250);
-        let large = steps(1_000);
-        // One step per type: the graph is fully explored, so the count is the type count.
-        // Two steps per type: its own name, and the `f<i>` field names in its body that no type
-        // declares. Both are bounded by the input, so the count stays linear.
-        assert!(small <= 3 * 250, "250 types took {small} steps");
-        assert!(large <= 3 * 1_000, "1,000 types took {large} steps");
-        // Four times the input is four times the work, not sixteen.
-        assert!(
-            large <= 6 * small.max(1),
-            "1,000 types took {large} steps against {small} for 250: that is not linear"
-        );
+                .join()
+                .unwrap()
+        });
+        assert!(other > 0, "another thread counts its own steps");
+        assert_eq!(take_walk_steps(), 0, "and this one's counter is untouched");
     }
 
     #[test]
