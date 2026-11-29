@@ -18,7 +18,7 @@ fn language() -> tree_sitter::Language {
     tree_sitter_python::LANGUAGE.into()
 }
 
-const SKIP_DIRS: &[&str] = &[
+pub(crate) const SKIP_DIRS: &[&str] = &[
     "node_modules",
     "venv",
     ".venv",
