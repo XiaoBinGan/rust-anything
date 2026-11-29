@@ -217,44 +217,57 @@ pub fn shadow(crate_dir: &Path, out: Option<&Path>) -> Result<ShadowOutcome> {
          \x20 report = handler\n\
          }}\n\
          {codec}\n\
-         function compare(name: string, args: unknown[], expected: unknown, actual: unknown): void {{\n\
-         \x20 const want = {{ ok: enc(expected) }}\n\
+         function compare(name: string, args: unknown[], want: unknown, actual: unknown): void {{\n\
          \x20 if (!same(want, actual)) {{\n\
          \x20   shadowStats.mismatches++\n\
          \x20   report({{ fn: name, args, expected: want, actual }})\n\
          \x20 }}\n\
          }}\n\
-         function check(name: string, args: unknown[], expected: unknown, run: () => unknown): void {{\n\
+         function check(name: string, args: unknown[], want: unknown, run: () => unknown): void {{\n\
          \x20 shadowStats.calls++\n\
          \x20 let result: unknown\n\
          \x20 try {{\n\
          \x20   result = run()\n\
          \x20 }}\n\
          \x20 catch (error) {{\n\
-         \x20   return compare(name, args, expected, {{ error: String((error as Error)?.message ?? error) }})\n\
+         \x20   return compare(name, args, want, {{ error: String((error as Error)?.message ?? error) }})\n\
          \x20 }}\n\
          \x20 // An async port: compare when it settles; callers never wait for Rust.\n\
          \x20 if (result && typeof (result as any).then === 'function') {{\n\
          \x20   (result as Promise<unknown>).then(\n\
-         \x20     value => compare(name, args, expected, {{ ok: enc(value) }}),\n\
-         \x20     error => compare(name, args, expected, {{ error: String(error?.message ?? error) }}),\n\
+         \x20     value => compare(name, args, want, {{ ok: enc(value) }}),\n\
+         \x20     error => compare(name, args, want, {{ error: String(error?.message ?? error) }}),\n\
          \x20   )\n\
          \x20   return\n\
          \x20 }}\n\
-         \x20 compare(name, args, expected, {{ ok: enc(result) }})\n\
+         \x20 compare(name, args, want, {{ ok: enc(result) }})\n\
+         }}\n\
+         function thrown(error: unknown): {{ error: string }} {{\n\
+         \x20 return {{ error: String((error as Error)?.message ?? error) }}\n\
          }}\n\
          function call(name: string, legacy: any, args: unknown[]): any {{\n\
          \x20 if (mode === 'old' || !native) return legacy(...args)\n\
          \x20 if (mode === 'new') return native[name](...args)\n\
-         \x20 // The original's result is always what callers get; it runs first and may throw.\n\
-         \x20 const expected = legacy(...args)\n\
+         \x20 // The original's result is always what callers get; it runs first and may throw, and then\n\
+         \x20 // Rust has to fail the same way (the message is compared), which is where a port that\n\
+         \x20 // validates differently shows.\n\
+         \x20 let expected: unknown\n\
+         \x20 try {{\n\
+         \x20   expected = legacy(...args)\n\
+         \x20 }} catch (error) {{\n\
+         \x20   check(name, args, thrown(error), () => native[name](...args))\n\
+         \x20   throw error\n\
+         \x20 }}\n\
          \x20 if (expected && typeof (expected as any).then === 'function') {{\n\
          \x20   return (expected as Promise<unknown>).then((value) => {{\n\
-         \x20     check(name, args, value, () => native[name](...args))\n\
+         \x20     check(name, args, {{ ok: enc(value) }}, () => native[name](...args))\n\
          \x20     return value\n\
+         \x20   }}, (error) => {{\n\
+         \x20     check(name, args, thrown(error), () => native[name](...args))\n\
+         \x20     throw error\n\
          \x20   }})\n\
          \x20 }}\n\
-         \x20 check(name, args, expected, () => native[name](...args))\n\
+         \x20 check(name, args, {{ ok: enc(expected) }}, () => native[name](...args))\n\
          \x20 return expected\n\
          }}\n",
         native = relative(&dir, &crate_dir.join("index.cjs")),
@@ -300,8 +313,14 @@ pub fn shadow(crate_dir: &Path, out: Option<&Path>) -> Result<ShadowOutcome> {
              {methods}             \x20 #call(method: string, args: unknown[]): any {{\n\
              \x20   if (!this.#legacy) return this.#native[method](...args)\n\
              \x20   if (!this.#native) return this.#legacy[method](...args)\n\
-             \x20   const expected = this.#legacy[method](...args)\n\
-             \x20   check(`{name}.${{method}}`, args, expected, () => this.#native[method](...args))\n\
+             \x20   let expected: unknown\n\
+             \x20   try {{\n\
+             \x20     expected = this.#legacy[method](...args)\n\
+             \x20   }} catch (error) {{\n\
+             \x20     check(`{name}.${{method}}`, args, thrown(error), () => this.#native[method](...args))\n\
+             \x20     throw error\n\
+             \x20   }}\n\
+             \x20   check(`{name}.${{method}}`, args, {{ ok: enc(expected) }}, () => this.#native[method](...args))\n\
              \x20   return expected\n\
              \x20 }}\n\
              }}\n",
@@ -448,12 +467,15 @@ fn shadow_python(
          def on_mismatch(handler):\n    \"\"\"Replace the default reporter (stderr for the first 10 mismatches).\"\"\"\n    global _report\n    _report = handler\n\n\n\
          def _snapshot(kwargs):\n    \"\"\"The keyword arguments as they are before the call, detached from what the call may change.\n\n    The shadow must never fail the caller's call: a value that cannot be encoded (an iterator that\n    raises, a structure too deep) is named by its type instead.\n    \"\"\"\n    if not kwargs:\n        return None\n    snapshot = {{}}\n    for key, value in kwargs.items():\n        try:\n            snapshot[key] = enc(value)\n        except (KeyboardInterrupt, SystemExit):\n            raise\n        except BaseException:  # noqa: BLE001\n            snapshot[key] = {{\"$unencodable\": type(value).__name__}}\n    return snapshot\n\n\n\
          def _entry(name, args, snapshot, expected, actual):\n    \"\"\"One mismatch report; the keyword arguments of the call are in it when it had any.\"\"\"\n    entry = {{\"fn\": name, \"args\": args, \"expected\": expected, \"actual\": actual}}\n    if snapshot:\n        entry[\"kwargs\"] = snapshot\n    return entry\n\n\n\
-         def _check(name, args, snapshot, expected, run):\n    stats[\"calls\"] += 1\n    try:\n        actual = {{\"ok\": enc(run())}}\n\
+         def _check(name, args, snapshot, expected, run, raised=None):\n    stats[\"calls\"] += 1\n    try:\n        actual = {{\"ok\": enc(run())}}\n\
          \x20   except (KeyboardInterrupt, SystemExit):\n        raise\n    except BaseException as e:  # noqa: BLE001\n        actual = {{\"error\": error_text(e)}}\n\
-         \x20   want = {{\"ok\": enc(expected)}}\n    if canon(want, False) != canon(actual, False):\n\
+         \x20   want = {{\"error\": error_text(raised)}} if raised is not None else {{\"ok\": enc(expected)}}\n    if canon(want, False) != canon(actual, False):\n\
          \x20       stats[\"mismatches\"] += 1\n        _report(_entry(name, args, snapshot, want, actual))\n\n\n\
          def _call(module, name, args, kwargs):\n    legacy = getattr(_legacy[module], name)\n    if _native is None:\n        return legacy(*args, **kwargs)\n\
-         \x20   if _MODE == \"new\":\n        return getattr(_native, name)(*args, **kwargs)\n    snapshot = _snapshot(kwargs)\n    expected = legacy(*args, **kwargs)\n\
+         \x20   if _MODE == \"new\":\n        return getattr(_native, name)(*args, **kwargs)\n    snapshot = _snapshot(kwargs)\n    try:\n        expected = legacy(*args, **kwargs)\n\
+         \x20   except (KeyboardInterrupt, SystemExit):\n        raise\n    except BaseException as e:  # noqa: BLE001\n\
+         \x20       # The original raised: callers get that, and Rust has to raise the same.\n\
+         \x20       _check(name, list(args), snapshot, None, lambda: getattr(_native, name)(*args, **kwargs), e)\n        raise\n\
          \x20   _check(name, list(args), snapshot, expected, lambda: getattr(_native, name)(*args, **kwargs))\n    return expected\n",
         sources = sources,
         package_dir = crate_dir.join("python").to_string_lossy(),
@@ -487,7 +509,9 @@ fn shadow_python(
              \x20           stats[\"mismatches\"] += 1\n            _report(_entry(\"{name} constructor\", list(args), snapshot, {{\"ok\": True}}, {{\"error\": error_text(e)}}))\n\n\
              \x20   def _call(self, method, args, kwargs):\n        if self._legacy is None:\n            return getattr(self._native, method)(*args, **kwargs)\n\
              \x20       if self._native is None:\n            return getattr(self._legacy, method)(*args, **kwargs)\n\
-             \x20       snapshot = _snapshot(kwargs)\n        expected = getattr(self._legacy, method)(*args, **kwargs)\n\
+             \x20       snapshot = _snapshot(kwargs)\n        try:\n            expected = getattr(self._legacy, method)(*args, **kwargs)\n\
+             \x20       except (KeyboardInterrupt, SystemExit):\n            raise\n        except BaseException as e:  # noqa: BLE001\n\
+             \x20           _check(f\"{name}.{{method}}\", list(args), snapshot, None, lambda: getattr(self._native, method)(*args, **kwargs), e)\n            raise\n\
              \x20       _check(f\"{name}.{{method}}\", list(args), snapshot, expected, lambda: getattr(self._native, method)(*args, **kwargs))\n        return expected\n{methods}",
             name = c.name,
             m = module_of(&c.file)

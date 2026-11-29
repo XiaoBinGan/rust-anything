@@ -150,5 +150,6 @@
       "line": 78,
       "reason": "class: extends another class"
     }
-  ]
+  ],
+  "legacy_recording": true
 }

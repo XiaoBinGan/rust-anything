@@ -25,6 +25,13 @@ The output folder holds `rust-anything-package.json`, the list of files the last
 rerun replaces those and leaves anything else you added. A non-empty folder without it is
 refused.
 
+`package` refuses a crate whose `src/port.rs` still has an `unimplemented!`, a `todo!` or a function
+that only panics (`--dry-run` still lists what it would write). For napi and wasm it then runs the
+recorded cases through the package it just wrote, with `RUST_ANYTHING_MODE=new` so the loader
+cannot fall back to the original, and fails on a case that differs; the printed notes say
+`Verified: all N recorded cases ...`, or `Not verified: ...` when there are no recorded cases or no
+binary for this machine. A wheel is not built or run by `package`; its note says so.
+
 ## Python (PyO3)
 
 A self-contained maturin project: `pyproject.toml`, a copy of the crate (`Cargo.toml` with an
@@ -59,7 +66,11 @@ package/
 Keys are napi-rs's: `darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu`,
 `win32-x64-msvc`. npm installs only the platform package whose `os`, `cpu` and `libc` match. Where
 none does (musl, FreeBSD, 32-bit), `index.cjs` loads the fallback: the original file copied in,
-or the module given with `--fallback` (for example the original npm package). A TypeScript
+or the module given with `--fallback` (for example the original npm package). The fallback is
+silent unless `RUST_ANYTHING_DEBUG` is set, and `module.rustAnythingBackend` (`'rust'` or
+`'original'`) says which one answered; with `RUST_ANYTHING_MODE=new` the loader throws instead of
+falling back, which is the mode to check an installed package in: a `diff --module
+<package>/index.cjs` without it can pass with no Rust running. A TypeScript
 original is not copied, since Node does not strip types under `node_modules`; pass built JS with
 `--fallback`. Without a fallback the package throws, naming the platform and the builds it has.
 `RUST_ANYTHING_MODE=old` loads the fallback on any platform.
@@ -127,8 +138,15 @@ How a run reaches the original:
   the repository. With install scripts off (`--ignore-scripts`, pnpm's default for dependencies)
   the launcher stays: same output, plus Node's start-up on every run.
 
-When the front door was built (`cargo build --release` in `rust/app`), this machine's binary is
-copied in:
+When the front door was built (`cargo build --release --locked` in `rust/app`), this machine's binary
+is copied in. `package` refuses it when it is older than the front door's sources, a wired unit
+crate's (and the path dependencies they name), `Cargo.lock` or `build.rs`, and it replays the
+recorded cases through that very file before packaging (`app replay --build <the binary>`), failing
+on a difference. It also compares the original's version it would pin with the one `app record`
+stored in `rust-anything.cases.json`, and refuses a different one (`--original name@version` or
+installing the recorded version fixes it; a recording without the stored version says so in the
+notes). What the generated description claims is that the binary matched the original on the
+recorded runs, not on every run.
 
 ```sh
 npm pack dist/prettier-rs/npm/darwin-arm64 && npm pack dist/prettier-rs

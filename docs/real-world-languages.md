@@ -99,23 +99,22 @@ is the algorithm, so the benchmark also runs TS with the same narrowing: Rust is
 than that (wasm 5x).
 
 The same pattern in the other languages: the Rust batch on 4 cores against the original on one
-thread, identical results and errors. The Go and Java rows are not a fair race; see the
-correction below.
+thread, identical results and errors. The Java row was withdrawn and the Go row is
+not re-measured: see the correction below.
 
 | Language | Workload | Original (1 thread) | Per-call port vs original | Batch (4 cores) vs original |
 | --- | --- | ---: | ---: | ---: |
 | Python | fixture `slugify`, 20,000 strings | 98 ms | - | 17x |
 | Ruby | fixture `slugify`, 20,000 strings | 110 ms | - | 12.7x |
 | Ruby | `Shellwords.shellescape`, 50,000 mixed values | 88 ms | - | 11.8x |
-| Go | fixture `Slugify`, 50,000 strings | 49 ms | 0.93x | 3.3-4.1x |
-| Java | fixture `slugify`, 50,000 strings | 43 ms | 0.68x | 3.0x |
+| Go | fixture `Slugify`, 50,000 strings | 49 ms | 0.93x | not re-measured (first claim withdrawn, see the correction below) |
 
 The Go batch first ran slower than one thread: the port allocates per item and glibc's allocator
 serialized the threads inside the Go process. Batch crates now use mimalloc. The shellescape batch
 also found a port bug that per-call recording had missed: Ruby symbols (`shellescape(:sym)`) came
 back as their JSON marker. Fixed in the port.
 
-Go and Java then went from 2.5x and 1.7x to 4x and 3x. Inside the batch, half the time was not
+Go and Java batches then got faster against their own earlier versions (those 4x and 3x figures were later withdrawn: see the correction below). Inside the batch, half the time was not
 the work: results were joined and freed on one thread, Go copied them a second time, and Java
 made one JNI call per string through modified UTF-8. String results now go back in bulk, written
 on all cores into Go's own buffer or one Java `char[]`. The other half was the ports: on one

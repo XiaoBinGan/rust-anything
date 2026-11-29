@@ -69,6 +69,11 @@ pub struct Entry {
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// What the verdict leaned on besides its checks: a loosened comparison, an `--accept-*` flag,
+    /// the `// recorded-literal:` and `// INFALLIBLE:` marks, a legacy recording, a forced switch
+    /// with the checks it skipped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -232,11 +237,13 @@ pub fn switched(
     switched: &Switched,
     selection: Option<&str>,
     forced: bool,
+    notes: &[String],
 ) {
     let Some((repo, base)) = unit_entry(crate_dir) else {
         return;
     };
     let entry = Entry {
+        notes: notes.to_vec(),
         command: command.into(),
         change: if switched.on { "on" } else { "off" }.into(),
         functions: if switched.on || !switched.files.is_empty() {
@@ -262,7 +269,12 @@ pub fn gate(crate_dir: &Path, outcome: &GateOutcome) {
     let Some((repo, base)) = unit_entry(crate_dir) else {
         return;
     };
+    let mut notes = outcome.notes.clone();
+    if !outcome.comparison.is_exact() {
+        notes.push(outcome.comparison.line());
+    }
     let entry = Entry {
+        notes,
         command: "gate".into(),
         change: "gate".into(),
         cases: outcome
@@ -415,6 +427,9 @@ pub fn text(log: &Log) -> String {
         }
         if !e.units.is_empty() {
             let _ = writeln!(out, "    units: {}", e.units.join(", "));
+        }
+        for note in &e.notes {
+            let _ = writeln!(out, "    note: {note}");
         }
         let _ = writeln!(
             out,

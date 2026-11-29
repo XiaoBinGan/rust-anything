@@ -63,6 +63,9 @@ pub enum Risk {
     GraphemeStrings,
     /// Swift's text form of a `Double`: shortest round-trip digits, `1.0`, `1e-05`, `inf`.
     DoubleFormatting,
+    /// Module, package or global variables that a function reads or changes, and the
+    /// environment it reads: a port owns a second copy, and a recording holds one machine's value.
+    SharedState,
     /// Reads of state the running app owns: singletons, static fields that change.
     AppState,
 }
@@ -118,6 +121,7 @@ impl Risk {
             Self::WebApis => Severity::Medium,
             Self::SwiftTraps | Self::GraphemeStrings => Severity::Medium,
             Self::DoubleFormatting => Severity::Low,
+            Self::SharedState => Severity::Medium,
             Self::AppState => Severity::Medium,
         }
     }
@@ -158,6 +162,7 @@ impl Risk {
             Self::SwiftTraps => "Runtime traps (overflow, `!`, index out of range)",
             Self::GraphemeStrings => "Strings counted in grapheme clusters",
             Self::DoubleFormatting => "Double to text",
+            Self::SharedState => "State outside the arguments (globals, environment)",
             Self::AppState => "Global and app state",
         }
     }
@@ -235,8 +240,12 @@ impl Risk {
                  Pick i64, i128 or a bignum crate deliberately, and use wrapping_* where the source wraps."
             }
             Self::DivisionSemantics => {
-                "Python `//` and `%` floor toward negative infinity; Rust `/` and `%` truncate: use \
-                 `div_euclid`/`rem_euclid` or explicit floor math. C division by zero is undefined."
+                "Python `//` and `%` floor toward negative infinity (the remainder takes the sign \
+                 of the divisor); Rust `/` and `%` truncate. `div_euclid` and `rem_euclid` equal \
+                 the floor forms only for a positive divisor (`7.div_euclid(-2)` is -3, Python's \
+                 `7 // -2` is -4): write `q = a / b; if a % b != 0 && (a < 0) != (b < 0) { q - 1 }` \
+                 and `r = a % b; if r != 0 && (r < 0) != (b < 0) { r + b }`, and record negative \
+                 divisors. C division by zero is undefined."
             }
             Self::UnorderedIteration => {
                 "Set and map iteration order comes from the source language's hash function. A port \
@@ -350,6 +359,14 @@ impl Risk {
                  `==` compares bytes: use `unicode-segmentation`'s `graphemes(true)` to count and \
                  slice, and compare NFC forms (`unicode-normalization`). Record emoji, flags and \
                  combining marks."
+            }
+            Self::SharedState => {
+                "A function that reads or changes a module, package or global variable, or reads \
+                 the environment, does not depend on its arguments alone: a port owns a second \
+                 copy of the variable (other code of the source module no longer sees its changes) \
+                 and a recording holds this machine's value. `bridge` keeps such an export in the \
+                 source language; port it together with the state, or pass the state in as a \
+                 parameter."
             }
             Self::DoubleFormatting => {
                 "`\\(x)`, `String(x)` and `description` of a `Double` print the shortest digits \
@@ -508,6 +525,22 @@ pub fn regex_folds_differently(pattern: &str, flags: &str) -> bool {
     })
 }
 
+/// Whether a JS regex uses a class whose meaning differs between JS and the `regex` crate:
+/// `\d`, `\w` and `\b` are ASCII-only in JS (Unicode in Rust unless written `(?-u)`), and
+/// `\s` covers other spaces (U+FEFF; Rust's `\s` has U+0085).
+pub fn regex_classes_differ(pattern: &str) -> bool {
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(next) = chars.next()
+            && matches!(next, 'd' | 'D' | 'w' | 'W' | 's' | 'S' | 'b' | 'B')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether a JS regex uses features the `regex` crate does not support.
 pub fn regex_needs_fancy(pattern: &str, flags: &str) -> bool {
     if flags.contains('y') {
@@ -595,6 +628,15 @@ mod tests {
                 ("energy".to_string(), 15, "numba")
             ]
         );
+    }
+
+    #[test]
+    fn detects_classes_that_differ_between_engines() {
+        assert!(super::regex_classes_differ("^\\d+$"));
+        assert!(super::regex_classes_differ("[\\w-]+"));
+        assert!(super::regex_classes_differ("\\bword\\b"));
+        assert!(!super::regex_classes_differ("\\\\d"));
+        assert!(!super::regex_classes_differ("[a-z]+\\."));
     }
 
     #[test]

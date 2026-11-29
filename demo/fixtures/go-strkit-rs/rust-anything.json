@@ -193,5 +193,6 @@
       "function": "ParsePort",
       "param": "s"
     }
-  ]
+  ],
+  "legacy_recording": true
 }

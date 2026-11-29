@@ -25,7 +25,7 @@ Often not, and `analyze` tells you where. C that touches hardware registers, rel
 
 ## Limits
 
-- **APIs that pass buffers.** The C bridge carries scalars and `const char *` only. Functions taking `char *out, size_t *outlen` or a state struct stay in C, with the reason.
+- **APIs that pass buffers.** The C bridge carries scalars, `const char *`, byte buffers paired with a length, out-pointers to one scalar and structs of scalars. An array pointer followed by its count (`int *xs, int n`), a string followed by its length, and state structs stay in C, with the reason.
 - **Macros.** Functions defined through macros make the parser report errors, and the plan marks those units partial.
 
 ## Speed

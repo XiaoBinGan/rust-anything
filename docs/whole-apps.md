@@ -46,9 +46,13 @@ rust-anything app record . --effects http,smtp --effect-env WEBHOOK_URL=http-url
 ```
 
 - **`--effects http`** runs a local HTTP sink that answers every request with `200 {}`, set as
-  `HTTP_PROXY`, `http_proxy` and `RUST_ANYTHING_HTTP_SINK`. Each request is recorded as method,
+  `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (and their lower-case forms) and
+  `RUST_ANYTHING_HTTP_SINK`, with `NO_PROXY` emptied. Each request is recorded as method,
   URL, content type and body. HTTPS through the proxy is recorded as `CONNECT host:443` and refused,
-  since the sink cannot read it: point HTTPS settings at the sink with `--effect-env` instead.
+  since the sink cannot read it: point HTTPS settings at the sink with `--effect-env` instead. A
+  client that ignores the proxy variables is not caught by the sink. A `--db-dump` that fails makes
+  `app record` fail, and a replay in which it fails is a failing case, because a failed dump is no
+  database state to match.
 - **`--effects smtp`** runs a local mail server (`SMTP_HOST`, `SMTP_PORT`, `RUST_ANYTHING_SMTP_SINK`)
   that accepts everything, and records sender, recipients and the message. **`--effects smtp-raw`**
   runs the same server but records the raw, unparsed MIME `DATA` instead of decoded headers and
@@ -96,7 +100,8 @@ rust-anything app replay . --build "target/release/mytool"
   `--fresh` copy before the case runs), and semantic traps derived from those cases
   (non-ASCII and emoji strings, negative division and modulo, overflow, large and tiny floats,
   map order, missing files). Each case runs twice; what differs between the two runs becomes a
-  `[..]` wildcard. `--normalize timestamps|uuids|key-order` or `--normalize name=regex` adds
+  `[..]` wildcard (a line of another length, a `...` line), and `app record` fails when the original
+  prints `[..]` or a `...` line itself in a field where its two runs also differ. `--normalize timestamps|uuids|key-order` or `--normalize name=regex` adds
   normalizers, saved with the cases. A normalizer applies to the names of written files
   too: a file the app names by a time or an id (`run-20261128T101500Z.log`) is the same
   file in every run when a normalizer matches that part of its name. The `cargo test` that
@@ -105,7 +110,22 @@ rust-anything app replay . --build "target/release/mytool"
 - Cases are [trycmd](https://docs.rs/trycmd) files in `rust/app-cases/`: `<case>.toml` (argv, env,
   exit code), `.stdin`, `.stdout`, `.stderr`, `.in/` (files in), `.out/` (files written), `.removed`
   (paths the case deleted, one per line) and `.effects` (what reached the `--effects` sinks). Read
-  and edit them by hand; a Rust test can run them with `trycmd` once the port has a binary.
+  them; a Rust test can run them with `trycmd` once the port has a binary.
+- `rust/app-cases/rust-anything.cases.json` is what `app record` wrote for each case: a digest of
+  the case's files, the fields whose `[..]` and `...` lines are the recording's own wildcards
+  (everything else is compared as written, so an original that prints `[..]` or `...` is
+  compared as that text), and the version of the interpreter and of the npm package the original
+  ran as. `app replay` compares standard output, standard error and written files byte for byte,
+  the final newline, `\r` and blank lines included; a file or a removal the original did not
+  produce is a difference too. A case whose files changed after recording, a case marked
+  `status = "skipped"` and a recorded case whose files are gone each count as a case that did not
+  pass (so `app lift` refuses): record again, or delete the case's entry from the file to accept an
+  edit on purpose. A recording without this file (an older one) replays as before, reading `[..]`
+  and `...` as wildcards, and says so on standard error.
+- `app record` fails, keeping what was recorded before, when a case timed out or got no answer, or
+  when no case was recorded (`RUST_ANYTHING_ALLOW_DROPPED=1` accepts the smaller recording), and
+  when the value of an environment variable named like a secret (`TOKEN`, `PASSWORD`, `API_KEY`...)
+  is in anything it would write: record with `env -u NAME`.
 - A CLI that reads or writes files in the repository gets the same treatment as a server's state:
   `--fresh data` (a file or folder, repeatable) is snapshotted into `files/` and copied into a new
   working directory before every case, so a case that writes `data/x.json` starts from the snapshot,
@@ -170,6 +190,15 @@ rust-anything app lift .
 
 - `app lift` refuses until both hold, and says what blocks it: the cases still falling back,
   glue still a stub, units failing gate.
+- It does not take the front door's word that the original is gone. It scans `rust/app` and the
+  unit crates for a spawned process (`Command::new`, `tokio::process`, `exec`), an embedded
+  interpreter or process runner (`pyo3`, `rquickjs`, `deno_core`, `mlua`, `duct`...), a path into
+  the repository and the original's entry point; a process that runs the original's interpreter or
+  program, or whose program is not a literal, blocks the lift, and any other program is listed. Then
+  the final replay runs with the files the recorded command names (their top-level folder) moved
+  out of the way and put back afterwards, so a front door that still shells out to the original
+  fails its cases. The checklist prints how many cases passed and which files were hidden; when the
+  recorded command names nothing in the repository, nothing can be hidden and it says so.
 - On a copy first, it removes the fallback path and the kill switches, turns each unit crate into
   a plain library of `rust/app` (no `cdylib`, bindings or generated wrappers), and adds
   `rust/app/tests/app_cases.rs`, which runs `rust/app-cases` with trycmd on `cargo test`, so CI
@@ -212,8 +241,16 @@ rust-anything app lift .
   gets `--ready "GET /health"`: after the port opens, that request is sent until it answers 2xx,
   within the same wait, by record, replay and the front door.
 - Cases are `rust/app-cases/http/<case>.toml` (the request, the status and the headers that matter)
-  and `<case>.body` (the response body, with `[..]` where two runs differed). Date, server and
-  other per-response headers are left out; delete any header line you do not care about.
+  and `<case>.body` (the response body, with `[..]` where two runs differed). `Date`, `Server`,
+  `Connection`, the framing headers, `Server-Timing` and `X-Powered-By` are never compared. `ETag`
+  and `Last-Modified` must be there when the original sent them, with any value. Every other
+  header the original sent is compared, and one the build sends that the original did not is a
+  difference (`optional_headers` lists the ones only some runs of the original sent); a case you
+  wrote by hand lists the headers it cares about and ignores the rest. `curl` examples the recorder
+  cannot read are named when recording (and in `--json` as `skipped_examples`). Mail in a charset
+  the parser has no table for (windows-1251, Shift_JIS...) is compared by its bytes, and
+  `Reply-To`, `Sender`, `In-Reply-To`, `References`, `List-Unsubscribe`, `List-Id`, `X-Priority`
+  and `Importance` are part of the recorded message.
 - The front door is an axum server that starts the original on a port of its own and proxies
   every route no unit answers. `wire --route` takes axum routes: `METHOD /path/{param}`, `/path`
   for any method, `*` for everything else; the glue gets the route, its parameters and the

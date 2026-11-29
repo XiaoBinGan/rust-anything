@@ -49,6 +49,12 @@ fn bridged(name: &str) -> (PathBuf, PathBuf) {
         allocator: Default::default(),
     })
     .unwrap();
+    // A stand-in for the built module: `enable` loads it before it edits a file.
+    std::fs::write(
+        crate_dir.join("index.cjs"),
+        "exports.rangeOf = () => 0\nexports.words = () => 0\nexports.count = () => 0\n",
+    )
+    .unwrap();
     (repo, crate_dir)
 }
 

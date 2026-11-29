@@ -12,6 +12,15 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 pub const EXT: &str = "effects";
+
+/// The `--db-dump` failure a case's effects text records, if it does: the dump did not run, so
+/// the text holds no database state to compare.
+pub fn dump_failure(effects: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(effects)
+        .lines()
+        .find(|l| l.starts_with("(db dump failed"))
+        .map(str::to_string)
+}
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTLE: Duration = Duration::from_secs(2);
 
@@ -383,8 +392,22 @@ impl Sinks {
         let mut out = Vec::new();
         if let Some(h) = &self.http {
             let url = format!("http://127.0.0.1:{}", h.port);
-            for var in ["RUST_ANYTHING_HTTP_SINK", "HTTP_PROXY", "http_proxy"] {
+            // HTTPS goes through the same proxy variables: a client that honours them sends a
+            // CONNECT, which is recorded and refused, instead of reaching the real host. An
+            // inherited NO_PROXY would send the hosts it names straight there.
+            for var in [
+                "RUST_ANYTHING_HTTP_SINK",
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ] {
                 out.push((var.to_string(), url.clone()));
+            }
+            for var in ["NO_PROXY", "no_proxy"] {
+                out.push((var.to_string(), String::new()));
             }
         }
         if let Some(s) = &self.smtp {

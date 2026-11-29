@@ -143,6 +143,60 @@ result JSON cannot hold (a PHP string that is not UTF-8). The only `html_entity_
 After writing inputs for a behavior, check that `cases.jsonl` holds them, and break the port once
 to see `diff` fail.
 
+**A check that could not run counted as a pass.** `stale` and `cases_tampered` returned `None`
+("nothing to compare") when `recorded-from.json` was missing or had no fingerprint, so deleting the
+file switched both off, and an agent could then delete the failing lines of `cases.jsonl` and gate
+green; `diff`, `enable`, `report` and `go` never asked at all. Every command that trusts the
+recording calls `recording::verify`, and a recording it cannot verify fails with what to run. A
+recording made before fingerprints is accepted only with `"legacy_recording": true` in the
+manifest, and every verdict then says so. Test the missing file, the missing hash and the edited
+line through the command, not only through the helper.
+
+**Known differences and a float tolerance turned failures into matches without a word.** The
+`behavior` check passed on `failed == 0`, and accepted cases and the saved tolerance only reached a
+detail line, so `go` printed "13/13 cases match" over eight wrong ones and the card said "same
+result on all". Gate fails when known-diffs entries were added since the last passing gate (or,
+with no baseline, at all) or cover more than a tenth of the cases, unless the caller names the
+number with `--accept-known-diffs`; every verdict prints `comparison: exact` or what it loosened
+in its first line, and counts accepted cases apart from matches. A tolerance above 1e-6 needs
+`--allow-large-tolerance`, and `recorded-from.json` keeps the setting it was recorded under.
+
+**`enable` switched a unit on without the checks `gate` runs.** It built, diffed and edited the
+source, so a stale recording, an edited one or a port that returns the recorded table was switched
+on. `enable` runs the recording and cheat-guard checks before it edits anything; `--force` prints
+every check it went past and writes them to the audit log. A switch-on must not be easier to get
+than a passing gate.
+
+**The cheat guard stopped reading where a heuristic said to.** `src/.ignore` or a hidden folder hid
+a file from the walk, the first `#[cfg(test)]` (a `use`, a helper) ended the scan, `-12345.678`,
+`0xDEADBEEF` and `["hel", "lo"].concat()` were not the recorded value, nothing looked for
+`Command::new`, `include_bytes!` of a copy of the recording, a `build.rs` or a path dependency, and
+`// recorded-literal:` could mark every row of a table. The guard walks every `.rs` file of the
+crate, leaves out only the item under `#[cfg(test)]` or `#[test]`, reads negative, hex and joined
+literals, fails a port that starts a program or includes what it should compute, caps and counts
+the escape-hatch comments (a reason is required) and prints the count. When you add a way to hide
+code from the guard, add the test that hides a three-entry table that way.
+
+**`enable` said "On" for a module that did not load.** The block falls back to the original on any
+load error, by design, so a unit shipped without its `.node`, or on a Node without
+`process.getBuiltinModule`, ran the original everywhere while the card said "Switched on". `enable`
+loads the module the way the block will, and checks it provides each function it rebinds, before it
+edits a file.
+
+**The fingerprint included the block `enable` wrote.** Every enabled unit then looked stale: `gate`
+failed on `recording` and `go` could not run twice. The fingerprint is of the file without the
+marked block.
+
+**A shadow never compared the calls where the original threw.** The original ran outside any
+`try`, so its exception left the shadow before Rust ran and `calls` stayed 0 for validation
+failures, the likeliest place for a port to differ. The shadow runs Rust after an exception too,
+compares the error messages and re-raises the original's exception.
+
+**An MCP tool answered "failed verdict" with `isError: false`.** A client that reads the flag saw
+a failed gate, a stale diff or a mismatching `go` as success. `tool_result` sets `isError` and
+`verdict` from the result of every tool that gives one; add a tool with a verdict to
+`verdict_failed`.
+
 ## Numbers and claims
 
 **Benchmarks taken while other builds ran were off by a wide margin.** Run `bench` on a quiet
@@ -205,6 +259,13 @@ harvesting.
 with the same package name and version, was built with the same `CARGO_TARGET_DIR`; cargo gave
 both the same artifact name, and examples of the real crate linked the copy's library and
 reported stale numbers. Give a copy its own package name or its own target folder.
+
+**Tests that built a same-named crate side by side loaded each other's library.** Three tests in
+`tests/fuzz.rs` bridged `calc.ts`, one with a planted bug in `sum3` and one with a correct `sum3`, so all
+three had the package `calc-rs` and shared one cache name. Locally they passed; on CI `fuzz` found
+nothing in a port that differs on 13 of 100 inputs. Every test that bridges a crate gives it its own
+package name (`bridge::Options::name`), and a test that fails because of a library says which one it
+loaded (hash, age, the cache's `owners.json`).
 
 **A grep hid the bug it was meant to show.** Filtering diffs with a pattern that drops comment-like
 lines removed the one line that differed (`/* name */ value`). Write the expected and actual
@@ -344,3 +405,46 @@ and skips without it; to run those tests, put a current Ruby first on `PATH` (Ho
 other tests were starting processes; a child forked during the write still held the file open for
 writing, so exec failed. Write a script that a test runs from a separate process (`cp` from a text
 file) and never rewrite one that already ran.
+
+## Verdicts that could be weakened
+
+**A port that answered with the original passed `lift` and `package`.** `lift` checked that the glue
+text lacked `original::`, so a front door running `python3 app.py` through `Command` was "pure
+Rust" and passed 0 of 68 once the original was moved. Check by running: replay with the original's
+files moved aside, and scan the front door for spawns and interpreters as well.
+
+**A replay that normalised bytes accepted a different output.** A missing trailing newline, CRLF for
+LF and a literal `[..]` line in the original's own output all passed. Compare exactly, and keep
+wildcards in a structure that cannot collide with real output.
+
+**`record` shrank the recording and said it was done.** An original that exited mid-run, a result
+that could not be encoded and a case that timed out each dropped inputs, and the run printed a
+count of what was left. Count what was generated against what was recorded, fail on the
+difference, and keep the old recording until the new one is complete.
+
+**`diff` read a result file the driver may not have written.** A port whose body was `exit(0)` read
+the previous green `diff.json`. Delete the result before every driver run and check it is the
+one this run wrote.
+
+**An error matched because something was thrown.** Any throw matched any recorded throw, a Python
+`TypeError` matched every recorded error, and a wasm panic (`RuntimeError: unreachable`) looked
+like an ordinary error. Compare the type, and make a panic impossible to mistake for a thrown error
+on every path the port is reached by.
+
+**A function that changes an argument or prints was bridged as pure.** Only the return value is
+recorded, so an empty port of `sort_in_place(xs) -> None` passed every case. Keep such exports in the
+original with the reason, in one rule shared by `bridge`, `analyze` and `profile`.
+
+**A stricter error check broke a decision that was written down.** Making a Swift trap refuse a
+Rust panic failed `tests/swift.rs` on CI, because a port reproduces Swift's overflow trap by
+panicking (DECISIONS M14). The test ran only where `swiftc` exists, so it did not run in the
+sandbox. Before tightening a comparison, read the decision and the doc row for that language, and
+look for tests that only run with a toolchain the machine lacks.
+
+**A scan that read only exact text said "ready".** `from re import sub`, `import re as regex`,
+`java.util.*`, `.sort()` and `\d` in a regex were not seen, and a unit with many traps scored 99.
+Test a risk with the same code written the other common ways, and keep the table in the docs
+checked against the code (`tests/risks_doc.rs`).
+
+**A source file that could not be read vanished.** A non-UTF-8 file or a parse error shortened the
+export list and the unit stayed "ready". Count it, warn, and refuse to bridge it without `--force`.

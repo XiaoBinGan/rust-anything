@@ -16,7 +16,7 @@ Run it when a step fails because a runtime, the agent setup or the MCP server is
 
 ## What each language needs
 
-`record`, `diff` and `bench` run the original in its own runtime: Node 22.6+ for TS (it runs `.ts` sources directly), Python 3.9+ for Python and C (ctypes), Go 1.21+, Ruby 3+, JDK 17+ (`javac` and `java`). `profile` on Node needs Node 24+, which allows `--cpu-prof` in `NODE_OPTIONS`. C also needs a C compiler. wasm bridges also need `rustup target add wasm32-unknown-unknown` and the matching `wasm-bindgen-cli`; `build` names the exact version.
+`record`, `diff` and `bench` run the original in its own runtime: Node 22.6+ for TS (it runs `.ts` sources directly), Python 3.9+ for Python and C (ctypes), Go 1.22+, Ruby 3+, JDK 17+ (`javac` and `java`). `profile -- node` works on Node 22.6+; through `npx` or `npm run` it needs a Node that allows `--cpu-prof` in `NODE_OPTIONS` (24 does). C also needs a C compiler. wasm bridges also need `rustup target add wasm32-unknown-unknown` and the matching `wasm-bindgen-cli`; `build` names the exact version.
 
 ## For contributors
 

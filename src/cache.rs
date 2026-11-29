@@ -83,6 +83,10 @@ pub fn target_in(shared: &Path, crate_dir: &Path) -> Result<Target> {
     file.read_to_string(&mut text)?;
     let mut owners: BTreeMap<String, PathBuf> = serde_json::from_str(&text).unwrap_or_default();
     owners.retain(|n, dir| package_name(dir).as_deref() == Some(n.as_str()));
+    let claimed = !owners.contains_key(&name);
+    if claimed {
+        forget_builds(shared, &name);
+    }
     let owner = owners.entry(name).or_insert_with(|| me.clone()).clone();
     let text = serde_json::to_string_pretty(&owners)? + "\n";
     file.set_len(0)?;
@@ -98,6 +102,36 @@ pub fn target_in(shared: &Path, crate_dir: &Path) -> Result<Target> {
     } else {
         own
     })
+}
+
+fn forget_builds(shared: &Path, name: &str) {
+    let dirs = |dir: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect()
+    };
+    let hashed = |entry: &Path| {
+        entry
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix(name)?.strip_prefix('-'))
+            .is_some_and(|hash| !hash.is_empty() && hash.chars().all(|c| c.is_ascii_hexdigit()))
+    };
+    let profiles = dirs(shared)
+        .into_iter()
+        .flat_map(|p| std::iter::once(p.clone()).chain(dirs(&p)));
+    for profile in profiles {
+        let _ = std::fs::remove_dir_all(profile.join("build").join(name));
+        for folder in [".fingerprint", "build"] {
+            for entry in dirs(&profile.join(folder)).iter().filter(|e| hashed(e)) {
+                let _ = std::fs::remove_dir_all(entry);
+            }
+        }
+    }
 }
 
 fn package_name(crate_dir: &Path) -> Option<String> {
@@ -254,6 +288,47 @@ mod tests {
             !owners.contains(&a.to_string_lossy().into_owned()),
             "{owners}"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_crate_taking_over_a_name_never_reuses_the_last_owners_build() {
+        let root = scratch("takeover");
+        let shared = root.join("shared");
+        let (a, b) = (root.join("a"), root.join("b"));
+        krate(&a, "fuzzy-rs");
+        krate(&b, "fuzzy-rs");
+        assert!(target_in(&shared, &a).unwrap().shared);
+
+        let old = [
+            "release/build/fuzzy-rs/babdbbd54a0ea4bc/fingerprint",
+            "release/.fingerprint/fuzzy-rs-0123abcd",
+            "release/build/fuzzy-rs-0123abcd/out",
+            "wasm32-unknown-unknown/release/build/fuzzy-rs/9f/out",
+        ];
+        let kept = [
+            "release/build/slug-rs/77/fingerprint",
+            "release/.fingerprint/fuzzy-rs-extra-0123abcd",
+            "release/.fingerprint/fuzzy-0123abcd",
+            "release/deps",
+        ];
+        for path in old.iter().chain(&kept) {
+            std::fs::create_dir_all(shared.join(path)).unwrap();
+        }
+        assert!(target_in(&shared, &a).unwrap().shared);
+        assert!(
+            shared.join(old[0]).is_dir(),
+            "the owner keeps its own build"
+        );
+
+        std::fs::remove_dir_all(&a).unwrap();
+        assert!(target_in(&shared, &b).unwrap().shared);
+        for path in old {
+            assert!(!shared.join(path).exists(), "{path} was a's build");
+        }
+        for path in kept {
+            assert!(shared.join(path).is_dir(), "{path} is not fuzzy-rs");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

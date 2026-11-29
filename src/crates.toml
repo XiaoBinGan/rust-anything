@@ -47,7 +47,7 @@ fit = "good"
 [[ts]]
 names = ["picomatch", "minimatch", "micromatch"]
 crates = "globset"
-fit = "good"
+fit = "partial"
 note = "Check brace and extglob edge cases."
 
 [[ts]]
@@ -68,7 +68,8 @@ fit = "good"
 [[ts]]
 names = ["cac", "commander", "yargs", "minimist", "citty"]
 crates = "clap"
-fit = "good"
+fit = "partial"
+note = "clap is strict; minimist and yargs accept what clap rejects: record the argument shapes your CLI really gets."
 
 [[ts]]
 names = ["vscode-languageserver"]
@@ -135,7 +136,8 @@ note = "Middleware ports by hand."
 [[ts]]
 names = ["fast-xml-parser", "xml2js", "sax"]
 crates = "quick-xml"
-fit = "good"
+fit = "partial"
+note = "The first two return JS objects; quick-xml is a pull parser, so the result shape is yours to build."
 
 [[ts]]
 names = ["smol-toml", "toml", "@iarna/toml"]
@@ -155,7 +157,8 @@ fit = "good"
 [[ts]]
 names = ["dayjs", "date-fns", "luxon", "moment"]
 crates = "jiff"
-fit = "good"
+fit = "partial"
+note = "Format tokens, lenient non-ISO parsing, locales and (moment, dayjs) mutability differ from jiff: port the calls you use and test them."
 
 [[ts]]
 names = ["diff", "jsdiff"]
@@ -180,12 +183,14 @@ fit = "good"
 [[ts]]
 names = ["pino", "debug", "consola", "winston"]
 crates = "tracing"
-fit = "good"
+fit = "partial"
+note = "Output format and the DEBUG namespace variable differ from tracing's."
 
 [[ts]]
 names = ["lodash", "lodash-es", "es-toolkit", "radash"]
 crates = "std, itertools"
-fit = "good"
+fit = "partial"
+note = "Only the simple helpers have a std counterpart; merge, get, template, debounce and isEqual have none."
 
 [[ts]]
 names = ["fuse.js"]
@@ -310,7 +315,8 @@ fit = "partial"
 [[ts]]
 names = ["marked", "markdown-it", "remark"]
 crates = "pulldown-cmark, comrak"
-fit = "good"
+fit = "partial"
+note = "The HTML differs by flavour and plugins: compare on your own documents."
 
 [[ts]]
 names = ["helmet", "cors", "compression"]
@@ -332,7 +338,8 @@ fit = "good"
 [[ts]]
 names = ["ora", "listr2", "cli-progress"]
 crates = "indicatif"
-fit = "good"
+fit = "partial"
+note = "indicatif draws progress; listr2 is a task runner and has no counterpart."
 
 [[ts]]
 names = ["@prisma/client", "knex", "drizzle-orm", "sequelize", "typeorm"]
@@ -1011,7 +1018,7 @@ fit = "good"
 
 [[php]]
 names = ["symfony/yaml"]
-crates = "serde_yaml"
+crates = "serde_yaml_ng"
 fit = "good"
 
 [[php]]

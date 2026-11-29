@@ -8,9 +8,9 @@ description: C# is in preview. analyze reads .csproj projects, and a C# CLI or A
 | | |
 | --- | --- |
 | Unit | a folder of `public static` methods |
-| Bridge | coming next: P/Invoke over a C ABI |
+| Bridge | a JSON dispatcher over P/Invoke |
 | Today | whole apps: `app record`, `app replay` and the front door, for CLIs and ASP.NET servers (`dotnet <app>.dll`) |
-| Status | Preview: `analyze` and whole apps only; units cannot be bridged yet |
+| Status | Verified on Google.Protobuf 3.29.0's `CodedOutputStream.ComputeSize.cs`: 2,941/2,941 with 2 lone-surrogate cases in `known-diffs.jsonl`, gate passes; no `shadow`, no `--batch` |
 
 `analyze` reads `.csproj` projects and their NuGet packages (mapped to crates), resolves `using` directives to folders, and flags what C# does differently: `decimal`, `dynamic`, LINQ's deferred queries, `Task`, `lock`, reflection.
 
@@ -23,6 +23,6 @@ rust-anything app replay .
 rust-anything app front-door .
 ```
 
-Porting units through P/Invoke comes next. Until then, `bridge` refuses C# units with a clear message.
+Public static methods bridge through P/Invoke; the ones that cannot cross stay in C# with the reason.
 
-CI does not install .NET, so the C# tests run only on a machine that has it. Kotlin and Swift are not supported yet; open an issue (or upvote one) for the language you need.
+CI does not install .NET, so the C# tests run only on a machine that has it. Kotlin, PowerShell and Swift have their own pages; open an issue (or upvote one) for a language that is missing.

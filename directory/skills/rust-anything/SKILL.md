@@ -95,6 +95,11 @@ rust-anything analyze <repo> --json            # you: schema rust-anything/analy
   - `bindings`: callers keep importing the unit through the bindings for good, so the binding
     surface is public API.
   - `scaffold`: the bindings are temporary and are deleted at cut-over.
+- `record` compares what a function **returns or throws**, nothing else. So `bridge` keeps an
+  export in the original (and says why) when it returns nothing, prints, changes an argument in
+  place, reads the environment or module state, or takes a callback or a class instance: a port
+  that did nothing would pass every case. Tell the user which exports stayed and why; do not try
+  to bridge them with `--force` (it does not apply to them) or by editing the recording.
 - **Wait for the user's approval of the plan, the first unit and its end state.**
 
 ## 2. Port one unit
@@ -107,7 +112,7 @@ rust-anything record <crate>                   # the original's behavior on edge
 - If the original has tests, record their calls too: `record <crate> --from-tests -- npx jest`
   (TS/JS, any runner) or `-- pytest` (Python). Every call the suite makes to the unit's exported
   functions becomes a case; the source is restored afterwards.
-- Add real-world inputs with `--inputs cases.jsonl` (`{"fn": name, "args": [...]}` per line) when
+- Add real-world inputs with `--inputs inputs.jsonl` (`{"fn": name, "args": [...]}` per line; a file of your own, not the recording) when
   the generated ones cannot reach the interesting paths (structured arguments, domain strings).
   A string argument there that holds JSON or base64 JSON gets cases with its inner values changed
   (dates in other shapes, numbers, strings), and `fuzz` varies them further.
@@ -115,7 +120,7 @@ rust-anything record <crate>                   # the original's behavior on edge
 
 **A port keeps behavior, bugs included.** Port a known bug as it is, and fix it in its own change
 once the port's `gate` passes, with each case the fix changes listed in `known-diffs.jsonl` and its
-reason (step 3). A change that ports and fixes at once cannot be told apart from a regression.
+reason, but only after the user says yes (step 3): never to turn a red `diff` or `gate` green. A change that ports and fixes at once cannot be told apart from a regression.
 
 Write the port in `src/port.rs` only; `src/lib.rs` and the wrappers are generated. After changing
 a signature in `port.rs`, run `rust-anything refresh <crate>`.
@@ -243,6 +248,15 @@ module builds, every export present, every recorded case matches. A Rust panic n
 recorded error: return `Err` where the original throws. Gate also fails a port that writes
 recorded results into its code, has fewer tests or assertions than at its last passing gate, or
 runs on an edited `cases.jsonl`: compute every result, and never weaken a test or the recording.
+
+**Never loosen a verdict to turn it green.** These flags make a pass weaker, and only the user
+decides to use them, after reading what they cover: `--accept-known-diffs`,
+`--accept-smaller-recording`, `--accept-dropped` and `record --allow-dropped`, `--float-tolerance`
+(above `1e-6` also `--allow-large-tolerance`), `--ignore-key-order`, and `enable --force`. Do not
+add lines to `known-diffs.jsonl`, delete `recorded-from.json` or a recorded case, or lower
+`go --min-cases` to get a pass. Each loosening is printed on the first line of the verdict; quote
+it in your report. A pass whose `comparison` line lists a tolerance, accepted differences or
+dropped inputs is a weaker pass: say so.
 
 Then report to the user, and **wait for their go-ahead before the next unit**:
 

@@ -812,6 +812,10 @@ fn function_fn(
     } else {
         format!("{receiver}{sep}")
     };
+    if blocker.is_none() {
+        let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+        blocker = super::effects::reason(super::Lang::Php, &names, text(node, source));
+    }
     Some(ExportedFn {
         name: name.clone(),
         file: path.to_string(),

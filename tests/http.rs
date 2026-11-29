@@ -441,6 +441,149 @@ fn http_record_keeps_a_named_input_that_repeats_an_earlier_request() {
     assert_eq!(repeated.passed, 3, "{:?}", repeated.failures);
 }
 
+/// A server whose headers change with its first argument: `noetag`, `cors`, `cache`, or none.
+const HEADER_SERVER: &str = r#"import os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+MODE = sys.argv[1] if len(sys.argv) > 1 else ""
+
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'{"ok":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "max-age=60" if MODE == "cache" else "no-store")
+        if MODE != "noetag":
+            self.send_header("ETag", '"v1"')
+        if MODE == "cors":
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Content-Disposition", "attachment; filename=x.exe")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
+"#;
+
+#[test]
+fn http_replay_compares_the_headers_the_original_sent_and_those_it_did_not() {
+    let Some(python) = common::python() else {
+        return;
+    };
+    let repo =
+        std::env::temp_dir().join(format!("rust-anything-http-headers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("server.py"), HEADER_SERVER).unwrap();
+    std::fs::write(
+        repo.join("inputs.jsonl"),
+        "{\"name\":\"a\",\"path\":\"/a\"}\n",
+    )
+    .unwrap();
+    let out = app::record(&RecordOptions {
+        repo: &repo,
+        run: &[python.to_string(), "server.py".to_string()],
+        inputs: Some(&repo.join("inputs.jsonl")),
+        normalize: &[],
+        name: None,
+        traps: false,
+        timeout_secs: None,
+        http: Some(true),
+        server_args: None,
+        fresh: None,
+        pace_ms: None,
+        port: None,
+        float_tolerance: None,
+        float_files: &[],
+        effects: None,
+        ready_secs: None,
+        ready_request: None,
+        sandbox: false,
+    })
+    .unwrap();
+    assert_eq!(out.cases, 1, "{out:?}");
+    let build = |mode: &str| format!("{python} server.py {mode}");
+    let same = replay(&repo, Some(&build("")));
+    let dropped = replay(&repo, Some(&build("noetag")));
+    let added = replay(&repo, Some(&build("cors")));
+    let changed = replay(&repo, Some(&build("cache")));
+    let _ = std::fs::remove_dir_all(&repo);
+    assert_eq!(same.passed, 1, "{:?}", same.failures);
+    let fields = |o: &app::ReplayOutcome| -> Vec<String> {
+        o.failures
+            .iter()
+            .flat_map(|f| f.problems.iter().map(|p| p.field.clone()))
+            .collect()
+    };
+    assert_eq!(fields(&dropped), ["header etag"], "{:?}", dropped.failures);
+    assert_eq!(
+        fields(&added),
+        [
+            "header access-control-allow-origin",
+            "header content-disposition"
+        ],
+        "{:?}",
+        added.failures
+    );
+    assert_eq!(
+        fields(&changed),
+        ["header cache-control"],
+        "{:?}",
+        changed.failures
+    );
+}
+
+#[test]
+fn curl_examples_the_recorder_cannot_read_are_listed() {
+    let Some(python) = common::python() else {
+        return;
+    };
+    let repo = std::env::temp_dir().join(format!("rust-anything-http-curl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("server.py"), HEADER_SERVER).unwrap();
+    std::fs::write(
+        repo.join("README.md"),
+        "```sh\ncurl http://localhost:8080/a\ncurl --compressed -u admin:secret http://localhost:8080/admin\ncurl --frobnicate http://localhost:8080/b\n```\n",
+    )
+    .unwrap();
+    let out = app::record(&RecordOptions {
+        repo: &repo,
+        run: &[python.to_string(), "server.py".to_string()],
+        inputs: None,
+        normalize: &[],
+        name: None,
+        traps: false,
+        timeout_secs: None,
+        http: Some(true),
+        server_args: None,
+        fresh: None,
+        pace_ms: None,
+        port: None,
+        float_tolerance: None,
+        float_files: &[],
+        effects: None,
+        ready_secs: None,
+        ready_request: None,
+        sandbox: false,
+    })
+    .unwrap();
+    let _ = std::fs::remove_dir_all(&repo);
+    assert_eq!(out.examples, 1, "{out:?}");
+    assert!(
+        out.skipped_examples
+            .iter()
+            .any(|l| l.contains("--frobnicate")),
+        "{:?}",
+        out.skipped_examples
+    );
+}
+
 #[test]
 fn http_replay_sends_cases_in_the_order_they_were_recorded() {
     // Recording sends requests in case-name order. Replay must too: sorted as file names,

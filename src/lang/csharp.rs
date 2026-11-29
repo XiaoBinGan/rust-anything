@@ -803,6 +803,10 @@ fn method_export(
         blocker.get_or_insert(reason);
         "unknown".into()
     });
+    if blocker.is_none() {
+        let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+        blocker = super::effects::reason(super::Lang::Csharp, &names, text(method, source));
+    }
     out.push(ExportedFn {
         prototype: Some(format!("{qualified}.{name}({})", signature.join(", "))),
         name,

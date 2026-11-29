@@ -907,6 +907,19 @@ fn method_fn(
             blocker.get_or_insert_with(|| "yields to a block".into());
         }
     }
+    // The type table maps `Symbol` to `string`, so the original would only ever be called with
+    // Strings, and a Symbol result would be compared as a String.
+    if blocker.is_none()
+        && doc
+            .iter()
+            .any(|l| (l.starts_with("@param") || l.starts_with("@return")) && l.contains("Symbol"))
+    {
+        blocker = Some("takes or returns a Symbol: the recording would use Strings".into());
+    }
+    if blocker.is_none() {
+        let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+        blocker = super::effects::reason(super::Lang::Ruby, &names, text(node, source));
+    }
     Some(ExportedFn {
         name,
         file: path.to_string(),
