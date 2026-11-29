@@ -295,7 +295,7 @@ pub fn markdown(card: &Card) -> String {
          | Unit | `{}` ({}) |\n\
          | Recorded cases matched | {} / {} |\n\
          | Speedup, call included | {} |\n\
-         | Fallback to the original | {} ({} of {} cases) |\n\
+         | Fallback to the original | {} ({} of {}) |\n\
          | Switched on | {} |\n\
          | End state | {} |\n\n",
         card.crate_name,
@@ -311,7 +311,7 @@ pub fn markdown(card: &Card) -> String {
         },
         fallback_percent(card),
         card.fallback_cases,
-        card.cases,
+        crate::report::count(card.cases, "recorded case"),
         state(card),
         card.end_state.map_or_else(
             || "not chosen".to_string(),
