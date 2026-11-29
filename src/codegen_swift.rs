@@ -13,6 +13,12 @@ use crate::lang::swift::{SwiftSig, signature};
 /// The module name the driver is compiled under, removed from recorded error type names.
 pub const DRIVER_MODULE: &str = "RustAnythingDriver";
 
+/// The port type of a Swift `UInt` or `UInt64`: the dialect calls every Swift integer `int`, which is
+/// `i64` in the port and cannot hold the upper half of their range (issue #1045).
+pub fn unsigned_port_type(swift_type: &str) -> Option<String> {
+    matches!(swift_type.trim(), "UInt" | "UInt64").then(|| "u64".to_string())
+}
+
 pub fn camel(m: &Manifest) -> String {
     crate::codegen_ruby::camel(&m.lib_name())
 }

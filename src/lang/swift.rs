@@ -481,7 +481,9 @@ pub fn swift_to_ts(t: &str) -> Result<String, String> {
         "Int" | "Int64" | "Int32" | "Int16" | "Int8" | "UInt32" | "UInt16" | "UInt8" => {
             "int".into()
         }
-        "UInt" | "UInt64" => return Err(format!("`{head}`: wider than a JSON-safe integer")),
+        // Unsigned integers cross as JSON numbers like every other integer; `codegen_swift` gives the
+        // port `u64` so the upper half of the range survives (issue #1045, as Go's `uint64` does).
+        "UInt" | "UInt64" => "int".into(),
         "Double" | "Float" | "Float64" | "Float32" => "number".into(),
         "Bool" => "boolean".into(),
         "Void" | "Never" => "void".into(),
@@ -814,7 +816,6 @@ mod tests {
             ("[Int: String]", "keys are strings"),
             ("Set<Int>", "order changes"),
             ("(Int, String)", "tuple"),
-            ("UInt64", "JSON-safe"),
             ("Point", "uses the class `Point`"),
             ("Character", "grapheme"),
         ] {

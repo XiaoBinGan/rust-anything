@@ -103,12 +103,18 @@ pub fn port_rs(m: &Manifest) -> String {
             .iter()
             .map(|p| {
                 let ty = go_unsigned(m, p.native_type.as_deref())
+                    .or_else(|| swift_unsigned(m, p.native_type.as_deref()))
                     .unwrap_or_else(|| port_param_type(m, p).rust());
                 format!("{}: {ty}", snake_case(&p.name))
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let ret = match (go_unsigned_result(m, f), RType::from_ts(&f.returns)) {
+        let ret = match (
+            go_unsigned_result(m, f)
+                .or_else(|| swift_unsigned_result(m, f))
+                .or_else(|| go_unsigned(m, f.native_return.as_deref())),
+            RType::from_ts(&f.returns),
+        ) {
             (Some(unsigned), _) => unsigned,
             (None, RType::Unit) => "()".to_string(),
             (None, t) => t.rust(),
@@ -207,6 +213,20 @@ fn go_unsigned(m: &Manifest, go_type: Option<&str>) -> Option<String> {
     matches!(m.language, crate::lang::Lang::Go)
         .then(|| go_type.and_then(crate::codegen_go::unsigned_port_type))
         .flatten()
+}
+
+/// The port type of a Swift `UInt` or `UInt64`: the dialect calls every Swift integer `int`, which is
+/// `i64` in the port and cannot hold the upper half of their range (issue #1045, the same gap Go's
+/// `uint64` has).
+fn swift_unsigned(m: &Manifest, swift_type: Option<&str>) -> Option<String> {
+    matches!(m.language, crate::lang::Lang::Swift)
+        .then(|| swift_type.and_then(crate::codegen_swift::unsigned_port_type))
+        .flatten()
+}
+
+/// [`swift_unsigned`] for a function with one result: the declared return type names it.
+fn swift_unsigned_result(m: &Manifest, f: &crate::ts::exports::ExportedFn) -> Option<String> {
+    swift_unsigned(m, f.native_return.as_deref())
 }
 
 /// [`go_unsigned`] for a function with one result; several results cross as one JSON value.
@@ -1465,6 +1485,48 @@ fn add_python_module_feature(doc: &mut toml_edit::DocumentMut) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn swift_manifest() -> Manifest {
+        Manifest {
+            schema: String::new(),
+            root: std::path::PathBuf::new(),
+            root_written: None,
+            unit: "src/a.swift".into(),
+            language: crate::lang::Lang::Swift,
+            kind: crate::bridge::Kind::CAbi,
+            crate_name: "a-rs".into(),
+            exports: vec![crate::ts::exports::ExportedFn {
+                name: "count".into(),
+                file: "src/a.swift".into(),
+                line: 1,
+                params: vec![crate::ts::exports::Param {
+                    name: "hits".into(),
+                    ts_type: "int".into(),
+                    native_type: Some("UInt64".into()),
+                    ..Default::default()
+                }],
+                returns: "int".into(),
+                native_return: Some("UInt64".into()),
+                ..Default::default()
+            }],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            end_state: None,
+        }
+    }
+
+    #[test]
+    fn a_swift_unsigned_integer_keeps_its_range_in_the_port() {
+        // Issue #1045: `UInt`/`UInt64` used to be refused; the port takes `u64`, as Go's `uint64` does.
+        let source = port_rs(&swift_manifest());
+        assert!(source.contains("hits: u64"), "{source}");
+        assert!(source.contains("-> Result<u64, String>"), "{source}");
+        assert!(!source.contains("i64"), "not the signed type: {source}");
+    }
 
     #[test]
     fn reads_port_signatures() {
