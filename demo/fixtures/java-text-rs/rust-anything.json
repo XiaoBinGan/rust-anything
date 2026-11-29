@@ -211,5 +211,6 @@
       "function": "pages",
       "param": "total"
     }
-  ]
+  ],
+  "legacy_recording": true
 }

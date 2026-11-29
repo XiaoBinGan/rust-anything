@@ -55,6 +55,14 @@ pub struct FuzzOutcome {
     /// Cases appended to `cases.jsonl` (`--keep`).
     pub kept: usize,
     pub recording: PathBuf,
+    /// Fresh inputs the original could not be recorded on (its result could not be encoded, or it
+    /// ended the run): they were not compared.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dropped: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 const SHOWN: usize = 20;
@@ -192,13 +200,16 @@ pub fn fuzz(opts: &FuzzOptions) -> Result<FuzzOutcome> {
         mismatches: Vec::new(),
         kept: 0,
         recording: recording.clone(),
+        dropped: 0,
     };
     let mut keep = String::new();
+    let mut empty_rounds = 0;
     let started = Instant::now();
     {
         let _restore = Restore::new(&[
             recording.clone(),
             crate_dir.join(WORK_DIR).join(harness::TIMED_OUT),
+            crate_dir.join(WORK_DIR).join(harness::DROPPED),
         ]);
         loop {
             let salt = splitmix(seed.wrapping_add(outcome.rounds)) | 0x100;
@@ -216,9 +227,17 @@ pub fn fuzz(opts: &FuzzOptions) -> Result<FuzzOutcome> {
                 })
                 .collect();
             if fresh.is_empty() {
+                // This round's seed made nothing new. With a time budget the next round has
+                // another seed; a generator that stays exhausted is given up on.
+                empty_rounds += 1;
+                let more = opts.time.is_some_and(|budget| started.elapsed() < budget);
+                if more && empty_rounds < 1000 {
+                    continue;
+                }
                 break;
             }
             harness::record_with(&record_opts, &manifest, &fresh)?;
+            outcome.dropped += harness::last_dropped(&crate_dir);
             let ran = std::fs::read_to_string(&recording).unwrap_or_default();
             let d = harness::settle(&diff_opts, harness::diff_exact(&diff_opts)?)?;
             outcome.cases += d.total;
@@ -256,6 +275,17 @@ pub fn fuzz(opts: &FuzzOptions) -> Result<FuzzOutcome> {
         }
     }
     let _ = std::fs::remove_dir_all(crate_dir.join(WORK_DIR).join("coverage"));
+    // Inputs were generated but none could be recorded and compared: nothing was verified, and
+    // that is a failure of the run, not "nothing new to try" (which `main` reports as such).
+    if outcome.cases == 0 && outcome.dropped > 0 {
+        bail!(
+            "no fresh cases were compared: {} generated input{} could not be recorded (the \
+             original's result could not be encoded, or it ended the run). Check the original \
+             on those inputs, or try another --seed",
+            outcome.dropped,
+            if outcome.dropped == 1 { "" } else { "s" },
+        );
+    }
     append_kept(&recording, original, &keep, harness::unicode_env())?;
     Ok(outcome)
 }

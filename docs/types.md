@@ -28,7 +28,7 @@ Types are read from the annotations. Local type aliases are resolved first.
 | `string` | `String` | |
 | `number` | `f64` | |
 | `boolean` | `bool` | |
-| `void`, `undefined` | `()` | |
+| `void`, `undefined` | refused | returns nothing: the recording only compares return values, so a port that does nothing would pass |
 | `string[]`, `Array<string>`, `readonly string[]` | `Vec<String>` | |
 | `string \| undefined`, `string \| null` | `Option<String>` | |
 | `'a' \| 'b'` | `String` | a union of string literals |
@@ -74,7 +74,7 @@ Types are read from the hints. `typing.` and quotes around a forward reference a
 | `bytes`, `bytearray`, `memoryview` | `Vec<u8>` | |
 | `Path`, `pathlib.Path`, `PurePath`, `os.PathLike` | `std::path::PathBuf` | the port gets the path's text (`os.fspath`); a result goes back as a `pathlib.Path` |
 | `Optional[Path]`, `Path \| None` | `Option<std::path::PathBuf>` | |
-| `None` | `()` | |
+| `None` | refused | returns nothing: the recording only compares return values, so a port that does nothing would pass |
 | `list[str]`, `List[str]`, `Sequence[str]`, `Iterable[str]` | `Vec<String>` | |
 | `list` | `Vec<serde_json::Value>` | |
 | `Optional[int]`, `int \| None` | `Option<i64>` | |
@@ -107,7 +107,7 @@ with it, else `serde_json::Value`. `*args`, `**kwargs`, generators and decorator
 | `[]uint64` | `Vec<u64>` | |
 | `[]byte` | `Vec<i64>` | a list of numbers, not bytes |
 | `map[string]int` | `serde_json::Value` | |
-| `Point` | `serde_json::Value` | an exported struct: its exported fields, named by `json` tag |
+| `Point` | refused | uses the type `Point`, which is not a struct of plain fields declared in this file |
 | `map[int]string` | refused | JSON object keys are strings |
 | `*Point` | refused | takes or returns a pointer |
 | `func(int) int` | refused | takes or returns a function |
@@ -179,7 +179,7 @@ and so are any other returned pointer ("who frees it must be designed") and vari
 | `int`, `long`, `short`, `byte`, `Integer`, `Long` | `i64` | a boxed `Integer` is not optional |
 | `double`, `float`, `Double`, `Float` | `f64` | |
 | `boolean`, `Boolean` | `bool` | |
-| `void` | `()` | |
+| `void` | refused | returns nothing: the recording only compares return values, so a port that does nothing would pass |
 | `int[]`, `List<Integer>`, `ArrayList<Integer>`, `Collection<Integer>`, `Iterable<Integer>` | `Vec<i64>` | |
 | `Map<String, Integer>`, `HashMap<String, Integer>` | `serde_json::Value` | |
 | `Optional<String>` | `Option<String>` | |
@@ -205,7 +205,7 @@ Generic and variadic methods are refused.
 | `Int`, `Long`, `Short`, `Byte` | `i64` | |
 | `Double`, `Float` | `f64` | |
 | `Boolean` | `bool` | |
-| `Unit` | `()` | |
+| `Unit` | refused | returns nothing: the recording only compares return values, so a port that does nothing would pass |
 | `String?` | `Option<String>` | |
 | `List<Int>`, `MutableList<Int>`, `Array<Int>`, `IntArray`, `LongArray` | `Vec<i64>` | |
 | `List<Int?>` | `Vec<Option<i64>>` | |
@@ -233,7 +233,7 @@ Generic and variadic methods are refused.
 | `int`, `long`, `short`, `byte`, `sbyte`, `uint`, `ushort` | `i64` | |
 | `double`, `float` | `f64` | |
 | `bool` | `bool` | |
-| `void` | `()` | |
+| `void` | refused | returns nothing: the recording only compares return values, so a port that does nothing would pass |
 | `int?`, `Nullable<int>` | `Option<i64>` | |
 | `int[]`, `List<int>`, `IEnumerable<int>`, `IReadOnlyList<int>`, `HashSet<int>`, `ISet<int>` | `Vec<i64>` | a set crosses as an array |
 | `Dictionary<string, int>` | `serde_json::Value` | |
@@ -276,7 +276,7 @@ Types are read from the YARD tags in the comment right above the `def`: `@param 
 | `Integer` | `i64` | |
 | `Float`, `Numeric` | `f64` | |
 | `Boolean`, `true`, `false` | `bool` | |
-| `nil` | `()` | |
+| `nil` | refused | returns nothing: the recording only compares return values, so a port that does nothing would pass |
 | `String, nil` | `Option<String>` | |
 | `Array<String>` | `Vec<String>` | |
 | `Array` | `Vec<serde_json::Value>` | |
@@ -298,7 +298,8 @@ A declared type wins, except `array` and `mixed`, where a phpdoc type is used wh
 | `int` | `i64` | |
 | `float` | `f64` | |
 | `bool`, `true`, `false` | `bool` | |
-| `void`, `null` | `()` | |
+| `void` | refused | returns nothing: the recording only compares return values, so a port that does nothing would pass |
+| `null` | refused | returns nothing: the recording only compares return values, so a port that does nothing would pass |
 | `?int`, `int\|null` | `Option<i64>` | |
 | `int[]`, `list<int>`, `array<int>`, `array<int, int>` | `Vec<i64>` | |
 | `array<string, int>` | `serde_json::Value` | |
@@ -342,7 +343,7 @@ Types are read from each parameter's annotation and the `->` result. `Swift.` is
 | `Int`, `Int64`, `Int32`, `Int16`, `Int8`, `UInt32`, `UInt16`, `UInt8` | `i64` | |
 | `Double`, `Float` | `f64` | |
 | `Bool` | `bool` | |
-| `Void`, `()` | `()` | |
+| `Void`, `()` | refused | returns nothing: the recording only compares return values, so a port that does nothing would pass |
 | `Int?`, `Optional<Int>` | `Option<i64>` | |
 | `[String]`, `Array<String>` | `Vec<String>` | |
 | `[String: Int]`, `Dictionary<String, Int>` | `serde_json::Value` | |

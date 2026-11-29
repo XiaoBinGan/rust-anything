@@ -57,6 +57,12 @@ fn bridged(name: &str) -> (PathBuf, PathBuf) {
         allocator: Default::default(),
     })
     .unwrap();
+    // A stand-in for the built module: `enable` loads it before it edits a file.
+    std::fs::write(
+        crate_dir.join("index.cjs"),
+        "exports.rangeOf = () => 0\nexports.words = () => 0\nexports.count = () => 0\n",
+    )
+    .unwrap();
     (repo, crate_dir)
 }
 
@@ -104,6 +110,9 @@ fn commit(repo: &Path) -> Option<String> {
 
 #[test]
 fn enable_and_disable_append_one_entry_each_and_never_rewrite_the_log() {
+    if !common::have("node") {
+        return;
+    }
     let (repo, crate_dir) = bridged("switch");
     let head = commit(&repo);
     assert!(!repo.join(audit::FILE).exists());
@@ -190,6 +199,9 @@ fn log_reads_an_empty_repository_without_writing_anything() {
 
 #[test]
 fn log_shows_forced_switches_and_map_shows_the_last_switch_per_port() {
+    if !common::have("node") {
+        return;
+    }
     let (repo, crate_dir) = bridged("read");
     let map = port_map::map(&repo, &[]).unwrap();
     assert!(map.ports[0].last_change.is_none());
@@ -233,6 +245,9 @@ fn log_shows_forced_switches_and_map_shows_the_last_switch_per_port() {
 
 #[test]
 fn the_log_tool_reads_the_same_entries() {
+    if !common::have("node") {
+        return;
+    }
     let (repo, crate_dir) = bridged("mcp");
     cli(&["enable", "--force"], &crate_dir);
     let mut child = Command::new(CLI)

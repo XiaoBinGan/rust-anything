@@ -43,6 +43,18 @@ fn bridged(root: &Path, unit: &str, kind: Kind) -> PathBuf {
     dir
 }
 
+/// Stands in for a finished port in tests that only look at what `package` writes: the stub's
+/// `unimplemented!` is what `package` refuses.
+fn pretend_ported(crate_dir: &Path) {
+    let path = crate_dir.join("src/port.rs");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let ported = regex::Regex::new(r"unimplemented!\([^)]*\)")
+        .unwrap()
+        .replace_all(&text, "std::process::abort()")
+        .into_owned();
+    std::fs::write(path, ported).unwrap();
+}
+
 fn options(crate_dir: &Path) -> Options<'_> {
     Options {
         crate_dir,
@@ -133,6 +145,11 @@ fn napi_package_installs_from_tarballs_and_falls_back_to_the_original() {
     assert!(!dir.join("package").exists());
     let outcome = package::package(&options(&dir)).unwrap();
     assert_eq!(outcome.files, dry.files);
+    assert!(
+        outcome.notes.iter().any(|n| n.starts_with("Verified: all")),
+        "the recorded cases ran through the package: {:?}",
+        outcome.notes
+    );
     assert_eq!(outcome.version, "2.3.4");
     assert_eq!(outcome.name, "shout-rs");
     let out = outcome.out.clone();
@@ -206,6 +223,8 @@ fn napi_package_installs_from_tarballs_and_falls_back_to_the_original() {
     assert_eq!(native, "true");
     let (passed, total) = replay(&dir, &installed.join("index.cjs"));
     assert_eq!(passed, total);
+    let backend = "require('shout-rs'); process.stdout.write(String(require.cache[require.resolve('shout-rs')].rustAnythingBackend))";
+    assert_eq!(run(&app, "node", &["-e", backend]), "rust");
 
     std::fs::remove_dir_all(app.join(format!("node_modules/shout-rs-{host}"))).unwrap();
     let native = run(
@@ -217,8 +236,74 @@ fn napi_package_installs_from_tarballs_and_falls_back_to_the_original() {
         ],
     );
     assert_eq!(native, "false");
-    let (passed, total) = replay(&dir, &installed.join("index.cjs"));
-    assert_eq!(passed, total);
+    // `diff` through a package that cannot load its Rust build must fail: it used to pass N/N on
+    // the original's answers, with no Rust running.
+    let through_fallback = harness::diff(&DiffOptions {
+        crate_dir: &dir,
+        module: Some(&installed.join("index.cjs")),
+        ignore_key_order: false,
+        node_args: &[],
+        float_tolerance: None,
+    });
+    let error = format!("{:#}", through_fallback.unwrap_err());
+    assert!(
+        error.contains("does not fall back to the original"),
+        "{error}"
+    );
+    // In ordinary use the package still answers from the original, and says so.
+    assert_eq!(run(&app, "node", &["-e", backend]), "original");
+    let strict = Command::new("node")
+        .args(["-e", backend])
+        .env("RUST_ANYTHING_MODE", "new")
+        .current_dir(&app)
+        .output()
+        .unwrap();
+    assert!(!strict.status.success());
+    assert!(
+        String::from_utf8_lossy(&strict.stderr).contains("does not fall back to the original"),
+        "{}",
+        String::from_utf8_lossy(&strict.stderr)
+    );
+    let preload = root.join("mode-new.cjs");
+    std::fs::write(&preload, "process.env.RUST_ANYTHING_MODE = 'new'\n").unwrap();
+    let node_args = vec!["-r".to_string(), preload.to_string_lossy().into_owned()];
+    let through_fallback = harness::diff(&DiffOptions {
+        crate_dir: &dir,
+        module: Some(&installed.join("index.cjs")),
+        ignore_key_order: false,
+        node_args: &node_args,
+        float_tolerance: None,
+    });
+    assert!(through_fallback.is_err(), "{through_fallback:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn package_refuses_a_crate_that_is_still_a_stub() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "stub",
+        &[
+            ("package.json", r#"{"name":"shout","version":"1.0.0"}"#),
+            (
+                "src/shout.ts",
+                "export function shout(text: string): string {\n  return text + \"!\";\n}\n",
+            ),
+        ],
+    );
+    let dir = bridged(&root, "src/shout.ts", Kind::Napi);
+    let err = package::package(&options(&dir)).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("is not a port yet"), "{text}");
+    assert!(!dir.join("package").exists());
+    // Listing what would be written is not packaging.
+    package::package(&Options {
+        dry_run: true,
+        ..options(&dir)
+    })
+    .unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -275,6 +360,7 @@ fn napi_package_without_a_fallback_says_so() {
         ],
     );
     let dir = bridged(&root, "src/shout.ts", Kind::Napi);
+    pretend_ported(&dir);
     let outcome = package::package(&options(&dir)).unwrap();
     assert!(!outcome.files.iter().any(|f| f.starts_with("fallback/")));
     assert!(
@@ -314,6 +400,7 @@ fn python_package_is_a_maturin_project_named_like_the_original() {
         ],
     );
     let dir = bridged(&root, "src/shout/words.py", Kind::Pyo3);
+    pretend_ported(&dir);
     let outcome = package::package(&options(&dir)).unwrap();
     assert_eq!(outcome.module.as_deref(), Some("shout.words"));
     assert_eq!(outcome.version, "1.5.0");
@@ -363,6 +450,7 @@ fn wasm_package_needs_a_build() {
         ],
     );
     let dir = bridged(&root, "src/shout.ts", Kind::Wasm);
+    pretend_ported(&dir);
     let err = package::package(&options(&dir)).unwrap_err();
     assert!(
         format!("{err:#}").contains("rust-anything build"),
@@ -466,6 +554,184 @@ fn cli_package_runs_the_front_door_and_falls_back_to_the_pinned_original() {
     });
     assert!(wrong.is_err());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A front door whose release binary is a stand-in, with one wired unit crate beside it.
+fn cli_with_unit(tag: &str) -> PathBuf {
+    let root = project(
+        tag,
+        &[
+            (
+                "rust/app/rust-anything.json",
+                r#"{"schema":"rust-anything/front-door@1","name":"tool","commands":[],"units":[{"name":"u","crate":"u-rs","path":"../u-rs","commands":[],"switch":"RUST_ANYTHING_UNIT_U"}]}"#,
+            ),
+            (
+                "rust/app/Cargo.toml",
+                "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"tool\"\npath = \"src/main.rs\"\n",
+            ),
+            (
+                "rust/app/src/original.rs",
+                "const RUN: &[&str] = &[\"node\", \"node_modules/tool/bin/tool.js\"];\n",
+            ),
+            (
+                "rust/u-rs/Cargo.toml",
+                "[package]\nname = \"u-rs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            ),
+            ("rust/u-rs/src/port.rs", "pub fn f() {}\n"),
+            (
+                "node_modules/tool/package.json",
+                r#"{"name":"tool","version":"1.2.3","license":"MIT"}"#,
+            ),
+            ("node_modules/tool/bin/tool.js", "console.log('original')\n"),
+            ("rust/app/target/release/tool", "#!/bin/sh\necho rust\n"),
+        ],
+    );
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        root.join("rust/app/target/release/tool"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    root
+}
+
+fn set_modified(path: &Path, when: std::time::SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+}
+
+#[test]
+fn cli_package_refuses_a_binary_older_than_the_wired_crates() {
+    if !common::have("node") || package::host_key().is_none() {
+        return;
+    }
+    let root = cli_with_unit("cli-stale");
+    let app = root.join("rust/app");
+    let binary = app.join("target/release/tool");
+    let hour = std::time::Duration::from_secs(3600);
+    let now = std::time::SystemTime::now();
+    // The binary is newer than every source: it packages.
+    set_modified(&binary, now + hour);
+    package::package(&Options {
+        dry_run: true,
+        out: Some(root.join("out")),
+        ..options(&app)
+    })
+    .unwrap();
+    // A port.rs changed after it was built: the front door's own sources are old, the unit's are not.
+    set_modified(&binary, now - hour);
+    set_modified(&app.join("Cargo.toml"), now - 2 * hour);
+    set_modified(&app.join("src/original.rs"), now - 2 * hour);
+    set_modified(&root.join("rust/u-rs/Cargo.toml"), now - 2 * hour);
+    set_modified(&root.join("rust/u-rs/src/port.rs"), now);
+    let err = package::package(&Options {
+        out: Some(root.join("out")),
+        ..options(&app)
+    })
+    .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("u-rs") && text.contains("is older than"),
+        "{text}"
+    );
+    assert!(!root.join("out").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cli_package_refuses_an_original_that_is_not_the_recorded_one() {
+    if !common::have("node") || package::host_key().is_none() {
+        return;
+    }
+    let root = cli_with_unit("cli-version");
+    let app = root.join("rust/app");
+    set_modified(
+        &app.join("target/release/tool"),
+        std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+    );
+    std::fs::create_dir_all(root.join("rust/app-cases")).unwrap();
+    std::fs::write(
+        root.join("rust/app-cases/rust-anything.cases.json"),
+        r#"{"schema":"rust-anything-cases/1","original":{"package":"tool@1.2.2"},"cases":{}}"#,
+    )
+    .unwrap();
+    let err = package::package(&Options {
+        out: Some(root.join("out")),
+        ..options(&app)
+    })
+    .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("tool@1.2.2") && text.contains("tool@1.2.3"),
+        "{text}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cli_package_replays_the_binary_it_ships() {
+    if !common::have("node") || package::host_key().is_none() {
+        return;
+    }
+    let root = cli_with_unit("cli-replay");
+    let app = root.join("rust/app");
+    let binary = app.join("target/release/tool");
+    set_modified(
+        &binary,
+        std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+    );
+    rust_anything::app::record(&rust_anything::app::RecordOptions {
+        repo: &root,
+        run: &["sh".to_string(), "-c".to_string(), "echo hi".to_string()],
+        inputs: None,
+        normalize: &[],
+        name: Some("tool"),
+        traps: false,
+        timeout_secs: None,
+        http: None,
+        server_args: None,
+        fresh: None,
+        pace_ms: None,
+        port: None,
+        float_tolerance: None,
+        float_files: &[],
+        effects: None,
+        ready_secs: None,
+        ready_request: None,
+        sandbox: false,
+    })
+    .unwrap();
+    // The stand-in prints `rust`, the original `hi`: the shipped binary fails the recording.
+    let err = package::package(&Options {
+        out: Some(root.join("out")),
+        ..options(&app)
+    })
+    .unwrap_err();
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("fail against") && text.contains("ships"),
+        "{text}"
+    );
+    std::fs::write(&binary, "#!/bin/sh\necho hi\n").unwrap();
+    set_modified(
+        &binary,
+        std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+    );
+    let outcome = package::package(&Options {
+        out: Some(root.join("out")),
+        ..options(&app)
+    })
+    .unwrap();
+    assert!(
+        outcome.notes.iter().any(|n| n.starts_with("Verified: 1/1")),
+        "{:?}",
+        outcome.notes
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

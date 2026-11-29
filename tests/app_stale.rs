@@ -16,7 +16,7 @@ fn repo(tag: &str) -> PathBuf {
 }
 
 fn record(repo: &Path, run: &[String], http: bool) -> app::RecordOutcome {
-    record_within(repo, run, http, None)
+    record_within(repo, run, http, None).unwrap()
 }
 
 fn record_within(
@@ -24,7 +24,7 @@ fn record_within(
     run: &[String],
     http: bool,
     timeout_secs: Option<u64>,
-) -> app::RecordOutcome {
+) -> anyhow::Result<app::RecordOutcome> {
     app::record(&RecordOptions {
         repo,
         run,
@@ -45,7 +45,6 @@ fn record_within(
         ready_request: None,
         sandbox: false,
     })
-    .unwrap()
 }
 
 fn replay(repo: &Path) -> app::ReplayOutcome {
@@ -227,14 +226,16 @@ fn a_hand_written_case_named_like_an_input_that_times_out_is_kept() {
         "{\"name\":\"one\",\"args\":[\"a\"]}\n{\"name\":\"slow\",\"args\":[\"slow\"]}\n",
     )
     .unwrap();
-    let second = record_within(&repo, &run, false, Some(2));
+    // A case that did not answer fails the recording; the hand-written one stays.
+    let second = record_within(&repo, &run, false, Some(2)).unwrap_err();
     let left = files(&dir);
     std::fs::remove_dir_all(&repo).unwrap();
 
-    assert_eq!(second.timed_out, ["slow"], "{second:?}");
-    assert!(second.stale.is_empty(), "{second:?}");
+    assert!(
+        format!("{second}").contains("did not answer") && format!("{second}").contains("slow"),
+        "{second}"
+    );
     assert!(left.contains(&"slow.toml".to_string()), "{left:?}");
-    assert_eq!(second.kept, ["slow"], "{second:?}");
 }
 
 #[test]
@@ -324,7 +325,7 @@ fn names_a_cli_recording_wrote_are_not_removed_from_http_cases() {
 }
 
 #[test]
-fn a_recorded_case_whose_input_times_out_now_is_removed() {
+fn a_recorded_case_whose_input_times_out_now_fails_the_recording_and_stays() {
     let Some(python) = common::python() else {
         return;
     };
@@ -347,16 +348,22 @@ fn a_recorded_case_whose_input_times_out_now_is_removed() {
     let first = record(&repo, &run, false);
     assert_eq!(first.cases, 2, "{first:?}");
     std::fs::write(&flag, "").unwrap();
-    let second = record_within(&repo, &run, false, Some(2));
+    // The case that now times out fails the recording, and the good recording of it stays.
+    let second = record_within(&repo, &run, false, Some(2)).unwrap_err();
     let left = files(&app::cases_dir(&repo));
+    let replayed = replay(&repo);
     std::fs::remove_dir_all(&repo).unwrap();
 
-    assert_eq!(second.timed_out, ["slow"], "{second:?}");
-    assert_eq!(second.stale, ["slow"], "{second:?}");
     assert!(
-        !left.iter().any(|f| f.starts_with("slow.")),
-        "slow's files are left: {left:?}"
+        format!("{second}").contains("1 of 2 cases did not answer")
+            && format!("{second}").contains("slow"),
+        "{second}"
     );
+    assert!(
+        left.iter().any(|f| f == "slow.toml") && left.iter().any(|f| f == "slow.stdout"),
+        "slow's files were removed: {left:?}"
+    );
+    assert_eq!(replayed.total, 2, "{:?}", replayed.failures);
 }
 
 #[test]

@@ -28,7 +28,10 @@ fn bridged(name: &str, file: &str, source: &str, port: &str) -> (PathBuf, PathBu
         unit: &format!("src/{file}"),
         kind: Some(Kind::Napi),
         out: Some(dir.clone()),
-        name: None,
+        // One package name per test: tests that share a name share a library in the build cache
+        // while they run side by side, and one that plants a bug in `sum3` must not load the
+        // `sum3` another test built correctly.
+        name: Some(format!("{name}-rs")),
         force: false,
         keep: Vec::new(),
         lang: None,
@@ -66,13 +69,69 @@ fn diff(dir: &Path) -> harness::DiffOutcome {
     .unwrap()
 }
 
+/// What a failing test needs to say about the library it ran: CI could not show why a fuzz run
+/// found nothing in a port that has a bug, so say which library was loaded, when it was built, and
+/// who owns the shared build folder for this package name.
+fn evidence(dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let mut out = String::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "node") {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            let hash = Sha256::digest(&bytes);
+            let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            out += &format!(
+                "{}: {} bytes, sha256 {:x?}, modified {:?}\n",
+                path.display(),
+                bytes.len(),
+                &hash[..6],
+                modified
+            );
+        }
+    }
+    let port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap_or_default();
+    out += &format!(
+        "port.rs has the planted branch: {}\n",
+        port.contains("a > 1.0")
+    );
+    if let Ok(target) = rust_anything::cache::target_for(dir) {
+        out += &format!(
+            "target: {} (shared: {})\n",
+            target.dir.display(),
+            target.shared
+        );
+    }
+    let owners = rust_anything::cache::shared_dir().join("owners.json");
+    out += &format!(
+        "owners.json: {}\n",
+        std::fs::read_to_string(owners)
+            .unwrap_or_default()
+            .replace('\n', " ")
+    );
+    out
+}
+
 fn behavior(dir: &Path) -> bool {
     let gate = rust_anything::gate::gate(dir, &[]).unwrap();
-    gate.checks
+    let check = gate
+        .checks
         .iter()
         .find(|c| c.name == "behavior")
-        .unwrap_or_else(|| panic!("no behavior check: {:?}", gate.checks))
-        .passed
+        .unwrap_or_else(|| panic!("no behavior check: {:?}", gate.checks));
+    if !check.passed {
+        // Say why: the checks around it show a stale build or a recording problem.
+        eprintln!("behavior failed: {}\n{}", check.detail, evidence(dir));
+        for c in &gate.checks {
+            eprintln!(
+                "  {} {}: {}",
+                if c.passed { "pass" } else { "FAIL" },
+                c.name,
+                c.detail
+            );
+        }
+    }
+    check.passed
 }
 
 #[test]
@@ -107,7 +166,7 @@ fn fuzz_finds_a_mismatch_the_recording_missed_and_keep_makes_gate_fail() {
         (out.status.code(), report)
     };
     let (code, found) = fuzz(&[]);
-    assert_eq!(code, Some(1), "{found}");
+    assert_eq!(code, Some(1), "{found}\n{}", evidence(&dir));
     assert_eq!(found["seed"], 7);
     let failed = found["failed"].as_u64().unwrap();
     assert!(failed > 0, "{found}");
@@ -368,6 +427,87 @@ fn unsupported_bridge_names_the_language_and_the_bridge_in_words() {
         c_abi.contains("this crate is C with the C ABI bridge"),
         "{c_abi}"
     );
+}
+
+/// What a gate run says about one check.
+fn check_of(gate: &rust_anything::gate::GateOutcome, name: &str) -> Option<bool> {
+    gate.checks
+        .iter()
+        .find(|c| c.name == name)
+        .map(|c| c.passed)
+}
+
+#[test]
+fn gate_fails_closed_on_the_recording_known_diffs_and_a_port_that_runs_the_original() {
+    if !common::have("node") {
+        return;
+    }
+    let (repo, dir) = bridged(
+        "gate-closed",
+        "calc.ts",
+        "export function sum3(a: number, b: number, c: number): number {\n  return a + b + c\n}\n",
+        "pub fn sum3(a: f64, b: f64, c: f64) -> Result<f64, String> {\n    Ok(a + b + c)\n}\n",
+    );
+    record(&dir, 5);
+    harness::build(&dir).unwrap();
+    let gate = |args: &rust_anything::gate::GateOptions| {
+        rust_anything::gate::gate_with(&dir, &[], args).unwrap()
+    };
+    let none = rust_anything::gate::GateOptions::default();
+
+    // A recording as `record` wrote it, and a port that computes: every new check passes.
+    let first = gate(&none);
+    for name in ["recording", "runtime", "literals", "panics", "behavior"] {
+        assert_eq!(
+            check_of(&first, name),
+            Some(true),
+            "{name}: {:?}",
+            first.checks
+        );
+    }
+    let text = rust_anything::gate::text(&first);
+    assert!(text.starts_with("comparison: exact\n"), "{text}");
+
+    // The fingerprint file is deleted: before, no `recording` row at all and "Gate passed".
+    let saved = std::fs::read_to_string(dir.join("recorded-from.json")).unwrap();
+    std::fs::remove_file(dir.join("recorded-from.json")).unwrap();
+    let g = gate(&none);
+    assert!(!g.passed);
+    assert_eq!(check_of(&g, "recording"), Some(false), "{:?}", g.checks);
+    std::fs::write(dir.join("recorded-from.json"), &saved).unwrap();
+    assert!(gate(&none).passed, "restored, it passes again");
+
+    // A known-diffs entry nobody has read fails until it is accepted by number, and the
+    // comparison line then says it is there.
+    std::fs::write(
+        dir.join("known-diffs.jsonl"),
+        "{\"fn\":\"sum3\",\"args\":[1,2,3],\"actual\":{\"ok\":7},\"reason\":\"rounding\"}\n",
+    )
+    .unwrap();
+    let g = gate(&none);
+    assert_eq!(
+        check_of(&g, "accepted diffs"),
+        Some(false),
+        "{:?}",
+        g.checks
+    );
+    assert!(!g.passed);
+    assert!(rust_anything::gate::text(&g).contains("1 known difference in known-diffs.jsonl"));
+    std::fs::remove_file(dir.join("known-diffs.jsonl")).unwrap();
+
+    // A port that runs the original: the behavior check was green for it.
+    let port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    std::fs::write(
+        dir.join("src/port.rs"),
+        format!(
+            "{port}\nfn original() {{ let _ = std::process::Command::new(\"node\").arg(\"calc.js\").output(); }}\n"
+        ),
+    )
+    .unwrap();
+    let g = gate(&none);
+    assert_eq!(check_of(&g, "runtime"), Some(false), "{:?}", g.checks);
+    assert!(!g.passed);
+    std::fs::remove_dir_all(repo).unwrap();
 }
 
 const PAYLOAD_TS: &str = r#"export function payloadDate(raw: string): string | null {

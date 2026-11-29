@@ -230,5 +230,6 @@
       "function": "page_count",
       "param": "total"
     }
-  ]
+  ],
+  "legacy_recording": true
 }

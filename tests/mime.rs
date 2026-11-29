@@ -38,3 +38,58 @@ fn headers_with_multibyte_text_around_encoded_words_decode() {
     let out = format_email("Subject: é =?UTF-8?Q?a?=\r\n\r\n");
     assert!(out.contains("Subject: é a\n"), "{out}");
 }
+
+/// A message in a charset the parser has no table for, with the subject and the body in
+/// windows-1251 as an encoded word and base64.
+fn cyrillic(subject_b64: &str, body_b64: &str) -> String {
+    format!(
+        "Subject: =?windows-1251?B?{subject_b64}?=\r\n\
+         Content-Type: text/plain; charset=\"windows-1251\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         \r\n\
+         {body_b64}\r\n"
+    )
+}
+
+#[test]
+fn two_different_texts_in_an_undecoded_charset_do_not_read_as_the_same() {
+    // "Привет" and "Прощай" in windows-1251: the same length, different bytes.
+    let privet = cyrillic("0O7odeI=", "0O7odeI=");
+    let proschai = cyrillic("0O7vYXk=", "0O7vYXk=");
+    let (a, b) = (format_email(&privet), format_email(&proschai));
+    assert_ne!(a, b, "{a}\n{b}");
+    assert!(a.contains("windows-1251 bytes:"), "{a}");
+    assert!(!a.contains('\u{fffd}'), "{a}");
+    assert_eq!(a, format_email(&privet));
+}
+
+#[test]
+fn bytes_that_are_not_utf8_are_kept_not_replaced() {
+    let a = format_email("Subject: x\r\nContent-Transfer-Encoding: base64\r\n\r\n/wA=\r\n");
+    let b = format_email("Subject: x\r\nContent-Transfer-Encoding: base64\r\n\r\n/gA=\r\n");
+    assert_ne!(a, b, "{a}\n{b}");
+    assert!(a.contains("utf-8 bytes: ff00"), "{a}");
+}
+
+#[test]
+fn the_headers_a_reply_or_a_reader_goes_by_are_part_of_the_message() {
+    let plain = format_email("From: a@x.test\r\nSubject: s\r\n\r\nbody\r\n");
+    let with = format_email(
+        "From: a@x.test\r\nSubject: s\r\nReply-To: attacker@evil.test\r\nX-Priority: 1\r\n\
+         In-Reply-To: <1@x.test>\r\nList-Unsubscribe: <mailto:u@x.test>\r\n\r\nbody\r\n",
+    );
+    assert_ne!(plain, with);
+    for line in [
+        "Reply-To: attacker@evil.test\n",
+        "X-Priority: 1\n",
+        "In-Reply-To: <1@x.test>\n",
+        "List-Unsubscribe: <mailto:u@x.test>\n",
+    ] {
+        assert!(with.contains(line), "{with}");
+    }
+    // What differs on every send is not compared.
+    let dated = format_email(
+        "From: a@x.test\r\nSubject: s\r\nDate: Mon, 1 Jan 2024 00:00:00 +0000\r\nMessage-ID: <9@x>\r\nX-Mailer: m\r\n\r\nbody\r\n",
+    );
+    assert_eq!(plain, dated);
+}

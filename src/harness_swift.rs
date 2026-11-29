@@ -119,7 +119,7 @@ pub fn build(crate_dir: &Path, m: &Manifest) -> Result<PathBuf> {
     let name = lib.file_name().context("library has no file name")?;
     std::fs::create_dir_all(swift_dir(crate_dir))?;
     let target = swift_dir(crate_dir).join(name);
-    std::fs::copy(&lib, &target)?;
+    crate::harness::install(&lib, &target)?;
     Ok(target)
 }
 
@@ -338,12 +338,19 @@ pub fn record(
     let ran = run_cases(&exe, cases, &work, "Swift driver (record)", sandbox)?;
     let mut lines = String::new();
     let mut timed_out = Vec::new();
+    let mut dropped = Vec::new();
     let mut recorded = std::collections::HashSet::new();
     for (case, ran) in cases.iter().zip(ran) {
         let fields = match ran {
             Ran::Fields(fields) => fields,
             Ran::Trap(message) => trap_fields(&message),
-            Ran::Skipped => continue,
+            Ran::Skipped => {
+                dropped.push(crate::harness::dropped_case(
+                    crate::harness::NOT_ENCODED,
+                    case,
+                ));
+                continue;
+            }
             Ran::TimedOut => {
                 timed_out.push(case.clone());
                 continue;
@@ -366,6 +373,7 @@ pub fn record(
         work.join(crate::harness::TIMED_OUT),
         serde_json::to_string(&timed_out)?,
     )?;
+    crate::harness::write_dropped(&work, cases.len(), &dropped)?;
     let mut asked: Vec<&str> = cases.iter().filter_map(|c| c["fn"].as_str()).collect();
     asked.sort_unstable();
     asked.dedup();
@@ -390,6 +398,8 @@ fn expected(case: &Value) -> Map<String, Value> {
 
 fn same(expected: &Map<String, Value>, actual: &Map<String, Value>) -> bool {
     match expected.get("error_type").and_then(Value::as_str) {
+        // A trap agrees with a trap (DECISIONS M14): an `Int` overflow traps in Swift, and the port
+        // reproduces it by panicking, which the wrapper turns into `fatalError`.
         Some(TRAP) => actual.get("error_type").and_then(Value::as_str) == Some(TRAP),
         Some(_) => {
             actual.get("error_type") == expected.get("error_type")
@@ -484,6 +494,7 @@ mod tests {
         let trap = fields(json!({"error": "stopped by signal 5", "error_type": "trap"}));
         let panic =
             fields(json!({"error": "Fatal error: Rust panic: overflow", "error_type": "trap"}));
+        // A port that panics where Swift traps reproduces the trap (DECISIONS M14).
         assert!(same(&trap, &panic));
         let thrown = fields(json!({"error": "empty", "error_type": "ParseError"}));
         assert!(same(&thrown, &thrown.clone()));

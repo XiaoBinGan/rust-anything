@@ -218,7 +218,7 @@ pub fn diff(crate_dir: &Path, m: &Manifest) -> Result<DiffOutcome> {
     }
     crate::harness_c::built_library(crate_dir, m)?;
     let bin = build_driver(crate_dir, m, true)?;
-    let out = crate_dir.join(WORK_DIR).join("diff.json");
+    let out = crate::harness::fresh_result(crate_dir, "diff")?;
     run(
         driver_command(crate_dir, &bin)
             .arg("diff")
@@ -226,7 +226,7 @@ pub fn diff(crate_dir: &Path, m: &Manifest) -> Result<DiffOutcome> {
             .arg(&out),
         "Go driver (diff)",
     )?;
-    Ok(serde_json::from_str(&std::fs::read_to_string(&out)?)?)
+    crate::harness::read_result(crate_dir, &out, "Go driver (diff)")
 }
 
 pub fn bench(crate_dir: &Path, m: &Manifest, min_ms: u64) -> Result<Vec<BenchRow>> {

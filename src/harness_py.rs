@@ -159,7 +159,7 @@ pub fn diff(crate_dir: &Path, manifest: &Manifest, ignore_key_order: bool) -> Re
     }
     let driver = driver(crate_dir)?;
     let (dir, name) = package(crate_dir, manifest);
-    let out = crate_dir.join(WORK_DIR).join("diff.json");
+    let out = crate::harness::fresh_result(crate_dir, "diff")?;
     let mut cmd = Command::new(python());
     cmd.arg(&driver)
         .arg("diff")
@@ -175,7 +175,7 @@ pub fn diff(crate_dir: &Path, manifest: &Manifest, ignore_key_order: bool) -> Re
     crate::pin::apply(&mut cmd, crate_dir)?;
     crate::enable::original_only(&mut cmd, &Manifest::load(crate_dir)?);
     run(&mut cmd)?;
-    Ok(serde_json::from_str(&std::fs::read_to_string(&out)?)?)
+    crate::harness::read_result(crate_dir, &out, "python")
 }
 
 pub fn bench(crate_dir: &Path, manifest: &Manifest, min_ms: u64) -> Result<Vec<BenchRow>> {
@@ -216,6 +216,8 @@ pub fn bench(crate_dir: &Path, manifest: &Manifest, min_ms: u64) -> Result<Vec<B
     let modules_path = crate_dir.join(WORK_DIR).join("bench-modules.json");
     std::fs::write(&modules_path, serde_json::to_string(&modules)?)?;
     let out = crate_dir.join(WORK_DIR).join("bench.json");
+    // A run that ends early must not leave the previous timings to be read as its own.
+    let _ = std::fs::remove_file(&out);
     let mut cmd = Command::new(python());
     crate::enable::original_only(&mut cmd, manifest);
     run(cmd
@@ -289,9 +291,47 @@ def enc(v, stack=()):
         if all(isinstance(k, str) for k in v):
             return {k: enc(x, stack) for k, x in v.items()}
         return {"$dict": [[enc(k, stack), enc(x, stack)] for k, x in v.items()]}
+    by_value = standard_value(v, stack)
+    if by_value is not None:
+        return by_value
     if hasattr(v, "__dict__"):
         return {"$object": type(v).__name__, "attrs": enc(vars(v), stack)}
-    return {"$repr": type(v).__name__}
+    # Anything else by its `repr`, unless that holds an address (it would differ on every run).
+    try:
+        text = repr(v)
+    except Exception:  # noqa: BLE001
+        return {"$repr": type(v).__name__}
+    return {"$repr": type(v).__name__} if " at 0x" in text else {"$repr": type(v).__name__, "text": text}
+
+
+def standard_value(v, stack):
+    """Values of the standard library and NumPy that have no `__dict__`, recorded by value: two
+    different `Decimal`s, dates or arrays must not record as the same thing."""
+    import datetime
+    import decimal
+    import fractions
+    import uuid
+    if isinstance(v, datetime.datetime):
+        return {"$datetime": v.isoformat()}
+    if isinstance(v, datetime.date):
+        return {"$date": v.isoformat()}
+    if isinstance(v, datetime.time):
+        return {"$time": v.isoformat()}
+    if isinstance(v, datetime.timedelta):
+        return {"$timedelta": [v.days, v.seconds, v.microseconds]}
+    if isinstance(v, decimal.Decimal):
+        return {"$decimal": str(v)}
+    if isinstance(v, fractions.Fraction):
+        return {"$fraction": [str(v.numerator), str(v.denominator)]}
+    if isinstance(v, uuid.UUID):
+        return {"$uuid": str(v)}
+    if isinstance(v, complex):
+        return {"$complex": [enc(v.real, stack), enc(v.imag, stack)]}
+    if isinstance(v, range):
+        return {"$range": [str(v.start), str(v.stop), str(v.step)]}
+    if type(v).__module__ == "numpy" and hasattr(v, "tolist"):
+        return {"$numpy": {"dtype": str(getattr(v, "dtype", "")), "shape": list(getattr(v, "shape", ())), "values": enc(v.tolist(), stack)}}
+    return None
 
 
 def dec(v):
@@ -558,12 +598,15 @@ def error_type(text):
 
 
 def same(expected, actual, sort):
-    """Exception types are part of a Python contract and must match; a Rust `TypeError` means
-    the bindings rejected the arguments, which agrees with any error from the original."""
+    """Exception types are part of a Python contract and must match. The one allowance: the
+    bindings refusing an argument of the wrong type (PyO3 raises `TypeError: argument 'x': ...`)
+    agrees with any error of the original, which was handed the same wrong value."""
     if "error" in expected or "error" in actual:
         if not ("error" in expected and "error" in actual):
             return False
-        return error_type(actual["error"]) in (error_type(expected["error"]), "TypeError")
+        if error_type(actual["error"]) == error_type(expected["error"]):
+            return True
+        return actual["error"].startswith("TypeError: argument '")
     return canon(expected.get("ok"), sort) == canon(actual.get("ok"), sort)
 
 
@@ -710,5 +753,59 @@ mod tests {
             native_file(&crate_dir, &manifest("text-tools-rs")),
             crate_dir.join("python").join("text_tools_rs").join(file)
         );
+    }
+
+    /// The driver's `enc` and `same`, run by Python itself: values of the standard library are
+    /// recorded by value, and an error type must match (only the bindings refusing an argument
+    /// agree with any error).
+    #[test]
+    fn the_driver_records_values_by_value_and_compares_error_types() {
+        if !Command::new(python())
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("rust-anything-driver-py-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let driver = dir.join("driver.py");
+        std::fs::write(&driver, DRIVER_PY).unwrap();
+        let script = r#"
+import sys, importlib.util, json, decimal, datetime, fractions, uuid
+spec = importlib.util.spec_from_file_location("driver", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+pairs = {
+    "decimal": (decimal.Decimal("1.10"), decimal.Decimal("9")),
+    "datetime": (datetime.datetime(2020, 1, 1), datetime.datetime(1999, 5, 5)),
+    "date": (datetime.date(2020, 1, 1), datetime.date(1999, 5, 5)),
+    "fraction": (fractions.Fraction(1, 3), fractions.Fraction(2, 3)),
+    "uuid": (uuid.UUID(int=1), uuid.UUID(int=2)),
+    "complex": (complex(1, 2), complex(1, 3)),
+    "range": (range(3), range(4)),
+}
+out = {k: m.enc(a) != m.enc(b) for k, (a, b) in pairs.items()}
+out["same_value_same_encoding"] = m.enc(decimal.Decimal("1.10")) == m.enc(decimal.Decimal("1.10"))
+out["wrong_type_rejected"] = not m.same({"error": "ValueError: x"}, {"error": "TypeError: whatever"}, False)
+out["same_type_accepted"] = m.same({"error": "ValueError: x"}, {"error": "ValueError: y"}, False)
+out["argument_refusal_accepted"] = m.same({"error": "ValueError: x"}, {"error": "TypeError: argument 's': bad"}, False)
+print(json.dumps(out))
+"#;
+        let output = Command::new(python())
+            .arg("-c")
+            .arg(script)
+            .arg(&driver)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(output.status.success(), "{output:?}");
+        let checks: serde_json::Map<String, Value> =
+            serde_json::from_slice(&output.stdout).unwrap();
+        assert!(checks.len() >= 10, "{checks:?}");
+        for (name, ok) in &checks {
+            assert_eq!(ok, &Value::Bool(true), "{name}: {checks:?}");
+        }
     }
 }

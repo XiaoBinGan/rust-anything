@@ -18,7 +18,7 @@ struct Entry {
 
 fn table() -> &'static BTreeMap<String, Vec<Entry>> {
     static PARSED: OnceLock<BTreeMap<String, Vec<Entry>>> = OnceLock::new();
-    PARSED.get_or_init(|| parse(TABLE).unwrap_or_default())
+    PARSED.get_or_init(|| parse(TABLE).expect("src/crates.toml is embedded and must parse"))
 }
 
 fn parse(text: &str) -> Result<BTreeMap<String, Vec<Entry>>, String> {
@@ -92,6 +92,30 @@ pub fn longest_prefix(lang: &str, name: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row that says "a maintained crate does the same job" must not hedge in its own note, and
+    /// no row may name a crate that is deprecated.
+    #[test]
+    fn a_good_fit_does_not_hedge_and_no_row_names_a_deprecated_crate() {
+        for (lang, entries) in table() {
+            for e in entries {
+                let note = e.note.to_ascii_lowercase();
+                if e.fit == Fit::Good {
+                    assert!(
+                        !note.starts_with("check"),
+                        "{lang}: {:?} is `good` but its note hedges: {}",
+                        e.names,
+                        e.note
+                    );
+                }
+                assert!(
+                    !e.crates.split(',').any(|c| c.trim() == "serde_yaml"),
+                    "{lang}: {:?} names serde_yaml, which is deprecated: use serde_yaml_ng",
+                    e.names
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_table_parses_and_every_entry_names_something() {
@@ -307,7 +331,7 @@ mod tests {
             ("better-sqlite3", "rusqlite", Fit::Good),
             ("papaparse", "csv", Fit::Good),
             ("cheerio", "scraper", Fit::Partial),
-            ("marked", "pulldown-cmark, comrak", Fit::Good),
+            ("marked", "pulldown-cmark, comrak", Fit::Partial),
             ("helmet", "tower-http", Fit::Good),
             ("multer", "multer", Fit::Partial),
             ("inquirer", "dialoguer", Fit::Good),

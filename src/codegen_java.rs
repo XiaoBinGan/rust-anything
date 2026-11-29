@@ -783,6 +783,10 @@ public final class RustAnythingDriver {
                     }
                     Map<String, Object> c = (Map<String, Object>) cases.get(index);
                     Map<String, Object> result = call(c);
+                    if (result.containsKey("invalid") && progress != null) {
+                        // The arguments do not fit the parameter types: tell `record`, which lists it.
+                        append(Paths.get(progress), index + " invalid\n");
+                    }
                     if (result.containsKey("invalid") || result.containsKey("missing")) {
                         continue;
                     }
