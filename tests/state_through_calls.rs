@@ -121,7 +121,7 @@ public final class Query {
         [
             "instance: uses the class `Config`",
             "getContinuationQuery: reads app state (`Config.instance`)",
-            "page: calls `getContinuationQuery`, which reads app state (`Config.instance`)",
+            "page: calls `Query.getContinuationQuery`, which reads app state (`Config.instance`)",
         ]
     );
 }
@@ -225,7 +225,7 @@ public final class Query {
         [
             "getContinuationQuery: reads app state (`LocaleManager.instance`)",
             "visitor: reads app state (`AppService.getInstance`)",
-            "page: calls `getContinuationQuery`, which reads app state (`LocaleManager.instance`)",
+            "page: calls `Query.getContinuationQuery`, which reads app state (`LocaleManager.instance`)",
         ]
     );
     assert!(readme.contains("## Kept in Java"), "{readme}");
@@ -276,7 +276,7 @@ public final class Counter {
             "next: reads app state (the static field `sCount`)",
             "peek: reads app state (the static field `sCount`)",
             "now: reads the clock (`System.currentTimeMillis`)",
-            "stamped: calls `now`, which reads the clock (`System.currentTimeMillis`)",
+            "stamped: calls `Counter.now`, which reads the clock (`System.currentTimeMillis`)",
         ]
     );
 }
@@ -322,7 +322,86 @@ public final class Query {
         .to_string();
     std::fs::remove_dir_all(&root).unwrap();
     assert!(
-        err.contains("locale (calls `load`, which uses the class `Config`)"),
+        err.contains("locale (calls `Query.load`, which uses the class `Config`)"),
         "{err}"
     );
+}
+
+const CROSS_LOCALE_MANAGER: &str = r#"package c;
+
+public final class LocaleManager {
+    private static LocaleManager sInstance;
+    private final String locale;
+    private LocaleManager(String locale) { this.locale = locale; }
+    public static LocaleManager instance() {
+        if (sInstance == null) sInstance = new LocaleManager("en");
+        return sInstance;
+    }
+    public String getLocale() { return locale; }
+}
+"#;
+
+const CROSS_POST_DATA_HELPER: &str = r#"package b;
+
+import c.LocaleManager;
+
+public final class PostDataHelper {
+    private PostDataHelper() { }
+    public static String createQueryTV(String key) {
+        return "{\"hl\":\"" + LocaleManager.instance().getLocale() + "\",\"key\":\"" + key + "\"}";
+    }
+}
+"#;
+
+const CROSS_UNIT_QUERY: &str = r#"package a;
+
+import b.PostDataHelper;
+
+public final class Query {
+    private Query() { }
+    public static String getContinuationQuery(String key) {
+        return PostDataHelper.createQueryTV(key);
+    }
+    public static int twice(int n) { return n * 2; }
+}
+"#;
+
+#[test]
+fn a_helper_in_another_unit_carries_the_state_it_reads() {
+    // Issue #1042: `Query -> PostDataHelper -> LocaleManager` is three files in three packages. The
+    // caller used to be bridged as a pure stub because only the unit's own functions were followed.
+    let root = project(
+        "cross-unit",
+        &[
+            ("a/Query.java", CROSS_UNIT_QUERY),
+            ("b/PostDataHelper.java", CROSS_POST_DATA_HELPER),
+            ("c/LocaleManager.java", CROSS_LOCALE_MANAGER),
+        ],
+    );
+    let result = bridge_unit(Lang::Java, &root, "a");
+    let report = analyze::analyze_lang(&root, Lang::Java);
+    let _ = std::fs::remove_dir_all(&root);
+
+    let (exports, kept) = result.unwrap();
+    assert_eq!(
+        exports,
+        ["twice"],
+        "only the pure function is bridged: {kept:?}"
+    );
+    let reason = kept.join(" | ");
+    assert!(
+        reason.contains("calls `PostDataHelper.createQueryTV`"),
+        "the reason names the helper: {reason}"
+    );
+    assert!(
+        reason.contains("`LocaleManager.instance`"),
+        "and the state it reaches: {reason}"
+    );
+    let report = report.unwrap();
+    let unit = report
+        .units
+        .iter()
+        .find(|u| u.id.trim_end_matches('/') == "a")
+        .unwrap();
+    assert_eq!(unit.bridgeable, 1, "analyze agrees with bridge");
 }

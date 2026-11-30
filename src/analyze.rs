@@ -507,9 +507,12 @@ fn check_bridgeable(root: &Path, report: &mut Report, lang: Lang) {
                     usize::from(crate::bridge::class_reason(&class, &types, true).is_none());
             }
         }
+        // The same call chain `bridge` follows: a helper in another unit carries the state it reads
+        // (issue #1042), so `bridgeable` has to count the same exports as `bridge`.
+        let outside = crate::bridge::outside_state_calls(lang, root, &foreign);
         bridgeable += foreign
             .iter()
-            .zip(crate::bridge::state_through_calls(&foreign))
+            .zip(crate::bridge::state_through_calls_with(&foreign, &outside))
             .filter(|(f, state)| state.is_none() && crate::bridge::js_only_reason(f, &[]).is_none())
             .count();
         unit.exports = exports;

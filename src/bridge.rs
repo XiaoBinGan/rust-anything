@@ -566,31 +566,102 @@ const DATA_TYPES: &[&str] = &[
 /// it with, so a caller stays with it. A function kept for its signature alone (overloaded, takes
 /// a callback) can be ported along with its caller and keeps no one.
 pub fn state_through_calls(fns: &[ExportedFn]) -> Vec<Option<String>> {
-    let mut state: Vec<Option<String>> = fns
+    state_through_calls_with(fns, &[])
+}
+
+/// [`state_through_calls`], with functions of other units that this one calls: they carry the reason the
+/// chain continues with (`calls `X.y`, which reads app state (`Z.instance`)`).
+pub fn state_through_calls_with(fns: &[ExportedFn], outside: &[ExportedFn]) -> Vec<Option<String>> {
+    // The outside functions join the same loop: they carry the reason the chain continues with, and
+    // their own calls chain further (one hop is all the caller collects).
+    let mut all: Vec<ExportedFn> = fns.to_vec();
+    all.extend(outside.iter().cloned());
+    let mut state: Vec<Option<String>> = all
         .iter()
         .map(|f| f.blocker.clone().filter(|b| crate::lang::holds_state(b)))
         .collect();
     loop {
         let before = state.clone();
-        for (i, f) in fns.iter().enumerate() {
+        for (i, f) in all.iter().enumerate() {
             if state[i].is_some() {
                 continue;
             }
             state[i] = f.calls.iter().find_map(|call| {
-                fns.iter()
+                all.iter()
                     .zip(&before)
                     .enumerate()
                     .find_map(|(j, (g, why))| {
                         let why = why.as_deref()?;
+                        // The call as the plugin wrote it: `PostDataHelper.createQueryTV` names the
+                        // helper the reader has to go and look at (issue #1042).
                         (j != i && is_call_to(call, g))
-                            .then(|| format!("calls `{}`, which {why}", g.name))
+                            .then(|| format!("calls `{call}`, which {why}"))
                     })
             });
         }
         if state == before {
+            state.truncate(fns.len());
             return state;
         }
     }
+}
+
+/// The functions of the repository's other units that this unit calls, keeping whatever state reason
+/// they already carry: `Query.getContinuationQuery` calls `PostDataHelper.createQueryTV`, which reads
+/// `LocaleManager.instance`. One level is enough — the loop in [`state_through_calls_with`] chains
+/// further calls on its own (issue #1042).
+pub fn outside_state_calls(
+    lang: crate::lang::Lang,
+    root: &std::path::Path,
+    fns: &[ExportedFn],
+) -> Vec<ExportedFn> {
+    let wanted: std::collections::BTreeSet<&str> = fns
+        .iter()
+        .flat_map(|f| f.calls.iter())
+        .filter_map(|call| call.split_once('.').map(|(_, method)| method))
+        .collect();
+    if wanted.is_empty() || lang == crate::lang::Lang::Ts {
+        return Vec::new();
+    }
+    let mut out: Vec<ExportedFn> = Vec::new();
+    // The repository may be a plain folder (a test's temp dir is not a git checkout): walk it the way a
+    // language's own discovery does, with git requirements off.
+    let walker = crate::walk::filtered(root, |_| true)
+        .hidden(true)
+        .require_git(false)
+        .build();
+    for entry in walker.flatten() {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| lang.extensions().contains(&e))
+        {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let file = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_string();
+        let (functions, _) = crate::lang::exports(lang, &file, &text);
+        for f in functions {
+            let reads_state = f.blocker.as_deref().is_some_and(crate::lang::holds_state);
+            if reads_state
+                && wanted.contains(f.name.as_str())
+                && !out.iter().any(|o| o.name == f.name && o.file == f.file)
+            {
+                out.push(f);
+            }
+        }
+    }
+    out
 }
 
 /// Whether `call`, as a plugin names it in [`ExportedFn::calls`], is a call to `f`: the bare
@@ -1895,7 +1966,11 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
             }
         }
     }
-    for (f, reason) in foreign.iter().zip(state_through_calls(&foreign)) {
+    let outside = outside_state_calls(lang, &root, &foreign);
+    for (f, reason) in foreign
+        .iter()
+        .zip(state_through_calls_with(&foreign, &outside))
+    {
         let Some(reason) = reason else { continue };
         if let Some(i) = exports
             .iter()
