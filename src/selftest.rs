@@ -1055,6 +1055,7 @@ fn fuzz_finds(c: &Crate) -> Result<usize> {
         keep: None,
         resolve_from: None,
         node_args: &[],
+        sandbox: false,
     })?;
     anyhow::ensure!(
         found.failed > 0,

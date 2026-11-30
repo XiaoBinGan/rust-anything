@@ -39,6 +39,8 @@ pub struct FuzzOptions<'a> {
     pub keep: Option<Keep>,
     pub resolve_from: Option<&'a Path>,
     pub node_args: &'a [String],
+    /// Run the original in the sandbox `record --sandbox` uses, in every round.
+    pub sandbox: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -225,6 +227,7 @@ fn drivers<'a>(
     count: usize,
     resolve_from: Option<&'a Path>,
     node_args: &'a [String],
+    sandbox: bool,
 ) -> (RecordOptions<'a>, DiffOptions<'a>) {
     (
         RecordOptions {
@@ -234,7 +237,7 @@ fn drivers<'a>(
             module: None,
             resolve_from,
             node_args,
-            sandbox: false,
+            sandbox,
         },
         DiffOptions {
             crate_dir,
@@ -304,6 +307,9 @@ pub fn fuzz(opts: &FuzzOptions) -> Result<FuzzOutcome> {
     if opts.cases == 0 {
         bail!("`--cases` must be at least 1");
     }
+    if opts.sandbox {
+        crate::process::sandbox_tool()?;
+    }
     let _lock = RecordingLock::take(&crate_dir)?;
     let seed = opts.seed.unwrap_or_else(random_seed);
     let recording = crate_dir.join(CASES);
@@ -313,8 +319,13 @@ pub fn fuzz(opts: &FuzzOptions) -> Result<FuzzOutcome> {
         .iter()
         .filter_map(|c| case_keys(c).into_iter().next())
         .collect();
-    let (record_opts, diff_opts) =
-        drivers(&crate_dir, opts.cases, opts.resolve_from, opts.node_args);
+    let (record_opts, diff_opts) = drivers(
+        &crate_dir,
+        opts.cases,
+        opts.resolve_from,
+        opts.node_args,
+        opts.sandbox,
+    );
     let mut outcome = FuzzOutcome {
         seed,
         rounds: 0,
@@ -765,7 +776,7 @@ pub fn held_out(opts: &HeldOutOptions) -> Result<HeldOutOutcome> {
     let mut seen: HashSet<String> = lines(&original)
         .filter_map(|(_, c)| case_keys(&c).into_iter().next())
         .collect();
-    let (record_opts, diff_opts) = drivers(&crate_dir, opts.cases, None, opts.node_args);
+    let (record_opts, diff_opts) = drivers(&crate_dir, opts.cases, None, opts.node_args, false);
     let mut outcome = HeldOutOutcome {
         seed,
         fresh: 0,

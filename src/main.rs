@@ -289,6 +289,11 @@ enum Cmd {
         /// Resolve npm packages the original imports from this folder's `node_modules`.
         #[arg(long)]
         resolve_from: Option<PathBuf>,
+        /// Run the original in every round as `record --sandbox` does: no network, its repository
+        /// read-only and a CPU limit and, on Linux only, a memory limit. Fails when bubblewrap
+        /// (Linux) or sandbox-exec (macOS) is missing rather than fuzzing unsandboxed.
+        #[arg(long)]
+        sandbox: bool,
         /// Print the machine-readable report as JSON.
         #[arg(long)]
         json: bool,
@@ -1588,6 +1593,7 @@ fn run() -> Result<ExitCode> {
             time,
             keep,
             resolve_from,
+            sandbox,
             json,
             node_args,
         } => {
@@ -1613,6 +1619,7 @@ fn run() -> Result<ExitCode> {
                 keep,
                 resolve_from: resolve_from.as_deref(),
                 node_args: &node_args,
+                sandbox,
             })?;
             if json {
                 say!("{}", serde_json::to_string_pretty(&f)?);

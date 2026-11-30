@@ -218,6 +218,7 @@ Runs the original's code or commands.
 | `time` | number |  | Keep running new rounds until this many seconds have passed; one round when omitted. |
 | `keep` | string |  | Append the mismatching fresh cases, or all of them, to cases.jsonl. |
 | `resolve_from` | string |  | Resolve npm packages the original imports from this folder's node_modules. |
+| `sandbox` | boolean |  | Run the original in every round as record's sandbox does: no network, its repository read-only and a CPU limit and, on Linux only, a memory limit. Fails when bubblewrap (Linux) or sandbox-exec (macOS) is missing rather than fuzzing unsandboxed. |
 | `node_args` | string[] |  | Extra arguments for node, e.g. ["--import=tsx"]. |
 
 ## Generate shadow module

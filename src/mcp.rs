@@ -713,6 +713,7 @@ fn tool_schemas() -> Value {
                 "time": { "type": "number", "description": "Keep running new rounds until this many seconds have passed; one round when omitted." },
                 "keep": { "type": "string", "enum": ["mismatches", "all"], "description": "Append the mismatching fresh cases, or all of them, to cases.jsonl." },
                 "resolve_from": { "type": "string", "description": "Resolve npm packages the original imports from this folder's node_modules." },
+                "sandbox": { "type": "boolean", "description": "Run the original in every round as record's sandbox does: no network, its repository read-only and a CPU limit and, on Linux only, a memory limit. Fails when bubblewrap (Linux) or sandbox-exec (macOS) is missing rather than fuzzing unsandboxed." },
                 "node_args": { "type": "array", "items": { "type": "string" }, "description": "Extra arguments for node, e.g. [\"--import=tsx\"]." },
             }, "required": ["crate"] },
         },
@@ -1332,6 +1333,7 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                 keep,
                 resolve_from: resolve_from.as_deref(),
                 node_args: &strings("node_args")?,
+                sandbox: opt_bool(args, "sandbox")?.unwrap_or(false),
             })?)?
         }
         "shadow" => {

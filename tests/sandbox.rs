@@ -1,5 +1,5 @@
-//! `record --sandbox` and `app record --sandbox`: the original runs with no network and a
-//! read-only source tree. Each test records the same original with and without the flag; it is
+//! `record --sandbox`, `app record --sandbox` and `fuzz --sandbox`: the original runs with no
+//! network and a read-only source tree. Each test records the same original with and without the flag; it is
 //! skipped where the sandbox tool (bubblewrap on Linux, sandbox-exec on macOS) cannot run.
 
 mod common;
@@ -139,6 +139,74 @@ fn a_sandboxed_unit_recording_has_no_network_and_cannot_write_the_source() {
     std::fs::remove_dir_all(&root).unwrap();
     assert!(ping.starts_with("error:"), "{ping}");
     assert!(touch.starts_with("error:"), "{touch}");
+    assert!(!wrote, "the sandboxed original wrote into the source tree");
+}
+
+const TOUCH_PY: &str = r#"import os
+
+
+def touch(n: int) -> int:
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "marker.txt"), "w") as f:
+            f.write("x")
+    except OSError:
+        pass
+    return n
+"#;
+
+#[test]
+fn a_sandboxed_fuzz_run_cannot_write_the_source() {
+    if !common::have("python3") || !sandbox_runs() {
+        return;
+    }
+    let root = project(
+        "fuzz",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"probe\"\nversion = \"0.1.0\"\n",
+            ),
+            ("probe.py", TOUCH_PY),
+        ],
+    );
+    let crate_dir = root.join("port");
+    ok(cli(&[
+        "bridge".as_ref(),
+        root.as_os_str(),
+        "probe.py".as_ref(),
+        "--out".as_ref(),
+        crate_dir.as_os_str(),
+    ]));
+    // A pure-Python stand-in for the built package, so the port side needs no build.
+    let lib = rust_anything::bridge::Manifest::load(&crate_dir)
+        .unwrap()
+        .lib_name();
+    let package = crate_dir.join("python").join(&lib);
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("__init__.py"), "def touch(n):\n    return n\n").unwrap();
+    common::mark_built(&crate_dir);
+    let fuzz = |sandbox: bool| {
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            "fuzz".as_ref(),
+            crate_dir.as_os_str(),
+            "--seed".as_ref(),
+            "1".as_ref(),
+            "--cases".as_ref(),
+            "3".as_ref(),
+        ];
+        if sandbox {
+            args.push("--sandbox".as_ref());
+        }
+        ok(cli(&args))
+    };
+
+    fuzz(false);
+    assert!(root.join("marker.txt").is_file());
+    std::fs::remove_file(root.join("marker.txt")).unwrap();
+
+    fuzz(true);
+    let wrote = root.join("marker.txt").exists();
+    std::fs::remove_dir_all(&root).unwrap();
     assert!(!wrote, "the sandboxed original wrote into the source tree");
 }
 
