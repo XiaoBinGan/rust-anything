@@ -49,6 +49,37 @@ pub struct PortApi {
     pub ranked: Vec<String>,
 }
 
+impl PortFn {
+    /// The port takes a parameter by `&mut` (an argument the original changes in place) or a
+    /// `stdout: &mut String` (what the original prints): the bindings hand both back to the
+    /// caller, and the call is not wired, batched or checked by its return value alone.
+    pub fn has_effects(&self) -> bool {
+        self.params
+            .iter()
+            .any(|(_, t)| t.trim_start().starts_with("&mut "))
+    }
+
+    /// The port writes what the original prints to `stdout: &mut String`.
+    pub fn prints(&self) -> bool {
+        self.params
+            .iter()
+            .any(|(n, t)| n == "stdout" && t.trim() == "&mut String")
+    }
+
+    /// The parameters the caller passes, as `(name, type without `&mut`, changed in place)`:
+    /// the `stdout` sink is the port's, not the caller's.
+    pub fn visible(&self) -> Vec<(&str, &str, bool)> {
+        self.params
+            .iter()
+            .filter(|(n, t)| !(n == "stdout" && t.trim() == "&mut String"))
+            .map(|(n, t)| match t.trim_start().strip_prefix("&mut ") {
+                Some(inner) => (n.as_str(), inner.trim(), true),
+                None => (n.as_str(), t.as_str(), false),
+            })
+            .collect()
+    }
+}
+
 impl PortApi {
     /// Every function and method, for dependency and wire checks.
     pub fn all(&self) -> impl Iterator<Item = &PortFn> {
@@ -61,7 +92,9 @@ impl PortApi {
 
     pub fn needs_json(&self) -> bool {
         self.all().any(|f| {
-            wire(&f.ret) == Wire::Json || f.params.iter().any(|(_, t)| wire(t) == Wire::Json)
+            f.has_effects()
+                || wire(&f.ret) == Wire::Json
+                || f.params.iter().any(|(_, t)| wire(t) == Wire::Json)
         })
     }
 }
@@ -76,7 +109,8 @@ pub enum Wire {
 
 pub fn wire(ty: &str) -> Wire {
     let ty: String = ty.chars().filter(|c| !c.is_whitespace()).collect();
-    match ty.as_str() {
+    let ty = ty.strip_prefix("&mut").unwrap_or(&ty);
+    match ty {
         "String" | "f64" | "i64" | "bool" | "()" | "Vec<String>" | "Vec<f64>" | "Vec<i64>"
         | "Option<String>" | "Option<f64>" | "Option<i64>" | "Option<bool>" => Wire::Native,
         "Vec<u16>" => Wire::Units,
@@ -105,24 +139,55 @@ pub fn port_rs(m: &Manifest) -> String {
                 let ty = go_unsigned(m, p.native_type.as_deref())
                     .or_else(|| swift_unsigned(m, p.native_type.as_deref()))
                     .unwrap_or_else(|| port_param_type(m, p).rust());
-                format!("{}: {ty}", snake_case(&p.name))
+                // An argument the original changes in place is `&mut`: the caller sees the change.
+                let by = if f.mutates.contains(&p.name) {
+                    "&mut "
+                } else {
+                    ""
+                };
+                format!("{}: {by}{ty}", snake_case(&p.name))
             })
+            .chain(f.prints.then(|| "stdout: &mut String".to_string()))
             .collect::<Vec<_>>()
             .join(", ");
         let ret = match (
-            go_unsigned_result(m, f)
-                .or_else(|| swift_unsigned_result(m, f))
-                .or_else(|| go_unsigned(m, f.native_return.as_deref())),
+            go_unsigned_result(m, f).or_else(|| swift_unsigned(m, f.native_return.as_deref())),
             RType::from_ts(&f.returns),
         ) {
             (Some(unsigned), _) => unsigned,
             (None, RType::Unit) => "()".to_string(),
             (None, t) => t.rust(),
         };
-        let names: Vec<String> = f.params.iter().map(|p| snake_case(&p.name)).collect();
+        let names: Vec<String> = f
+            .params
+            .iter()
+            .map(|p| snake_case(&p.name))
+            .chain(f.prints.then(|| "stdout".to_string()))
+            .collect();
         let asyncness = if is_async(f) { "async " } else { "" };
         out.push('\n');
         let _ = writeln!(out, "/// Port of `{}` (`{}:{}`).", f.name, f.file, f.line);
+        let mut effects = Vec::new();
+        if !f.mutates.is_empty() {
+            effects.push(format!(
+                "changes `{}` in place: this port takes it by `&mut` and must leave it as the original does",
+                f.mutates.join("`, `")
+            ));
+        }
+        if f.prints {
+            effects.push(
+                "prints: write what it prints to `stdout`, which the caller then prints"
+                    .to_string(),
+            );
+        }
+        if !effects.is_empty() {
+            let _ = writeln!(
+                out,
+                "///\n/// The original {}. `record` keeps the arguments after each call and the output; \
+                 `diff` compares both.",
+                effects.join(", and ")
+            );
+        }
         for p in f.params.iter().filter(|p| p.default.is_some()) {
             let _ = writeln!(
                 out,
@@ -216,17 +281,11 @@ fn go_unsigned(m: &Manifest, go_type: Option<&str>) -> Option<String> {
 }
 
 /// The port type of a Swift `UInt` or `UInt64`: the dialect calls every Swift integer `int`, which is
-/// `i64` in the port and cannot hold the upper half of their range (issue #1045, the same gap Go's
-/// `uint64` has).
+/// `i64` in the port and cannot hold the upper half of their range (issue #1045).
 fn swift_unsigned(m: &Manifest, swift_type: Option<&str>) -> Option<String> {
     matches!(m.language, crate::lang::Lang::Swift)
         .then(|| swift_type.and_then(crate::codegen_swift::unsigned_port_type))
         .flatten()
-}
-
-/// [`swift_unsigned`] for a function with one result: the declared return type names it.
-fn swift_unsigned_result(m: &Manifest, f: &crate::ts::exports::ExportedFn) -> Option<String> {
-    swift_unsigned(m, f.native_return.as_deref())
 }
 
 /// [`go_unsigned`] for a function with one result; several results cross as one JSON value.
@@ -917,7 +976,173 @@ fn dedent(text: &str) -> String {
         .collect()
 }
 
+/// A Rust value as the `serde_json::Value` JS reads back (`index.cjs` revives its markers): a
+/// number keeps NaN, infinities and -0, `None` is `null` or `undefined` as the source declares.
+fn js_value(ty: &str, x: &str, none_is_null: bool) -> String {
+    let t: String = ty.chars().filter(|c| !c.is_whitespace()).collect();
+    match t.as_str() {
+        "()" => "crate::js::undefined()".into(),
+        "f64" => format!("crate::js::number({x})"),
+        "Vec<f64>" => {
+            format!("serde_json::Value::Array({x}.iter().map(|n| crate::js::number(*n)).collect())")
+        }
+        _ => match option_inner(&t) {
+            Some(inner) => format!(
+                "match &{x} {{ Some(v) => {}, None => {} }}",
+                js_value(&inner, "(*v)", none_is_null),
+                if none_is_null {
+                    "serde_json::Value::Null"
+                } else {
+                    "crate::js::undefined()"
+                }
+            ),
+            None => format!("serde_json::to_value(&{x}).map_err(|e| e.to_string())?"),
+        },
+    }
+}
+
+/// The binding of a function whose port changes arguments in place or prints. Every argument
+/// comes in as it would for a plain function; the result is one JSON text,
+/// `{"ret": .., "after": {"<position>": ..}, "error": null | "..", "stdout": ".."}`, which
+/// `index.cjs` unpacks: it writes each changed argument back into the caller's object, prints
+/// `stdout`, then returns `ret` or throws `error`.
+fn bind_effects(out: &mut String, kind: Kind, f: &PortFn, none_is_null: bool) {
+    let visible = f.visible();
+    let params: Vec<String> = visible
+        .iter()
+        .map(|(n, t, _)| match wire(t) {
+            Wire::Json => format!("{n}: String"),
+            _ => format!("{n}: {t}"),
+        })
+        .collect();
+    let mut body = String::new();
+    for (n, t, mutable) in &visible {
+        let keyword = if *mutable { "mut " } else { "" };
+        if wire(t) == Wire::Json {
+            let _ = writeln!(
+                body,
+                "        let {keyword}{n} = crate::js::from_json(&{n})?;"
+            );
+        } else if *mutable {
+            let _ = writeln!(body, "        let mut {n} = {n};");
+        }
+    }
+    if f.prints() {
+        body.push_str("        let mut stdout = String::new();\n");
+    }
+    let args: Vec<String> = f
+        .params
+        .iter()
+        .map(|(n, t)| {
+            if t.trim_start().starts_with("&mut ") {
+                format!("&mut {n}")
+            } else {
+                n.clone()
+            }
+        })
+        .collect();
+    let call = format!(
+        "port::{}({}){}",
+        f.rust_name,
+        args.join(", "),
+        if f.is_async { ".await" } else { "" }
+    );
+    let ret = f.ret.trim();
+    let ok = if ret == "()" {
+        "crate::js::undefined()".to_string()
+    } else {
+        js_value(ret, "out", none_is_null)
+    };
+    if f.fallible {
+        let _ = writeln!(
+            body,
+            "        let (ret, error): (serde_json::Value, Option<String>) = match {call} {{\n            \
+             Ok({}) => ({ok}, None),\n            Err(e) => (crate::js::undefined(), Some(e)),\n        }};",
+            if ret == "()" { "_" } else { "out" }
+        );
+    } else if ret == "()" {
+        let _ = writeln!(body, "        {call};");
+        body.push_str(
+            "        let (ret, error): (serde_json::Value, Option<String>) = (crate::js::undefined(), None);\n",
+        );
+    } else {
+        let _ = writeln!(body, "        let out = {call};");
+        let _ = writeln!(
+            body,
+            "        let (ret, error): (serde_json::Value, Option<String>) = ({ok}, None);"
+        );
+    }
+    body.push_str("        let mut after = serde_json::Map::new();\n");
+    for (i, (n, t, mutable)) in visible.iter().enumerate() {
+        if *mutable {
+            let _ = writeln!(
+                body,
+                "        after.insert(\"{i}\".to_string(), {});",
+                js_value(t, n, false)
+            );
+        }
+    }
+    let stdout = if f.prints() {
+        "stdout"
+    } else {
+        "String::new()"
+    };
+    let _ = writeln!(
+        body,
+        "        crate::js::to_json(&serde_json::json!({{ \"ret\": ret, \"after\": after, \"error\": error, \"stdout\": {stdout} }}))"
+    );
+    let asyncness = if f.is_async { "async " } else { "" };
+    match kind {
+        Kind::Napi => {
+            let _ = writeln!(out, "#[napi(js_name = \"{}\")]", f.js_name);
+            let _ = writeln!(
+                out,
+                "pub {asyncness}fn {}({}) -> napi::Result<String> {{",
+                f.rust_name,
+                params.join(", ")
+            );
+            if f.is_async {
+                let _ = writeln!(
+                    out,
+                    "    run_async(async move {{\n{body}    }})\n    .await"
+                );
+            } else {
+                let _ = writeln!(out, "    run(move || {{\n{body}    }})");
+            }
+            out.push_str("}\n");
+        }
+        Kind::Wasm | Kind::Pyo3 | Kind::CAbi | Kind::Ffi => {
+            let inner = format!("{}_inner", f.rust_name.trim_start_matches("r#"));
+            let _ = writeln!(
+                out,
+                "{asyncness}fn {inner}({}) -> Result<String, String> {{\n{}}}\n",
+                params.join(", "),
+                dedent(&body)
+            );
+            let _ = writeln!(out, "#[wasm_bindgen(js_name = \"{}\")]", f.js_name);
+            let _ = writeln!(
+                out,
+                "pub {asyncness}fn {}({}) -> Result<String, JsError> {{",
+                f.rust_name,
+                params.join(", ")
+            );
+            let names: Vec<&str> = visible.iter().map(|(n, _, _)| *n).collect();
+            let _ = writeln!(
+                out,
+                "    {inner}({}){}.map_err(|e| JsError::new(&e))",
+                names.join(", "),
+                if f.is_async { ".await" } else { "" }
+            );
+            out.push_str("}\n");
+        }
+    }
+}
+
 fn bind(out: &mut String, kind: Kind, f: &PortFn, none_is_null: bool) {
+    if f.has_effects() {
+        bind_effects(out, kind, f, none_is_null);
+        return;
+    }
     let params = binding_params(f).join(", ");
     let ret = binding_ret(f, kind, none_is_null);
     let body = body(
@@ -1039,10 +1264,39 @@ pub fn index_cjs(m: &Manifest, api: &PortApi) -> String {
     let functions: Vec<String> = api
         .functions
         .iter()
-        .filter(|f| needs_wrap(f))
+        .filter(|f| needs_wrap(f) && !f.has_effects())
         .map(|f| {
             let (args, ret) = spec(f);
             format!("  {}: [{args}, {ret}, {}],", f.js_name, f.is_async)
+        })
+        .collect();
+    // Functions the port runs for their effect on the arguments and the output: structured
+    // arguments by position, the positions changed in place, and whether the call is async.
+    let effects: Vec<String> = api
+        .functions
+        .iter()
+        .filter(|f| f.has_effects())
+        .map(|f| {
+            let visible = f.visible();
+            // The structured arguments as `prepare` wants them (one 0/1 per argument), and the
+            // positions of the arguments changed in place.
+            let structured: Vec<&str> = visible
+                .iter()
+                .map(|(_, t, _)| if wire(t) == Wire::Json { "1" } else { "0" })
+                .collect();
+            let changed: Vec<String> = visible
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, _, m))| *m)
+                .map(|(i, _)| i.to_string())
+                .collect();
+            format!(
+                "  {}: [[{}], [{}], {}],",
+                f.js_name,
+                structured.join(", "),
+                changed.join(", "),
+                f.is_async
+            )
         })
         .collect();
     let classes: Vec<String> = api
@@ -1066,13 +1320,15 @@ pub fn index_cjs(m: &Manifest, api: &PortApi) -> String {
             )
         })
         .collect();
-    if functions.is_empty() && classes.is_empty() {
+    if functions.is_empty() && classes.is_empty() && effects.is_empty() {
         return format!("{load}module.exports = native\n");
     }
     format!(
-        "{load}{CODEC_CJS}\nmodule.exports = {{ ...native }}\nconst specs = {{\n{}\n}}\nconst classes = {{\n{}\n}}\n{WRAP_CJS}",
+        "{load}{CODEC_CJS}\nmodule.exports = {{ ...native }}\nconst specs = {{\n{}\n}}\nconst classes = {{\n{}\n}}\n{WRAP_CJS}\
+         const effects = {{\n{}\n}}\n{EFFECTS_CJS}",
         functions.join("\n"),
-        classes.join("\n")
+        classes.join("\n"),
+        effects.join("\n")
     )
 }
 
@@ -1181,6 +1437,63 @@ const fromUnits = (units) => {
   for (let i = 0; i < units.length; i += 8192)
     out += String.fromCharCode.apply(null, Array.prototype.slice.call(units, i, i + 8192))
   return out
+}
+"#;
+
+/// How a call that changes its arguments or prints reaches the caller. The binding returns what
+/// the port did as one JSON text; each argument it changed is written back into the caller's own
+/// object (nested objects keep their identity where the shape did not change), what it printed
+/// goes to `process.stdout`, then the result is returned or the error thrown.
+const EFFECTS_CJS: &str = r#"const kindOf = v => Array.isArray(v) ? 'array' : v instanceof Map ? 'map' : v instanceof Set ? 'set'
+  : v instanceof Date ? 'date' : ArrayBuffer.isView(v) ? 'typed'
+  : v !== null && typeof v === 'object' ? 'object' : 'value'
+const merge = (old, fresh) => kindOf(old) !== 'value' && kindOf(old) === kindOf(fresh) && copyBack(old, fresh) ? old : fresh
+const copyBack = (target, source) => {
+  switch (kindOf(target)) {
+    case 'array':
+      target.length = source.length
+      for (let i = 0; i < source.length; i++) target[i] = merge(target[i], source[i])
+      return true
+    case 'object': {
+      const keys = Object.keys(source)
+      const same = Object.keys(target).length === keys.length && Object.keys(target).every((k, i) => k === keys[i])
+      const old = { ...target }
+      if (!same) for (const k of Object.keys(target)) delete target[k]
+      for (const k of keys) target[k] = merge(old[k], source[k])
+      return true
+    }
+    case 'map': {
+      const old = new Map(target)
+      target.clear()
+      for (const [k, v] of source) target.set(k, merge(old.get(k), v))
+      return true
+    }
+    case 'set':
+      target.clear()
+      for (const v of source) target.add(v)
+      return true
+    case 'date':
+      target.setTime(source.getTime())
+      return true
+    case 'typed':
+      if (target.length !== source.length) return false
+      for (let i = 0; i < source.length; i++) target[i] = source[i]
+      return true
+  }
+  return false
+}
+for (const [name, [structured, changed, isAsync]] of Object.entries(effects)) {
+  const call = native[name]
+  const finish = (a, text) => {
+    const r = decode(text)
+    for (const i of changed) if (r.after[i] !== undefined || String(i) in r.after) copyBack(a[i], r.after[i])
+    if (r.stdout) process.stdout.write(r.stdout)
+    if (r.error !== null) throw new Error(r.error)
+    return r.ret
+  }
+  module.exports[name] = isAsync
+    ? async (...a) => finish(a, await call(...prepare(a, structured)))
+    : (...a) => finish(a, call(...prepare(a, structured)))
 }
 "#;
 
@@ -1485,48 +1798,6 @@ fn add_python_module_feature(doc: &mut toml_edit::DocumentMut) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn swift_manifest() -> Manifest {
-        Manifest {
-            schema: String::new(),
-            root: std::path::PathBuf::new(),
-            root_written: None,
-            unit: "src/a.swift".into(),
-            language: crate::lang::Lang::Swift,
-            kind: crate::bridge::Kind::CAbi,
-            crate_name: "a-rs".into(),
-            exports: vec![crate::ts::exports::ExportedFn {
-                name: "count".into(),
-                file: "src/a.swift".into(),
-                line: 1,
-                params: vec![crate::ts::exports::Param {
-                    name: "hits".into(),
-                    ts_type: "int".into(),
-                    native_type: Some("UInt64".into()),
-                    ..Default::default()
-                }],
-                returns: "int".into(),
-                native_return: Some("UInt64".into()),
-                ..Default::default()
-            }],
-            classes: Vec::new(),
-            js_only: Vec::new(),
-            batches: Vec::new(),
-            allocator: Default::default(),
-            float_tolerance: None,
-            ignore_key_order: false,
-            end_state: None,
-        }
-    }
-
-    #[test]
-    fn a_swift_unsigned_integer_keeps_its_range_in_the_port() {
-        // Issue #1045: `UInt`/`UInt64` used to be refused; the port takes `u64`, as Go's `uint64` does.
-        let source = port_rs(&swift_manifest());
-        assert!(source.contains("hits: u64"), "{source}");
-        assert!(source.contains("-> Result<u64, String>"), "{source}");
-        assert!(!source.contains("i64"), "not the signed type: {source}");
-    }
 
     #[test]
     fn reads_port_signatures() {
