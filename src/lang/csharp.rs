@@ -653,7 +653,16 @@ fn to_ts(t: &str, depth: usize) -> Result<String, String> {
         // an object would promise names the recording cannot check, and Python's `tuple[int, int]` already
         // crosses the same way (issue #1048).
         let inner = &t[1..t.len() - 1];
-        for element in split_top(inner) {
+        let elements = split_top(inner);
+        // `ValueTuple<T1..T7, TRest>` reports the last slot as one nested `ValueTuple`, so the generated
+        // converter cannot read a tuple longer than seven back (issue #1048).
+        if elements.len() > 7 {
+            return Err(format!(
+                "uses a tuple of {} elements, whose tail `ValueTuple` the converter cannot read back",
+                elements.len()
+            ));
+        }
+        for element in elements {
             let element = element.trim();
             // A named element writes its type first: `(int Count, int Width)`. A nested tuple keeps its
             // spaces (`((int, int), string)`), so the name is only taken when what precedes it is a word
@@ -954,6 +963,18 @@ mod tests {
         // An element that cannot cross is still refused, and the element is named.
         let refusal = csharp_to_ts("(decimal, int)").unwrap_err();
         assert!(refusal.contains("decimal"), "{refusal}");
+        // Eight elements: `ValueTuple<T1..T7, TRest>` reports its tail as one nested tuple, so the
+        // generated converter threw at run time. Refused instead.
+        let long = csharp_to_ts("(int, int, int, int, int, int, int, int)").unwrap_err();
+        assert!(
+            long.contains("more than seven") || long.contains("8 elements"),
+            "{long}"
+        );
+        assert_eq!(
+            csharp_to_ts("(int, int, int, int, int, int, int)").as_deref(),
+            Ok("unknown"),
+            "seven is still carried"
+        );
     }
 
     #[test]
