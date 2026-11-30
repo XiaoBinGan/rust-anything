@@ -18,8 +18,13 @@ pub const DRIVER_MODULE: &str = "RustAnythingDriver";
 pub fn unsigned_port_type(swift_type: &str) -> Option<String> {
     // `Swift.UInt64` is spelled with its module, as `swift_to_ts` already strips it.
     let name = swift_type.trim();
-    let name = name.strip_prefix("Swift.").unwrap_or(name);
-    matches!(name, "UInt" | "UInt64").then(|| "u64".to_string())
+    let name = name.strip_prefix("Swift.").unwrap_or(name).trim();
+    if matches!(name, "UInt" | "UInt64") {
+        return Some("u64".to_string());
+    }
+    // `[UInt64]` loses the upper half of the range as `Vec<i64>` too, and so does `[[UInt64]]`.
+    let inner = name.strip_prefix('[')?.strip_suffix(']')?;
+    unsigned_port_type(inner).map(|t| format!("Vec<{t}>"))
 }
 
 pub fn camel(m: &Manifest) -> String {
@@ -103,6 +108,7 @@ const CODEC: &str = r#"fileprivate indirect enum RAJSON {
     case null
     case bool(Bool)
     case int(Int)
+    case uint(UInt64)
     case uint(UInt64)
     case double(Double)
     case string(String)
@@ -277,6 +283,7 @@ fileprivate func raWrite(_ v: RAJSON, _ out: inout String) {
     case .bool(let b): out += b ? "true" : "false"
     case .int(let n): out += String(n)
     case .uint(let u): out += String(u)
+    case .uint(let u): out += String(u)
     case .double(let d):
         if d.isNaN {
             out += "{\"$num\":\"NaN\"}"
@@ -332,6 +339,7 @@ extension Double: RACodable {
         switch v {
         case .double(let d): self = d
         case .int(let n): self = Double(n)
+        case .uint(let u): self = Double(u)
         case .uint(let u): self = Double(u)
         case .object(let pairs) where pairs.count == 1 && pairs[0].0 == "$num":
             switch pairs[0].1 {
@@ -629,6 +637,19 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn an_array_of_unsigned_integers_keeps_its_range_too() {
+        // Review of #1085: `[UInt64]` matched nothing, so the port took `Vec<i64>`.
+        assert_eq!(unsigned_port_type("[UInt64]").as_deref(), Some("Vec<u64>"));
+        assert_eq!(
+            unsigned_port_type("[[UInt]]").as_deref(),
+            Some("Vec<Vec<u64>>")
+        );
+        assert_eq!(unsigned_port_type(" Swift.UInt64 ").as_deref(), Some("u64"));
+        assert_eq!(unsigned_port_type("[Int64]"), None);
+        assert_eq!(unsigned_port_type("[String]"), None);
+    }
+
     fn the_codec_carries_an_unsigned_case_and_its_conformances() {
         // Issue #1045: without these, a unit taking `UInt64` would get a wrapper that does not compile.
         let codec = codec();
