@@ -637,7 +637,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn an_array_of_unsigned_integers_keeps_its_range_too() {
         // Review of #1085: `[UInt64]` matched nothing, so the port took `Vec<i64>`.
         assert_eq!(unsigned_port_type("[UInt64]").as_deref(), Some("Vec<u64>"));
@@ -650,6 +649,7 @@ mod tests {
         assert_eq!(unsigned_port_type("[String]"), None);
     }
 
+    #[test]
     fn the_codec_carries_an_unsigned_case_and_its_conformances() {
         // Issue #1045: without these, a unit taking `UInt64` would get a wrapper that does not compile.
         let codec = codec();
