@@ -244,6 +244,7 @@ Generic and variadic methods are refused.
 | `decimal` | refused | a 128-bit decimal no JSON number keeps exactly |
 | `Dictionary<int, string>` | refused | JSON object keys are strings |
 | `(int, string)`, `(int Count, int Width)` | `serde_json::Value` | crosses as a JSON array `[3, 10]`; element names are compile-time only, so the recording keeps values, not names |
+| `(int, int, int, int, int, int, int, int)` | refused | whose tail `ValueTuple` the converter cannot read back |
 | `char` | refused | a UTF-16 code unit |
 | `object`, `dynamic` | refused | values of any type |
 | `Func<int, int>`, `Action<int>` | refused | takes or returns a delegate |
