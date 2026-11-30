@@ -22,6 +22,10 @@ pub fn unsigned_port_type(swift_type: &str) -> Option<String> {
     if matches!(name, "UInt" | "UInt64") {
         return Some("u64".to_string());
     }
+    // `UInt64?` crosses as an optional, whose port type is `Option<i64>` unless this says otherwise.
+    if let Some(inner) = name.strip_suffix('?') {
+        return unsigned_port_type(inner).map(|t| format!("Option<{t}>"));
+    }
     // `[UInt64]` loses the upper half of the range as `Vec<i64>` too, and so does `[[UInt64]]`.
     let inner = name.strip_prefix('[')?.strip_suffix(']')?;
     unsigned_port_type(inner).map(|t| format!("Vec<{t}>"))
@@ -108,7 +112,6 @@ const CODEC: &str = r#"fileprivate indirect enum RAJSON {
     case null
     case bool(Bool)
     case int(Int)
-    case uint(UInt64)
     case uint(UInt64)
     case double(Double)
     case string(String)
@@ -283,7 +286,6 @@ fileprivate func raWrite(_ v: RAJSON, _ out: inout String) {
     case .bool(let b): out += b ? "true" : "false"
     case .int(let n): out += String(n)
     case .uint(let u): out += String(u)
-    case .uint(let u): out += String(u)
     case .double(let d):
         if d.isNaN {
             out += "{\"$num\":\"NaN\"}"
@@ -339,7 +341,6 @@ extension Double: RACodable {
         switch v {
         case .double(let d): self = d
         case .int(let n): self = Double(n)
-        case .uint(let u): self = Double(u)
         case .uint(let u): self = Double(u)
         case .object(let pairs) where pairs.count == 1 && pairs[0].0 == "$num":
             switch pairs[0].1 {
@@ -645,6 +646,14 @@ mod tests {
             Some("Vec<Vec<u64>>")
         );
         assert_eq!(unsigned_port_type(" Swift.UInt64 ").as_deref(), Some("u64"));
+        assert_eq!(
+            unsigned_port_type("UInt64?").as_deref(),
+            Some("Option<u64>")
+        );
+        assert_eq!(
+            unsigned_port_type("[UInt64]?").as_deref(),
+            Some("Option<Vec<u64>>")
+        );
         assert_eq!(unsigned_port_type("[Int64]"), None);
         assert_eq!(unsigned_port_type("[String]"), None);
     }
@@ -663,6 +672,8 @@ mod tests {
         ] {
             assert!(codec.contains(want), "{want} missing");
         }
+        // Exactly one declaration: Swift rejects a duplicate enum case, and the template once had two.
+        assert_eq!(codec.matches("case uint(UInt64)").count(), 1, "{codec}");
         // `.int` stays the first choice: a value that fits `Int` is written as one.
         assert!(
             codec.contains("if let n = Int(text) { return .int(n) }"),
