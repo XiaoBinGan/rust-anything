@@ -511,6 +511,14 @@ fn a_same_named_method_of_another_class_does_not_block_the_caller() {
     assert!(kept.is_empty(), "{kept:?}");
 }
 
+const PURE_HELPER_IN_A: &str = r#"package a;
+
+public final class PureHelper {
+    private PureHelper() { }
+    public static String value() { return "pure"; }
+}
+"#;
+
 const SAME_CLASS_OTHER_PACKAGE: &str = r#"package b;
 
 import c.LocaleManager;
@@ -537,7 +545,7 @@ fn a_package_qualified_call_does_not_match_a_class_in_another_package() {
         "other-package",
         &[
             ("q/Query.java", QUALIFIED_PURE_CALLER),
-            ("a/PureHelper.java", PURE_HELPER),
+            ("a/PureHelper.java", PURE_HELPER_IN_A),
             ("b/PureHelper.java", SAME_CLASS_OTHER_PACKAGE),
             ("c/LocaleManager.java", CROSS_LOCALE_MANAGER),
         ],
@@ -547,4 +555,51 @@ fn a_package_qualified_call_does_not_match_a_class_in_another_package() {
     let (exports, kept) = result.unwrap();
     assert_eq!(exports, ["run"], "the `a` helper is pure: {kept:?}");
     assert!(kept.is_empty(), "{kept:?}");
+}
+
+const KOTLIN_SETTINGS: &str = r#"package com.example
+
+object Config {
+    private var locale = "en"
+
+    @JvmStatic
+    fun value(): String = locale
+}
+"#;
+
+const KOTLIN_QUERY: &str = r#"package com.example.query
+
+import com.example.Config
+
+object Query {
+    @JvmStatic
+    fun run(key: String): String = Config.value() + key
+
+    @JvmStatic
+    fun twice(n: Int): Int = n * 2
+}
+"#;
+
+#[test]
+fn a_kotlin_object_member_in_another_file_is_matched_by_its_declaring_object() {
+    let root = project(
+        "kotlin-object",
+        &[
+            ("settings/Settings.kt", KOTLIN_SETTINGS),
+            ("query/Query.kt", KOTLIN_QUERY),
+        ],
+    );
+    let (functions, _) = rust_anything::lang::exports(Lang::Kotlin, "query/Query.kt", KOTLIN_QUERY);
+    let outside = bridge::outside_state_calls(Lang::Kotlin, &root, &mut None, &functions);
+    let _ = std::fs::remove_dir_all(&root);
+    let states: Vec<String> = functions
+        .iter()
+        .zip(bridge::state_through_calls_with(&functions, &outside))
+        .map(|(f, why)| format!("{}: {why:?}", f.name))
+        .collect();
+    assert!(
+        states[0].starts_with("run: Some(\"calls `Config.value`, which "),
+        "{states:?}"
+    );
+    assert_eq!(states[1], "twice: None", "{states:?}");
 }

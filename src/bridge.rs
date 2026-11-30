@@ -572,8 +572,7 @@ pub fn state_through_calls(fns: &[ExportedFn]) -> Vec<Option<String>> {
 /// [`state_through_calls`], with functions of other units that this one calls: they carry the reason the
 /// chain continues with (`calls `X.y`, which reads app state (`Z.instance`)`).
 pub fn state_through_calls_with(fns: &[ExportedFn], outside: &[ExportedFn]) -> Vec<Option<String>> {
-    // The outside functions join the same loop: they carry the reason the chain continues with, and
-    // their own calls chain further (one hop is all the caller collects).
+    // The outside functions join the same loop: they carry the reason the chain continues with.
     let mut all: Vec<ExportedFn> = fns.to_vec();
     all.extend(outside.iter().cloned());
     // The unit's own reasons are the plugin's, filtered the way every other caller filters them; a
@@ -603,7 +602,7 @@ pub fn state_through_calls_with(fns: &[ExportedFn], outside: &[ExportedFn]) -> V
                         let why = why.as_deref()?;
                         // The call as the plugin wrote it: `PostDataHelper.createQueryTV` names the
                         // helper the reader has to go and look at (issue #1042).
-                        (j != i && is_call_to(call, g))
+                        (j != i && (j < inside || call.contains('.')) && is_call_to(call, g))
                             .then(|| format!("calls `{call}`, which {why}"))
                     })
             });
@@ -615,34 +614,12 @@ pub fn state_through_calls_with(fns: &[ExportedFn], outside: &[ExportedFn]) -> V
     }
 }
 
-/// The functions of the repository's other units that this unit calls, keeping whatever state reason
-/// they already carry: `Query.getContinuationQuery` calls `PostDataHelper.createQueryTV`, which reads
-/// `LocaleManager.instance`. One level is enough — the loop in [`state_through_calls_with`] chains
-/// further calls on its own (issue #1042).
-pub fn outside_state_calls(
-    lang: crate::lang::Lang,
-    root: &std::path::Path,
-    fns: &[ExportedFn],
-) -> Vec<ExportedFn> {
-    let wanted: std::collections::BTreeSet<&str> = fns
-        .iter()
-        .flat_map(|f| f.calls.iter())
-        // `b.PostDataHelper.createQueryTV` and `PostDataHelper.createQueryTV` both name the method
-        // `createQueryTV`.
-        .filter_map(|call| call.rsplit('.').next())
-        .collect();
-    if wanted.is_empty() || lang == crate::lang::Lang::Ts {
-        return Vec::new();
-    }
-    if std::env::var_os("RA_DBG").is_some() {
-        eprintln!(
-            "wanted={wanted:?} calls={:?}",
-            fns.iter().flat_map(|f| f.calls.clone()).collect::<Vec<_>>()
-        );
-    }
-    let mut out: Vec<ExportedFn> = Vec::new();
-    // The repository may be a plain folder (a test's temp dir is not a git checkout): walk it the way a
-    // language's own discovery does, with git requirements off.
+/// Every function of the repository's `lang` files that reaches state, with the reason as its
+/// blocker, after following each file's own calls (`createQueryTV` -> `PostDataHelper.language` ->
+/// `LocaleManager.instance`). The prototype the plugin wrote stays, so a call is matched against the
+/// declaring class and its package (issue #1042).
+pub fn outside_state(lang: crate::lang::Lang, root: &std::path::Path) -> Vec<ExportedFn> {
+    let mut out = Vec::new();
     let walker = crate::walk::filtered(root, |_| true)
         .hidden(true)
         .require_git(false)
@@ -668,50 +645,40 @@ pub fn outside_state_calls(
             .to_string_lossy()
             .to_string();
         let (functions, _) = crate::lang::exports(lang, &file, &text);
-        // A helper can reach state through its own same-file calls (`createQueryTV` ->
-        // `PostDataHelper.language` -> `LocaleManager.instance`), so propagate inside the file before
-        // picking the names this unit calls.
         let states = state_through_calls(&functions);
-        if std::env::var_os("RA_DBG").is_some() {
-            for (f, w) in functions.iter().zip(&states) {
-                eprintln!("  {file}: {} -> {w:?}", f.name);
-            }
-        }
-        for (f, why) in functions.into_iter().zip(states) {
-            let Some(reason) = why else { continue };
-            if wanted.contains(f.name.as_str())
-                && !out.iter().any(|o| o.name == f.name && o.file == f.file)
-            {
-                // Name the owning class, so a call to `Other.value()` cannot match this one: the
-                // file's stem is the class a Java file declares (issue #1100's review).
-                let owner = std::path::Path::new(&f.file)
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let package = text
-                    .lines()
-                    .find_map(|l| l.trim().strip_prefix("package "))
-                    .map(|p| p.trim_end_matches(';').trim().to_string())
-                    .filter(|p| !p.is_empty());
-                let mut named = ExportedFn {
-                    name: f.name.clone(),
-                    file: f.file.clone(),
-                    line: f.line,
-                    calls: f.calls.clone(),
-                    blocker: Some(reason),
-                    ..f
-                };
-                if !owner.is_empty() {
-                    named.prototype = Some(match &package {
-                        Some(pkg) => format!("{pkg}.{owner}.{}(...)", named.name),
-                        None => format!("{owner}.{}(...)", named.name),
-                    });
-                }
-                out.push(named);
-            }
-        }
+        out.extend(functions.into_iter().zip(states).filter_map(|(f, why)| {
+            Some(ExportedFn {
+                blocker: Some(why?),
+                ..f
+            })
+        }));
     }
     out
+}
+
+/// The functions of other units that `fns` call through an owner (`PostDataHelper.createQueryTV`),
+/// from [`outside_state`]. The repository is read once, on the first unit that needs it, and kept in
+/// `index` for the next.
+pub fn outside_state_calls(
+    lang: crate::lang::Lang,
+    root: &std::path::Path,
+    index: &mut Option<Vec<ExportedFn>>,
+    fns: &[ExportedFn],
+) -> Vec<ExportedFn> {
+    let wanted: std::collections::BTreeSet<&str> = fns
+        .iter()
+        .flat_map(|f| f.calls.iter())
+        .filter_map(|call| call.rsplit_once('.').map(|(_, name)| name))
+        .collect();
+    if wanted.is_empty() || lang == crate::lang::Lang::Ts {
+        return Vec::new();
+    }
+    index
+        .get_or_insert_with(|| outside_state(lang, root))
+        .iter()
+        .filter(|f| wanted.contains(f.name.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// Whether `call`, as a plugin names it in [`ExportedFn::calls`], is a call to `f`: the bare
@@ -725,18 +692,7 @@ fn is_call_to(call: &str, f: &ExportedFn) -> bool {
         .as_deref()
         .and_then(|p| p.split('(').next())
         .unwrap_or(&f.name);
-    if qualified == call || qualified.ends_with(&format!(".{call}")) {
-        return true;
-    }
-    // A package-qualified call writes one segment more than the export's own name path:
-    // `b.PostDataHelper.createQueryTV` against `PostDataHelper.createQueryTV(...)`. The owner is kept in
-    // the comparison, so `PureHelper.value()` does not match `StatefulHelper.value()`.
-    // The call has to be a suffix of the export's own path: `Helper.value` matches
-    // `b.Helper.value(...)`, and `a.Helper.value` matches only the `a` one — the package a call names
-    // decides, so a same-named class in another package cannot stand in (review of #1100).
-    let called: Vec<&str> = call.split('.').collect();
-    let own: Vec<&str> = qualified.split('.').collect();
-    called.len() <= own.len() && own[own.len() - called.len()..] == called[..]
+    qualified == call || qualified.ends_with(&format!(".{call}"))
 }
 
 impl Manifest {
@@ -2027,16 +1983,7 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
             }
         }
     }
-    let outside = outside_state_calls(lang, &root, &foreign);
-    if std::env::var_os("RA_DBG").is_some() {
-        eprintln!(
-            "outside: {:?}",
-            outside
-                .iter()
-                .map(|f| (f.name.as_str(), f.blocker.clone()))
-                .collect::<Vec<_>>()
-        );
-    }
+    let outside = outside_state_calls(lang, &root, &mut None, &foreign);
     for (f, reason) in foreign
         .iter()
         .zip(state_through_calls_with(&foreign, &outside))
