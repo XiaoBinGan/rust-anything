@@ -576,9 +576,18 @@ pub fn state_through_calls_with(fns: &[ExportedFn], outside: &[ExportedFn]) -> V
     // their own calls chain further (one hop is all the caller collects).
     let mut all: Vec<ExportedFn> = fns.to_vec();
     all.extend(outside.iter().cloned());
+    // The unit's own reasons are the plugin's, filtered the way every other caller filters them; a
+    // collector's outside reason is already a chain (`calls `X.y`, which reads app state (…)`), so it is
+    // taken as it is.
+    let inside = fns.len();
     let mut state: Vec<Option<String>> = all
         .iter()
-        .map(|f| f.blocker.clone().filter(|b| crate::lang::holds_state(b)))
+        .enumerate()
+        .map(|(i, f)| {
+            f.blocker
+                .clone()
+                .filter(|b| i >= inside || crate::lang::holds_state(b))
+        })
         .collect();
     loop {
         let before = state.clone();
@@ -618,10 +627,18 @@ pub fn outside_state_calls(
     let wanted: std::collections::BTreeSet<&str> = fns
         .iter()
         .flat_map(|f| f.calls.iter())
-        .filter_map(|call| call.split_once('.').map(|(_, method)| method))
+        // `b.PostDataHelper.createQueryTV` and `PostDataHelper.createQueryTV` both name the method
+        // `createQueryTV`.
+        .filter_map(|call| call.rsplit('.').next())
         .collect();
     if wanted.is_empty() || lang == crate::lang::Lang::Ts {
         return Vec::new();
+    }
+    if std::env::var_os("RA_DBG").is_some() {
+        eprintln!(
+            "wanted={wanted:?} calls={:?}",
+            fns.iter().flat_map(|f| f.calls.clone()).collect::<Vec<_>>()
+        );
     }
     let mut out: Vec<ExportedFn> = Vec::new();
     // The repository may be a plain folder (a test's temp dir is not a git checkout): walk it the way a
@@ -642,7 +659,7 @@ pub fn outside_state_calls(
         {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Some((text, _)) = crate::analyze::read_source(path) else {
             continue;
         };
         let file = path
@@ -651,13 +668,28 @@ pub fn outside_state_calls(
             .to_string_lossy()
             .to_string();
         let (functions, _) = crate::lang::exports(lang, &file, &text);
-        for f in functions {
-            let reads_state = f.blocker.as_deref().is_some_and(crate::lang::holds_state);
-            if reads_state
-                && wanted.contains(f.name.as_str())
+        // A helper can reach state through its own same-file calls (`createQueryTV` ->
+        // `PostDataHelper.language` -> `LocaleManager.instance`), so propagate inside the file before
+        // picking the names this unit calls.
+        let states = state_through_calls(&functions);
+        if std::env::var_os("RA_DBG").is_some() {
+            for (f, w) in functions.iter().zip(&states) {
+                eprintln!("  {file}: {} -> {w:?}", f.name);
+            }
+        }
+        for (f, why) in functions.into_iter().zip(states) {
+            let Some(reason) = why else { continue };
+            if wanted.contains(f.name.as_str())
                 && !out.iter().any(|o| o.name == f.name && o.file == f.file)
             {
-                out.push(f);
+                out.push(ExportedFn {
+                    name: f.name.clone(),
+                    file: f.file.clone(),
+                    line: f.line,
+                    calls: f.calls.clone(),
+                    blocker: Some(reason),
+                    ..f
+                });
             }
         }
     }
@@ -675,7 +707,14 @@ fn is_call_to(call: &str, f: &ExportedFn) -> bool {
         .as_deref()
         .and_then(|p| p.split('(').next())
         .unwrap_or(&f.name);
-    qualified == call || qualified.ends_with(&format!(".{call}"))
+    if qualified == call || qualified.ends_with(&format!(".{call}")) {
+        return true;
+    }
+    // A package-qualified call writes one segment more than a Java export's name path:
+    // `b.PostDataHelper.createQueryTV` against `createQueryTV`, whose prototype carries no owner. The
+    // method is what names the helper; a same-named method of another class can cross-match, which the
+    // PR's 未验证项 says.
+    call.rsplit('.').next() == Some(f.name.as_str())
 }
 
 impl Manifest {
@@ -1967,6 +2006,15 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
         }
     }
     let outside = outside_state_calls(lang, &root, &foreign);
+    if std::env::var_os("RA_DBG").is_some() {
+        eprintln!(
+            "outside: {:?}",
+            outside
+                .iter()
+                .map(|f| (f.name.as_str(), f.blocker.clone()))
+                .collect::<Vec<_>>()
+        );
+    }
     for (f, reason) in foreign
         .iter()
         .zip(state_through_calls_with(&foreign, &outside))
