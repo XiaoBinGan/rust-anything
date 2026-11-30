@@ -22,6 +22,16 @@ use crate::walk::Canonical;
 /// Captured calls kept per function: enough to cover a test suite, small enough to record.
 const PER_FUNCTION: usize = 1000;
 
+/// A stable hash of one captured line, used to recognise a repeat without keeping the line.
+fn seen_key(line: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in line.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 /// A deterministic 64-bit hash of a function name, so a capture is reproducible: the same run keeps
 /// the same sample.
 fn seed_of(name: &str) -> u64 {
@@ -140,19 +150,29 @@ pub fn capture(crate_dir: &Path, command: &[String]) -> Result<Capture> {
     }
     .with_context(|| format!("running `{}`", command.join(" ")))?;
 
-    let text = std::fs::read_to_string(&raw).unwrap_or_default();
-    let _ = std::fs::remove_file(&raw);
+    // Read the capture line by line: a long run writes one line per call, and loading a million of
+    // them at once is gigabytes (review of #1104). `seen` holds a hash of each distinct line rather
+    // than the line itself, so the de-duplication set stays 8 bytes per call.
+    let reader: Box<dyn std::io::BufRead> = match std::fs::File::open(&raw) {
+        Ok(file) => Box::new(std::io::BufReader::new(file)),
+        // The run wrote nothing: no calls to sample.
+        Err(_) => Box::new(std::io::BufReader::new(std::io::empty())),
+    };
     let exported: HashSet<&str> = m.exports.iter().map(|f| f.name.as_str()).collect();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<u64> = HashSet::new();
     let mut reservoirs: BTreeMap<String, Reservoir> = BTreeMap::new();
-    for line in text.lines() {
+    for line in std::io::BufRead::lines(reader) {
+        let Ok(line) = line else {
+            continue;
+        };
+        let line = line.as_str();
         let Ok(call) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let Some(name) = call["fn"].as_str() else {
             continue;
         };
-        if !exported.contains(name) || !call["args"].is_array() || !seen.insert(line.to_string()) {
+        if !exported.contains(name) || !call["args"].is_array() || !seen.insert(seen_key(line)) {
             continue;
         }
         reservoirs
@@ -170,6 +190,7 @@ pub fn capture(crate_dir: &Path, command: &[String]) -> Result<Capture> {
             out.push('\n');
         }
     }
+    let _ = std::fs::remove_file(&raw);
     let inputs = crate_dir.join(TEST_INPUTS);
     std::fs::write(&inputs, out).with_context(|| format!("writing {}", inputs.display()))?;
     Ok(Capture {
