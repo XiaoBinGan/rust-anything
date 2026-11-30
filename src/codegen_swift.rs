@@ -263,6 +263,12 @@ fileprivate struct RAParser {
     }
 }
 
+fileprivate func raQuote(_ s: String) -> String {
+    var out = ""
+    raQuote(s, &out)
+    return out
+}
+
 fileprivate func raQuote(_ s: String, _ out: inout String) {
     out += "\""
     for u in s.unicodeScalars {
@@ -504,7 +510,41 @@ pub fn wrapper(m: &Manifest) -> String {
 /// per case (`{"i": n, "ok": v}`, `{"i": n, "error": ..., "error_type": ...}`, or
 /// `{"i": n, "skip": true}` for arguments that do not convert). `rust` is the build with the
 /// wrapper, whose errors carry the port's type name.
+/// The bench half of the generated driver: called when a third argument names a minimum time. It repeats
+/// the recorded calls until that much time has passed and writes the mean nanoseconds per call, one entry
+/// per function, in the shape `harness::bench_rows` reads.
+const DRIVER_BENCH: &str = r#"
+        let minMs = Double(argv[3]) ?? 100
+        var totals: [String: Double] = [:]
+        var counts: [String: Int] = [:]
+        let deadline = Date().addingTimeInterval(minMs / 1000.0)
+        repeat {
+            for c in cases {
+                guard case .object(let fields) = c else { continue }
+                var name = ""
+                var args: [RAJSON] = []
+                for (k, v) in fields {
+                    if k == "fn", case .string(let s) = v { name = s }
+                    if k == "args", case .array(let xs) = v { args = xs }
+                }
+                counts[name, default: 0] += 1
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                _ = raCase(name, args)
+                totals[name, default: 0] += Double(DispatchTime.now().uptimeNanoseconds - t0)
+            }
+        } while Date() < deadline
+        var entries: [String] = []
+        for (name, total) in totals.sorted(by: { $0.key < $1.key }) {
+            let mean = total / Double(max(counts[name] ?? 1, 1))
+            entries.append(raQuote(name) + ":{\"ns\":" + String(mean) + ",\"cases\":" + String(cases.count) + "}")
+        }
+        let text = "{" + entries.joined(separator: ",") + "}"
+        FileManager.default.createFile(atPath: argv[2], contents: Data(text.utf8))
+        return
+"#;
+
 pub fn driver(m: &Manifest, rust: bool) -> String {
+    let bench = DRIVER_BENCH.trim_matches('\n');
     let mut arms = String::new();
     for (f, sig) in signatures(m) {
         let names: Vec<String> = (0..sig.params.len()).map(|i| format!("p{i}")).collect();
@@ -584,6 +624,7 @@ pub fn driver(m: &Manifest, rust: bool) -> String {
          var parser = RAParser(input)\n    \
          guard case .array(let cases) = try parser.parse() else {{ throw RAJSONError(\"the cases are not a JSON array\") }}\n    \
          FileManager.default.createFile(atPath: argv[2], contents: nil)\n    \
+         if argv.count > 3 {{\n{bench}\n    }}\n    \
          let progress = ProcessInfo.processInfo.environment[\"RUST_ANYTHING_PROGRESS\"]\n    \
          for (index, c) in cases.enumerated() {{\n        \
          if let p = progress {{ raAppend(p, \"\\(index)\\n\") }}\n        \
