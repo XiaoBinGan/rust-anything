@@ -162,8 +162,10 @@ pub fn capture(crate_dir: &Path, command: &[String]) -> Result<Capture> {
     let mut seen: HashSet<u64> = HashSet::new();
     let mut reservoirs: BTreeMap<String, Reservoir> = BTreeMap::new();
     for line in std::io::BufRead::lines(reader) {
+        // A read error ends the capture: `Lines` would keep returning the same failure, and a
+        // half-read file is not a sample (review of #1104).
         let Ok(line) = line else {
-            continue;
+            break;
         };
         let line = line.as_str();
         let Ok(call) = serde_json::from_str::<Value>(line) else {
