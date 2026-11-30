@@ -405,3 +405,56 @@ fn a_helper_in_another_unit_carries_the_state_it_reads() {
         .unwrap();
     assert_eq!(unit.bridgeable, 1, "analyze agrees with bridge");
 }
+
+const TWO_STEP_HELPER: &str = r#"package b;
+
+import c.LocaleManager;
+
+public final class PostDataHelper {
+    private PostDataHelper() { }
+    public static String language() { return LocaleManager.instance().getLocale(); }
+    public static String createQueryTV(String key) {
+        return "{\"hl\":\"" + language() + "\",\"key\":\"" + key + "\"}";
+    }
+}
+"#;
+
+const PACKAGE_QUALIFIED_QUERY: &str = r#"package a;
+
+public final class Query {
+    private Query() { }
+    public static String getContinuationQuery(String key) {
+        return b.PostDataHelper.createQueryTV(key);
+    }
+}
+"#;
+
+#[test]
+fn a_helper_reaches_state_through_its_own_calls_and_a_package_qualified_name() {
+    // The three points of #1100's review: `b.PostDataHelper.createQueryTV` is the same helper as
+    // `PostDataHelper.createQueryTV`, and `createQueryTV` reaches `LocaleManager.instance` through its
+    // own same-file `language()`.
+    let root = project(
+        "two-step",
+        &[
+            ("a/Query.java", PACKAGE_QUALIFIED_QUERY),
+            ("b/PostDataHelper.java", TWO_STEP_HELPER),
+            ("c/LocaleManager.java", CROSS_LOCALE_MANAGER),
+        ],
+    );
+    // Every export stays: `bridge` refuses the unit and names the chain.
+    let err = bridge_unit(Lang::Java, &root, "a").unwrap_err().to_string();
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        err.contains("calls `b.PostDataHelper.createQueryTV`"),
+        "the reason keeps the call as written: {err}"
+    );
+    assert!(
+        err.contains("which calls `PostDataHelper.language`"),
+        "and the helper's own hop: {err}"
+    );
+    assert!(
+        err.contains("LocaleManager.instance"),
+        "the state reached two hops away: {err}"
+    );
+}
