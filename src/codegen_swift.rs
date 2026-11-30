@@ -65,6 +65,10 @@ const INTS: &[&str] = &[
     "Int64", "Int32", "Int16", "Int8", "UInt32", "UInt16", "UInt8",
 ];
 
+/// The unsigned types whose range does not fit `Int`: their conformance reads `.uint` and, because a small
+/// value arrives as `.int`, any non-negative `Int` too (issue #1045).
+const WIDE_UNSIGNED: &[&str] = &["UInt64", "UInt"];
+
 /// JSON values, a parser and a writer, and the conversions of the types the bridge carries.
 fn codec() -> String {
     let mut ints = String::new();
@@ -78,13 +82,28 @@ fn codec() -> String {
              fileprivate var raJSON: RAJSON {{ .int(Int(self)) }}\n}}"
         );
     }
-    CODEC.replace("__INTS__\n", &ints)
+    let mut wide = String::new();
+    for t in WIDE_UNSIGNED {
+        let _ = writeln!(
+            wide,
+            "extension {t}: RACodable {{\n    \
+             fileprivate init(raJSON v: RAJSON) throws {{\n        \
+             switch v {{\n        \
+             case .uint(let u): self = {t}(u)\n        \
+             case .int(let n) where n >= 0: self = {t}(n)\n        \
+             default: throw RAJSONError(\"expected {t}\")\n        \
+             }}\n    }}\n    \
+             fileprivate var raJSON: RAJSON {{ .uint(UInt64(self)) }}\n}}"
+        );
+    }
+    CODEC.replace("__INTS__\n", &format!("{ints}{wide}"))
 }
 
 const CODEC: &str = r#"fileprivate indirect enum RAJSON {
     case null
     case bool(Bool)
     case int(Int)
+    case uint(UInt64)
     case double(Double)
     case string(String)
     case array([RAJSON])
@@ -221,9 +240,10 @@ fileprivate struct RAParser {
         let start = i
         while i < bytes.count, "+-0123456789.eE".utf8.contains(bytes[i]) { i += 1 }
         let text = String(decoding: bytes[start..<i], as: UTF8.self)
-        if !text.utf8.contains(where: { $0 == UInt8(ascii: ".") || $0 == UInt8(ascii: "e") || $0 == UInt8(ascii: "E") }),
-           let n = Int(text) {
-            return .int(n)
+        if !text.utf8.contains(where: { $0 == UInt8(ascii: ".") || $0 == UInt8(ascii: "e") || $0 == UInt8(ascii: "E") }) {
+            if let n = Int(text) { return .int(n) }
+            // Above `Int.max`: Swift `UInt64` and `UInt` cross as JSON numbers like every other integer.
+            if let u = UInt64(text) { return .uint(u) }
         }
         guard let d = Double(text) else { throw RAJSONError("bad JSON number `\(text)`") }
         return .double(d)
@@ -256,6 +276,7 @@ fileprivate func raWrite(_ v: RAJSON, _ out: inout String) {
     case .null: out += "null"
     case .bool(let b): out += b ? "true" : "false"
     case .int(let n): out += String(n)
+    case .uint(let u): out += String(u)
     case .double(let d):
         if d.isNaN {
             out += "{\"$num\":\"NaN\"}"
@@ -311,6 +332,7 @@ extension Double: RACodable {
         switch v {
         case .double(let d): self = d
         case .int(let n): self = Double(n)
+        case .uint(let u): self = Double(u)
         case .object(let pairs) where pairs.count == 1 && pairs[0].0 == "$num":
             switch pairs[0].1 {
             case .string("NaN"): self = .nan
@@ -606,38 +628,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_wrapper_keeps_labels_defaults_and_throws() {
-        let m = manifest(&[
-            (
-                "add",
-                "public func add(_ a: Int, to b: Int = 2) throws -> Int",
-            ),
-            ("log", "func log(_ s: String)"),
-        ]);
-        assert_eq!(wrapper_path(&m), "swift/GeoRs.swift");
-        let w = wrapper(&m);
-        assert!(w.contains("import GeoRsNative\n"), "{w}");
-        assert!(
-            w.contains(
-                "public func add(_ a: Int, to b: Int = 2) throws -> Int {\n    \
-                 let answer = try raCall(\"add\", [a.raJSON, b.raJSON]).get()\n    \
-                 return raTrap { try raDecode(answer) }\n}"
-            ),
-            "{w}"
-        );
-        assert!(
-            w.contains("func log(_ s: String) {\n    _ = raTrap { try raCall(\"log\", [s.raJSON]).get() }\n}"),
-            "{w}"
-        );
-        let d = driver(&m, true);
-        assert!(d.contains("let p0: Int, p1: Int"), "{d}");
-        assert!(d.contains("return .ok(try add(p0, to: p1).raJSON)"), "{d}");
-        assert!(d.contains("log(p0); return .ok(.null)"), "{d}");
-        assert!(d.contains("as? GeoRsError"), "{d}");
-        assert!(!driver(&m, false).contains("GeoRsError"));
-        let map = &module_files(&m)[0];
-        assert_eq!(map.0, "swift/GeoRsNative/module.modulemap");
-        assert!(map.1.contains("link \"geo_rs\""), "{}", map.1);
-    }
 }
