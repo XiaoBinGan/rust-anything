@@ -377,7 +377,66 @@ const CODEC_CS: &str = r#"    __VISIBILITY__ static class __CODEC__
             o.Converters.Add(new DoubleConverter());
             o.Converters.Add(new SingleConverter());
             o.Converters.Add(new StringConverter());
+            // A value tuple crosses as a JSON array: `IncludeFields` would otherwise write
+            // `{"Item1": …}` and the element names would look like data (issue #1048).
+            o.Converters.Add(new RATupleConverterFactory());
             return o;
+        }
+
+        private sealed class RATupleConverterFactory : global::System.Text.Json.Serialization.JsonConverterFactory
+        {
+            public override bool CanConvert(global::System.Type t) =>
+                typeof(global::System.Runtime.CompilerServices.ITuple).IsAssignableFrom(t);
+
+            public override global::System.Text.Json.Serialization.JsonConverter CreateConverter(
+                global::System.Type t,
+                global::System.Text.Json.JsonSerializerOptions o) =>
+                (global::System.Text.Json.Serialization.JsonConverter)global::System.Activator.CreateInstance(
+                    typeof(RATupleConverter<>).MakeGenericType(t), o)!;
+        }
+
+        private sealed class RATupleConverter<T> : global::System.Text.Json.Serialization.JsonConverter<T>
+        {
+            public RATupleConverter(global::System.Text.Json.JsonSerializerOptions o) { }
+
+            public override T Read(ref global::System.Text.Json.Utf8JsonReader r, global::System.Type t, global::System.Text.Json.JsonSerializerOptions o)
+            {
+                if (r.TokenType != global::System.Text.Json.JsonTokenType.StartArray)
+                {
+                    r.Skip();
+                    return default!;
+                }
+                var types = t.GetGenericArguments();
+                var values = new object?[types.Length];
+                var i = 0;
+                while (r.Read() && r.TokenType != global::System.Text.Json.JsonTokenType.EndArray)
+                {
+                    values[i] = i < types.Length
+                        ? global::System.Text.Json.JsonSerializer.Deserialize(ref r, types[i], o)
+                        : SkipOne(ref r);
+                    i++;
+                }
+                return (T)global::System.Activator.CreateInstance(t, values)!;
+            }
+
+            private static object? SkipOne(ref global::System.Text.Json.Utf8JsonReader r)
+            {
+                r.Skip();
+                return null;
+            }
+
+            public override void Write(global::System.Text.Json.Utf8JsonWriter w, T v, global::System.Text.Json.JsonSerializerOptions o)
+            {
+                var types = typeof(T).GetGenericArguments();
+                w.WriteStartArray();
+                var tuple = (global::System.Runtime.CompilerServices.ITuple)v!;
+                for (var i = 0; i < tuple.Length; i++)
+                {
+                    var type = i < types.Length ? types[i] : typeof(object);
+                    global::System.Text.Json.JsonSerializer.Serialize(w, tuple[i], type, o);
+                }
+                w.WriteEndArray();
+            }
         }
 
         private sealed class StringConverter : global::System.Text.Json.Serialization.JsonConverter<string>

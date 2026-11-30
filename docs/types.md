@@ -243,7 +243,7 @@ Generic and variadic methods are refused.
 | `ulong`, `nint`, `nuint` | refused | wider than a JSON-safe integer |
 | `decimal` | refused | a 128-bit decimal no JSON number keeps exactly |
 | `Dictionary<int, string>` | refused | JSON object keys are strings |
-| `(int, string)` | refused | uses a tuple |
+| `(int, string)`, `(int Count, int Width)` | `serde_json::Value` | crosses as a JSON array `[3, 10]`; element names are compile-time only, so the recording keeps values, not names |
 | `char` | refused | a UTF-16 code unit |
 | `object`, `dynamic` | refused | values of any type |
 | `Func<int, int>`, `Action<int>` | refused | takes or returns a delegate |

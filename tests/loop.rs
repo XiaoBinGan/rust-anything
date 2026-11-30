@@ -4050,3 +4050,110 @@ fn gate_catches_hard_coded_results_edited_recordings_and_removed_tests() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn csharp_value_tuples_bridge_record_and_diff() {
+    // Issue #1048: a value tuple crosses as a JSON array, not as `{"Item1": …}`.
+    let root =
+        std::env::temp_dir().join(format!("rust-anything-csharp-tuple-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("tuple.csproj"),
+        "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Tuple.cs"),
+        "public static class Measure\n{\n    \
+         public static (int Count, int Width) Sizes(string s) { return (s.Length, s.Length * 2); }\n    \
+         public static double Area((double W, double H) box) { return box.W * box.H; }\n    \
+         public static (int, string) Pair(int n) { return (n, \"n\" + n); }\n}\n",
+    )
+    .unwrap();
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "Tuple.cs",
+        kind: None,
+        out: Some(dir.clone()),
+        name: Some("tuple-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    for signature in [
+        "pub fn sizes(s: String) -> Result<serde_json::Value, String>",
+        "pub fn pair(n: i64) -> Result<serde_json::Value, String>",
+        "pub fn area(r#box: serde_json::Value) -> Result<f64, String>",
+    ] {
+        assert!(port.contains(signature), "{signature}\n{port}");
+    }
+    let wrapper = std::fs::read_to_string(dir.join("cs/TupleRs.cs")).unwrap();
+    assert!(wrapper.contains("RATupleConverterFactory"), "{wrapper}");
+    assert!(
+        wrapper.contains("ITuple"),
+        "the converter reads tuples by interface"
+    );
+
+    if !common::have("dotnet") {
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+    std::fs::write(
+        dir.join("src/port.rs"),
+        "pub fn sizes(s: String) -> Result<serde_json::Value, String> {\n    \
+         let n = s.encode_utf16().count() as i64;\n    Ok(serde_json::json!([n, n * 2]))\n}\n\n\
+         pub fn area(r#box: serde_json::Value) -> Result<f64, String> {\n    \
+         Ok(r#box[0].as_f64().unwrap_or(0.0) * r#box[1].as_f64().unwrap_or(0.0))\n}\n\n\
+         pub fn pair(n: i64) -> Result<serde_json::Value, String> {\n    \
+         Ok(serde_json::json!([n, format!(\"n{n}\")]))\n}\n",
+    )
+    .unwrap();
+    let recorded = harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 40,
+        inputs: None,
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .unwrap();
+    assert!(recorded.cases > 20, "{recorded:?}");
+    let cases = std::fs::read_to_string(dir.join("cases.jsonl")).unwrap();
+    // A named and an unnamed tuple both record as arrays of their values.
+    assert!(
+        cases
+            .lines()
+            .any(|l| l.starts_with("{\"fn\":\"Sizes\"") && l.contains("\"ok\":[")),
+        "{cases}"
+    );
+    assert!(
+        cases
+            .lines()
+            .any(|l| l.starts_with("{\"fn\":\"Pair\"") && l.contains("\"ok\":[")),
+        "{cases}"
+    );
+    assert!(
+        !cases.contains("Item1"),
+        "the element names are not data: {cases}"
+    );
+
+    harness::build(&dir).unwrap();
+    let outcome = harness::diff(&DiffOptions {
+        crate_dir: &dir,
+        module: None,
+        ignore_key_order: false,
+        float_tolerance: None,
+        node_args: &[],
+    })
+    .unwrap();
+    assert_eq!(outcome.failed, 0, "{:?}", outcome.mismatches);
+    let _ = std::fs::remove_dir_all(&root);
+}

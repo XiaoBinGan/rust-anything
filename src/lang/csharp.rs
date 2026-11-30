@@ -648,6 +648,19 @@ fn to_ts(t: &str, depth: usize) -> Result<String, String> {
             }
         });
     }
+    if t.starts_with('(') && t.ends_with(')') {
+        // A value tuple crosses as a JSON array (`[3, 10]`): the element names are compile-time only, so
+        // an object would promise names the recording cannot check, and Python's `tuple[int, int]` already
+        // crosses the same way (issue #1048).
+        let inner = &t[1..t.len() - 1];
+        for element in split_top(inner) {
+            let element = element.trim();
+            // A named element writes its type first: `(int Count, int Width)`.
+            let ty = element.split_whitespace().next().unwrap_or(element);
+            to_ts(ty, depth + 1).map_err(|reason| format!("`{element}` {reason}"))?;
+        }
+        return Ok("unknown".into());
+    }
     if t.starts_with('(') {
         return Err("uses a tuple".into());
     }
