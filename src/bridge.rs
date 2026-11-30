@@ -682,14 +682,24 @@ pub fn outside_state_calls(
             if wanted.contains(f.name.as_str())
                 && !out.iter().any(|o| o.name == f.name && o.file == f.file)
             {
-                out.push(ExportedFn {
+                // Name the owning class, so a call to `Other.value()` cannot match this one: the
+                // file's stem is the class a Java file declares (issue #1100's review).
+                let owner = std::path::Path::new(&f.file)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let mut named = ExportedFn {
                     name: f.name.clone(),
                     file: f.file.clone(),
                     line: f.line,
                     calls: f.calls.clone(),
                     blocker: Some(reason),
                     ..f
-                });
+                };
+                if !owner.is_empty() {
+                    named.prototype = Some(format!("{owner}.{}(...)", named.name));
+                }
+                out.push(named);
             }
         }
     }
@@ -710,11 +720,17 @@ fn is_call_to(call: &str, f: &ExportedFn) -> bool {
     if qualified == call || qualified.ends_with(&format!(".{call}")) {
         return true;
     }
-    // A package-qualified call writes one segment more than a Java export's name path:
-    // `b.PostDataHelper.createQueryTV` against `createQueryTV`, whose prototype carries no owner. The
-    // method is what names the helper; a same-named method of another class can cross-match, which the
-    // PR's 未验证项 says.
-    call.rsplit('.').next() == Some(f.name.as_str())
+    // A package-qualified call writes one segment more than the export's own name path:
+    // `b.PostDataHelper.createQueryTV` against `PostDataHelper.createQueryTV(...)`. The owner is kept in
+    // the comparison, so `PureHelper.value()` does not match `StatefulHelper.value()`.
+    let parts: Vec<&str> = call.split('.').collect();
+    match parts.as_slice() {
+        [.., owner, method] => {
+            let owner_and_method = format!(".{owner}.{method}");
+            qualified.ends_with(&owner_and_method) || qualified == &owner_and_method[1..]
+        }
+        _ => call == f.name,
+    }
 }
 
 impl Manifest {
