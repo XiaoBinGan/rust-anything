@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Swift `UInt` and `UInt64` parameters and results are bridged as `u64` instead of refused, so
+  values above `Int64.max` keep their range in the port (#1085 by @XiaoBinGan, part of #1045).
 - `gate` has a `held-out` check, so a port that matches every recorded case but not the function
   no longer passes. After `behavior` passes it runs inputs the recording does not hold through
   the original and the port: `--held-out-cases N` fresh ones per function from a seed taken from

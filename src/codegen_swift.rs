@@ -663,7 +663,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn the_generated_file_imports_what_its_error_messages_need() {
         // `String.range(of:)` is Foundation's: without the import, the caller's file had to add it.
         let codec = codec();
@@ -677,6 +676,7 @@ mod tests {
         assert!(import < first_item, "{codec}");
     }
 
+    #[test]
     fn the_codec_carries_an_unsigned_case_and_its_conformances() {
         // Issue #1045: without these, a unit taking `UInt64` would get a wrapper that does not compile.
         let codec = codec();
