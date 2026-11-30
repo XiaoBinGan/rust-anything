@@ -1618,6 +1618,84 @@ console.log(JSON.stringify(['\uD83D\uDE00', 'a\uD83D\uDE00', ''].map(s => units(
     );
 }
 
+#[test]
+fn napi_plain_marker_object_round_trips_through_record_and_diff() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "napi-plain-marker",
+        &[
+            ("package.json", r#"{"name":"marker","version":"0.1.0"}"#),
+            (
+                "src/marker.ts",
+                "export function markerObject(flag: boolean): { $map: [string, boolean][] } {\n\
+                   return { $map: [['ok', flag]] }\n\
+                 }\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/marker.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let recorded = harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 10,
+        inputs: None,
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .unwrap();
+    assert!(recorded.cases > 0, "{recorded:?}");
+
+    let port_path = dir.join("src/port.rs");
+    let port = std::fs::read_to_string(&port_path).unwrap();
+    let stub = "-> Result<serde_json::Value, String> {\n    let _ = &flag;\n    \
+                unimplemented!(\"port `markerObject` from src/marker.ts\")";
+    assert!(port.contains(stub), "{port}");
+    let ported = port.replacen(
+        stub,
+        "-> Result<std::collections::HashMap<String, Vec<(String, bool)>>, String> {\n    \
+         Ok(std::collections::HashMap::from([(\"$map\".to_string(), vec![(\"ok\".to_string(), flag)])]))",
+        1,
+    );
+    std::fs::write(&port_path, ported).unwrap();
+    bridge::refresh(&dir).unwrap();
+    let lib = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+    assert!(lib.contains("crate::js::to_plain_json(&out)"), "{lib}");
+
+    harness::build(&dir).unwrap();
+    let outcome = harness::diff(&DiffOptions {
+        crate_dir: &dir,
+        module: None,
+        ignore_key_order: false,
+        node_args: &[],
+        float_tolerance: None,
+    })
+    .unwrap();
+    assert_eq!(
+        (outcome.failed, outcome.passed),
+        (0, outcome.total),
+        "{:#?}",
+        outcome.mismatches
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// Bridges `unit`, records the original, writes `port` as `src/port.rs`, builds and replays.
 fn build_and_diff(root: &Path, unit: &str, kind: Kind, port: &str) -> harness::DiffOutcome {
     let dir = root.join("port");
