@@ -27,7 +27,8 @@ pub fn java_native_class(m: &Manifest) -> String {
 }
 
 fn arg_expr(f: &PortFn, i: usize) -> String {
-    match f.params[i].1.as_str() {
+    let ty = f.params[i].1.as_str();
+    match ty.strip_prefix("&mut ").unwrap_or(ty) {
         "f64" => format!("num(args, {i})?"),
         "Option<f64>" => format!("opt_num(args, {i})?"),
         "Vec<f64>" => format!("num_vec(args, {i})?"),
@@ -46,9 +47,82 @@ fn out_expr(f: &PortFn) -> &'static str {
     }
 }
 
+/// A port value as JSON, by its type: floats keep NaN, infinities and -0.
+fn json_of(ty: &str, x: &str) -> String {
+    match ty.trim() {
+        "f64" => format!("out_num({x})"),
+        "Vec<f64>" => format!("Value::Array({x}.iter().map(|n| out_num(*n)).collect())"),
+        _ => format!("serde_json::to_value(&{x}).map_err(|e| e.to_string())?"),
+    }
+}
+
+/// The arm of a function whose port changes arguments or prints: it answers
+/// `{"ret", "after": [changed arguments], "error", "stdout"}` as one value, so the wrapper can
+/// hand each part back to its caller.
+fn effects_arm(f: &PortFn) -> String {
+    let visible = f.visible();
+    let mut body = String::new();
+    for (i, (n, _, mutable)) in visible.iter().enumerate() {
+        let _ = writeln!(
+            body,
+            "            let {}{n} = {};",
+            if *mutable { "mut " } else { "" },
+            arg_expr(f, i)
+        );
+    }
+    if f.prints() {
+        body.push_str("            let mut stdout = String::new();\n");
+    }
+    let args: Vec<String> = f
+        .params
+        .iter()
+        .map(|(n, t)| {
+            if t.trim_start().starts_with("&mut ") {
+                format!("&mut {n}")
+            } else {
+                n.clone()
+            }
+        })
+        .collect();
+    let call = format!("port::{}({})", f.rust_name, args.join(", "));
+    let call = if f.fallible {
+        call
+    } else {
+        format!("Ok::<_, String>({call})")
+    };
+    let unit = f.ret.trim() == "()";
+    let ok = if unit {
+        "Value::Null".to_string()
+    } else {
+        json_of(&f.ret, "out")
+    };
+    let _ = writeln!(
+        body,
+        "            let (ret, error): (Value, Option<String>) = match {call} {{\n                \
+         Ok({}) => ({ok}, None),\n                Err(e) => (Value::Null, Some(e)),\n            }};",
+        if unit { "_" } else { "out" }
+    );
+    let after: Vec<String> = visible
+        .iter()
+        .filter(|(_, _, m)| *m)
+        .map(|(n, t, _)| json_of(t, n))
+        .collect();
+    let _ = writeln!(
+        body,
+        "            Ok(json!({{\"ret\": ret, \"after\": [{}], \"error\": error, \"stdout\": {}}}))",
+        after.join(", "),
+        if f.prints() { "stdout" } else { "\"\"" }
+    );
+    format!("        \"{}\" => {{\n{body}        }}\n", f.js_name)
+}
+
 pub fn lib_rs(m: &Manifest, api: &PortApi) -> String {
     let mut arms = String::new();
     for f in &api.functions {
+        if f.has_effects() {
+            arms.push_str(&effects_arm(f));
+            continue;
+        }
         let args: Vec<String> = (0..f.params.len()).map(|i| arg_expr(f, i)).collect();
         let call = format!("port::{}({})", f.rust_name, args.join(", "));
         let call = if f.fallible { format!("{call}?") } else { call };

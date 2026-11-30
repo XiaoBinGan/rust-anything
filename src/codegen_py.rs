@@ -165,29 +165,7 @@ fn direct(ty: &str) -> bool {
 fn body(f: &PortFn, target: &str, constructor: bool) -> String {
     let mut body = String::new();
     for (n, t) in &f.params {
-        if wire(t) == Wire::Json {
-            if is_option_bound(t) {
-                // The binding is `Option<Bound>`: `None` stays `None`, a value converts.
-                if direct(t) {
-                    let _ = writeln!(
-                        body,
-                        "    let {n}: {t} = match &{n} {{\n        None => None,\n        Some(v) => Some(crate::pyconv::FromPy::from_py(v)?),\n    }};"
-                    );
-                } else {
-                    let _ = writeln!(
-                        body,
-                        "    let {n} = match &{n} {{\n        None => None,\n        Some(v) => Some(crate::pyconv::arg(v)?),\n    }};"
-                    );
-                }
-            } else if direct(t) {
-                let _ = writeln!(
-                    body,
-                    "    let {n}: {t} = crate::pyconv::FromPy::from_py(&{n})?;"
-                );
-            } else {
-                let _ = writeln!(body, "    let {n} = crate::pyconv::arg(&{n})?;");
-            }
-        }
+        body.push_str(&convert(n, t, false));
     }
     let args: Vec<&str> = f.params.iter().map(|(n, _)| n.as_str()).collect();
     let call = format!(
@@ -306,6 +284,135 @@ fn error(message: String) -> PyErr {
 }
 "#;
 
+/// A Rust value as a Python object, for the result and the arguments handed back: directly when
+/// `pyconv` covers the type, else through a `serde_json::Value`.
+fn to_py_expr(ty: &str, x: &str) -> String {
+    if ty.trim() == "()" {
+        return "Ok(py.None())".into();
+    }
+    if wire(ty) != Wire::Json || direct(ty) {
+        format!("crate::pyconv::ToPy::to_py(&{x}, py).map_err(|e| e.to_string())")
+    } else {
+        format!(
+            "serde_json::to_value(&{x}).map_err(|e| e.to_string()).and_then(|v| crate::pyconv::to_py(py, &v).map_err(|e| e.to_string()))"
+        )
+    }
+}
+
+/// The binding of a function whose port changes arguments in place or prints. It answers with a
+/// tuple `(result, [each changed argument after the call], printed text, exception or None)`:
+/// the package's `_effects` wrapper writes the arguments back into the caller's objects, prints,
+/// then returns the result or raises the exception (built here, by the same rules as any other
+/// error).
+fn effects_binding(m: &Manifest, f: &PortFn) -> String {
+    let visible = f.visible();
+    let view = PortFn {
+        params: visible
+            .iter()
+            .map(|(n, t, _)| ((*n).to_string(), (*t).to_string()))
+            .collect(),
+        ..f.clone()
+    };
+    let params: Vec<String> = view
+        .params
+        .iter()
+        .map(|(n, t)| format!("{n}: {}", binding_type(t)))
+        .collect();
+    let inner = format!("{}_inner", f.rust_name.trim_start_matches("r#"));
+    let mut body = String::new();
+    for (n, t, mutable) in &visible {
+        body.push_str(&convert(n, t, *mutable));
+    }
+    if f.prints() {
+        body.push_str("    let mut stdout = String::new();\n");
+    }
+    let args: Vec<String> = f
+        .params
+        .iter()
+        .map(|(n, t)| {
+            if t.trim_start().starts_with("&mut ") {
+                format!("&mut {n}")
+            } else {
+                n.clone()
+            }
+        })
+        .collect();
+    let call = format!("port::{}({})", f.rust_name, args.join(", "));
+    let call = if f.fallible {
+        call
+    } else {
+        format!("Ok::<_, String>({call})")
+    };
+    let ret = f.ret.trim();
+    let _ = writeln!(
+        body,
+        "    let (ret, failure): (Py<PyAny>, Option<String>) = match {call} {{\n        Ok({}) => ({}, None),\n        Err(e) => (py.None(), Some(e)),\n    }};",
+        if ret == "()" { "_" } else { "out" },
+        if ret == "()" {
+            "py.None()".to_string()
+        } else {
+            format!("{}?", to_py_expr(ret, "out"))
+        }
+    );
+    let after: Vec<String> = visible
+        .iter()
+        .filter(|(_, _, mutable)| *mutable)
+        .map(|(n, t, _)| format!("{}?", to_py_expr(t, n)))
+        .collect();
+    let _ = writeln!(
+        body,
+        "    let after: Vec<Py<PyAny>> = vec![{}];",
+        after.join(", ")
+    );
+    let printed = if f.prints() { "&stdout" } else { "\"\"" };
+    body.push_str(&format!(
+        "    let exception: Py<PyAny> = match failure {{\n        Some(e) => error(e).into_value(py).into_any(),\n        None => py.None(),\n    }};\n    \
+         let items = [\n        ret,\n        pyo3::types::PyList::new(py, after).map_err(|e| e.to_string())?.into_any().unbind(),\n        \
+         pyo3::types::PyString::new(py, {printed}).into_any().unbind(),\n        exception,\n    ];\n    \
+         pyo3::types::PyTuple::new(py, items).map(|t| t.into_any().unbind()).map_err(|e| e.to_string())\n"
+    ));
+    let names: Vec<&str> = view.params.iter().map(|(n, _)| n.as_str()).collect();
+    format!(
+        "\nfn {inner}(py: Python<'_>, {}) -> Result<Py<PyAny>, String> {{\n{body}}}\n\n\
+         /// `{js}`.\n#[pyfunction]\n#[pyo3(name = \"{js}\", signature = ({sig}))]\n\
+         fn {name}(py: Python<'_>, {}) -> PyResult<Py<PyAny>> {{\n    {inner}(py, {}).map_err(error)\n}}\n",
+        params.join(", "),
+        params.join(", "),
+        names.join(", "),
+        js = f.js_name,
+        sig = signature(&view, params_of(m, &view, None)),
+        name = f.rust_name,
+    )
+}
+
+/// The conversion of one argument to the port's type: structured ones from the Python object,
+/// native ones as they came; `mutable` for an argument the port changes.
+fn convert(n: &str, t: &str, mutable: bool) -> String {
+    let keyword = if mutable { "mut " } else { "" };
+    if wire(t) != Wire::Json {
+        return if mutable {
+            format!("    let mut {n} = {n};\n")
+        } else {
+            String::new()
+        };
+    }
+    if is_option_bound(t) {
+        if direct(t) {
+            format!(
+                "    let {keyword}{n}: {t} = match &{n} {{\n        None => None,\n        Some(v) => Some(crate::pyconv::FromPy::from_py(v)?),\n    }};\n"
+            )
+        } else {
+            format!(
+                "    let {keyword}{n} = match &{n} {{\n        None => None,\n        Some(v) => Some(crate::pyconv::arg(v)?),\n    }};\n"
+            )
+        }
+    } else if direct(t) {
+        format!("    let {keyword}{n}: {t} = crate::pyconv::FromPy::from_py(&{n})?;\n")
+    } else {
+        format!("    let {keyword}{n} = crate::pyconv::arg(&{n})?;\n")
+    }
+}
+
 fn original_packages(m: &Manifest) -> Vec<String> {
     let files = m
         .exports
@@ -354,6 +461,14 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
     ));
     let mut registrations = Vec::new();
     for f in &api.functions {
+        if f.has_effects() {
+            out.push_str(&effects_binding(m, f));
+            registrations.push(format!(
+                "    m.add_function(wrap_pyfunction!({}, m)?)?;",
+                f.rust_name
+            ));
+            continue;
+        }
         let params: Vec<String> = f
             .params
             .iter()
@@ -531,7 +646,20 @@ pub fn package_init(m: &Manifest, api: &PortApi) -> String {
             .filter(|(_, (_, t))| wire(t) == Wire::Json)
             .map(|(i, _)| i.to_string())
             .collect();
-        if json_params.is_empty() && !json_ret {
+        if f.has_effects() {
+            let changed: String = f
+                .visible()
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, _, mutable))| *mutable)
+                .map(|(i, (n, _, _))| format!("({i}, '{}'), ", n.trim_start_matches("r#")))
+                .collect();
+            let _ = writeln!(
+                out,
+                "{name} = _effects(_native.{name}, ({changed}))",
+                name = f.js_name
+            );
+        } else if json_params.is_empty() && !json_ret {
             let _ = writeln!(out, "{} = _native.{}", f.js_name, f.js_name);
         } else {
             let _ = writeln!(
@@ -624,6 +752,7 @@ pub fn package_init(m: &Manifest, api: &PortApi) -> String {
 const CODEC_PY: &str = r#"
 import json as _json
 import math as _math
+import sys as _sys
 
 # Structured values cross as JSON text. JSON has no NaN, tuples, sets, bytes, big ints or
 # non-string keys: those travel as markers (see `js.rs`) and come back as Python values.
@@ -693,6 +822,55 @@ def _wrap(fn, positions, names, json_result):
         args, kwargs = _encode_args(args, kwargs, positions, names)
         out = fn(*args, **kwargs)
         return _dec(_json.loads(out)) if json_result else out
+    call.__name__ = fn.__name__
+    call.__doc__ = fn.__doc__
+    return call
+
+
+def _merge(old, fresh):
+    if type(old) is type(fresh) and _copy_back(old, fresh):
+        return old
+    return fresh
+
+
+def _copy_back(target, source):
+    """Writes `source` into `target`, so the caller's own object changes; nested containers keep
+    their identity where the shape did not change. False for what cannot change in place."""
+    if isinstance(target, list) and isinstance(source, list):
+        old = list(target)
+        target[:] = [_merge(old[i], x) if i < len(old) else x for i, x in enumerate(source)]
+        return True
+    if isinstance(target, dict) and isinstance(source, dict):
+        old = dict(target)
+        target.clear()
+        for k, x in source.items():
+            target[k] = _merge(old[k], x) if k in old else x
+        return True
+    if isinstance(target, set) and isinstance(source, set):
+        target.clear()
+        target.update(source)
+        return True
+    if isinstance(target, bytearray) and isinstance(source, (bytes, bytearray)):
+        target[:] = source
+        return True
+    return False
+
+
+def _effects(fn, changed):
+    """A function the port runs for its effect on the arguments and the output: the binding answers
+    `(result, changed arguments, printed text, exception)`; the arguments go back into the caller's
+    objects, the text to `sys.stdout`, then the result is returned or the exception raised."""
+    def call(*args, **kwargs):
+        ret, after, text, exc = fn(*args, **kwargs)
+        for (position, name), value in zip(changed, after):
+            target = args[position] if position < len(args) else kwargs.get(name)
+            if target is not None:
+                _copy_back(target, value)
+        if text:
+            _sys.stdout.write(text)
+        if exc is not None:
+            raise exc
+        return ret
     call.__name__ = fn.__name__
     call.__doc__ = fn.__doc__
     return call

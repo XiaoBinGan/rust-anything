@@ -1516,9 +1516,22 @@ fn function(
     }
     if blocker.is_none() {
         let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
-        blocker = super::effects::reason(super::Lang::Python, &names, text(node, source));
+        // A method's effects stay unseen (the calls after it show the instance, not the
+        // arguments); a top-level function's are recorded.
+        blocker = if method {
+            super::effects::reason(super::Lang::Python, &names, text(node, source))
+        } else {
+            super::effects::function_reason(super::Lang::Python, &names, text(node, source))
+        };
     }
+    let (mutates, prints) = if method {
+        (Vec::new(), false)
+    } else {
+        crate::ts::exports::observed_effects(super::Lang::Python, &params, text(node, source))
+    };
     Some(ExportedFn {
+        mutates,
+        prints,
         name,
         file: path.to_string(),
         line: syntax::line(node),

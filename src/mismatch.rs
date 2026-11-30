@@ -326,6 +326,28 @@ pub fn locate_value(expected: &Value, actual: &Value) -> At {
     }
     let (e_ok, a_ok) = (expected.get("ok"), actual.get("ok"));
     let (e_err, a_err) = (expected.get("error"), actual.get("error"));
+    // The result agrees: the call differed in what it did besides returning.
+    let result_agrees = match (e_ok, a_ok, e_err, a_err) {
+        (Some(e), Some(a), _, _) => e == a,
+        (_, _, Some(_), Some(_)) => true,
+        _ => false,
+    };
+    if result_agrees {
+        for (key, channel) in [
+            ("args_after", "arguments after the call"),
+            ("kwargs_after", "keyword arguments after the call"),
+            ("stdout", "stdout"),
+            ("output", "output"),
+        ] {
+            let (e, a) = (expected.get(key), actual.get(key));
+            if e != a {
+                return At {
+                    channel: channel.into(),
+                    ..locate_in(e.unwrap_or(&Value::Null), a.unwrap_or(&Value::Null))
+                };
+            }
+        }
+    }
     match (e_ok, a_ok, e_err, a_err) {
         (Some(e), Some(a), _, _) => At {
             channel: "return".into(),

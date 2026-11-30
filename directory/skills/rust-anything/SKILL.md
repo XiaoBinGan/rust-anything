@@ -95,10 +95,12 @@ rust-anything analyze <repo> --json            # you: schema rust-anything/analy
   - `bindings`: callers keep importing the unit through the bindings for good, so the binding
     surface is public API.
   - `scaffold`: the bindings are temporary and are deleted at cut-over.
-- `record` compares what a function **returns or throws**, nothing else. So `bridge` keeps an
-  export in the original (and says why) when it returns nothing, prints, changes an argument in
-  place, reads the environment or module state, or takes a callback or a class instance: a port
-  that did nothing would pass every case. Tell the user which exports stayed and why; do not try
+- `record` compares what a function **returns or throws**; for TS/JS, Python, Ruby, Go, Java, Kotlin, PHP and C# functions it also
+  keeps the arguments after the call and what it printed to standard output, and `diff` compares
+  both (the port takes a changed argument as `&mut` and writes its output to `stdout: &mut String`).
+  In PowerShell and Swift, `bridge` keeps an export in the original (and says why) when it returns
+  nothing, prints or changes an argument in place; in every language when it reads the environment or
+  module state, or takes a callback or a class instance: a port that did nothing would pass every case. Tell the user which exports stayed and why; do not try
   to bridge them with `--force` (it does not apply to them) or by editing the recording.
 - **Wait for the user's approval of the plan, the first unit and its end state.**
 

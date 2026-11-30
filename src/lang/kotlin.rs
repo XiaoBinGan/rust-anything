@@ -1068,9 +1068,20 @@ fn collect(
         }
         if blocker.is_none() {
             let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
-            blocker = super::effects::reason(super::Lang::Kotlin, &names, text(function, source));
+            blocker = super::effects::function_reason(
+                super::Lang::Kotlin,
+                &names,
+                text(function, source),
+            );
         }
+        let (mutates, prints) = crate::ts::exports::observed_effects(
+            super::Lang::Kotlin,
+            &params,
+            text(function, source),
+        );
         out.push(ExportedFn {
+            mutates,
+            prints,
             name,
             file: path.to_string(),
             line: syntax::line(function),

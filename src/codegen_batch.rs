@@ -135,6 +135,12 @@ pub(crate) fn spec_with<'a>(
                 listed(api.functions.iter().map(|f| f.js_name.as_str()))
             )
         })?;
+    if f.has_effects() {
+        return Err(format!(
+            "`{}` changes an argument in place or prints: a batch returns only results",
+            b.function
+        ));
+    }
     let wanted = snake_case(&b.param);
     let item = f
         .params

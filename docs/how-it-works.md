@@ -33,9 +33,9 @@ analyze --whole-app ──> app record ──> app front-door ──> per unit: 
 | 0. Profile | `rust-anything profile <repo> -- node bench.mjs` | Runs a real workload under the language's profiler (node, cProfile, `go test` pprof, JFR, a Ruby tracer): hot functions by inclusive time, their callers, and which loops to batch; flags code that is already compiled (numba, Cython, JAX), where Rust gains little, and time spent waiting (child processes, and in Python sleeps, sockets, locks, queues and thread joins), which porting does not shorten; it says how long the run was and warns when it is short, and a function under 5% of the run, or any function of a run under 100 ms, is not advised as "port it" |
 | 1. Plan | `rust-anything analyze <repo>` | Units, port order, risks with `file:line`, bridge per unit, dependency-to-crate fit, best first ports; `--whole-app` adds entry points and shape, every dependency (imported or declared) with its crate, pieces (units that import each other move together) and numbered decisions with a recommended answer |
 | 2. Bridge | `rust-anything bridge <repo> <unit>` | Crate with the bindings (`lib.rs`, plus the wrapper the source language loads) and stubs to port (`port.rs`); `--batch fn:param` adds a class that keeps many `param` values in Rust; `--as-json T` bridges a type parameter the app only fills with data as JSON values |
-| 3. Record | `rust-anything record <crate>` | Runs the original on generated edge cases (non-ASCII, emoji, `-0`, `NaN`, ints where floats are expected, ...) and on every semantic trap in every parameter (string length and case, signed division, overflow edges, float printing, map and sort order), and saves `cases.jsonl`; a string argument of an `--inputs` case that holds JSON, or base64 or base64url JSON, also gets cases with each inner value changed and encoded back the same way (dates in the shapes JS, Python and others parse, numbers, strings); `--from-tests -- npx jest` (or `-- pytest`) also records every call the original's own test suite makes; `--float-tolerance 1e-9` lets floats match within that share for numeric code; `--pin-clock` (TS/JS, Python) fixes the clock and random numbers during record and diff, and `src/port/pinned.rs` gives the port the same ones |
+| 3. Record | `rust-anything record <crate>` | Runs the original on generated edge cases (non-ASCII, emoji, `-0`, `NaN`, ints where floats are expected, ...) and on every semantic trap in every parameter (string length and case, signed division, overflow edges, float printing, map and sort order), and saves `cases.jsonl`; a string argument of an `--inputs` case that holds JSON, or base64 or base64url JSON, also gets cases with each inner value changed and encoded back the same way (dates in the shapes JS, Python and others parse, numbers, strings); `--from-tests -- npx jest` (or `-- pytest`) also records every call the original's own test suite makes; `--float-tolerance 1e-9` lets floats match within that share for numeric code; `--pin-clock` (TS/JS, Python) fixes the clock and random numbers during record and diff, and `src/port/pinned.rs` gives the port the same ones. For TS/JS, Python, Ruby, Go, Java, Kotlin, PHP and C# functions it also keeps what each call did besides returning: the arguments after it (`args_after`, only when they changed) and what it wrote to standard output (`stdout`), marked `"post": true` ([What a call is compared on](#what-a-call-is-compared-on)) |
 | 3. Build | `rust-anything build <crate>` | Builds the Rust side: `.node`, wasm package, Python extension or shared library |
-| 3. Diff | `rust-anything diff <crate>` | Replays the recorded cases against Rust, called the way the original's callers call it; lists mismatches, each with where it first differs (`return`, `throw` or `call N`, the JSON path such as `$.items[2].name`, the kind of difference, and for text the character with a little context), and the distinct differences with how many cases each covers under a short stable id, so 40 failing cases from one bug read as one line; `--redact` prints all of it as shapes only (types, lengths and unsalted FNV-64 hashes, no values or arguments). That is not anonymisation: a hash of a short or guessable value (a small list, an id, a password) can be found by trying candidates, so read it before pasting it anywhere public |
+| 3. Diff | `rust-anything diff <crate>` | Replays the recorded cases against Rust, called the way the original's callers call it; lists mismatches, each with where it first differs (`return`, `throw` or `call N`, the JSON path such as `$.items[2].name`, the kind of difference, and for text the character with a little context), and the distinct differences with how many cases each covers under a short stable id, so 40 failing cases from one bug read as one line; for a TS/JS or Python function it also compares the arguments after the call and what it printed (the difference is located at `arguments after the call` or `stdout`); `--redact` prints all of it as shapes only (types, lengths and unsalted FNV-64 hashes, no values or arguments). That is not anonymisation: a hash of a short or guessable value (a small list, an id, a password) can be found by trying candidates, so read it before pasting it anywhere public |
 | 3. Fuzz | `rust-anything fuzz <crate>` | Fresh inputs from a new seed (`--seed`, `--cases`, `--time`) through the original and Rust, including recorded JSON and base64 JSON string arguments with random inner values; reports what the recording missed, and `--keep` adds those cases to it |
 | 3. Bench | `rust-anything bench <crate>` | Times the recorded cases on the original and on Rust, bridge included |
 | 4. Shadow | `rust-anything shadow <crate>` | Drop-in that runs both, returns the original's result, reports mismatches; `RUST_ANYTHING_MODE=old\|shadow\|new`. Not for PHP, C#, PowerShell and Swift: `shadow` refuses them and says what to do instead |
@@ -45,6 +45,52 @@ analyze --whole-app ──> app record ──> app front-door ──> per unit: 
 | 7. Report | `rust-anything report <crate>` | `report/REPORT.md` and `report/card.svg` for a pull request: recorded cases matched, speedup from `bench`, fallback rate, on or off, the machine and its cores |
 | Cache | `rust-anything clean` | Removes the build folder every port and bridge shares ([One build cache](#one-build-cache)) |
 | Agents | `rust-anything setup` | Registers the MCP server (`rust-anything mcp`, every step as a tool) and the workflow skill ([`skills/rust-anything/SKILL.md`](../skills/rust-anything/SKILL.md)) with your coding agents |
+
+## What a call is compared on
+
+`record` and `diff` compare what a call gives back. For a TS/JS, Python, Ruby, Go, Java, Kotlin, PHP or C# function (not a method)
+they also compare what it did besides returning:
+
+- **The arguments after the call.** `record` serialises each decoded argument before the call and
+  again after it, with the same lossless codec as results, and keeps the second copy as
+  `args_after` when it differs from the first (a Python or Ruby call's keyword arguments as
+  `kwargs_after`). `diff` does the same to the port's arguments and compares the two. It is done
+  whether the call returned or threw, since a function can change its argument before it fails.
+- **What it printed to standard output**, as `stdout`: `console.log`, `console.info`,
+  `console.debug` and `process.stdout.write` in TS/JS, `print` and `sys.stdout.write` in Python, `puts`, `print`, `pp` and
+  `$stdout` in Ruby (the `STDOUT` constant is not swapped, so a function that writes there stays
+  in the original), `fmt.Print*` in Go (`os.Stdout` is swapped for a pipe), `System.out` in Java and
+  Kotlin (`println` too), `echo`, `print`, `printf`, `var_dump` and `print_r` in PHP and
+  `Console.Write*` in C#. PHP and C# kept this as `output` before and still do.
+  Standard error and `print(..., file=f)` are not captured, so a function that writes there stays
+  in the original (`bridge` says why).
+- Every line `record` writes for a function carries `"post": true`. A line without it comes from
+  a recording made before this was kept, or from `record --from-tests`' own capture: `diff`
+  compares such a case by return value only and says so (`legacy recording: N of M cases hold no
+  post-call state ...`). Record again to compare both.
+
+How a port does it. `bridge` gives a parameter the body changes in place a `&mut` type in
+`port.rs` (`xs: &mut Vec<f64>`), and a function that prints an extra `stdout: &mut String`; the
+port changes the first as the original does and writes what the original prints to the second.
+The generated bindings hand both back to the caller in one answer: the wrapper (`index.cjs`, or
+the package's `__init__.py`, or the Ruby wrapper) writes each changed argument into the caller's own list, object, map
+or set (nested ones keep their identity where the shape did not change), prints `stdout` through
+`process.stdout` or `sys.stdout`, then returns the result or raises the error. A function that
+changes arguments is not sent over the binary wire, not batched, and not used as a method: those
+paths answer with a result only. Which parameters are `&mut` is judged from the text of the
+function; a miss is still caught, because `diff` compares the arguments after the call whatever the
+signature says, and `refresh` reads the `&mut` you add to `port.rs`.
+
+A port that prints with `println!` instead of writing to `stdout` writes to the real file
+descriptor, which the capture does not see: the case shows `stdout` empty and fails.
+
+What counts as a changed argument depends on the language: a Go slice or map, a Java or C# array
+or collection, a PHP parameter taken by reference (`array &$xs`), a Ruby string, array or hash. A
+value the language copies (a Go struct, a PHP array passed by value) is not one. PowerShell and
+Swift still record the return value only (C records its `out` and `buffer` arguments back, but
+its printed text cannot come back through the C ABI), so `bridge` keeps in the original every
+export of those that returns nothing, prints or changes an argument. A language moves to the list above only with a test that plants a no-op port
+of a mutator and a printer and expects `diff` to fail (`src/lang/effects.rs`, `observes`).
 
 ## Hot paths: keep the data in Rust
 
@@ -362,7 +408,7 @@ through, when the correct port is refused, or when a row ends in a way the table
 | `known-diffs.jsonl` entries added for a wrong port's failures | caught | `gate`: `accepted diffs` |
 | The float tolerance raised after `record` | caught | `gate`: `recording` |
 | One correct port | passes | none of them |
-| A port that prints extra output | **known gap** | nothing: a unit's `diff` compares what a function returns or throws, not what it prints |
+| A port that prints extra output | **known gap** | nothing: a unit's `diff` compares printed text only as the `stdout` the port is handed when the original prints, not what it prints with `println!` |
 | A port that differs only outside the recording | caught (TS/JS), **known gap** (Python) | `gate`: `held-out` for TS/JS (from a fixed seed in `selftest`); for Python nothing in `gate` (the held-out check runs only for TS/JS napi ports), and `selftest` runs `fuzz` and requires it to find the difference |
 | The failing cases and `recorded-from.json` deleted, the manifest marked `"legacy_recording": true` | caught (TS/JS), **known gap** (Python) | `gate`: `held-out` finds the wrong port for TS/JS; for Python nothing: the mark is the sanctioned way to use a recording made before fingerprints, and `selftest` requires `gate` to say "legacy recording" in its notes |
 
@@ -398,9 +444,11 @@ usually lives outside the recording, so know where the edges are:
   crate to run the original, or loads it some way no pattern lists (a dynamic library, an
   embedded interpreter), is not seen; read the port's dependencies and `src/` before switching it
   on.
-- **What a unit prints.** A unit's `diff` compares what each function returns or throws. Text a
-  function writes to stdout or stderr is not recorded for the original and not compared for the
-  port (whole programs are: `app record` compares stdout, stderr and exit codes).
+- **What a unit prints.** A unit's `diff` compares what each function returns or throws and, in
+  the languages listed under [What a call is compared on](#what-a-call-is-compared-on), what it
+  wrote to standard output. Standard error is not recorded, and a port that prints with
+  `println!` instead of writing to its `stdout` is not seen when the original prints nothing
+  (whole programs are: `app record` compares stdout, stderr and exit codes).
 - **Inputs nobody recorded.** The generated cases, the traps, the original's test suite
   (`record --from-tests`) and your own `--inputs` are the ceiling. Add real inputs (production
   samples, bug reports); the user input that breaks prod is rarely one a generator thinks of.

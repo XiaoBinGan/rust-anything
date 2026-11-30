@@ -507,7 +507,8 @@ fn wire_fns<'m>(m: &'m Manifest, api: &'m PortApi) -> Vec<WireFn<'m>> {
     let mut scopes: std::collections::HashMap<&str, Vec<LocalType>> =
         std::collections::HashMap::new();
     for f in &api.functions {
-        if f.is_async {
+        // A function that changes arguments or prints answers with more than a result.
+        if f.is_async || f.has_effects() {
             continue;
         }
         let structured =

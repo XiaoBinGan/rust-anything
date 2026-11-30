@@ -311,7 +311,10 @@ fn pyo3_path_bridge_takes_and_returns_pathlib_paths() {
     assert!(recorded.cases > 0, "{recorded:?}");
     // Every case calls the original with a real path, and a returned path keeps its text. The
     // path checked has no separator: Windows records `src\main.py` for `src/main.py`.
-    let cases = std::fs::read_to_string(dir.join("cases.jsonl")).unwrap();
+    // `post` says the line also holds what the call changed and printed: nothing, here.
+    let cases = std::fs::read_to_string(dir.join("cases.jsonl"))
+        .unwrap()
+        .replace(r#", "post": true"#, "");
     assert!(!cases.contains("AttributeError"), "{cases}");
     assert!(!cases.contains("$repr"), "{cases}");
     assert!(
@@ -1613,4 +1616,388 @@ console.log(JSON.stringify(['\uD83D\uDE00', 'a\uD83D\uDE00', ''].map(s => units(
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Bridges `unit`, records the original, writes `port` as `src/port.rs`, builds and replays.
+fn build_and_diff(root: &Path, unit: &str, kind: Kind, port: &str) -> harness::DiffOutcome {
+    let dir = root.join("port");
+    if !dir.exists() {
+        bridge::bridge(&bridge::Options {
+            root,
+            unit,
+            kind: Some(kind),
+            out: Some(dir.clone()),
+            name: None,
+            force: false,
+            keep: Vec::new(),
+            lang: None,
+            batch: Vec::new(),
+            as_json: Vec::new(),
+            allocator: Default::default(),
+        })
+        .unwrap();
+        let recorded = harness::record(&RecordOptions {
+            crate_dir: &dir,
+            count: 30,
+            inputs: None,
+            module: None,
+            resolve_from: None,
+            node_args: &[],
+            sandbox: false,
+        })
+        .unwrap();
+        assert!(recorded.cases > 0, "{recorded:?}");
+    }
+    std::fs::write(dir.join("src/port.rs"), port).unwrap();
+    // The signatures of the stubs `bridge` wrote are the bindings' source: regenerate them.
+    bridge::refresh(&dir).unwrap();
+    harness::build(&dir).unwrap();
+    harness::diff(&DiffOptions {
+        crate_dir: &dir,
+        module: None,
+        ignore_key_order: false,
+        node_args: &[],
+        float_tolerance: None,
+    })
+    .unwrap()
+}
+
+fn names_failing(outcome: &harness::DiffOutcome) -> Vec<String> {
+    // The groups cover every mismatch; `mismatches` keeps only the first few.
+    let mut names: Vec<String> = outcome
+        .groups
+        .iter()
+        .filter_map(|g| g.function.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[test]
+fn napi_addon_changes_the_callers_arguments_and_prints_through_the_caller() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "napi-effects",
+        &[
+            ("package.json", r#"{"name":"fx","version":"0.1.0"}"#),
+            (
+                "src/fx.ts",
+                "export function sortInPlace(xs: number[]): void { xs.sort((a, b) => a - b) }\n\
+                 export function say(s: string): number { console.log(s); return s.length }\n",
+            ),
+        ],
+    );
+    let header = "#![forbid(unsafe_code)]\n\n/// Port of `sortInPlace` (`fx.ts:1`).\n";
+    let say = "\n/// Port of `say` (`fx.ts:2`).\npub fn say(s: String, stdout: &mut String) -> Result<f64, String> {\n";
+    let faithful = format!(
+        "{header}pub fn sort_in_place(xs: &mut Vec<f64>) -> Result<(), String> {{\n    \
+         xs.sort_by(|a, b| a.total_cmp(b));\n    Ok(())\n}}\n{say}    \
+         stdout.push_str(&s);\n    stdout.push('\\n');\n    Ok(s.encode_utf16().count() as f64)\n}}\n"
+    );
+    let no_op = format!(
+        "{header}pub fn sort_in_place(xs: &mut Vec<f64>) -> Result<(), String> {{\n    \
+         let _ = xs;\n    Ok(())\n}}\n{say}    let _ = stdout;\n    Ok(s.encode_utf16().count() as f64)\n}}\n"
+    );
+    let ok = build_and_diff(&root, "src/fx.ts", Kind::Napi, &faithful);
+    // `total_cmp` orders -0 before 0 and NaN last, where `a - b` leaves NaN where it is: judge the
+    // cases that do not hold those. The point is that mutation and output arrive at all.
+    let wrong: Vec<_> = ok.mismatches.iter().filter(|m| m["fn"] == "say").collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(ok.passed > ok.failed, "{:#?}", ok.mismatches);
+    let bad = build_and_diff(&root, "src/fx.ts", Kind::Napi, &no_op);
+    assert_eq!(
+        names_failing(&bad),
+        ["say", "sortInPlace"],
+        "{:#?}",
+        bad.mismatches
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pyo3_extension_changes_the_callers_arguments_and_prints_through_the_caller() {
+    if common::python().is_none() {
+        return;
+    }
+    let root = project(
+        "pyo3-effects",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "fx.py",
+                "def sort_in_place(xs: list[int]) -> None:\n    xs.sort()\n\n\n\
+                 def say(s: str) -> int:\n    print(s)\n    return len(s)\n",
+            ),
+        ],
+    );
+    let header = "#![forbid(unsafe_code)]\n\n/// Port of `sort_in_place` (`fx.py:1`).\n";
+    let say = "\n/// Port of `say` (`fx.py:5`).\npub fn say(s: String, stdout: &mut String) -> Result<i64, String> {\n";
+    let faithful = format!(
+        "{header}pub fn sort_in_place(xs: &mut Vec<i64>) -> Result<(), String> {{\n    xs.sort();\n    Ok(())\n}}\n\
+         {say}    stdout.push_str(&s);\n    stdout.push('\\n');\n    Ok(s.chars().count() as i64)\n}}\n"
+    );
+    let no_op = format!(
+        "{header}pub fn sort_in_place(xs: &mut Vec<i64>) -> Result<(), String> {{\n    let _ = xs;\n    Ok(())\n}}\n\
+         {say}    let _ = stdout;\n    Ok(s.chars().count() as i64)\n}}\n"
+    );
+    let ok = build_and_diff(&root, "fx.py", Kind::Pyo3, &faithful);
+    assert_eq!(ok.failed, 0, "{:#?}", ok.mismatches);
+    let bad = build_and_diff(&root, "fx.py", Kind::Pyo3, &no_op);
+    assert_eq!(
+        names_failing(&bad),
+        ["say", "sort_in_place"],
+        "{:#?}",
+        bad.mismatches
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn magnus_extension_changes_the_callers_arguments_and_prints_through_the_caller() {
+    if cfg!(windows) {
+        eprintln!(
+            "skipped: RubyInstaller's Ruby is built with MinGW, and an MSVC Rust extension cannot load into it"
+        );
+        return;
+    }
+    if !common::have_ruby_3() {
+        return;
+    }
+    let root = project(
+        "magnus-effects",
+        &[(
+            "fx.rb",
+            "module Fx\n  # @param xs [Array<Integer>]\n  # @return [nil]\n  def self.sort_in_place(xs)\n    xs.sort!\n    nil\n  end\n\n  \
+             # @param s [String]\n  # @return [Integer]\n  def self.mark(s)\n    s << \"!\"\n    s.length\n  end\n\n  \
+             # @param s [String]\n  # @return [Integer]\n  def self.say(s)\n    puts s\n    s.length\n  end\nend\n",
+        )],
+    );
+    let port = |sort: &str, mark: &str, say: &str| {
+        format!(
+            "#![forbid(unsafe_code)]\n\n/// Port of `sort_in_place` (`fx.rb:4`).\n\
+             pub fn sort_in_place(xs: &mut Vec<i64>) -> Result<(), String> {{\n    {sort}\n    Ok(())\n}}\n\n\
+             /// Port of `mark` (`fx.rb:10`).\npub fn mark(s: &mut String) -> Result<i64, String> {{\n    {mark}\n    \
+             Ok(s.chars().count() as i64)\n}}\n\n/// Port of `say` (`fx.rb:16`).\n\
+             pub fn say(s: String, stdout: &mut String) -> Result<i64, String> {{\n    {say}\n    Ok(s.chars().count() as i64)\n}}\n"
+        )
+    };
+    let faithful = port(
+        "xs.sort();",
+        "s.push('!');",
+        "stdout.push_str(&s); stdout.push('\\n');",
+    );
+    let no_op = port("let _ = xs;", "let _ = s;", "let _ = stdout;");
+    let ok = build_and_diff(&root, "fx.rb", Kind::Ffi, &faithful);
+    assert_eq!(ok.failed, 0, "{:#?}", ok.mismatches);
+    let bad = build_and_diff(&root, "fx.rb", Kind::Ffi, &no_op);
+    assert_eq!(
+        names_failing(&bad),
+        ["mark", "say", "sort_in_place"],
+        "{:#?}",
+        bad.mismatches
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn go_cgo_library_changes_the_callers_slice_and_prints_through_the_caller() {
+    if !common::have("go") {
+        return;
+    }
+    let root = project(
+        "go-effects",
+        &[
+            ("go.mod", "module example.com/fx\n\ngo 1.22\n"),
+            (
+                "fx/fx.go",
+                "package fx\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\n\
+                 func SortInPlace(xs []int) { sort.Ints(xs) }\n\n\
+                 func Say(s string) int {\n\tfmt.Println(s)\n\treturn len(s)\n}\n",
+            ),
+        ],
+    );
+    let port = |sort: &str, say: &str| {
+        format!(
+            "#![forbid(unsafe_code)]\n\n/// Port of `SortInPlace` (`fx.go:9`).\n\
+             pub fn sort_in_place(xs: &mut Vec<i64>) -> Result<(), String> {{\n    {sort}\n    Ok(())\n}}\n\n\
+             /// Port of `Say` (`fx.go:11`).\npub fn say(s: String, stdout: &mut String) -> Result<i64, String> {{\n    {say}\n    \
+             Ok(s.len() as i64)\n}}\n"
+        )
+    };
+    let faithful = port("xs.sort();", "stdout.push_str(&s); stdout.push('\\n');");
+    let no_op = port("let _ = xs;", "let _ = stdout;");
+    let ok = build_and_diff(&root, "fx/", Kind::Ffi, &faithful);
+    assert_eq!(ok.failed, 0, "{:#?}", ok.mismatches);
+    let bad = build_and_diff(&root, "fx/", Kind::Ffi, &no_op);
+    assert_eq!(
+        names_failing(&bad),
+        ["Say", "SortInPlace"],
+        "{:#?}",
+        bad.mismatches
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn jni_library_changes_the_callers_collection_and_prints_through_the_caller() {
+    if !common::have("java") || !common::have("javac") {
+        return;
+    }
+    let root = project(
+        "java-effects",
+        &[
+            (
+                "pom.xml",
+                "<project><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>fx</artifactId><version>1</version></project>",
+            ),
+            (
+                "src/main/java/com/acme/Fx.java",
+                "package com.acme;\n\nimport java.util.*;\n\npublic final class Fx {\n    \
+                 public static void sortInPlace(List<Integer> xs) { Collections.sort(xs); }\n    \
+                 public static int say(String s) { System.out.println(s); return s.length(); }\n}\n",
+            ),
+        ],
+    );
+    let port = |sort: &str, say: &str| {
+        format!(
+            "#![forbid(unsafe_code)]\n\n/// Port of `sortInPlace` (`Fx.java:5`).\n\
+             pub fn sort_in_place(xs: &mut Vec<i64>) -> Result<(), String> {{\n    {sort}\n    Ok(())\n}}\n\n\
+             /// Port of `say` (`Fx.java:6`).\npub fn say(s: String, stdout: &mut String) -> Result<i64, String> {{\n    {say}\n    \
+             Ok(s.encode_utf16().count() as i64)\n}}\n"
+        )
+    };
+    let faithful = port("xs.sort();", "stdout.push_str(&s); stdout.push('\\n');");
+    let no_op = port("let _ = xs;", "let _ = stdout;");
+    let unit = "src/main/java/com/acme/Fx.java";
+    let ok = build_and_diff(&root, unit, Kind::Ffi, &faithful);
+    assert_eq!(ok.failed, 0, "{:#?}", ok.mismatches);
+    let bad = build_and_diff(&root, unit, Kind::Ffi, &no_op);
+    assert_eq!(
+        names_failing(&bad),
+        ["say", "sortInPlace"],
+        "{:#?}",
+        bad.mismatches
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn php_ffi_library_changes_the_callers_reference_and_prints_through_the_caller() {
+    if !common::have_with(
+        "php",
+        &[
+            "-d",
+            "ffi.enable=1",
+            "-r",
+            "exit(class_exists('FFI') ? 0 : 1);",
+        ],
+        "is missing or has no FFI extension",
+    ) {
+        return;
+    }
+    let root = project(
+        "php-effects",
+        &[(
+            "fx.php",
+            "<?php\n\n/**\n * @param int[] $xs\n */\nfunction sort_in_place(array &$xs): void\n{\n    sort($xs);\n}\n\n\
+             function say(string $s): int\n{\n    echo $s, \"\\n\";\n    return strlen($s);\n}\n",
+        )],
+    );
+    let port = |sort: &str, say: &str| {
+        format!(
+            "#![forbid(unsafe_code)]\n\n/// Port of `sort_in_place` (`fx.php:6`).\n\
+             pub fn sort_in_place(xs: &mut Vec<i64>) -> Result<(), String> {{\n    {sort}\n    Ok(())\n}}\n\n\
+             /// Port of `say` (`fx.php:11`).\npub fn say(s: String, stdout: &mut String) -> Result<i64, String> {{\n    {say}\n    \
+             Ok(s.len() as i64)\n}}\n"
+        )
+    };
+    let faithful = port("xs.sort();", "stdout.push_str(&s); stdout.push('\\n');");
+    let no_op = port("let _ = xs;", "let _ = stdout;");
+    let ok = build_and_diff(&root, "fx.php", Kind::Ffi, &faithful);
+    assert_eq!(ok.failed, 0, "{:#?}", ok.mismatches);
+    let bad = build_and_diff(&root, "fx.php", Kind::Ffi, &no_op);
+    assert_eq!(
+        names_failing(&bad),
+        ["say", "sort_in_place"],
+        "{:#?}",
+        bad.mismatches
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn csharp_pinvoke_library_changes_the_callers_list_and_prints_through_the_caller() {
+    if !common::have("dotnet") {
+        return;
+    }
+    let root = project(
+        "csharp-effects",
+        &[(
+            "Fx.cs",
+            "using System;\nusing System.Collections.Generic;\n\nnamespace Acme\n{\n    public static class Fx\n    {\n        \
+             public static void SortInPlace(List<int> xs) { xs.Sort(); }\n        \
+             public static int Say(string s) { Console.WriteLine(s); return s.Length; }\n    }\n}\n",
+        )],
+    );
+    let port = |sort: &str, say: &str| {
+        format!(
+            "#![forbid(unsafe_code)]\n\n/// Port of `SortInPlace` (`Fx.cs:7`).\n\
+             pub fn sort_in_place(xs: &mut Vec<i64>) -> Result<(), String> {{\n    {sort}\n    Ok(())\n}}\n\n\
+             /// Port of `Say` (`Fx.cs:8`).\npub fn say(s: String, stdout: &mut String) -> Result<i64, String> {{\n    {say}\n    \
+             Ok(s.encode_utf16().count() as i64)\n}}\n"
+        )
+    };
+    let faithful = port("xs.sort();", "stdout.push_str(&s); stdout.push('\\n');");
+    let no_op = port("let _ = xs;", "let _ = stdout;");
+    let ok = build_and_diff(&root, "Fx.cs", Kind::Ffi, &faithful);
+    assert_eq!(ok.failed, 0, "{:#?}", ok.mismatches);
+    let bad = build_and_diff(&root, "Fx.cs", Kind::Ffi, &no_op);
+    assert_eq!(
+        names_failing(&bad),
+        ["Say", "SortInPlace"],
+        "{:#?}",
+        bad.mismatches
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn kotlin_jni_library_changes_the_callers_list_and_prints_through_the_caller() {
+    if !common::have("kotlinc") || !common::have("java") {
+        return;
+    }
+    let root = project(
+        "kotlin-effects",
+        &[(
+            "Fx.kt",
+            "package acme\n\nfun sortInPlace(xs: MutableList<Int>) { xs.sort() }\n\n\
+             fun say(s: String): Int {\n    println(s)\n    return s.length\n}\n",
+        )],
+    );
+    let port = |sort: &str, say: &str| {
+        format!(
+            "#![forbid(unsafe_code)]\n\n/// Port of `sortInPlace` (`Fx.kt:3`).\n\
+             pub fn sort_in_place(xs: &mut Vec<i64>) -> Result<(), String> {{\n    {sort}\n    Ok(())\n}}\n\n\
+             /// Port of `say` (`Fx.kt:5`).\npub fn say(s: String, stdout: &mut String) -> Result<i64, String> {{\n    {say}\n    \
+             Ok(s.encode_utf16().count() as i64)\n}}\n"
+        )
+    };
+    let faithful = port("xs.sort();", "stdout.push_str(&s); stdout.push('\\n');");
+    let no_op = port("let _ = xs;", "let _ = stdout;");
+    let ok = build_and_diff(&root, "Fx.kt", Kind::Ffi, &faithful);
+    assert_eq!(ok.failed, 0, "{:#?}", ok.mismatches);
+    let bad = build_and_diff(&root, "Fx.kt", Kind::Ffi, &no_op);
+    assert_eq!(
+        names_failing(&bad),
+        ["say", "sortInPlace"],
+        "{:#?}",
+        bad.mismatches
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }

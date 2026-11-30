@@ -237,8 +237,10 @@ pub fn bench(crate_dir: &Path, manifest: &Manifest, min_ms: u64) -> Result<Vec<B
 
 /// record / diff / bench for Python. Cases and markers match the Node scripts.
 pub const DRIVER_PY: &str = r#"
+import contextlib
 import dataclasses
 import importlib
+import io
 import inspect
 import json
 import math
@@ -559,13 +561,39 @@ def run_case(mod, c, rename=None):
                 results.append({"error": error_text(e)})
         return {"results": results}
     kwargs = call_kwargs(c, rename)
+    args = before = buffer = None
     try:
         fn = getattr(mod, c["fn"])
-        return {"ok": enc(fn(*call_args(c["args"], fn), **kwargs))}
+        args = call_args(c["args"], fn)
+        before = json.dumps([[enc(a) for a in args], {k: enc(v) for k, v in kwargs.items()}])
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            result = {"ok": enc(fn(*args, **kwargs))}
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException as e:  # noqa: BLE001
-        return {"error": error_text(e)}
+        result = {"error": error_text(e)}
+    if args is not None:
+        result["fx"], result["now"] = post_state(args, kwargs, before, buffer)
+    return result
+
+
+def post_state(args, kwargs, before, buffer):
+    """What the call did besides returning: the arguments after it when they changed (`args_after`,
+    `kwargs_after`) and what it wrote to standard output (`stdout`). The second value is the arguments
+    after the call whether they changed or not, for showing a mismatch."""
+    after = [enc(a) for a in args]
+    kw = {k: enc(v) for k, v in kwargs.items()}
+    was_args, was_kwargs = json.loads(before)
+    fx = {}
+    if after != was_args:
+        fx["args_after"] = after
+    if kw != was_kwargs:
+        fx["kwargs_after"] = kw
+    printed = buffer.getvalue() if buffer is not None else ""
+    if printed:
+        fx["stdout"] = printed
+    return fx, {"args_after": after, "kwargs_after": kw}
 
 
 def record(inputs_path, out_path):
@@ -583,7 +611,14 @@ def record(inputs_path, out_path):
                 PIN_CASE(index)
             result = run_case(modules[c["module"]], c)
             line = {k: c[k] for k in ("fn", "class", "ctor", "calls", "args", "kwargs") if k in c}
+            fx = result.pop("fx", None)
+            result.pop("now", None)
             line.update(result)
+            if fx is not None:
+                # `post`: this line holds what the call changed and printed, so the port is
+                # compared on both.
+                line["post"] = True
+                line.update(fx)
             out.write(json.dumps(line, ensure_ascii=False) + "\n")
             out.flush()
 
@@ -610,6 +645,14 @@ def same(expected, actual, sort):
     return canon(expected.get("ok"), sort) == canon(actual.get("ok"), sort)
 
 
+def same_effects(expected, actual, sort):
+    """The call left its arguments and its output as the original did."""
+    for key in ("args_after", "kwargs_after"):
+        if canon(expected.get(key), sort) != canon(actual.get(key), sort):
+            return False
+    return expected.get("stdout", "") == actual.get("stdout", "")
+
+
 def diff(cases_path, out_path, package_dir, name, key_order, sources_path=None):
     mod = native(package_dir, name)
     # The original's packages stay importable, as they are in the app: a port raises the
@@ -620,7 +663,7 @@ def diff(cases_path, out_path, package_dir, name, key_order, sources_path=None):
         if directory not in sys.path:
             sys.path.insert(0, directory)
     sort = key_order == "sort"
-    summary = {"total": 0, "passed": 0, "failed": 0, "missing": [], "mismatches": []}
+    summary = {"total": 0, "passed": 0, "failed": 0, "missing": [], "mismatches": [], "legacy_cases": 0}
     for index, line in enumerate(open(cases_path, encoding="utf-8")):
         if not line.strip():
             continue
@@ -641,8 +684,23 @@ def diff(cases_path, out_path, package_dir, name, key_order, sources_path=None):
             expected, actual = want, have
         else:
             expected = {"error": c["error"]} if "error" in c else {"ok": c.get("ok")}
+            fx = got.pop("fx", {})
+            now = got.pop("now", {})
             ok = same(expected, got, sort)
             actual = got
+            if c.get("post"):
+                wanted = {k: c[k] for k in ("args_after", "kwargs_after", "stdout") if k in c}
+                expected.update(wanted)
+                actual.update(fx)
+                # A mismatch shows the arguments after the call, changed or not.
+                for key in ("args_after", "kwargs_after"):
+                    if key in wanted and key not in actual:
+                        actual[key] = now.get(key)
+                if "stdout" in wanted and "stdout" not in actual:
+                    actual["stdout"] = ""
+                ok = ok and same_effects(wanted, fx, sort)
+            else:
+                summary["legacy_cases"] += 1
         if ok:
             summary["passed"] += 1
         else:

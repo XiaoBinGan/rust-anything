@@ -143,7 +143,24 @@ pub fn wrapper(m: &Manifest) -> String {
          throw new RustPanicException(panic.GetString() ?? \"\");\n            }}\n            \
          throw {codec_name}.Error(root.GetProperty(\"error\").GetString() ?? \"\");\n        }}\n\n        \
          internal static T Call<T>(string name, object?[] args) => {codec_name}.Deserialize<T>(Invoke(name, args));\n\n        \
-         internal static void CallVoid(string name, object?[] args) => Invoke(name, args);\n    }}\n}}\n",
+         internal static void CallVoid(string name, object?[] args) => Invoke(name, args);\n\n        \
+         /// <summary>A call that changes arguments or prints: answers ret, after, error and stdout.</summary>\n        \
+         internal static global::System.Text.Json.JsonElement Effects(string name, object?[] args) => Invoke(name, args);\n\n        \
+         internal static T Convert<T>(global::System.Text.Json.JsonElement e) => {codec_name}.Deserialize<T>(e);\n\n        \
+         internal static global::System.Exception Failure(string message) => {codec_name}.Error(message);\n\n        \
+         /// <summary>Writes source into the caller's own array, list or dictionary, so the call's change is seen.</summary>\n        \
+         internal static void WriteBack(object? target, object? source)\n        {{\n            \
+         if (target == null || source == null)\n            {{\n                return;\n            }}\n            \
+         if (target is global::System.Array t && source is global::System.Array s)\n            {{\n                \
+         global::System.Array.Copy(s, t, global::System.Math.Min(s.Length, t.Length));\n            }}\n            \
+         else if (target is global::System.Collections.IDictionary td && source is global::System.Collections.IDictionary sd)\n            {{\n                \
+         var entries = new global::System.Collections.Generic.List<global::System.Collections.DictionaryEntry>();\n                \
+         foreach (global::System.Collections.DictionaryEntry e in sd)\n                {{\n                    entries.Add(e);\n                }}\n                \
+         td.Clear();\n                foreach (var e in entries)\n                {{\n                    td[e.Key] = e.Value;\n                }}\n            }}\n            \
+         else if (target is global::System.Collections.IList tl && source is global::System.Collections.IList sl)\n            {{\n                \
+         var items = new global::System.Collections.Generic.List<object?>();\n                \
+         foreach (var item in sl)\n                {{\n                    items.Add(item);\n                }}\n                \
+         tl.Clear();\n                foreach (var item in items)\n                {{\n                    tl.Add(item);\n                }}\n            }}\n        }}\n    }}\n}}\n",
         codec = codec(&codec_name, "internal"),
         lib = m.lib_name(),
     );
@@ -164,10 +181,46 @@ pub fn wrapper(m: &Manifest) -> String {
                 f.name
             )
         };
-        let def = format!(
-            "public static {ret} {method}({params}) =>\n    {call};",
-            params = param_list(f),
-        );
+        let def = if !f.mutates.is_empty() || f.prints {
+            // The dispatcher answers {ret, after, error, stdout}: each changed argument is written
+            // back into the caller's own collection, the text goes to Console, then the result is
+            // returned or the error thrown.
+            let n = format!("global::RustAnything.{native}");
+            let mut body = format!(
+                "var fx = {n}.Effects(\"{}\", {array});\n    var after = fx.GetProperty(\"after\");\n",
+                f.name
+            );
+            for (i, name) in f.mutates.iter().enumerate() {
+                let Some(p) = f.params.iter().find(|p| &p.name == name) else {
+                    continue;
+                };
+                let ty = p.native_type.as_deref().unwrap_or("object");
+                let _ = writeln!(
+                    body,
+                    "    {n}.WriteBack({name}, {n}.Convert<{ty}>(after[{i}]));"
+                );
+            }
+            body.push_str(&format!(
+                "    global::System.Console.Out.Write(fx.GetProperty(\"stdout\").GetString());\n    \
+                 var error = fx.GetProperty(\"error\");\n    \
+                 if (error.ValueKind != global::System.Text.Json.JsonValueKind.Null)\n    {{\n        throw {n}.Failure(error.GetString() ?? \"\");\n    }}"
+            ));
+            if ret != "void" {
+                let _ = write!(
+                    body,
+                    "\n    return {n}.Convert<{ret}>(fx.GetProperty(\"ret\"));"
+                );
+            }
+            format!(
+                "public static {ret} {method}({params})\n{{\n    {body}\n}}",
+                params = param_list(f),
+            )
+        } else {
+            format!(
+                "public static {ret} {method}({params}) =>\n    {call};",
+                params = param_list(f),
+            )
+        };
         let key = (rust_namespace(&ns), class);
         match by_class.iter_mut().find(|(k, _)| *k == key) {
             Some((_, defs)) => defs.push(def),
@@ -510,6 +563,9 @@ const DRIVER_CS: &str = r#"namespace RustAnything.Driver
             public string? Error;
             public string? ErrorType;
             public string Output = "";
+            // The arguments after the call when it changed them, and after it either way.
+            public string? ArgsAfter;
+            public string Now = "[]";
         }
 
         private static bool IsUndefined(JsonElement e) =>
@@ -564,8 +620,9 @@ const DRIVER_CS: &str = r#"namespace RustAnything.Driver
         private static Result Call(MethodInfo m, object?[] args)
         {
             var result = new Result();
+            var before = DriverCodec.Serialize(args);
             var old = Console.Out;
-            var sw = new StringWriter();
+            var sw = new StringWriter { NewLine = "\n" };
             Console.SetOut(sw);
             try
             {
@@ -585,6 +642,11 @@ const DRIVER_CS: &str = r#"namespace RustAnything.Driver
                 Console.SetOut(old);
             }
             result.Output = sw.ToString();
+            result.Now = DriverCodec.Serialize(args);
+            if (result.Now != before)
+            {
+                result.ArgsAfter = result.Now;
+            }
             return result;
         }
 
@@ -721,6 +783,14 @@ const DRIVER_CS: &str = r#"namespace RustAnything.Driver
                                     args.WriteTo(w);
                                 }
                                 WriteResult(w, r);
+                                // `post`: this line holds what the call changed and printed, so the
+                                // port is compared on both.
+                                w.WriteBoolean("post", true);
+                                if (r.ArgsAfter != null)
+                                {
+                                    w.WritePropertyName("args_after");
+                                    w.WriteRawValue(r.ArgsAfter);
+                                }
                                 w.WriteEndObject();
                             }
                         }
@@ -737,7 +807,8 @@ const DRIVER_CS: &str = r#"namespace RustAnything.Driver
                 }
                 case "diff":
                 {
-                    int total = 0, passed = 0, failed = 0;
+                    int total = 0, passed = 0, failed = 0, legacy = 0;
+                    var effectsSame = true;
                     var mismatches = new List<(JsonElement c, Result r)>();
                     foreach (var doc in lines)
                     {
@@ -751,7 +822,23 @@ const DRIVER_CS: &str = r#"namespace RustAnything.Driver
                             : Call(m, converted);
                         var expectedOutput = c.TryGetProperty("output", out var o) ? o.GetString() ?? "" : "";
                         bool same;
-                        if (r.ErrorType != null && r.ErrorType.EndsWith("RustPanicException", StringComparison.Ordinal))
+                        if (c.TryGetProperty("post", out _))
+                        {
+                            var wanted = c.TryGetProperty("args_after", out var aa) ? aa.GetRawText() : null;
+                            var got = r.ArgsAfter;
+                            effectsSame = (wanted == null ? "null" : JsonSerializer.Serialize(JsonDocument.Parse(wanted).RootElement)) ==
+                                (got == null ? "null" : JsonSerializer.Serialize(JsonDocument.Parse(got).RootElement));
+                        }
+                        else
+                        {
+                            legacy++;
+                            effectsSame = true;
+                        }
+                        if (!effectsSame)
+                        {
+                            same = false;
+                        }
+                        else if (r.ErrorType != null && r.ErrorType.EndsWith("RustPanicException", StringComparison.Ordinal))
                         {
                             same = false;
                         }
@@ -784,6 +871,7 @@ const DRIVER_CS: &str = r#"namespace RustAnything.Driver
                     w.WriteNumber("total", total);
                     w.WriteNumber("passed", passed);
                     w.WriteNumber("failed", failed);
+                    w.WriteNumber("legacy_cases", legacy);
                     w.WriteStartArray("missing");
                     w.WriteEndArray();
                     w.WriteStartArray("mismatches");
@@ -795,9 +883,10 @@ const DRIVER_CS: &str = r#"namespace RustAnything.Driver
                         w.WritePropertyName("args");
                         c.GetProperty("args").WriteTo(w);
                         w.WriteStartObject("expected");
-                        foreach (var key in new[] { "ok", "error", "error_type", "output" })
+                        var post = c.TryGetProperty("post", out _);
+                        foreach (var key in new[] { "ok", "error", "error_type", "output", "args_after" })
                         {
-                            if (c.TryGetProperty(key, out var v))
+                            if ((key != "args_after" || post) && c.TryGetProperty(key, out var v))
                             {
                                 w.WritePropertyName(key);
                                 v.WriteTo(w);
@@ -806,6 +895,12 @@ const DRIVER_CS: &str = r#"namespace RustAnything.Driver
                         w.WriteEndObject();
                         w.WriteStartObject("actual");
                         WriteResult(w, r);
+                        // A mismatch shows the arguments after the call, changed or not.
+                        if (post && c.TryGetProperty("args_after", out _))
+                        {
+                            w.WritePropertyName("args_after");
+                            w.WriteRawValue(r.ArgsAfter ?? r.Now);
+                        }
                         w.WriteEndObject();
                         w.WriteEndObject();
                     }

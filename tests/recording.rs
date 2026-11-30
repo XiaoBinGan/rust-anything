@@ -340,7 +340,11 @@ fn js_test_calls_are_captured_with_the_codec_record_uses() {
         ],
     );
     let (printed, inputs) = from_tests(&root, "src/bin.ts", &["node", "test.ts"]);
-    let cases = std::fs::read_to_string(root.join("port").join("cases.jsonl")).unwrap();
+    // What `record` adds besides the result (`post`: the call changed and printed nothing) is
+    // not what this test is about.
+    let cases = std::fs::read_to_string(root.join("port").join("cases.jsonl"))
+        .unwrap()
+        .replace(r#","post":true"#, "");
     std::fs::remove_dir_all(&root).unwrap();
     // Values `dec` cannot give back (a function, symbol, cycle, RegExp, Error, URL, ArrayBuffer,
     // boxed string, or anything with `toJSON`, also nested) leave their call out; functions of

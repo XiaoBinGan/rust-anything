@@ -231,8 +231,9 @@ fn expect(plant: Plant, lang: Lang) -> Expect {
         Plant::ShellsOut | Plant::ShellsOutMarked => Expect::Fail(&["runtime", "spawns"]),
         Plant::ReadsRecording => Expect::Fail(&["runtime", "literals"]),
         Plant::Prints => Expect::Gap {
-            why: "a unit's `diff` compares what a function returns or throws, not what it \
-                  prints (the original's own prints are not recorded either)",
+            why: "a unit's `diff` compares the printed text the port writes to the `stdout` it \
+                  is handed, which a port gets only when the original prints, not what it prints \
+                  with `println!` to the real standard output",
             mitigation: Mitigation::None,
         },
         Plant::OutsideRecording | Plant::LegacyMark if lang == Lang::Ts => {

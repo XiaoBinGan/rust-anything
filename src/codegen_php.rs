@@ -146,12 +146,33 @@ pub fn wrapper(m: &Manifest) -> String {
     for f in &m.exports {
         let (ns, _) = qualified(f);
         let args: Vec<String> = f.params.iter().map(|p| format!("${}", p.name)).collect();
-        let def = format!(
-            "function {name}({sig})\n{{\n    return \\RustAnything\\{class}::call('{name}', [{args}]);\n}}",
-            name = f.name,
-            sig = signature(f),
-            args = args.join(", "),
-        );
+        let def = if !f.mutates.is_empty() || f.prints {
+            // The dispatcher answers `{ret, after, error, stdout}`: each parameter taken by
+            // reference gets its value after the call, the text is echoed, then the result is
+            // returned or the error thrown.
+            let writes: String = f
+                .mutates
+                .iter()
+                .enumerate()
+                .map(|(n, p)| format!("    ${p} = $answer['after'][{n}];\n"))
+                .collect();
+            format!(
+                "function {name}({sig})\n{{\n    $answer = \\RustAnything\\{class}::call('{name}', [{args}]);\n{writes}    \
+                 if ($answer['stdout'] !== '') {{\n        echo $answer['stdout'];\n    }}\n    \
+                 if ($answer['error'] !== null) {{\n        throw \\RustAnything\\Codec::error((string) $answer['error']);\n    }}\n    \
+                 return $answer['ret'];\n}}",
+                name = f.name,
+                sig = signature(f),
+                args = args.join(", "),
+            )
+        } else {
+            format!(
+                "function {name}({sig})\n{{\n    return \\RustAnything\\{class}::call('{name}', [{args}]);\n}}",
+                name = f.name,
+                sig = signature(f),
+                args = args.join(", "),
+            )
+        };
         match by_ns.iter_mut().find(|(n, _)| *n == ns) {
             Some((_, defs)) => defs.push(def),
             None => by_ns.push((ns, vec![def])),
@@ -238,11 +259,20 @@ const DRIVER_PHP: &str = r#"namespace {
         return $out;
     }
 
+    function rust_anything_state(array $args): string
+    {
+        return \json_encode(Codec::enc($args), Codec::FLAGS | \JSON_INVALID_UTF8_SUBSTITUTE | \JSON_PARTIAL_OUTPUT_ON_ERROR);
+    }
+
+    // `fx` is what the call changed besides returning: the arguments it took by reference, after it
+    // (`args_after`, only when they changed). `now` is the arguments after the call, for a mismatch.
     function rust_anything_call(string $target, array $c): array
     {
+        $args = rust_anything_args($target, $c);
+        $before = rust_anything_state($args);
         \ob_start();
         try {
-            $result = ['ok' => Codec::enc($target(...rust_anything_args($target, $c)))];
+            $result = ['ok' => Codec::enc($target(...$args))];
         } catch (\Throwable $e) {
             $result = ['error' => $e->getMessage(), 'error_type' => \get_class($e)];
         } finally {
@@ -251,6 +281,8 @@ const DRIVER_PHP: &str = r#"namespace {
         if (\is_string($output) && $output !== '') {
             $result['output'] = $output;
         }
+        $result['now'] = Codec::enc($args);
+        $result['fx'] = rust_anything_state($args) !== $before ? ['args_after' => $result['now']] : [];
         return $result;
     }
 
@@ -287,7 +319,11 @@ const DRIVER_PHP: &str = r#"namespace {
                 if ($progress !== false && $progress !== '') {
                     \file_put_contents($progress, "$index\n", \FILE_APPEND);
                 }
-                $line = ['fn' => $c['fn'], 'args' => $c['args'] ?? []] + rust_anything_call($targets[$c['fn']], $c);
+                $result = rust_anything_call($targets[$c['fn']], $c);
+                $fx = $result['fx'];
+                unset($result['fx'], $result['now']);
+                // `post`: this line holds what the call changed, so the port is compared on it.
+                $line = ['fn' => $c['fn'], 'args' => $c['args'] ?? []] + $result + ['post' => true] + $fx;
                 try {
                     \fwrite($out, \json_encode($line, Codec::FLAGS) . "\n");
                     \fflush($out);
@@ -298,12 +334,28 @@ const DRIVER_PHP: &str = r#"namespace {
             \fclose($out);
             break;
         case 'diff':
-            $summary = ['total' => 0, 'passed' => 0, 'failed' => 0, 'missing' => [], 'mismatches' => []];
+            $summary = ['total' => 0, 'passed' => 0, 'failed' => 0, 'missing' => [], 'mismatches' => [], 'legacy_cases' => 0];
             foreach (rust_anything_lines($casesPath) as $c) {
                 $summary['total']++;
                 $got = rust_anything_call($targets[$c['fn']], $c);
+                $fx = $got['fx'];
+                $now = $got['now'];
+                unset($got['fx'], $got['now']);
                 $expected = \array_intersect_key($c, ['ok' => 1, 'error' => 1, 'error_type' => 1, 'output' => 1]);
-                if (rust_anything_same($expected, $got)) {
+                $effectsSame = true;
+                if ($c['post'] ?? false) {
+                    if (\array_key_exists('args_after', $c)) {
+                        $expected['args_after'] = $c['args_after'];
+                        // A mismatch shows the arguments after the call, changed or not.
+                        $got['args_after'] = $fx['args_after'] ?? $now;
+                    } elseif (\array_key_exists('args_after', $fx)) {
+                        $got['args_after'] = $fx['args_after'];
+                    }
+                    $effectsSame = \json_encode($c['args_after'] ?? null, Codec::FLAGS) === \json_encode($fx['args_after'] ?? null, Codec::FLAGS);
+                } else {
+                    $summary['legacy_cases']++;
+                }
+                if ($effectsSame && rust_anything_same($expected, $got)) {
                     $summary['passed']++;
                 } else {
                     $summary['failed']++;

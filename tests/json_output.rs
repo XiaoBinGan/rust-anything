@@ -120,6 +120,12 @@ fn map_says_which_units_are_on_and_which_port_version_it_saw() {
     assert_eq!(version.len(), 16);
     assert!(port.get("last_gate").is_none());
 
+    // `enable` loads the module before it says On: a stand-in takes the place of the build.
+    std::fs::write(
+        crate_dir.join("index.cjs"),
+        "exports.rangeOf = () => 0\nexports.words = () => 0\nexports.count = () => 0\n",
+    )
+    .unwrap();
     let on = run(&["enable", "--force", "--json"], Some(&crate_dir));
     assert!(
         on.status.success(),

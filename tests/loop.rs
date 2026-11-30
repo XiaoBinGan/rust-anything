@@ -1464,7 +1464,10 @@ fn ruby_modules_bridge_record_and_diff() {
     assert!(recorded.cases > 100, "{recorded:?}");
     // `page_count` raises ArgumentError; `digit` raises Textkit::ParseError.
     assert!(recorded.errors > 0);
-    let cases = std::fs::read_to_string(dir.join("cases.jsonl")).unwrap();
+    // `post` marks a line that also holds what the call changed and printed: nothing, here.
+    let cases = std::fs::read_to_string(dir.join("cases.jsonl"))
+        .unwrap()
+        .replace(r#","post":true"#, "");
     assert!(
         cases.contains(r#"{"fn":"digit","args":["7"],"ok":7}"#),
         "{cases}"
@@ -1750,7 +1753,10 @@ fn java_record_reads_classpath_for_classes_outside_the_tree() {
         "{}",
         String::from_utf8_lossy(&with.stderr)
     );
-    let cases = std::fs::read_to_string(crate_dir.join("cases.jsonl")).unwrap();
+    // `post` marks a line that also holds what the call changed and printed: nothing, here.
+    let cases = std::fs::read_to_string(crate_dir.join("cases.jsonl"))
+        .unwrap()
+        .replace(r#","post":true"#, "");
     assert!(cases.contains("\"..ab\""), "{cases}");
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -1835,7 +1841,10 @@ fn java_classes_bridge_record_and_diff() {
     assert!(recorded.cases > 100, "{recorded:?}");
     // `parsePort` throws NumberFormatException/IllegalArgumentException; `digit` throws ParseException.
     assert!(recorded.errors > 0);
-    let cases = std::fs::read_to_string(dir.join("cases.jsonl")).unwrap();
+    // `post` marks a line that also holds what the call changed and printed: nothing, here.
+    let cases = std::fs::read_to_string(dir.join("cases.jsonl"))
+        .unwrap()
+        .replace(r#","post":true"#, "");
     assert!(
         cases.contains(r#"{"fn":"digit","args":["7"],"ok":7}"#),
         "{cases}"
@@ -2365,7 +2374,10 @@ fn php_functions_bridge_record_and_diff() {
     .unwrap();
     assert!(recorded.cases > 100, "{recorded:?}");
     assert!(recorded.errors > 0);
-    let cases = std::fs::read_to_string(dir.join("cases.jsonl")).unwrap();
+    // `post` marks a line that also holds what the call changed and printed: nothing, here.
+    let cases = std::fs::read_to_string(dir.join("cases.jsonl"))
+        .unwrap()
+        .replace(r#","post":true"#, "");
     assert!(
         cases.contains("\"ok\":{\"to\":2,\"be\":2,\"or\":1,\"not\":1}"),
         "{cases}"
@@ -2549,7 +2561,10 @@ fn csharp_static_methods_bridge_record_and_diff() {
     })
     .unwrap();
     assert!(recorded.cases > 200, "{recorded:?}");
-    let cases = std::fs::read_to_string(dir.join("cases.jsonl")).unwrap();
+    // `post` marks a line that also holds what the call changed and printed: nothing, here.
+    let cases = std::fs::read_to_string(dir.join("cases.jsonl"))
+        .unwrap()
+        .replace(r#","post":true"#, "");
     for expected in [
         "\"error_type\":\"System.ArgumentException\"",
         "\"error_type\":\"System.OverflowException\"",
@@ -2724,7 +2739,10 @@ fn python_float_subclass_records_as_its_float_value() {
         sandbox: false,
     })
     .unwrap();
-    let cases = std::fs::read_to_string(dir.join("cases.jsonl")).unwrap();
+    // `post` marks a line that also holds what the call changed and printed: nothing, here.
+    let cases = std::fs::read_to_string(dir.join("cases.jsonl"))
+        .unwrap()
+        .replace(r#","post":true"#, "");
     assert!(cases.contains(r#"{"$float": "0.0"}"#), "{cases}");
     assert!(!cases.contains("_F64"), "{cases}");
     // A pure-Python stand-in for the built package that returns plain floats.

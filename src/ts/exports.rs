@@ -53,6 +53,14 @@ pub struct ExportedFn {
     /// through a class (`Config.instance`). `bridge` follows them to the unit's other functions.
     #[serde(skip)]
     pub calls: Vec<String>,
+    /// Parameters the body changes in place (TS/JS and Python): the port takes them by `&mut`
+    /// and `record` keeps their value after the call.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mutates: Vec<String>,
+    /// The body writes to standard output: the port takes `stdout: &mut String` and `record`
+    /// keeps what was printed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prints: bool,
     /// The exact source return type (C: `unsigned long`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_return: Option<String>,
@@ -320,7 +328,10 @@ fn functions(path: &str, source: &str, declarations: bool) -> Vec<ExportedFn> {
         } else {
             None
         };
+        let (mutates, prints) = observed_effects(crate::lang::Lang::Ts, &params, &code);
         Some(ExportedFn {
+            mutates,
+            prints,
             name: exported.unwrap_or_else(|| id.name.as_str().to_string()),
             file: path.to_string(),
             line: line(f.span.start),
@@ -369,7 +380,10 @@ fn functions(path: &str, source: &str, declarations: bool) -> Vec<ExportedFn> {
             .split_once("=>")
             .is_some_and(|(_, body)| body.trim_start().starts_with('{'));
         let returns = inferred_returns(returns_of(returns, doc), &code, is_generator, block_body);
+        let (mutates, prints) = observed_effects(crate::lang::Lang::Ts, &params, &code);
         Some(ExportedFn {
+            mutates,
+            prints,
             name: exported.unwrap_or(name),
             file: path.to_string(),
             line: line(span.start),
@@ -544,7 +558,90 @@ fn effect_blocker(params: &[Param], code: &str) -> Option<String> {
         .map(|p| p.name.as_str())
         .collect();
     crate::lang::effects::called_param(crate::lang::Lang::Ts, &untyped, code)
-        .or_else(|| crate::lang::effects::reason(crate::lang::Lang::Ts, &names, code))
+        .or_else(|| crate::lang::effects::function_reason(crate::lang::Lang::Ts, &names, code))
+}
+
+/// The effects `record` sees in a top-level function: what it changes in place and whether it
+/// prints. Only parameters that can change in place count (a string or a number cannot).
+pub fn observed_effects(
+    lang: crate::lang::Lang,
+    params: &[Param],
+    code: &str,
+) -> (Vec<String>, bool) {
+    let names: Vec<&str> = params
+        .iter()
+        .filter(|p| {
+            // A Ruby string changes in place (`s << "!"`); in the others it is a value.
+            let value = if lang == crate::lang::Lang::Ruby {
+                matches!(p.ts_type.as_str(), "number" | "boolean")
+            } else if lang == crate::lang::Lang::Csharp {
+                // Arrays and collections change under the caller; a string, a number and a struct
+                // do not.
+                !p.native_type.as_deref().is_some_and(|t| {
+                    t.ends_with("[]")
+                        || [
+                            "List",
+                            "IList",
+                            "ICollection",
+                            "Dictionary",
+                            "IDictionary",
+                            "HashSet",
+                            "ISet",
+                            "Queue",
+                            "Stack",
+                            "LinkedList",
+                            "SortedDictionary",
+                            "SortedList",
+                            "SortedSet",
+                        ]
+                        .iter()
+                        .any(|c| t.split('<').next() == Some(*c))
+                })
+            } else if matches!(lang, crate::lang::Lang::Java | crate::lang::Lang::Kotlin) {
+                // Arrays and collections change under the caller; a String, a boxed number and
+                // a primitive do not.
+                !p.native_type.as_deref().is_some_and(|t| {
+                    t.ends_with("[]")
+                        || [
+                            "List",
+                            "ArrayList",
+                            "LinkedList",
+                            "Map",
+                            "HashMap",
+                            "TreeMap",
+                            "LinkedHashMap",
+                            "Set",
+                            "HashSet",
+                            "TreeSet",
+                            "LinkedHashSet",
+                            "Collection",
+                            "Deque",
+                            "ArrayDeque",
+                            "Queue",
+                            "SortedMap",
+                            "SortedSet",
+                        ]
+                        .iter()
+                        .any(|c| t.split('<').next() == Some(*c))
+                })
+            } else if lang == crate::lang::Lang::Go {
+                // A slice's elements and a map change under the caller; an array, a struct and a
+                // scalar are copies.
+                !p.native_type
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("[]") || t.starts_with("map["))
+            } else {
+                matches!(
+                    p.ts_type.as_str(),
+                    "string" | "number" | "boolean" | "bigint"
+                )
+            };
+            !value
+        })
+        .map(|p| p.name.as_str())
+        .collect();
+    let seen = crate::lang::effects::observed(lang, &names, code);
+    (seen.mutates, seen.prints)
 }
 
 fn uses_instanceof(code: &str) -> bool {
@@ -637,7 +734,8 @@ mod tests {
     }
 
     #[test]
-    fn a_function_that_returns_nothing_prints_or_changes_an_argument_is_blocked() {
+    fn a_function_that_changes_an_argument_or_prints_is_observed_and_one_that_does_nothing_is_not()
+    {
         let found = exported_functions(
             "e.ts",
             "export function fill(o: {n: number}) { o.n = 99 }\n\
@@ -649,8 +747,13 @@ mod tests {
         );
         let by = |n: &str| found.iter().find(|f| f.name == n).unwrap();
         assert_eq!(by("fill").returns, "void");
-        assert!(by("mutate").blocker.as_deref().unwrap().contains("mutates"));
-        assert!(by("log").blocker.as_deref().unwrap().contains("prints"));
+        // Seen by `record` (the arguments after the call, standard output): not a blocker.
+        assert_eq!(by("mutate").blocker, None);
+        assert_eq!(by("mutate").mutates, ["a"]);
+        assert_eq!(by("log").blocker, None);
+        assert!(by("log").prints);
+        assert_eq!(by("fill").mutates, ["o"]);
+        assert_eq!(by("pure").mutates, Vec::<String>::new());
         assert_eq!(by("quiet").returns, "void");
         assert_eq!(by("arrow").returns, "unknown");
         assert_eq!(by("pure").blocker, None);

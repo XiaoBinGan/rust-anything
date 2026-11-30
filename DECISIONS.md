@@ -113,12 +113,18 @@ Choices made so far, with reasons. Each one can be revisited.
   dominates: measure with `bench`, and batch the loop around them. Batches take one scalar or
   string parameter (Ruby: any value) and return scalars or strings; not for C.
 - Shadow mode compares synchronous Rust results; functions that mutate their arguments are run on
-  already-mutated input by the second implementation. `record` and `diff` compare return values
-  only, so `bridge` keeps in the original every export that returns nothing, prints, changes an
-  argument in place, reads the environment or module state, or takes a callback or class instance;
-  the rule is one function (`bridge::js_only_reason` and the per-language `lang::effects`), shared
-  by `bridge`, `analyze` and `profile`, and `--force` does not apply to it. C records `out` and
-  `buffer` arguments back, so a C function that writes through them is bridged.
+  already-mutated input by the second implementation (the generated shadow runs Rust on copies
+  taken before the original runs, for the exports that change arguments or print). For TS/JS,
+  Python, Ruby, Go, Java, Kotlin, PHP and C# functions `record` keeps the arguments after the call and what the call printed, and
+  `diff` compares both. For PowerShell and Swift `record` and `diff` compare return values only (C also records its out arguments),
+  so `bridge` keeps in the original every export that returns nothing, prints or changes an
+  argument in place; and in every language one that reads the environment or module state, or takes
+  a callback or class instance. The rule is one function (`bridge::js_only_reason` and the
+  per-language `lang::effects`, with `effects::observes` naming the languages whose post-call state
+  is compared), shared by `bridge`, `analyze` and `profile`, and `--force` does not apply to it. A
+  language is added to `observes` only with a test that plants a no-op port and expects `diff` to
+  fail. C records `out` and `buffer` arguments back, so a C function that writes through them is
+  bridged. Methods of classes keep the old rule in every language.
 - C: scalars, `const char *`, byte buffers with a length, out-pointers to one scalar and structs of
   scalars cross the bridge; an array pointer followed by its count, a string followed by its length,
   and state structs stay in C. Functions defined through macros are not seen.

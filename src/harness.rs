@@ -123,6 +123,10 @@ pub struct DiffOutcome {
     /// for these the port only has to throw, not to throw the same class.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub untyped_errors: usize,
+    /// Cases whose recording holds no post-call state (made before it was kept, or captured from
+    /// a project's tests): compared by return value only.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub legacy_cases: usize,
     /// Recorded cases the original crashed on (C): counted in `passed` without running the port.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub not_rerun: usize,
@@ -841,7 +845,7 @@ fn record_node(
     std::fs::write(
         &script,
         format!(
-            "{CODEC_JS}\n{ERROR_JS}\n{}\n{RECORD_JS}",
+            "{CODEC_JS}\n{ERROR_JS}\n{POST_JS}\n{}\n{RECORD_JS}",
             crate::pin::PIN_JS
         ),
     )?;
@@ -1766,6 +1770,14 @@ pub(crate) fn settle(opts: &DiffOptions, exact: DiffOutcome) -> Result<DiffOutco
             if outcome.untyped_errors == 1 { "" } else { "s" }
         ));
     }
+    if outcome.legacy_cases > 0 {
+        outcome.notes.push(format!(
+            "legacy recording: {} of {} cases hold no post-call state, so for them only the return \
+             value was compared, not the arguments after the call or what it printed. Run \
+             `rust-anything record` again to compare both",
+            outcome.legacy_cases, outcome.total
+        ));
+    }
     if outcome.not_rerun > 0 {
         outcome.notes.push(format!(
             "{} of the matched cases are cases the original crashed on: they were not re-run \
@@ -1892,7 +1904,10 @@ pub(crate) fn diff_exact_within(
     let script = work.join("diff.mjs");
     std::fs::write(
         &script,
-        format!("{CODEC_JS}\n{ERROR_JS}\n{}\n{DIFF_JS}", crate::pin::PIN_JS),
+        format!(
+            "{CODEC_JS}\n{ERROR_JS}\n{POST_JS}\n{}\n{DIFF_JS}",
+            crate::pin::PIN_JS
+        ),
     )?;
     let out = fresh_result(opts.crate_dir, "diff")?;
     let flag = if ignores_key_order(opts) {
@@ -3457,6 +3472,31 @@ const portThrown = (e) => {
 const errorTypeOk = (want, got) => want === undefined || (BUILT_IN_ERRORS.includes(want) ? got === want : got === 'Error' || got === want)
 "#;
 
+/// What a call did besides returning, for the record and diff scripts: its arguments after it
+/// (serialised with `enc`, compared with how they were serialised before) and what it wrote to
+/// `process.stdout`. A function that prints through `console.log` is caught here because the
+/// console writes to `process.stdout`; a write straight to file descriptor 1 is not.
+const POST_JS: &str = r#"
+const captureStdout = () => {
+  const stream = process.stdout
+  const original = stream.write
+  let text = ''
+  stream.write = function (chunk, encoding, callback) {
+    text += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString(typeof encoding === 'string' ? encoding : 'utf8')
+    const done = typeof encoding === 'function' ? encoding : callback
+    if (typeof done === 'function') done()
+    return true
+  }
+  return () => { stream.write = original; return text }
+}
+const encodeArgs = (args) => args.map(a => enc(a))
+// The encoded arguments after the call when they are not what they were before it.
+const changedArgs = (before, args) => {
+  const after = encodeArgs(args)
+  return JSON.stringify(after) === before ? undefined : after
+}
+"#;
+
 const RECORD_JS: &str = r#"
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
@@ -3512,13 +3552,21 @@ for (const [index, c] of inputs.entries()) {
     process.exit(2)
   }
   pinCase(index)
+  const args = c.args.map(dec)
+  const before = JSON.stringify(encodeArgs(args))
+  const stop = captureStdout()
+  let result
   try {
-    const value = await fn(...c.args.map(dec))
-    lines.push(JSON.stringify({ fn: c.fn, args: c.args, ok: enc(value) }))
+    result = { ok: enc(await fn(...args)) }
   }
   catch (error) {
-    lines.push(JSON.stringify({ fn: c.fn, args: c.args, error: String(error?.message ?? error), error_type: errorType(error) }))
+    result = { error: String(error?.message ?? error), error_type: errorType(error) }
   }
+  const printed = stop()
+  const after = changedArgs(before, args)
+  // `post`: this line holds what the call changed and printed (`args_after` when an argument
+  // changed, `stdout` when it printed), so the port is compared on both.
+  lines.push(JSON.stringify({ fn: c.fn, args: c.args, ...result, post: true, ...(after ? { args_after: after } : {}), ...(printed ? { stdout: printed } : {}) }))
 }
 "#;
 
@@ -3613,7 +3661,7 @@ const [modulePath, casesPath, outPath, keyOrder] = process.argv.slice(2)
 const loaded = await import(pathToFileURL(modulePath).href)
 const mod = { ...(loaded.default && typeof loaded.default === 'object' ? loaded.default : {}), ...loaded }
 const cases = readFileSync(casesPath, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l))
-const summary = { total: cases.length, passed: 0, failed: 0, missing: [], mismatches: [], untyped_errors: 0 }
+const summary = { total: cases.length, passed: 0, failed: 0, missing: [], mismatches: [], untyped_errors: 0, legacy_cases: 0 }
 const scenario = async (Class, c) => {
   const results = []
   let instance
@@ -3669,17 +3717,37 @@ for (const [index, c] of cases.entries()) {
     actual = { missing: true }
   }
   else {
+    const args = c.args.map(dec)
+    const before = JSON.stringify(encodeArgs(args))
+    const stop = captureStdout()
     try {
-      actual = { ok: enc(await fn(...c.args.map(dec))) }
+      actual = { ok: enc(await fn(...args)) }
     }
     catch (error) {
       actual = portThrown(error)
     }
+    const printed = stop()
+    // A recording from before post-call state was kept (no `post`) is compared by result only.
+    if (c.post) {
+      const after = changedArgs(before, args)
+      // A mismatch shows the arguments as they are after the call, changed or not.
+      if (after || 'args_after' in c) actual.args_after = after ?? encodeArgs(args)
+      if (printed || 'stdout' in c) actual.stdout = printed
+    }
+    else {
+      summary.legacy_cases++
+    }
   }
   const expected = 'error' in c ? { error: c.error, ...('error_type' in c ? { error_type: c.error_type } : {}) } : { ok: c.ok }
+  if (c.post) {
+    if ('args_after' in c) expected.args_after = c.args_after
+    if ('stdout' in c) expected.stdout = c.stdout
+  }
   // Both sides throwing counts as agreement when the error classes agree: messages are not part
-  // of the contract, a Rust panic is never an agreeing error.
-  const pass = ('error' in expected && 'error' in actual && errorsAgree(expected, actual)) || ('ok' in expected && 'ok' in actual && same(expected.ok, actual.ok, keyOrder === 'sort'))
+  // of the contract, a Rust panic is never an agreeing error. A call must also leave its arguments
+  // and its output as the original did, whether it returned or threw.
+  const sameEffects = !c.post || actual.missing || (same(expected.args_after ?? null, actual.args_after ?? null, keyOrder === 'sort') && (expected.stdout ?? '') === (actual.stdout ?? ''))
+  const pass = sameEffects && (('error' in expected && 'error' in actual && errorsAgree(expected, actual)) || ('ok' in expected && 'ok' in actual && same(expected.ok, actual.ok, keyOrder === 'sort')))
   if (pass) {
     summary.passed++
   }

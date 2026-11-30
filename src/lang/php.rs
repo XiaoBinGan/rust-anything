@@ -726,6 +726,7 @@ fn function_fn(
         blocker = Some(format!("`{name}` is a magic method"));
     }
     let mut params = Vec::new();
+    let mut by_reference: Vec<String> = Vec::new();
     let mut signature = String::new();
     if let Some(list) = node.child_by_field_name("parameters") {
         signature = text(list, source)
@@ -748,12 +749,14 @@ fn function_fn(
                     continue;
                 }
             }
+            // A parameter taken by reference changes the caller's variable: the port takes it
+            // by `&mut`, and `record` keeps its value after the call.
             if named_children(p)
                 .iter()
                 .any(|c| c.kind() == "reference_modifier")
                 || text(p, source).contains("&$")
             {
-                blocker.get_or_insert_with(|| format!("takes `${pname}` by reference"));
+                by_reference.push(pname.clone());
             }
             let declared = p.child_by_field_name("type").map(|t| text(t, source));
             if declared.is_some_and(|t| t.contains("callable") || t.contains("Closure")) {
@@ -814,9 +817,13 @@ fn function_fn(
     };
     if blocker.is_none() {
         let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
-        blocker = super::effects::reason(super::Lang::Php, &names, text(node, source));
+        blocker = super::effects::function_reason(super::Lang::Php, &names, text(node, source));
     }
+    let (_, prints) =
+        crate::ts::exports::observed_effects(super::Lang::Php, &params, text(node, source));
     Some(ExportedFn {
+        mutates: by_reference,
+        prints,
         name: name.clone(),
         file: path.to_string(),
         line: syntax::line(node),

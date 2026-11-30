@@ -918,9 +918,13 @@ fn method_fn(
     }
     if blocker.is_none() {
         let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
-        blocker = super::effects::reason(super::Lang::Ruby, &names, text(node, source));
+        blocker = super::effects::function_reason(super::Lang::Ruby, &names, text(node, source));
     }
+    let (mutates, prints) =
+        crate::ts::exports::observed_effects(super::Lang::Ruby, &params, text(node, source));
     Some(ExportedFn {
+        mutates,
+        prints,
         name,
         file: path.to_string(),
         line: syntax::line(node),

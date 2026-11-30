@@ -372,6 +372,11 @@ fn unobserved_reason(f: &ExportedFn) -> Option<String> {
     if !crate::lang::effects::returns_nothing(&f.returns) {
         return None;
     }
+    // TS/JS and Python record the arguments after the call and what it printed: a function that
+    // returns nothing but changes an argument or prints is seen through those.
+    if !f.mutates.is_empty() || f.prints {
+        return None;
+    }
     let observed_args = f.prototype.is_some()
         && f.native_return.as_deref() == Some("void")
         && f.params

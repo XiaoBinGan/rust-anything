@@ -650,9 +650,20 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
             }
             if blocker.is_none() {
                 let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
-                blocker = super::effects::reason(super::Lang::Java, &names, text(method, source));
+                blocker = super::effects::function_reason(
+                    super::Lang::Java,
+                    &names,
+                    text(method, source),
+                );
             }
+            let (mutates, prints) = crate::ts::exports::observed_effects(
+                super::Lang::Java,
+                &params,
+                text(method, source),
+            );
             out.push(ExportedFn {
+                mutates,
+                prints,
                 name,
                 file: path.to_string(),
                 line: syntax::line(method),

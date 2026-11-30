@@ -404,6 +404,36 @@ public final class RustAnythingJson {
         throw new Mismatch("unsupported type " + c);
     }
 
+    /**
+     * Writes {@code source} into the caller's own array, list, set or map, so the call's change is
+     * seen by whoever passed it. What the original could not change (an immutable collection)
+     * stays as it is.
+     */
+    @SuppressWarnings({"unchecked", "rawtypes"})
+    public static void writeBack(Object target, Object source) {
+        if (target == null || source == null) {
+            return;
+        }
+        try {
+            if (target.getClass().isArray() && source.getClass().isArray()) {
+                int n = Math.min(Array.getLength(target), Array.getLength(source));
+                for (int i = 0; i < n; i++) {
+                    Array.set(target, i, Array.get(source, i));
+                }
+            } else if (target instanceof Map && source instanceof Map) {
+                Map copy = new java.util.LinkedHashMap((Map) source);
+                ((Map) target).clear();
+                ((Map) target).putAll(copy);
+            } else if (target instanceof java.util.Collection && source instanceof java.util.Collection) {
+                List copy = new java.util.ArrayList((java.util.Collection) source);
+                ((java.util.Collection) target).clear();
+                ((java.util.Collection) target).addAll(copy);
+            }
+        } catch (UnsupportedOperationException e) {
+            // An immutable collection: the original could not change it either.
+        }
+    }
+
     private static Class<?> rawType(Type type) {
         if (type instanceof WildcardType) {
             WildcardType w = (WildcardType) type;
@@ -484,6 +514,22 @@ public final class {class} {{
     // Typed methods: primitives and strings cross JNI directly, without JSON.
 {typed}{calls}
 
+    /**
+     * Calls the port of {{@code name}}, which changes arguments or prints: answers {{@code ret}},
+     * {{@code after}} (each changed argument), {{@code error}} and {{@code stdout}}.
+     */
+    @SuppressWarnings("unchecked")
+    public static Map<String, Object> effects(String name, Object... args) {{
+        String answer = call(name, RustAnythingJson.write(java.util.Arrays.asList(args)));
+        Map<String, Object> parsed = (Map<String, Object>) RustAnythingJson.parse(answer);
+        if (parsed.containsKey("ok")) {{
+            return (Map<String, Object>) parsed.get("ok");
+        }}
+        throw RustAnythingError.from(parsed.containsKey("error")
+            ? String.valueOf(parsed.get("error"))
+            : "Rust panic: " + parsed.get("panic"));
+    }}
+
     /** Calls the port of {{@code name}}; its answer is converted to {{@code type}}. */
     public static Object invoke(String name, Type type, Object... args) {{
         String answer = call(name, RustAnythingJson.write(java.util.Arrays.asList(args)));
@@ -539,7 +585,59 @@ pub fn wrappers(m: &Manifest, api: &crate::codegen::PortApi) -> Vec<(String, Str
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        let body = if typed.contains(&f.name) {
+        let effects = api
+            .functions
+            .iter()
+            .find(|p| p.js_name == f.name)
+            .filter(|p| p.has_effects());
+        let body = if let Some(port) = effects {
+            // The dispatcher answers {ret, after, error, stdout}: each changed argument is written
+            // back into the caller's own collection, the text goes to System.out, then the result
+            // is returned or the error thrown.
+            let call_args = if f.params.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", {}",
+                    f.params
+                        .iter()
+                        .map(|p| p.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            let mut code = format!(
+                "java.util.Map<String, Object> fx = rustanything.{native}.effects(\"{}\"{call_args});\n        \
+                 java.util.List<Object> after = (java.util.List<Object>) fx.get(\"after\");\n",
+                f.name
+            );
+            let mut n = 0;
+            for (i, (_, _, mutable)) in port.visible().iter().enumerate() {
+                if *mutable {
+                    let p = &f.params[i];
+                    let ty = boxed(p.native_type.as_deref().unwrap_or("Object"));
+                    let _ = writeln!(
+                        code,
+                        "        rustanything.RustAnythingJson.writeBack({}, rustanything.RustAnythingJson.convert(after.get({n}), new rustanything.RustAnythingJson.TypeRef<{ty}>() {{}}.type()));",
+                        p.name
+                    );
+                    n += 1;
+                }
+            }
+            code.push_str(
+                "        System.out.print((String) fx.get(\"stdout\"));\n        \
+                 if (fx.get(\"error\") != null) {\n            throw rustanything.RustAnythingError.from(String.valueOf(fx.get(\"error\")));\n        }",
+            );
+            if ret != "void" {
+                let _ = write!(
+                    code,
+                    "\n        return ({}) rustanything.RustAnythingJson.convert(fx.get(\"ret\"), new rustanything.RustAnythingJson.TypeRef<{}>() {{}}.type());",
+                    boxed(ret),
+                    boxed(ret)
+                );
+            }
+            code
+        } else if typed.contains(&f.name) {
             if ret == "void" {
                 format!("{direct};")
             } else {
@@ -728,6 +826,15 @@ public final class RustAnythingDriver {
             out.put("invalid", true);
             return out;
         }
+        // What the call does besides returning: the arguments after it and what it prints.
+        String before = RustAnythingJson.write(java.util.Arrays.asList(values));
+        java.io.PrintStream saved = System.out;
+        java.io.ByteArrayOutputStream buffer = new java.io.ByteArrayOutputStream();
+        try {
+            System.setOut(new java.io.PrintStream(buffer, true, "UTF-8"));
+        } catch (java.io.UnsupportedEncodingException e) {
+            throw new RuntimeException(e);
+        }
         try {
             Object result = m.invoke(null, values);
             out.put("ok", RustAnythingJson.parse(RustAnythingJson.write(result)));
@@ -741,7 +848,20 @@ public final class RustAnythingDriver {
         } catch (StackOverflowError e) {
             out.put("error", "stack overflow");
             out.put("error_type", "StackOverflowError");
+        } finally {
+            System.setOut(saved);
         }
+        String after = RustAnythingJson.write(java.util.Arrays.asList(values));
+        Map<String, Object> fx = new LinkedHashMap<>();
+        if (!after.equals(before)) {
+            fx.put("args_after", RustAnythingJson.parse(after));
+        }
+        String printed = new String(buffer.toByteArray(), StandardCharsets.UTF_8).replace(System.lineSeparator(), "\n");
+        if (!printed.isEmpty()) {
+            fx.put("stdout", printed);
+        }
+        out.put("fx", fx);
+        out.put("now", RustAnythingJson.parse(after));
         return out;
     }
 
@@ -793,14 +913,20 @@ public final class RustAnythingDriver {
                     Map<String, Object> line = new LinkedHashMap<>();
                     line.put("fn", c.get("fn"));
                     line.put("args", c.get("args"));
+                    Map<String, Object> fx = (Map<String, Object>) result.remove("fx");
+                    result.remove("now");
                     line.putAll(result);
+                    // `post`: this line holds what the call changed and printed, so the port is
+                    // compared on both.
+                    line.put("post", true);
+                    line.putAll(fx);
                     w.write(RustAnythingJson.write(line));
                     w.write("\n");
                     w.flush();
                 }
             }
         } else if (mode.equals("diff")) {
-            int total = 0, passed = 0, failed = 0;
+            int total = 0, passed = 0, failed = 0, legacy = 0;
             List<Object> missing = new ArrayList<>();
             List<Object> mismatches = new ArrayList<>();
             for (Map<String, Object> c : lines(casesPath)) {
@@ -819,7 +945,35 @@ public final class RustAnythingDriver {
                         expected.put(k, c.get(k));
                     }
                 }
-                if (same(expected, got)) {
+                Map<String, Object> fx = (Map<String, Object>) got.remove("fx");
+                if (fx == null) {
+                    fx = new LinkedHashMap<>();
+                }
+                Object now = got.remove("now");
+                boolean effectsSame = true;
+                if (c.containsKey("post")) {
+                    for (String k : new String[] {"args_after", "stdout"}) {
+                        if (c.containsKey(k)) {
+                            expected.put(k, c.get(k));
+                        }
+                        if (fx.containsKey(k)) {
+                            got.put(k, fx.get(k));
+                        }
+                        if (!RustAnythingJson.write(c.get(k)).equals(RustAnythingJson.write(fx.get(k)))) {
+                            effectsSame = false;
+                        }
+                    }
+                    // A mismatch shows the arguments after the call, changed or not.
+                    if (expected.containsKey("args_after") && !got.containsKey("args_after")) {
+                        got.put("args_after", now);
+                    }
+                    if (expected.containsKey("stdout") && !got.containsKey("stdout")) {
+                        got.put("stdout", "");
+                    }
+                } else {
+                    legacy++;
+                }
+                if (effectsSame && same(expected, got)) {
                     passed++;
                 } else {
                     failed++;
@@ -837,6 +991,7 @@ public final class RustAnythingDriver {
             summary.put("failed", failed);
             summary.put("missing", missing);
             summary.put("mismatches", mismatches);
+            summary.put("legacy_cases", legacy);
             write(outPath, RustAnythingJson.write(summary));
         } else if (mode.equals("bench")) {
             long minMs = Long.parseLong(argv[4]);
@@ -945,6 +1100,124 @@ pub fn shadows(m: &Manifest, api: &crate::codegen::PortApi) -> Vec<(String, Stri
                 boxed(ret)
             )
         };
+        if let Some(effects) = api
+            .functions
+            .iter()
+            .find(|p| p.js_name == f.name)
+            .filter(|p| p.has_effects())
+        {
+            // Rust runs on copies taken before the original runs, with its output held back, and
+            // both are compared on the result and the arguments after the call.
+            let changed: Vec<usize> = effects
+                .visible()
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, _, m))| *m)
+                .map(|(i, _)| i)
+                .collect();
+            let copy_of = |i: usize| {
+                let p = &f.params[i];
+                let ty = boxed(p.native_type.as_deref().unwrap_or("Object"));
+                format!(
+                    "({ty}) rustanything.RustAnythingJson.convert(rustanything.RustAnythingJson.parse(rustanything.RustAnythingJson.write({})), new rustanything.RustAnythingJson.TypeRef<{ty}>() {{}}.type())",
+                    p.name
+                )
+            };
+            let mut copies = String::new();
+            let mut port_args: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
+            for i in &changed {
+                let _ = writeln!(
+                    copies,
+                    "        {} copy{i} = {};",
+                    boxed(f.params[*i].native_type.as_deref().unwrap_or("Object")),
+                    copy_of(*i)
+                );
+                port_args[*i] = format!("copy{i}");
+            }
+            let port_call_args = if port_args.is_empty() {
+                String::new()
+            } else {
+                format!(", {}", port_args.join(", "))
+            };
+            let mut write_back = String::new();
+            for (n, i) in changed.iter().enumerate() {
+                let _ = writeln!(
+                    write_back,
+                    "                rustanything.RustAnythingJson.writeBack(copy{i}, rustanything.RustAnythingJson.convert(after.get({n}), new rustanything.RustAnythingJson.TypeRef<{}>() {{}}.type()));",
+                    boxed(f.params[*i].native_type.as_deref().unwrap_or("Object"))
+                );
+            }
+            let want: Vec<String> = std::iter::once("expected".to_string())
+                .chain(changed.iter().map(|i| f.params[*i].name.clone()))
+                .collect();
+            let got: Vec<String> = std::iter::once("actual".to_string())
+                .chain(changed.iter().map(|i| format!("copy{i}")))
+                .collect();
+            let ret_value = if ret == "void" {
+                "null".to_string()
+            } else {
+                format!(
+                    "rustanything.RustAnythingJson.convert(fx.get(\"ret\"), new rustanything.RustAnythingJson.TypeRef<{}>() {{}}.type())",
+                    boxed(ret)
+                )
+            };
+            let (decl, expect, give) = if ret == "void" {
+                (
+                    "",
+                    "        Object expected = null;\n        {simple}.{name}({call_args});\n",
+                    "return;",
+                )
+            } else {
+                (
+                    "",
+                    "        {ret} expected = {simple}.{name}({call_args});\n",
+                    "return expected;",
+                )
+            };
+            let _ = decl;
+            let expect = expect
+                .replace("{simple}", &simple)
+                .replace("{name}", &name)
+                .replace("{call_args}", &call_args)
+                .replace("{ret}", ret);
+            let new_mode = {
+                let mut code = format!(
+                    "            java.util.Map<String, Object> fx = rustanything.{native}.effects(\"{}\"{native_args});\n            java.util.List<Object> after = (java.util.List<Object>) fx.get(\"after\");\n",
+                    f.name
+                );
+                for (n, i) in changed.iter().enumerate() {
+                    let _ = writeln!(
+                        code,
+                        "            rustanything.RustAnythingJson.writeBack({}, rustanything.RustAnythingJson.convert(after.get({n}), new rustanything.RustAnythingJson.TypeRef<{}>() {{}}.type()));",
+                        f.params[*i].name,
+                        boxed(f.params[*i].native_type.as_deref().unwrap_or("Object"))
+                    );
+                }
+                code.push_str("            System.out.print((String) fx.get(\"stdout\"));\n            if (fx.get(\"error\") != null) {\n                throw rustanything.RustAnythingError.from(String.valueOf(fx.get(\"error\")));\n            }\n");
+                if ret == "void" {
+                    code.push_str("            return;\n");
+                } else {
+                    let _ = writeln!(code, "            return ({}) {ret_value};", boxed(ret));
+                }
+                code
+            };
+            let method = format!(
+                "    @SuppressWarnings(\"unchecked\")\n    public static {ret} {name}({params}) {{\n        if (MODE.equals(\"new\")) {{\n{new_mode}        }}\n{copies}{expect}\
+                 \x20       if (!MODE.equals(\"old\")) {{\n            Object actual;\n            try {{\n                java.util.Map<String, Object> fx = rustanything.{native}.effects(\"{}\"{port_call_args});\n\
+                 \x20               java.util.List<Object> after = (java.util.List<Object>) fx.get(\"after\");\n{write_back}\
+                 \x20               actual = fx.get(\"error\") != null ? new RuntimeException(String.valueOf(fx.get(\"error\"))) : {ret_value};\n            }} catch (RuntimeException e) {{\n                actual = e;\n            }}\n\
+                 \x20           if (actual instanceof Throwable) {{\n                compare(\"{name}\", expected, actual);\n            }} else {{\n                compare(\"{name}\", java.util.Arrays.<Object>asList({}), java.util.Arrays.<Object>asList({}));\n            }}\n        }}\n        {give}\n    }}\n",
+                f.name,
+                want.join(", "),
+                got.join(", "),
+                params = params.join(", "),
+            );
+            match classes.iter_mut().find(|(c, _)| *c == class) {
+                Some((_, methods)) => methods.push(method),
+                None => classes.push((class, vec![method])),
+            }
+            continue;
+        }
         let port = if typed.contains(&f.name) {
             format!("rustanything.{native}.call_{}({call_args})", f.name)
         } else {
@@ -1074,6 +1347,9 @@ fn typed<'m>(
     m: &'m Manifest,
     f: &crate::codegen::PortFn,
 ) -> Option<&'m crate::ts::exports::ExportedFn> {
+    if f.has_effects() {
+        return None;
+    }
     let e = m.exports.iter().find(|e| e.name == f.js_name)?;
     if e.params.len() != f.params.len() {
         return None;
@@ -1936,7 +2212,7 @@ fn java_wire_fns<'m>(
     let class = java_native_class(m);
     let mut out = Vec::new();
     for f in &api.functions {
-        if typed(m, f).is_some() {
+        if typed(m, f).is_some() || f.has_effects() {
             continue;
         }
         let Some(e) = m.exports.iter().find(|e| e.name == f.js_name) else {

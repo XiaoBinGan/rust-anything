@@ -805,9 +805,14 @@ fn method_export(
     });
     if blocker.is_none() {
         let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
-        blocker = super::effects::reason(super::Lang::Csharp, &names, text(method, source));
+        blocker =
+            super::effects::function_reason(super::Lang::Csharp, &names, text(method, source));
     }
+    let (mutates, prints) =
+        crate::ts::exports::observed_effects(super::Lang::Csharp, &params, text(method, source));
     out.push(ExportedFn {
+        mutates,
+        prints,
         prototype: Some(format!("{qualified}.{name}({})", signature.join(", "))),
         name,
         file: path.to_string(),

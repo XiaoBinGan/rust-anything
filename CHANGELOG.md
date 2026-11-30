@@ -55,6 +55,23 @@
   is found as unordered.
 - `record` warns (CLI and MCP `warning`) when more than half of the recorded cases threw: the
   generated inputs probably do not fit the function, so the recording mostly checks error paths.
+- TS/JS, Python, Ruby, Go, Java, Kotlin, PHP and C# functions that change an argument in place or
+  print can be bridged again.
+  `record` keeps each call's arguments after it (`args_after`, only when they changed; Python also
+  `kwargs_after`) and what it wrote to standard output (`stdout`), marked `"post": true`, whether
+  the call returned or threw; `diff` compares both with the port's and locates a difference at
+  `arguments after the call` or `stdout`. A port takes a changed parameter as `&mut` and writes
+  what the original prints to a `stdout: &mut String`; the generated bindings hand both back, and
+  `index.cjs` / the Python package write the arguments into the caller's own objects and print the
+  text. `shadow` runs Rust on copies taken before the original and compares result, arguments and
+  output. A recording without `post` (made before, or captured by `--from-tests`) is compared by
+  return value only and `diff` says "legacy recording: N of M cases hold no post-call state".
+  Standard error, `print(..., file=...)`, `STDOUT`, `fmt.Fprint*`, methods, and PowerShell and
+  Swift keep the block. A Go slice or map, a Java or C# array or collection and a PHP parameter
+  taken by reference count as changed arguments; PHP and Kotlin share the JSON dispatcher of Go and
+  Java
+  (`lang::effects::observes`); a function that returns nothing and neither changes an argument
+  nor prints is still kept. Such functions are not sent over the binary wire or batched.
 - A recording can no longer be weakened without a word. A missing or unreadable
   `recorded-from.json` fails `gate`, `diff`, `enable`, `report`, `go` and `map --check` (only
   `"legacy_recording": true` skips it, and the verdict says so); `record` fails and keeps the old
@@ -92,7 +109,8 @@
 - MCP results set `isError` for a failed verdict, and `diff` reports a stale or altered recording
   as the CLI does. The `record` tool takes `allow_dropped`.
 - `bridge`, `analyze` and `profile` keep in the original every export whose effects `record`
-  cannot see, with the reason: it returns nothing, prints, changes an argument in place, reads the
+  cannot see (above: every language but PowerShell, Swift and C now sees an argument's state after the call and standard
+  output), with the reason: it returns nothing, prints, changes an argument in place, reads the
   environment or module state, or (with no arguments) reads the clock. The rule is one function
   for every language (`lang::effects` and `bridge::js_only_reason`), `--force` does not bypass it,
   and C still records its `out` and `buffer` arguments back. A function that returns only an `error`
