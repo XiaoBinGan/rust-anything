@@ -510,3 +510,41 @@ fn a_same_named_method_of_another_class_does_not_block_the_caller() {
     );
     assert!(kept.is_empty(), "{kept:?}");
 }
+
+const SAME_CLASS_OTHER_PACKAGE: &str = r#"package b;
+
+import c.LocaleManager;
+
+public final class PureHelper {
+    private PureHelper() { }
+    public static String value() { return LocaleManager.instance().getLocale(); }
+}
+"#;
+
+const QUALIFIED_PURE_CALLER: &str = r#"package q;
+
+public final class Query {
+    private Query() { }
+    public static String run(String key) { return a.PureHelper.value() + key; }
+}
+"#;
+
+#[test]
+fn a_package_qualified_call_does_not_match_a_class_in_another_package() {
+    // #1100's review: `a.PureHelper.value()` is not `b.PureHelper.value`, though both end in
+    // `PureHelper.value`.
+    let root = project(
+        "other-package",
+        &[
+            ("q/Query.java", QUALIFIED_PURE_CALLER),
+            ("a/PureHelper.java", PURE_HELPER),
+            ("b/PureHelper.java", SAME_CLASS_OTHER_PACKAGE),
+            ("c/LocaleManager.java", CROSS_LOCALE_MANAGER),
+        ],
+    );
+    let result = bridge_unit(Lang::Java, &root, "q");
+    let _ = std::fs::remove_dir_all(&root);
+    let (exports, kept) = result.unwrap();
+    assert_eq!(exports, ["run"], "the `a` helper is pure: {kept:?}");
+    assert!(kept.is_empty(), "{kept:?}");
+}
