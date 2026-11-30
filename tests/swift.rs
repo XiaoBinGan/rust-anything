@@ -245,6 +245,14 @@ fn a_target_records_diffs_and_gates() {
 
     let gate = rust_anything::gate::gate(&dir, &[]).unwrap();
     assert!(gate.passed, "{:?}", gate.checks);
+    // `gate` appends to `<repo>/rust/audit.jsonl`. The bridge above works on a copy, so the committed
+    // fixture must still have no output folder of its own (issue #1059: a run used to add a tracked file
+    // holding this machine's temp path).
+    assert!(
+        !fixture().join("rust").exists(),
+        "the test wrote into the committed fixture: {}",
+        fixture().display()
+    );
 
     port(
         &dir,
