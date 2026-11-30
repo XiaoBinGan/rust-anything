@@ -1548,7 +1548,7 @@ impl PartialOrd for Num {
 mod tests {
     use super::*;
     use crate::bridge::{Kind, Manifest};
-    use crate::codegen::{Modules, PortApi, PortFn};
+    use crate::codegen::{Modules, PortApi, PortClass, PortFn};
     use crate::lang::Lang;
     use crate::ts::exports::{ExportedFn, Param};
 
@@ -1723,6 +1723,38 @@ mod tests {
             ignore_key_order: false,
             end_state: None,
         }
+    }
+
+    #[test]
+    fn registrations_name_the_crate_so_a_same_named_crate_cannot_shadow_them() {
+        let constructor = PortFn {
+            js_name: "constructor".into(),
+            rust_name: "new".into(),
+            params: Vec::new(),
+            ret: "Self".into(),
+            fallible: true,
+            is_async: false,
+        };
+        let api = PortApi {
+            functions: vec![verdict_port()],
+            classes: vec![PortClass {
+                js_name: "Hpdet".into(),
+                rust_name: "Hpdet".into(),
+                constructor,
+                methods: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let modules = Modules {
+            utf16: false,
+            js: false,
+        };
+        let lib = lib_rs(&verdict_manifest(), &api, &modules);
+        assert!(
+            lib.contains("m.add_function(wrap_pyfunction!(crate::verdict, m)?)?;"),
+            "{lib}"
+        );
+        assert!(lib.contains("m.add_class::<crate::Hpdet>()?;"), "{lib}");
     }
 
     #[test]
