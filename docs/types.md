@@ -347,7 +347,7 @@ Types are read from each parameter's annotation and the `->` result. `Swift.` is
 | `Int?`, `Optional<Int>` | `Option<i64>` | |
 | `[String]`, `Array<String>` | `Vec<String>` | |
 | `[String: Int]`, `Dictionary<String, Int>` | `serde_json::Value` | |
-| `UInt`, `UInt64` | refused | wider than a JSON-safe integer |
+| `UInt`, `UInt64` | `u64` | the port keeps the upper half of the range; an optional or an array follows (`Option<u64>`, `Vec<u64>`) |
 | `[Int: String]` | refused | JSON object keys are strings |
 | `Set<Int>` | refused | uses a `Set`, whose order changes from run to run |
 | `(Int, String)` | refused | uses a tuple |
