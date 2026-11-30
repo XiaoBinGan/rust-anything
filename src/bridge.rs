@@ -688,6 +688,11 @@ pub fn outside_state_calls(
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
+                let package = text
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("package "))
+                    .map(|p| p.trim_end_matches(';').trim().to_string())
+                    .filter(|p| !p.is_empty());
                 let mut named = ExportedFn {
                     name: f.name.clone(),
                     file: f.file.clone(),
@@ -697,7 +702,10 @@ pub fn outside_state_calls(
                     ..f
                 };
                 if !owner.is_empty() {
-                    named.prototype = Some(format!("{owner}.{}(...)", named.name));
+                    named.prototype = Some(match &package {
+                        Some(pkg) => format!("{pkg}.{owner}.{}(...)", named.name),
+                        None => format!("{owner}.{}(...)", named.name),
+                    });
                 }
                 out.push(named);
             }
@@ -723,14 +731,12 @@ fn is_call_to(call: &str, f: &ExportedFn) -> bool {
     // A package-qualified call writes one segment more than the export's own name path:
     // `b.PostDataHelper.createQueryTV` against `PostDataHelper.createQueryTV(...)`. The owner is kept in
     // the comparison, so `PureHelper.value()` does not match `StatefulHelper.value()`.
-    let parts: Vec<&str> = call.split('.').collect();
-    match parts.as_slice() {
-        [.., owner, method] => {
-            let owner_and_method = format!(".{owner}.{method}");
-            qualified.ends_with(&owner_and_method) || qualified == &owner_and_method[1..]
-        }
-        _ => call == f.name,
-    }
+    // The call has to be a suffix of the export's own path: `Helper.value` matches
+    // `b.Helper.value(...)`, and `a.Helper.value` matches only the `a` one — the package a call names
+    // decides, so a same-named class in another package cannot stand in (review of #1100).
+    let called: Vec<&str> = call.split('.').collect();
+    let own: Vec<&str> = qualified.split('.').collect();
+    called.len() <= own.len() && own[own.len() - called.len()..] == called[..]
 }
 
 impl Manifest {
