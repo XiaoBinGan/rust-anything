@@ -4115,10 +4115,21 @@ fn csharp_value_tuples_bridge_record_and_diff() {
          Ok(serde_json::json!([n, format!(\"n{n}\")]))\n}\n",
     )
     .unwrap();
+    // Explicit inputs for the parameter direction: generated ones need not reach `Area`, whose
+    // argument is a tuple.
+    let inputs = dir.join("inputs.jsonl");
+    std::fs::write(
+        &inputs,
+        "{\"fn\":\"Area\",\"args\":[[2.5, 4]]}\n\
+         {\"fn\":\"Area\",\"args\":[[0, 0]]}\n\
+         {\"fn\":\"Pair\",\"args\":[7]}\n\
+         {\"fn\":\"Sizes\",\"args\":[\"hi\"]}\n",
+    )
+    .unwrap();
     let recorded = harness::record(&RecordOptions {
         crate_dir: &dir,
         count: 40,
-        inputs: None,
+        inputs: Some(&inputs),
         module: None,
         resolve_from: None,
         node_args: &[],
@@ -4127,6 +4138,13 @@ fn csharp_value_tuples_bridge_record_and_diff() {
     .unwrap();
     assert!(recorded.cases > 20, "{recorded:?}");
     let cases = std::fs::read_to_string(dir.join("cases.jsonl")).unwrap();
+    // The parameter direction: a tuple went in as an array and came back as its area.
+    assert!(
+        cases.lines().any(|l| l.starts_with("{\"fn\":\"Area\"")
+            && l.contains("\"args\":[[2.5,4]]")
+            && l.contains("\"ok\":10")),
+        "{cases}"
+    );
     // A named and an unnamed tuple both record as arrays of their values.
     assert!(
         cases
