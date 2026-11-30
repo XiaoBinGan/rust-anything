@@ -458,3 +458,55 @@ fn a_helper_reaches_state_through_its_own_calls_and_a_package_qualified_name() {
         "the state reached two hops away: {err}"
     );
 }
+
+const PURE_HELPER: &str = r#"package b;
+
+public final class PureHelper {
+    private PureHelper() { }
+    public static String value() { return "pure"; }
+}
+"#;
+
+const STATEFUL_HELPER: &str = r#"package b;
+
+import c.LocaleManager;
+
+public final class StatefulHelper {
+    private StatefulHelper() { }
+    public static String value() { return LocaleManager.instance().getLocale(); }
+}
+"#;
+
+const CALLER_OF_THE_PURE_ONE: &str = r#"package a;
+
+import b.PureHelper;
+
+public final class Query {
+    private Query() { }
+    public static String run(String key) { return PureHelper.value() + key; }
+}
+"#;
+
+#[test]
+fn a_same_named_method_of_another_class_does_not_block_the_caller() {
+    // #1100's review: `PureHelper.value()` is not `StatefulHelper.value()`, even though both are
+    // `value`.
+    let root = project(
+        "same-name",
+        &[
+            ("a/Query.java", CALLER_OF_THE_PURE_ONE),
+            ("b/PureHelper.java", PURE_HELPER),
+            ("b/StatefulHelper.java", STATEFUL_HELPER),
+            ("c/LocaleManager.java", CROSS_LOCALE_MANAGER),
+        ],
+    );
+    let result = bridge_unit(Lang::Java, &root, "a");
+    let _ = std::fs::remove_dir_all(&root);
+    let (exports, kept) = result.unwrap();
+    assert_eq!(
+        exports,
+        ["run"],
+        "the pure helper's caller stays bridgeable: {kept:?}"
+    );
+    assert!(kept.is_empty(), "{kept:?}");
+}
