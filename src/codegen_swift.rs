@@ -628,4 +628,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_codec_carries_an_unsigned_case_and_its_conformances() {
+        // Issue #1045: without these, a unit taking `UInt64` would get a wrapper that does not compile.
+        let codec = codec();
+        for want in [
+            "case uint(UInt64)",
+            "if let u = UInt64(text) { return .uint(u) }",
+            "case .uint(let u): out += String(u)",
+            "extension UInt64: RACodable",
+            "extension UInt: RACodable",
+            "case .uint(let u): self = Double(u)",
+        ] {
+            assert!(codec.contains(want), "{want} missing");
+        }
+        // `.int` stays the first choice: a value that fits `Int` is written as one.
+        assert!(
+            codec.contains("if let n = Int(text) { return .int(n) }"),
+            "{codec}"
+        );
+    }
+
+    #[test]
+    fn the_wrapper_keeps_labels_defaults_and_throws() {
+        let m = manifest(&[
+            (
+                "add",
+                "public func add(_ a: Int, to b: Int = 2) throws -> Int",
+            ),
+            ("log", "func log(_ s: String)"),
+        ]);
+        assert_eq!(wrapper_path(&m), "swift/GeoRs.swift");
+        let w = wrapper(&m);
+        assert!(w.contains("import GeoRsNative\n"), "{w}");
+        assert!(
+            w.contains(
+                "public func add(_ a: Int, to b: Int = 2) throws -> Int {\n    \
+                 let answer = try raCall(\"add\", [a.raJSON, b.raJSON]).get()\n    \
+                 return raTrap { try raDecode(answer) }\n}"
+            ),
+            "{w}"
+        );
+        assert!(
+            w.contains("func log(_ s: String) {\n    _ = raTrap { try raCall(\"log\", [s.raJSON]).get() }\n}"),
+            "{w}"
+        );
+        let d = driver(&m, true);
+        assert!(d.contains("let p0: Int, p1: Int"), "{d}");
+        assert!(d.contains("return .ok(try add(p0, to: p1).raJSON)"), "{d}");
+        assert!(d.contains("log(p0); return .ok(.null)"), "{d}");
+        assert!(d.contains("as? GeoRsError"), "{d}");
+        assert!(!driver(&m, false).contains("GeoRsError"));
+        let map = &module_files(&m)[0];
+        assert_eq!(map.0, "swift/GeoRsNative/module.modulemap");
+        assert!(map.1.contains("link \"geo_rs\""), "{}", map.1);
+    }
 }
