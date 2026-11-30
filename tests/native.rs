@@ -397,6 +397,142 @@ fn pyo3_path_bridge_takes_and_returns_pathlib_paths() {
 }
 
 #[test]
+fn pyo3_lone_surrogates_round_trip_through_utf16_marker() {
+    let Some(python) = common::python() else {
+        return;
+    };
+    let root = project(
+        "pyo3-utf16",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"surrokit\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "surrokit/__init__.py",
+                "def echo(s):\n\
+                 \x20   return s\n\n\n\
+                 def decode_surrogateescape(data: bytes):\n\
+                 \x20   return data.decode(\"utf-8\", errors=\"surrogateescape\")\n\n\n\
+                 def tagged(info: dict) -> dict:\n\
+                 \x20   return info\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "surrokit/",
+        kind: Some(Kind::Pyo3),
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+
+    let inputs = root.join("inputs.jsonl");
+    std::fs::write(
+        &inputs,
+        "{\"fn\": \"echo\", \"args\": [{\"$utf16\": [97, 56553, 98]}]}\n\
+         {\"fn\": \"decode_surrogateescape\", \"args\": [{\"$bytes\": [97, 233, 98]}]}\n\
+         {\"fn\": \"tagged\", \"args\": [{\"$dict\": [[{\"$utf16\": [56553]}, {\"$utf16\": [55296]}]]}]}\n",
+    )
+    .unwrap();
+    let recorded = harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 0,
+        inputs: Some(&inputs),
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .unwrap();
+    assert_eq!(recorded.cases, 3, "{recorded:?}");
+    let cases = std::fs::read_to_string(dir.join("cases.jsonl")).unwrap();
+    assert!(
+        cases.contains(r#""ok": {"$utf16": [97, 56553, 98]}"#),
+        "{cases}"
+    );
+    assert!(
+        cases.contains(r#""ok": {"$dict": [[{"$utf16": [56553]}, {"$utf16": [55296]}]]}"#),
+        "{cases}"
+    );
+
+    let port_path = dir.join("src/port.rs");
+    let mut port = std::fs::read_to_string(&port_path).unwrap();
+    let decode_body = "let mut units = Vec::new();\n    \
+                       for chunk in data.utf8_chunks() {\n        \
+                           units.extend(chunk.valid().encode_utf16());\n        \
+                           for &b in chunk.invalid() {\n            \
+                               units.push(0xDC00 + u16::from(b));\n        \
+                           }\n    \
+                       }\n    \
+                       Ok(crate::js::utf16_string(&units))";
+    for (name, body) in [
+        ("echo", "Ok(s)"),
+        ("decode_surrogateescape", decode_body),
+        ("tagged", "Ok(info)"),
+    ] {
+        let start = port.find(&format!("pub fn {name}(")).unwrap();
+        let open = start + port[start..].find('{').unwrap();
+        let close = open + port[open..].find("\n}").unwrap();
+        port = format!("{}{{\n    {body}{}", &port[..open], &port[close..]);
+    }
+    std::fs::write(&port_path, port).unwrap();
+
+    harness::build(&dir).unwrap();
+    let outcome = harness::diff(&DiffOptions {
+        crate_dir: &dir,
+        module: None,
+        ignore_key_order: false,
+        node_args: &[],
+        float_tolerance: None,
+    })
+    .unwrap();
+    assert_eq!(
+        (outcome.failed, outcome.passed),
+        (0, outcome.total),
+        "{:#?}",
+        outcome.mismatches
+    );
+
+    let check = Command::new(python)
+        .env("PYTHONPATH", dir.join("python"))
+        .args([
+            "-c",
+            "import surrokit_rs as m\n\
+             odd = b'hi-\\xe9-\\xff'.decode('utf-8', 'surrogateescape')\n\
+             assert type(m.echo(odd)) is str and m.echo(odd) == odd, repr(m.echo(odd))\n\
+             mixed = 'a\\U0001f600\\udce9\\ud800b'\n\
+             assert m.echo(mixed) == mixed, repr(m.echo(mixed))\n\
+             assert m.decode_surrogateescape(b'hi-\\xe9-\\xff') == odd\n\
+             assert m.tagged({odd: [mixed, (odd,)]}) == {odd: [mixed, (odd,)]}\n\
+             assert m.tagged({'$utf16': 'literal'}) == {'$utf16': 'literal'}\n\
+             try:\n\
+             \x20   m.echo({'$utf16': [70000]})\n\
+             except ValueError:\n\
+             \x20   pass\n\
+             else:\n\
+             \x20   raise AssertionError('invalid $utf16 code unit must fail')\n",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn pyo3_required_optional_parameter_is_passed_none_not_left_out() {
     if common::python().is_none() {
         return;

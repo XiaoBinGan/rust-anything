@@ -4,6 +4,9 @@
 
 - Swift `UInt` and `UInt64` parameters and results are bridged as `u64` instead of refused, so
   values above `Int64.max` keep their range in the port (#1085 by @XiaoBinGan, part of #1045).
+- Python strings with lone surrogates (from `surrogateescape` or `surrogatepass`) now record,
+  cross into a PyO3 port and come back unchanged: the driver and the generated conversion both
+  carry them as `$utf16` code units, as the JS side already did (#1083 by @m3lonxd).
 - `bridge` JS codec (`index.cjs` / `js.rs`): escape plain marker-shaped objects (`{ $map: ... }`, `{ $set: ... }`, `{ $date: ... }`, `{ $object: ... }`, etc.) under `$object` so they do not revive as special JS types, select `from_plain_json`/`to_plain_json` unless `port.rs` mentions `serde_json` or `Value`, and invoke `.toJSON()` during encoding just as `JSON.stringify` does (#1074).
 - `gate` has a `held-out` check, so a port that matches every recorded case but not the function
   no longer passes. After `behavior` passes it runs inputs the recording does not hold through

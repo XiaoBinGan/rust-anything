@@ -253,8 +253,10 @@ BIG = 2 ** 53
 
 
 def enc(v, stack=()):
-    if v is None or isinstance(v, (bool, str)):
+    if v is None or isinstance(v, bool):
         return v
+    if isinstance(v, str):
+        return enc_str(v)
     if isinstance(v, int):
         return v if -BIG <= v <= BIG else {"$int": str(v)}
     if isinstance(v, float):
@@ -290,9 +292,10 @@ def enc(v, stack=()):
     if isinstance(v, (bytes, bytearray, memoryview)):
         return {"$bytes": list(bytes(v))}
     if isinstance(v, dict):
-        if all(isinstance(k, str) for k in v):
-            return {k: enc(x, stack) for k, x in v.items()}
-        return {"$dict": [[enc(k, stack), enc(x, stack)] for k, x in v.items()]}
+        keys = [enc(k, stack) for k in v]
+        if all(isinstance(k, str) for k in keys):
+            return {k: enc(x, stack) for k, x in zip(keys, v.values())}
+        return {"$dict": [[k, enc(x, stack)] for k, x in zip(keys, v.values())]}
     by_value = standard_value(v, stack)
     if by_value is not None:
         return by_value
@@ -304,6 +307,15 @@ def enc(v, stack=()):
     except Exception:  # noqa: BLE001
         return {"$repr": type(v).__name__}
     return {"$repr": type(v).__name__} if " at 0x" in text else {"$repr": type(v).__name__, "text": text}
+
+
+def enc_str(v):
+    try:
+        v.encode("utf-8")
+    except UnicodeEncodeError:
+        raw = v.encode("utf-16-le", "surrogatepass")
+        return {"$utf16": [int.from_bytes(raw[i:i + 2], "little") for i in range(0, len(raw), 2)]}
+    return v
 
 
 def standard_value(v, stack):
@@ -363,6 +375,8 @@ def dec(v):
             return pathlib.Path(inner)
         if key == "$dict":
             return {dec(k): dec(x) for k, x in inner}
+        if key == "$utf16" and isinstance(inner, list) and all(isinstance(u, int) and not isinstance(u, bool) and 0 <= u <= 0xFFFF for u in inner):
+            return b"".join(u.to_bytes(2, "little") for u in inner).decode("utf-16-le", "surrogatepass")
     if set(v) == {"$object", "attrs"} and isinstance(v["attrs"], dict):
         cls = dataclass_named(v["$object"])
         if cls is not None:
@@ -849,6 +863,15 @@ out["same_value_same_encoding"] = m.enc(decimal.Decimal("1.10")) == m.enc(decima
 out["wrong_type_rejected"] = not m.same({"error": "ValueError: x"}, {"error": "TypeError: whatever"}, False)
 out["same_type_accepted"] = m.same({"error": "ValueError: x"}, {"error": "ValueError: y"}, False)
 out["argument_refusal_accepted"] = m.same({"error": "ValueError: x"}, {"error": "TypeError: argument 's': bad"}, False)
+surr = b"a\xe9\xf0\x9f\x98\x80".decode("utf-8", "surrogateescape")
+encoded = m.enc(surr)
+out["surrogate_encoded_as_utf16"] = encoded == {"$utf16": [97, 56553, 55357, 56832]}
+out["surrogate_json_is_utf8"] = bool(json.dumps(encoded, ensure_ascii=False).encode("utf-8"))
+out["surrogate_decodes"] = m.dec(encoded) == surr
+out["surrogate_empty_utf16"] = m.dec({"$utf16": []}) == ""
+out["surrogate_non_list_stays_dict"] = m.dec({"$utf16": "literal"}) == {"$utf16": "literal"}
+surr_dict = m.enc({surr: surr})
+out["surrogate_dict_key"] = surr_dict == {"$dict": [[encoded, encoded]]} and m.dec(surr_dict) == {surr: surr}
 print(json.dumps(out))
 "#;
         let output = Command::new(python())
