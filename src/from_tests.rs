@@ -277,18 +277,14 @@ const JS_CAPTURE: &str = r#"// rust-anything record --from-tests: removed when t
 {
   const __raFs = globalThis.process?.getBuiltinModule?.('node:fs')
   const __raOut = globalThis.process?.env?.RUST_ANYTHING_CAPTURE
-  const __raCount = new globalThis.Map()
   // The built-in name of a typed array, which a subclass cannot change.
   const __raTypedName = globalThis.Object.getOwnPropertyDescriptor(globalThis.Object.getPrototypeOf(globalThis.Uint8Array.prototype), globalThis.Symbol.toStringTag).get
 __CODEC__
   const __raWrap = (name, orig) => {
     if (!__raFs || !__raOut || typeof orig !== 'function') return orig
     const wrapped = function (...args) {
-      const n = __raCount.get(name) ?? 0
-      if (n < 5000) {
-        __raCount.set(name, n + 1)
-        try { __raFs.appendFileSync(__raOut, globalThis.JSON.stringify({ fn: name, args: globalThis.Array.from(args, a => __raEnc(a)) }) + '\n') } catch {}
-      }
+      // Every call is written; the reservoir in `record` keeps the sample (issue #1071).
+      try { __raFs.appendFileSync(__raOut, globalThis.JSON.stringify({ fn: name, args: globalThis.Array.from(args, a => __raEnc(a)) }) + '\n') } catch {}
       return new.target ? globalThis.Reflect.construct(orig, args, new.target) : orig.apply(this, args)
     }
     if (typeof exports === 'object' && exports !== null) {
@@ -394,9 +390,6 @@ BIG = 2 ** 53
 const PY_HOOK_TAIL: &str = r#"
 _OUT = os.environ.get("RUST_ANYTHING_CAPTURE")
 _WANT = json.loads(os.environ.get("RUST_ANYTHING_CAPTURE_FUNCS") or "{}")
-_COUNT = {}
-
-
 def _wrap(name, orig):
     try:
         sig = inspect.signature(orig)
@@ -405,8 +398,9 @@ def _wrap(name, orig):
 
     @functools.wraps(orig)
     def wrapped(*args, **kwargs):
-        n = _COUNT.get(name, 0)
-        if n < 5000 and sig is not None:
+        # Every call is written: the reservoir in `record` decides what to keep, so a workload that
+        # walks one source after another still samples the later ones (issue #1071).
+        if sig is not None:
             try:
                 bound = sig.bind(*args, **kwargs)
                 case = {"fn": name, "args": enc(list(bound.args))}
@@ -416,7 +410,6 @@ def _wrap(name, orig):
                 line = json.dumps(case, ensure_ascii=False, allow_nan=False)
                 with open(_OUT, "a", encoding="utf-8") as f:
                     f.write(line + "\n")
-                _COUNT[name] = n + 1
             except Exception:
                 pass
         return orig(*args, **kwargs)
