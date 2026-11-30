@@ -108,7 +108,11 @@ fn codec() -> String {
     CODEC.replace("__INTS__\n", &format!("{ints}{wide}"))
 }
 
-const CODEC: &str = r#"fileprivate indirect enum RAJSON {
+const CODEC: &str = r#"// `String.range(of:)` for error messages is Foundation's, so the file imports it rather than
+// leaving the caller to.
+import Foundation
+
+fileprivate indirect enum RAJSON {
     case null
     case bool(Bool)
     case int(Int)
@@ -659,6 +663,20 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn the_generated_file_imports_what_its_error_messages_need() {
+        // `String.range(of:)` is Foundation's: without the import, the caller's file had to add it.
+        let codec = codec();
+        assert!(
+            codec.lines().any(|l| l.trim() == "import Foundation"),
+            "the codec imports Foundation: {codec}"
+        );
+        // Before the first declaration, so it reads as a file header.
+        let import = codec.find("import Foundation").unwrap();
+        let first_item = codec.find("fileprivate indirect enum RAJSON").unwrap();
+        assert!(import < first_item, "{codec}");
+    }
+
     fn the_codec_carries_an_unsigned_case_and_its_conformances() {
         // Issue #1045: without these, a unit taking `UInt64` would get a wrapper that does not compile.
         let codec = codec();
