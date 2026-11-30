@@ -528,9 +528,11 @@ const DRIVER_BENCH: &str = r#"
                     if k == "args", case .array(let xs) = v { args = xs }
                 }
                 counts[name, default: 0] += 1
-                let t0 = DispatchTime.now().uptimeNanoseconds
+                // Wall clock through Foundation: the driver already imports it, and a bench needs
+                // the elapsed time, not a monotonic clock.
+                let t0 = Date().timeIntervalSince1970
                 _ = raCase(name, args)
-                totals[name, default: 0] += Double(DispatchTime.now().uptimeNanoseconds - t0)
+                totals[name, default: 0] += (Date().timeIntervalSince1970 - t0) * 1_000_000_000
             }
         } while Date() < deadline
         var entries: [String] = []
