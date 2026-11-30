@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use rust_anything::bridge::{RType, js_only_reason, param_type};
 use rust_anything::codegen_go::unsigned_port_type;
+use rust_anything::codegen_swift::unsigned_port_type as swift_unsigned_port;
 use rust_anything::lang::{c, csharp, go, java, kotlin, php, powershell, python, ruby, swift};
 use rust_anything::ts::exports::{ExportedFn, Param};
 use rust_anything::ts::jsdoc;
@@ -90,7 +91,9 @@ fn port(language: &str, source: &str) -> Port {
                 .expect("a PowerShell type is written in brackets");
             powershell::ps_to_ts(ty).map_or(Err(None), |t| bridged(Ok(t)))
         }
-        "Swift" => bridged(swift::swift_to_ts(source)),
+        // A Swift `UInt`/`UInt64` is `int` to the dialect and `u64` in the port, as Go's `uint64` is.
+        "Swift" => bridged(swift::swift_to_ts(source))
+            .map(|rust| swift_unsigned_port(source).unwrap_or(rust)),
         other => panic!("no mapping for the section `{other}`"),
     }
 }
