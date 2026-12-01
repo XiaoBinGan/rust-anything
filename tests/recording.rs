@@ -5,6 +5,7 @@ mod common;
 
 use rust_anything::bridge::Manifest;
 use rust_anything::recording;
+use std::process::Command;
 
 #[test]
 fn a_changed_original_makes_the_recording_stale() {
@@ -408,6 +409,61 @@ fn record_reports_lines_of_the_original_no_case_reached() {
         "{printed}"
     );
     assert!(printed.contains("sign.ts: 3-4"), "{printed}");
+}
+
+#[test]
+fn record_reports_lines_of_a_python_original_no_case_reached() {
+    if !common::have("python3") {
+        return;
+    }
+    // Docstrings, the comment and the blank lines are not counted. The class annotation and the
+    // annotations in `_is_magic`'s signature run on import before Python 3.14 (so they count, and
+    // are reached); from 3.14 they run only when something reads the annotations, and are left out.
+    let deferred = Command::new("python3")
+        .args(["-c", "import sys; print(sys.version_info >= (3, 14))"])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "True");
+    let (lines, reached) = if deferred { (7, 6) } else { (10, 9) };
+    let root = project(
+        "coverage-py",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"sign\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "sign.py",
+                "\"\"\"Signs.\"\"\"\n\n\nclass _Words:\n    \"\"\"Words no case holds.\"\"\"\n\n    magic: str\n\n\ndef _is_magic(\n    word: str,\n) -> bool:\n    return word == \"xyzzy-never-generated\"\n\n\ndef sign(n: int, word: str) -> str:\n    \"\"\"The sign of n.\"\"\"\n    # only a word no case holds takes the first branch\n\n    if _is_magic(word):\n        return \"magic\"\n    return \"negative\" if n < 0 else \"other\"\n",
+            ),
+        ],
+    );
+    let cli = env!("CARGO_BIN_EXE_rust-anything");
+    let crate_dir = root.join("port");
+    let run = |args: &[&std::ffi::OsStr]| {
+        let out = Command::new(cli).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&[
+        "bridge".as_ref(),
+        root.as_os_str(),
+        "sign.py".as_ref(),
+        "--out".as_ref(),
+        crate_dir.as_os_str(),
+    ]);
+    let printed = run(&["record".as_ref(), crate_dir.as_os_str()]);
+    let coverage = recording::saved_coverage(&crate_dir);
+    std::fs::remove_dir_all(&root).unwrap();
+    let coverage = coverage.expect("record saves coverage");
+    assert_eq!(coverage["lines"], lines, "{coverage}");
+    assert_eq!(coverage["reached"], reached, "{coverage}");
+    assert_eq!(coverage["files"][0]["file"], "sign.py", "{coverage}");
+    assert_eq!(coverage["files"][0]["missed"], "21", "{coverage}");
+    assert!(
+        printed.contains(&format!("ran {reached} of the original's {lines} lines")),
+        "{printed}"
+    );
+    assert!(printed.contains("sign.py: 21"), "{printed}");
 }
 
 #[test]

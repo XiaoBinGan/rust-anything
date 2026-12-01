@@ -21,7 +21,7 @@ use crate::ts::shape::{self, Shape};
 
 pub const CASES: &str = "cases.jsonl";
 pub(crate) const WORK_DIR: &str = ".rust-anything";
-const COVERAGE_DIR: &str = "coverage";
+pub(crate) const COVERAGE_DIR: &str = "coverage";
 
 /// Strings that break naive ports: empty, case, whitespace, non-ASCII, astral, combining.
 const STRINGS: &[&str] = &[
@@ -74,10 +74,14 @@ pub struct RecordOutcome {
     /// Functions in files that use regexes: their string parameters also got the regex traps.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub regex_functions: Vec<String>,
+    /// Functions that decode a parameter (`JSON.parse(atob(raw))`), as `name (`param`)`: most
+    /// generated values fail the decode (TS/JS).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub decoded: Vec<String>,
     /// Inputs left out because the original ran past the per-case time limit on them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub timed_out: Vec<Value>,
-    /// Lines of the original the cases ran (TS/JS, from V8's coverage).
+    /// Lines of the original the cases ran (TS/JS from V8's coverage, Python from the driver's).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub coverage: Option<Value>,
     /// The clock and seed the original ran with (`--pin-clock`).
@@ -224,6 +228,7 @@ pub(crate) struct Generated {
     pub traps: usize,
     pub regex_functions: Vec<String>,
     pub nested: usize,
+    pub decoded: Vec<String>,
 }
 
 /// [`generate_cases`] with the generator's seeds mixed with `salt`. A non-zero salt gives fresh
@@ -236,18 +241,12 @@ pub(crate) fn generate_cases_salted(
 ) -> Result<Generated> {
     let mut cases: Vec<Value> = Vec::new();
     let mut inputs: Vec<Value> = Vec::new();
-    let module_for = |file: &str| -> Result<String> {
-        let path = match opts.module {
-            Some(m) => m
-                .canonical()
-                .with_context(|| format!("resolving {}", m.display()))?,
-            None => manifest.root.join(file),
-        };
-        Ok(path.to_string_lossy().into_owned())
-    };
+    let module_for = |file: &str| module_path(opts, manifest, file);
     let mut scopes: BTreeMap<String, Vec<LocalType>> = BTreeMap::new();
     let mut regex_files: BTreeMap<String, bool> = BTreeMap::new();
     let mut regex_functions = Vec::new();
+    let mut decoded_files: BTreeMap<String, Vec<crate::ts::scan::Decoded>> = BTreeMap::new();
+    let mut decoded = Vec::new();
     let mut traps = 0;
     for f in &manifest.exports {
         let module = module_for(&f.file)?;
@@ -257,6 +256,13 @@ pub(crate) fn generate_cases_salted(
                 f.file.clone(),
                 crate::risks::uses_regex(manifest.language, &text),
             );
+            if manifest.language == crate::lang::Lang::Ts {
+                let code = crate::ts::script_of(&f.file, &text);
+                decoded_files.insert(
+                    f.file.clone(),
+                    crate::ts::scan::scan(&f.file, &code).decoded,
+                );
+            }
             let types = if manifest.language == crate::lang::Lang::Python {
                 python_types(&manifest.root, &f.file)
             } else {
@@ -267,6 +273,16 @@ pub(crate) fn generate_cases_salted(
         let regex = regex_files[&f.file];
         if regex && f.params.iter().any(|p| param_type(p) == RType::Str) {
             regex_functions.push(f.name.clone());
+        }
+        let params: Vec<String> = decoded_files
+            .get(&f.file)
+            .into_iter()
+            .flatten()
+            .filter(|d| d.function == f.name)
+            .map(|d| format!("`{}`", d.param))
+            .collect();
+        if !params.is_empty() {
+            decoded.push(format!("{} ({})", f.name, params.join(", ")));
         }
         let types = &scopes[&f.file];
         let mut all = generate_salted(f, opts.count, types, salt);
@@ -312,108 +328,10 @@ pub(crate) fn generate_cases_salted(
     if let Some(path) = opts.inputs.filter(|_| salt == 0) {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        for (i, line) in crate::lang::without_bom(&text)
-            .lines()
-            .enumerate()
-            .filter(|(_, l)| !l.trim().is_empty())
-        {
-            let mut case: Value = parse_deep(line).with_context(|| {
-                format!(
-                    "{}:{} (values use the record codec: {{\"$undefined\": true}}, {{\"$num\": \"NaN\"}}, \
-                     and {{\"$utf16\": [code units]}} for strings with lone surrogates)",
-                    path.display(),
-                    i + 1
-                )
-            })?;
-            if let Some(class) = case["class"].as_str() {
-                let Some(c) = manifest.classes.iter().find(|c| c.name == class) else {
-                    bail!(
-                        "{}:{}: {}",
-                        path.display(),
-                        i + 1,
-                        unknown_class(manifest, class)
-                    );
-                };
-                // The drivers read `ctor` and `calls` as arrays; a line without them would record
-                // the driver's own error as if the original had thrown it.
-                if !case["ctor"].is_array() {
-                    bail!(
-                        "{}:{}: \"ctor\" must be an array of constructor arguments",
-                        path.display(),
-                        i + 1
-                    );
-                }
-                let Some(calls) = case["calls"].as_array() else {
-                    bail!(
-                        "{}:{}: \"calls\" must be an array of {{\"method\": name, \"args\": [..]}} calls",
-                        path.display(),
-                        i + 1
-                    );
-                };
-                for (n, call) in calls.iter().enumerate() {
-                    let named = call["method"].as_str().is_some_and(|m| !m.is_empty());
-                    if !named || !call["args"].is_array() {
-                        bail!(
-                            "{}:{}: \"calls\"[{n}] must be {{\"method\": name, \"args\": [..]}}",
-                            path.display(),
-                            i + 1
-                        );
-                    }
-                }
-                case["module"] = Value::String(module_for(&c.file)?);
-                cases.push(case);
-                continue;
+        for case in parse_inputs(opts, manifest, &text, |n| format!("{}:{n}", path.display()))? {
+            if case.get("class").is_none() {
+                inputs.push(case.clone());
             }
-            let Some(name) = case["fn"].as_str().filter(|s| !s.is_empty()) else {
-                bail!("{}:{}: \"fn\" is missing", path.display(), i + 1);
-            };
-            let Some(f) = manifest.exports.iter().find(|f| f.name == name) else {
-                bail!(
-                    "{}:{}: {}",
-                    path.display(),
-                    i + 1,
-                    unknown_function(manifest, name)
-                );
-            };
-            if !case["args"].is_array() {
-                bail!(
-                    "{}:{}: \"args\" must be an array of arguments",
-                    path.display(),
-                    i + 1
-                );
-            }
-            let has_kwargs = match &case["kwargs"] {
-                Value::Null => false,
-                Value::Object(m) => !m.is_empty(),
-                _ => true,
-            };
-            if has_kwargs
-                && !matches!(
-                    manifest.language,
-                    crate::lang::Lang::Python | crate::lang::Lang::Ruby
-                )
-            {
-                bail!(
-                    "{}:{}: \"kwargs\" is only for Python and Ruby, and this unit is {}: pass these arguments in \"args\"",
-                    path.display(),
-                    i + 1,
-                    manifest.language.name()
-                );
-            }
-            if !matches!(&case["kwargs"], Value::Null | Value::Object(_)) {
-                bail!(
-                    "{}:{}: \"kwargs\" must be an object of argument names to values",
-                    path.display(),
-                    i + 1
-                );
-            }
-            if matches!(case.get("kwargs"), Some(Value::Null))
-                && let Some(obj) = case.as_object_mut()
-            {
-                obj.remove("kwargs");
-            }
-            case["module"] = Value::String(module_for(&f.file)?);
-            inputs.push(case.clone());
             cases.push(case);
         }
     }
@@ -439,7 +357,117 @@ pub(crate) fn generate_cases_salted(
         traps,
         regex_functions,
         nested,
+        decoded,
     })
+}
+
+/// The module a case of `file` is imported from: `--module` when given, else the file in the
+/// original's repository.
+fn module_path(opts: &RecordOptions, manifest: &Manifest, file: &str) -> Result<String> {
+    let path = match opts.module {
+        Some(m) => m
+            .canonical()
+            .with_context(|| format!("resolving {}", m.display()))?,
+        None => manifest.root.join(file),
+    };
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Cases from lines in the `record --inputs` format (`{"fn": .., "args": [..]}`, `kwargs`, and
+/// `class` lines), each checked against the unit and given its module. `at(n)` names line `n`
+/// (from 1) in errors. `fuzz --generator` reads its command's output with this too.
+pub(crate) fn parse_inputs(
+    opts: &RecordOptions,
+    manifest: &Manifest,
+    text: &str,
+    at: impl Fn(usize) -> String,
+) -> Result<Vec<Value>> {
+    let module_for = |file: &str| module_path(opts, manifest, file);
+    let mut cases = Vec::new();
+    for (i, line) in crate::lang::without_bom(text)
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+    {
+        let mut case: Value = parse_deep(line).with_context(|| {
+            format!(
+                "{} (values use the record codec: {{\"$undefined\": true}}, {{\"$num\": \"NaN\"}}, \
+                 and {{\"$utf16\": [code units]}} for strings with lone surrogates)",
+                at(i + 1)
+            )
+        })?;
+        if let Some(class) = case["class"].as_str() {
+            let Some(c) = manifest.classes.iter().find(|c| c.name == class) else {
+                bail!("{}: {}", at(i + 1), unknown_class(manifest, class));
+            };
+            // The drivers read `ctor` and `calls` as arrays; a line without them would record
+            // the driver's own error as if the original had thrown it.
+            if !case["ctor"].is_array() {
+                bail!(
+                    "{}: \"ctor\" must be an array of constructor arguments",
+                    at(i + 1)
+                );
+            }
+            let Some(calls) = case["calls"].as_array() else {
+                bail!(
+                    "{}: \"calls\" must be an array of {{\"method\": name, \"args\": [..]}} calls",
+                    at(i + 1)
+                );
+            };
+            for (n, call) in calls.iter().enumerate() {
+                let named = call["method"].as_str().is_some_and(|m| !m.is_empty());
+                if !named || !call["args"].is_array() {
+                    bail!(
+                        "{}: \"calls\"[{n}] must be {{\"method\": name, \"args\": [..]}}",
+                        at(i + 1)
+                    );
+                }
+            }
+            case["module"] = Value::String(module_for(&c.file)?);
+            cases.push(case);
+            continue;
+        }
+        let Some(name) = case["fn"].as_str().filter(|s| !s.is_empty()) else {
+            bail!("{}: \"fn\" is missing", at(i + 1));
+        };
+        let Some(f) = manifest.exports.iter().find(|f| f.name == name) else {
+            bail!("{}: {}", at(i + 1), unknown_function(manifest, name));
+        };
+        if !case["args"].is_array() {
+            bail!("{}: \"args\" must be an array of arguments", at(i + 1));
+        }
+        let has_kwargs = match &case["kwargs"] {
+            Value::Null => false,
+            Value::Object(m) => !m.is_empty(),
+            _ => true,
+        };
+        if has_kwargs
+            && !matches!(
+                manifest.language,
+                crate::lang::Lang::Python | crate::lang::Lang::Ruby
+            )
+        {
+            bail!(
+                "{}: \"kwargs\" is only for Python and Ruby, and this unit is {}: pass these arguments in \"args\"",
+                at(i + 1),
+                manifest.language.name()
+            );
+        }
+        if !matches!(&case["kwargs"], Value::Null | Value::Object(_)) {
+            bail!(
+                "{}: \"kwargs\" must be an object of argument names to values",
+                at(i + 1)
+            );
+        }
+        if matches!(case.get("kwargs"), Some(Value::Null))
+            && let Some(obj) = case.as_object_mut()
+        {
+            obj.remove("kwargs");
+        }
+        case["module"] = Value::String(module_for(&f.file)?);
+        cases.push(case);
+    }
+    Ok(cases)
 }
 
 /// `--module` names a JS module the original is imported from, so only a TS/JS crate can
@@ -621,6 +649,7 @@ pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<R
         traps,
         regex_functions,
         nested,
+        decoded,
     } = generate_cases(opts, &manifest)?;
     check_original(opts.module, &manifest)?;
 
@@ -658,7 +687,11 @@ pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<R
         );
     }
     refuse_recorded_secrets(&out, previous, unicode_env())?;
-    let coverage = crate::recording::node_coverage(&coverage_dir, &manifest);
+    let coverage = if manifest.language == crate::lang::Lang::Python {
+        crate::recording::python_coverage(&coverage_dir, &manifest)
+    } else {
+        crate::recording::node_coverage(&coverage_dir, &manifest)
+    };
     if let Some(fingerprint) = &fingerprint {
         crate::recording::save_recorded_from(
             opts.crate_dir,
@@ -674,6 +707,7 @@ pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<R
     }
     let mut outcome = summarize(opts, &out, traps, regex_functions, coverage)?;
     outcome.nested = nested;
+    outcome.decoded = decoded;
     outcome.pinned = crate::pin::load(opts.crate_dir)?.filter(|_| crate::pin::supported(&manifest));
     outcome.generated = generated;
     outcome.dropped = dropped;
@@ -802,6 +836,7 @@ pub fn record_android(opts: &RecordOptions, device: Option<&str>) -> Result<Reco
         traps,
         regex_functions,
         nested,
+        decoded,
     } = generate_cases(opts, &manifest)?;
     let _ = std::fs::remove_file(opts.crate_dir.join(WORK_DIR).join(TIMED_OUT));
     let out = crate::android_device::record(opts.crate_dir, &manifest, &cases, device)?;
@@ -816,6 +851,7 @@ pub fn record_android(opts: &RecordOptions, device: Option<&str>) -> Result<Reco
     }
     let mut outcome = summarize(opts, &out, traps, regex_functions, None)?;
     outcome.nested = nested;
+    outcome.decoded = decoded;
     Ok(outcome)
 }
 
@@ -857,6 +893,7 @@ fn summarize(
         nested: 0,
         per_function,
         regex_functions,
+        decoded: Vec::new(),
         timed_out: timed_out
             .iter()
             .map(|c| serde_json::json!({ "fn": c["fn"].clone(), "args": c["args"].clone() }))

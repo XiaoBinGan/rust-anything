@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- `fuzz --generator <command>` takes each round's inputs from your own program, run with
+  `RUST_ANYTHING_SEED` and `RUST_ANYTHING_CASES` set and read like a `record --inputs` file, so a
+  unit can be fuzzed over its real input domain and `--seed` replays the run. A non-zero exit or
+  a bad line fails the run and names the line. Also a `generator` parameter of the MCP `fuzz`
+  tool (#1049).
+- `analyze` and `record` warn when an exported TS/JS function passes a parameter, directly or
+  through one local, to `JSON.parse`, `atob`, `Buffer.from(x, "base64" | "base64url" | "hex")`,
+  `decodeURIComponent` or `new URLSearchParams`. Generated strings almost never get past such a
+  decode, so a recording can reach 100% line coverage without varying what is inside.
+  `analyze` names the parameter, the call and its line per function, and `record` lists the
+  functions after its summary and points at `--inputs` (#1050, #679).
+- A case recorded twice (a generated input that is also a line of the inputs file) can be
+  accepted in `known-diffs.jsonl`: one entry now explains every copy of the case, and the count
+  of accepted cases that `diff`, `gate` and `--accept-known-diffs` show is the number of
+  mismatches the entries explain, not the number of entries used. Before, one entry removed both
+  mismatches but counted one, so `behavior` still failed, and a second entry for the same case
+  was reported as no longer differing (part of #1108).
 - `record --from-tests` keeps a reservoir sample of up to 1,000 distinct calls per function over
   the whole test run instead of the first 1,000: a workload that walks one data source after another
   recorded calls from the first source only and caught 0 of 12 planted bugs. The sample is
@@ -318,6 +335,10 @@
     probe timed out.
   - Tests build ports under `target/tmp/rust-anything-ports` (`.cargo/config.toml`) instead of
     the shared cache in your home folder.
+- `record` and `gate` report coverage for Python units too: the record driver notes the lines
+  the cases run in the unit's files with the standard library (`sys.monitoring` on 3.12+,
+  `sys.settrace` before) and counts the lines that hold code from the code objects, so blank
+  lines, comments and docstrings do not count (#1056).
 - Python (PyO3) end-to-end tests for `fuzz` (with `kwargs`, `--keep` and `gate`) and
   `record --pin-clock` (`time.time`, `datetime.now`, `date.today`, `random.random`,
   `random.randint`), a `fuzz` and `held-out` dedup fix so fresh `kwargs` cases sharing positional

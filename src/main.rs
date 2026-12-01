@@ -298,6 +298,11 @@ enum Cmd {
         /// (Linux) or sandbox-exec (macOS) is missing rather than fuzzing unsandboxed.
         #[arg(long)]
         sandbox: bool,
+        /// Command that prints each round's inputs in `record --inputs` format, in place of the
+        /// built-in generator. It runs with `RUST_ANYTHING_SEED` (the round's seed) and
+        /// `RUST_ANYTHING_CASES` set; a non-zero exit or a bad line fails the run.
+        #[arg(long, value_name = "COMMAND")]
+        generator: Option<String>,
         /// Print the machine-readable report as JSON.
         #[arg(long)]
         json: bool,
@@ -1401,6 +1406,13 @@ fn run() -> Result<ExitCode> {
             {
                 say!("Coverage: {line}");
             }
+            if !outcome.decoded.is_empty() {
+                say!(
+                    "Decoded inside: {}: most generated values fail the decode; give real \
+                     payloads with `--inputs`",
+                    outcome.decoded.join(", ")
+                );
+            }
         }
         Cmd::Refresh { crate_dir, batch } => {
             let r = if batch.is_empty() {
@@ -1623,6 +1635,7 @@ fn run() -> Result<ExitCode> {
             keep,
             resolve_from,
             sandbox,
+            generator,
             json,
             node_args,
         } => {
@@ -1649,6 +1662,7 @@ fn run() -> Result<ExitCode> {
                 resolve_from: resolve_from.as_deref(),
                 node_args: &node_args,
                 sandbox,
+                generator: generator.as_deref(),
             })?;
             if json {
                 say!("{}", serde_json::to_string_pretty(&f)?);
