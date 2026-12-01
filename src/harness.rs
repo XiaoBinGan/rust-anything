@@ -216,7 +216,13 @@ fn python_types(root: &Path, file: &str) -> Vec<LocalType> {
 
 /// Generates the cases a recording runs, shared by the host and on-device drivers.
 fn generate_cases(opts: &RecordOptions, manifest: &Manifest) -> Result<Generated> {
-    generate_cases_salted(opts, manifest, 0, &[])
+    // A recording for a language with unbounded integers is generated the same way the held-out check
+    // draws its inputs, or the recording itself holds values an `i64` port cannot produce (review of
+    // #1144).
+    set_narrow_ints(manifest.language == crate::lang::Lang::Python);
+    let out = generate_cases_salted(opts, manifest, 0, &[]);
+    set_narrow_ints(false);
+    out
 }
 
 pub(crate) struct Generated {
@@ -2254,19 +2260,28 @@ pub(crate) fn trap_values(t: &RType) -> Vec<Value> {
             )
             .map(|s| json!(s))
             .collect(),
-        RType::Int => [
-            -7,
-            -1,
-            0,
-            2_147_483_648,
-            -2_147_483_649,
-            9_007_199_254_740_993,
-            i64::MAX,
-            i64::MIN,
-        ]
-        .iter()
-        .map(|n| json!(n))
-        .collect(),
+        RType::Int => {
+            // The `i64` edges are traps for a language whose integers are bounded; for one whose
+            // integers are unbounded they make a *correct* port fail, because the trap value records
+            // as `{"$int": …}` and no `i64` port can produce it (review of #1144).
+            let narrow = NARROW_INTS.load(std::sync::atomic::Ordering::Relaxed);
+            let mut out: Vec<Value> = [
+                -7i64,
+                -1,
+                0,
+                2_147_483_648,
+                -2_147_483_649,
+                9_007_199_254_740_993,
+            ]
+            .iter()
+            .map(|n| json!(n))
+            .collect();
+            if !narrow {
+                out.push(json!(i64::MAX));
+                out.push(json!(i64::MIN));
+            }
+            out
+        }
         RType::F64 => {
             let mut out: Vec<Value> = [
                 -7.5,
@@ -2782,6 +2797,15 @@ fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value 
     }
 }
 
+/// Set for a language whose integers are unbounded: a drawn value then stays inside `i64`, so a correct
+/// port cannot fail because two draws added up past it (review of #1144). A process-wide flag, because
+/// the generator runs on whichever thread the recording loop ended up on.
+static NARROW_INTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_narrow_ints(on: bool) {
+    NARROW_INTS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn value(t: &RType, rng: &mut Rng) -> Value {
     match t {
         RType::Str => {
@@ -2793,8 +2817,9 @@ pub(crate) fn value(t: &RType, rng: &mut Rng) -> Value {
             }
         }
         RType::Int => {
-            // Small, signed, and the edges of 32 and 64 bits.
-            let n: [i64; 12] = [
+            // Small, signed, and the edges of 32 and 64 bits. A language with unbounded integers gets
+            // the narrower list: two of its draws have to fit an `i64` in the port.
+            let wide: [i64; 12] = [
                 0,
                 1,
                 -1,
@@ -2808,6 +2833,24 @@ pub(crate) fn value(t: &RType, rng: &mut Rng) -> Value {
                 i64::from(i32::MIN),
                 i64::MAX,
             ];
+            let narrow: [i64; 11] = [
+                0,
+                1,
+                -1,
+                2,
+                7,
+                42,
+                100,
+                -100,
+                255,
+                i64::from(i32::MAX),
+                i64::from(i32::MIN),
+            ];
+            let n = if NARROW_INTS.load(std::sync::atomic::Ordering::Relaxed) {
+                &narrow[..]
+            } else {
+                &wide[..]
+            };
             json!(n[rng.below(n.len())])
         }
         RType::F64 => {
