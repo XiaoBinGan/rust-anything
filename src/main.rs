@@ -1015,6 +1015,7 @@ fn counted(n: usize, word: &str) -> String {
 
 /// What `app record` prints when it finishes: every count singular for one, so a one-trap
 /// recording does not say "1 traps".
+#[allow(clippy::too_many_arguments)]
 fn recorded_summary(
     cases: usize,
     dir: &std::path::Path,
@@ -1023,8 +1024,17 @@ fn recorded_summary(
     no_args: usize,
     traps: usize,
     dropped: Option<usize>,
+    duplicates: &[rust_anything::app::DuplicateInput],
 ) -> String {
     let mut parts = format!("{examples} from examples, {inputs} from inputs");
+    // A repeat is skipped on purpose, but silently skipping it makes the counts disagree with the
+    // `--inputs` file it came from (issue #1140).
+    if !duplicates.is_empty() {
+        parts.push_str(&format!(
+            ", {} skipped",
+            counted(duplicates.len(), "duplicate input")
+        ));
+    }
     if no_args > 0 {
         parts.push_str(&format!(", {} with no arguments", counted(no_args, "run")));
     }
@@ -2344,9 +2354,13 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                     outcome.inputs,
                     outcome.no_args,
                     outcome.traps,
-                    (outcome.traps_dropped > 0).then_some(outcome.traps_dropped)
+                    (outcome.traps_dropped > 0).then_some(outcome.traps_dropped),
+                    &outcome.duplicate_inputs,
                 )
             );
+            for d in &outcome.duplicate_inputs {
+                say!("  {} repeats {}", d.line, d.repeats);
+            }
             for (kind, what) in [
                 (
                     app::NoiseKind::Lines,
@@ -2885,24 +2899,51 @@ mod tests {
     }
 
     #[test]
+    fn the_record_summary_says_how_many_input_lines_it_skipped() {
+        // Issue #1140: 17 duplicate `--inputs` lines vanished from the counts with no explanation.
+        let dir = Path::new("/tmp/app-cases");
+        let duplicates = vec![
+            rust_anything::app::DuplicateInput {
+                line: "boolean-2-8".into(),
+                repeats: "boolean-2-5".into(),
+            },
+            rust_anything::app::DuplicateInput {
+                line: "line 12".into(),
+                repeats: "indices-6-0".into(),
+            },
+        ];
+        assert_eq!(
+            recorded_summary(1644, dir, 0, 1644, 0, 300, None, &duplicates),
+            "Recorded 1644 cases in /tmp/app-cases (0 from examples, 1644 from inputs, \
+             2 duplicate inputs skipped, 300 traps)"
+        );
+        // One duplicate reads singular like every other count.
+        assert_eq!(
+            recorded_summary(1, dir, 0, 1, 0, 0, None, &duplicates[..1]),
+            "Recorded 1 case in /tmp/app-cases (0 from examples, 1 from inputs, \
+             1 duplicate input skipped, 0 traps)"
+        );
+    }
+
+    #[test]
     fn the_record_summary_counts_traps_like_every_other_count() {
         // Issue #854: a recording with one trap said "1 traps" while the case count next to it was
         // already singular.
         let dir = Path::new("/tmp/app-cases");
         assert_eq!(
-            recorded_summary(1, dir, 0, 0, 0, 1, None),
+            recorded_summary(1, dir, 0, 0, 0, 1, None, &[]),
             "Recorded 1 case in /tmp/app-cases (0 from examples, 0 from inputs, 1 trap)"
         );
         assert_eq!(
-            recorded_summary(2, dir, 1, 1, 0, 61, None),
+            recorded_summary(2, dir, 1, 1, 0, 61, None, &[]),
             "Recorded 2 cases in /tmp/app-cases (1 from examples, 1 from inputs, 61 traps)"
         );
         assert_eq!(
-            recorded_summary(1, dir, 0, 0, 0, 0, Some(1)),
+            recorded_summary(1, dir, 0, 0, 0, 0, Some(1), &[]),
             "Recorded 1 case in /tmp/app-cases (0 from examples, 0 from inputs, 0 traps, 1 trap dropped)"
         );
         assert_eq!(
-            recorded_summary(1, dir, 0, 0, 1, 0, None),
+            recorded_summary(1, dir, 0, 0, 1, 0, None, &[]),
             "Recorded 1 case in /tmp/app-cases (0 from examples, 0 from inputs, 1 run with no arguments, 0 traps)"
         );
     }

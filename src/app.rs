@@ -1863,6 +1863,15 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+/// One `--inputs` line that repeats a case already planned: what names it and what it repeats.
+#[derive(Debug, Serialize, Clone)]
+pub struct DuplicateInput {
+    /// The line's own name: its `--inputs` label when it had one, else its position.
+    pub line: String,
+    /// The case it repeats, by the name that case got.
+    pub repeats: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct RecordOutcome {
     pub dir: PathBuf,
@@ -1878,6 +1887,11 @@ pub struct RecordOutcome {
     /// Unique traps dropped after hitting `MAX_TRAPS`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub traps_dropped: usize,
+    /// `--inputs` lines that repeat an earlier case, with the case each one repeats. They are
+    /// skipped on purpose, but silently skipping them makes the counts disagree with the file
+    /// (issue #1140).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub duplicate_inputs: Vec<DuplicateInput>,
     /// Cases where the two runs of the original differed.
     pub noisy: Vec<String>,
     /// What differed in each noisy case, and how: `values` became wildcards, `order` is compared
@@ -2463,9 +2477,11 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     let mut planned: Vec<(String, Case)> = Vec::new();
     let mut seen = BTreeSet::new();
     let mut taken = BTreeSet::new();
-    let mut push = |prefix: &str, n: usize, given: Option<String>, case: Case| {
+    let mut names_by_key: BTreeMap<String, String> = BTreeMap::new();
+    let mut duplicate_inputs: Vec<DuplicateInput> = Vec::new();
+    let mut push = |prefix: &str, n: usize, given: Option<String>, case: Case| -> Option<String> {
         if !seen.insert(case.key()) {
-            return false;
+            return None;
         }
         let base_name = match given {
             Some(g) if !given_slug(&g).is_empty() => given_slug(&g),
@@ -2475,27 +2491,44 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
             },
         };
         let name = reserve_case_name(&mut taken, base_name, n);
-        planned.push((name, case));
-        true
+        planned.push((name.clone(), case));
+        Some(name)
     };
     let mut bases = Vec::new();
     let mut counts = [0usize; 3];
     for case in examples {
-        if push("example", counts[0] + 1, None, case.clone()) {
+        if let Some(name) = push("example", counts[0] + 1, None, case.clone()) {
             counts[0] += 1;
+            names_by_key.insert(case.key(), name);
             bases.push(case);
         }
     }
-    for (given, case) in inputs {
-        if push("input", counts[1] + 1, given, case.clone()) {
-            counts[1] += 1;
-            bases.push(case);
+    for (n, (given, case)) in inputs.iter().enumerate() {
+        let label = given
+            .clone()
+            .filter(|g| !given_slug(g).is_empty())
+            .unwrap_or_else(|| format!("line {}", n + 1));
+        match push("input", counts[1] + 1, given.clone(), case.clone()) {
+            Some(name) => {
+                counts[1] += 1;
+                names_by_key.insert(case.key(), name);
+                bases.push(case.clone());
+            }
+            // A repeat is skipped on purpose; say so, and say what it repeats (issue #1140).
+            None => {
+                if let Some(repeats) = names_by_key.get(&case.key()) {
+                    duplicate_inputs.push(DuplicateInput {
+                        line: label,
+                        repeats: repeats.clone(),
+                    });
+                }
+            }
         }
     }
     let mut no_args_fallback = false;
     if bases.is_empty() {
         let case = Case::new(Vec::new());
-        if push("example", 1, Some("no-args".to_string()), case.clone()) {
+        if push("example", 1, Some("no-args".to_string()), case.clone()).is_some() {
             no_args_fallback = true;
         }
         bases.push(case);
@@ -2505,7 +2538,7 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         let (traps, dropped) = trap_cases(&bases);
         traps_dropped = dropped;
         for case in traps {
-            if push("trap", counts[2] + 1, None, case) {
+            if push("trap", counts[2] + 1, None, case).is_some() {
                 counts[2] += 1;
             }
         }
@@ -2559,6 +2592,7 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         no_args: 0,
         traps: counts[2],
         traps_dropped,
+        duplicate_inputs,
         noisy: Vec::new(),
         noise: Vec::new(),
         unstable: Vec::new(),

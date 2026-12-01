@@ -2040,6 +2040,7 @@ pub(crate) fn record(
         no_args: 0,
         traps: counts[2],
         traps_dropped,
+        duplicate_inputs: Vec::new(),
         noisy: Vec::new(),
         noise: Vec::new(),
         unstable: Vec::new(),
