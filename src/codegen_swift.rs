@@ -515,33 +515,39 @@ pub fn wrapper(m: &Manifest) -> String {
 /// per function, in the shape `harness::bench_rows` reads.
 const DRIVER_BENCH: &str = r#"
         let minMs = Double(argv[3]) ?? 100
-        var totals: [String: Double] = [:]
-        var counts: [String: Int] = [:]
-        let deadline = Date().addingTimeInterval(minMs / 1000.0)
-        repeat {
-            for c in cases {
-                guard case .object(let fields) = c else { continue }
-                var name = ""
-                var args: [RAJSON] = []
-                for (k, v) in fields {
-                    if k == "fn", case .string(let s) = v { name = s }
-                    if k == "args", case .array(let xs) = v { args = xs }
-                }
-                counts[name, default: 0] += 1
-                // Wall clock through Foundation: the driver already imports it, and a bench needs
-                // the elapsed time, not a monotonic clock.
-                let t0 = Date().timeIntervalSince1970
-                _ = raCase(name, args)
-                totals[name, default: 0] += (Date().timeIntervalSince1970 - t0) * 1_000_000_000
+        // One timing per function: the same function's recorded calls are repeated until it has had
+        // `minMs` of them, so a slow case cannot starve a fast one (review of #1052).
+        var byName: [String: [[RAJSON]]] = [:]
+        for c in cases {
+            guard case .object(let fields) = c else { continue }
+            var name = ""
+            var args: [RAJSON] = []
+            for (k, v) in fields {
+                if k == "fn", case .string(let s) = v { name = s }
+                if k == "args", case .array(let xs) = v { args = xs }
             }
-        } while Date() < deadline
+            byName[name, default: []].append(args)
+        }
         var entries: [String] = []
-        for (name, total) in totals.sorted(by: { $0.key < $1.key }) {
-            let mean = total / Double(max(counts[name] ?? 1, 1))
-            entries.append(raQuote(name) + ":{\"ns\":" + String(mean) + ",\"cases\":" + String(cases.count) + "}")
+        for (name, argLists) in byName.sorted(by: { $0.key < $1.key }) {
+            let deadline = Date().addingTimeInterval(minMs / 1000.0)
+            var total = 0.0
+            var count = 0
+            repeat {
+                for args in argLists {
+                    let t0 = Date().timeIntervalSince1970
+                    _ = raCase(name, args)
+                    total += (Date().timeIntervalSince1970 - t0) * 1_000_000_000
+                    count += 1
+                }
+            } while Date() < deadline
+            let mean = total / Double(max(count, 1))
+            entries.append(raQuote(name) + ":{\"ns\":" + String(mean) + ",\"cases\":" + String(argLists.count) + "}")
         }
         let text = "{" + entries.joined(separator: ",") + "}"
-        FileManager.default.createFile(atPath: argv[2], contents: Data(text.utf8))
+        // `createFile` refuses a path that already exists (main created the output above), so the
+        // timings are written over it.
+        try? Data(text.utf8).write(to: URL(fileURLWithPath: argv[2]))
         return
 "#;
 
