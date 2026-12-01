@@ -24,59 +24,17 @@ fn swiftc() -> String {
     std::env::var("SWIFTC").unwrap_or_else(|_| "swiftc".into())
 }
 
-/// Runs a command that must finish: a port that loops on a recorded case would otherwise hold `bench`
-/// open forever, since `Command::output` waits with no limit (review of #1052).
-fn run_with_timeout(cmd: &mut Command, what: &str, timeout: std::time::Duration) -> Result<()> {
-    let _scratch = crate::harness::scratch_cwd(cmd)?;
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| crate::process::spawn_error(cmd, what, e))?;
-    let started = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return Ok(()),
-            Ok(Some(status)) => {
-                let mut stderr = String::new();
-                if let Some(mut pipe) = child.stderr.take() {
-                    use std::io::Read as _;
-                    let _ = pipe.read_to_string(&mut stderr);
-                }
-                let tail: Vec<&str> = stderr
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .rev()
-                    .take(30)
-                    .collect();
-                bail!(
-                    "{what} failed ({status}):\n{}",
-                    tail.into_iter().rev().collect::<Vec<_>>().join("\n")
-                );
-            }
-            Ok(None) => {}
-            Err(e) => bail!("{what} could not be waited for: {e}"),
-        }
-        if started.elapsed() > timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!(
-                "{what} did not finish within {:?}: the port may loop on a recorded case",
-                timeout
-            );
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-}
-
 fn run(cmd: &mut Command, what: &str) -> Result<()> {
     let _scratch = crate::harness::scratch_cwd(cmd)?;
     let output = cmd
         .output()
         .map_err(|e| crate::process::spawn_error(cmd, what, e))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    succeeded(what, output.status, &output.stderr)
+}
+
+fn succeeded(what: &str, status: ExitStatus, stderr: &[u8]) -> Result<()> {
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(stderr);
         let tail: Vec<&str> = stderr
             .lines()
             .filter(|l| !l.trim().is_empty())
@@ -84,8 +42,7 @@ fn run(cmd: &mut Command, what: &str) -> Result<()> {
             .take(30)
             .collect();
         bail!(
-            "{what} failed ({}):\n{}",
-            output.status,
+            "{what} failed ({status}):\n{}",
             tail.into_iter().rev().collect::<Vec<_>>().join("\n")
         );
     }
@@ -575,20 +532,28 @@ pub fn bench(crate_dir: &Path, m: &Manifest, min_ms: u64) -> Result<Vec<BenchRow
     let inputs = work.join("bench-cases.json");
     std::fs::write(&inputs, serde_json::to_string(&cases)?)?;
     let inputs = inputs.to_string_lossy().to_string();
+    // One `min_ms` per function, plus room for the start and the JSON parse.
+    let functions = cases
+        .iter()
+        .filter_map(|c| c["fn"].as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len() as u64;
+    let timeout = std::time::Duration::from_millis(
+        min_ms.saturating_mul(functions + 1).saturating_add(30_000),
+    );
     let mut timings = Vec::new();
     for rust in [false, true] {
-        let exe = prepare(crate_dir, m, rust)?;
+        let driver = prepare(crate_dir, m, rust)?;
         let out = work.join(if rust {
             "bench-rust.json"
         } else {
             "bench-original.json"
         });
-        let mut cmd = Command::new(&exe);
+        let mut cmd = Command::new(&driver.exe);
         cmd.arg(&inputs).arg(&out).arg(min_ms.to_string());
-        // One `min_ms` per function, plus room for the compile-free start and the JSON parse.
-        let timeout =
-            std::time::Duration::from_millis(min_ms.saturating_mul(8).max(5_000) + 30_000);
-        run_with_timeout(&mut cmd, "Swift driver (bench)", timeout)?;
+        let _scratch = crate::harness::scratch_cwd(&mut cmd)?;
+        let output = crate::process::output(&mut cmd, timeout)?;
+        succeeded("Swift driver (bench)", output.status, &output.stderr)?;
         timings.push(serde_json::from_str::<serde_json::Value>(
             &std::fs::read_to_string(&out)?,
         )?);

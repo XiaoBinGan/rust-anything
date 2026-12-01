@@ -506,10 +506,6 @@ pub fn wrapper(m: &Manifest) -> String {
     out
 }
 
-/// `main.swift` of the driver: reads a JSON array of cases, runs each, and writes one JSON line
-/// per case (`{"i": n, "ok": v}`, `{"i": n, "error": ..., "error_type": ...}`, or
-/// `{"i": n, "skip": true}` for arguments that do not convert). `rust` is the build with the
-/// wrapper, whose errors carry the port's type name.
 /// The bench half of the generated driver: called when a third argument names a minimum time. It repeats
 /// the recorded calls until that much time has passed and writes the mean nanoseconds per call, one entry
 /// per function, in the shape `harness::bench_rows` reads.
@@ -551,6 +547,10 @@ const DRIVER_BENCH: &str = r#"
         return
 "#;
 
+/// `main.swift` of the driver: reads a JSON array of cases, runs each, and writes one JSON line
+/// per case (`{"i": n, "ok": v}`, `{"i": n, "error": ..., "error_type": ...}`, or
+/// `{"i": n, "skip": true}` for arguments that do not convert). `rust` is the build with the
+/// wrapper, whose errors carry the port's type name.
 pub fn driver(m: &Manifest, rust: bool) -> String {
     let bench = DRIVER_BENCH.trim_matches('\n');
     let mut arms = String::new();
