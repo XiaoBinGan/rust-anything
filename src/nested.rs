@@ -279,9 +279,9 @@ fn random_date(seed: &str, local: bool, rng: &mut Rng) -> String {
 }
 
 fn numbers() -> Vec<Value> {
-    trap_values(&RType::Int)
+    trap_values(&RType::Int, false)
         .into_iter()
-        .chain(trap_values(&RType::F64))
+        .chain(trap_values(&RType::F64, false))
         .filter(Value::is_number)
         .collect()
 }
@@ -302,7 +302,7 @@ fn candidates(leaf: &Value, local: bool, depth: usize) -> Vec<Value> {
                     .map(Value::String)
                     .collect()
             } else {
-                trap_values(&RType::Str)
+                trap_values(&RType::Str, false)
             }
         }
         Value::Number(_) => numbers(),
@@ -367,13 +367,13 @@ fn random_leaf(leaf: &Value, local: bool, rng: &mut Rng, depth: usize) -> Value 
             } else if looks_like_date(s) && rng.below(5) != 0 {
                 Value::String(random_date(s, local, rng))
             } else if rng.below(2) == 0 {
-                pick(trap_values(&RType::Str), rng)
+                pick(trap_values(&RType::Str, false), rng)
             } else {
-                value(&RType::Str, rng)
+                value(&RType::Str, rng, false)
             }
         }
         Value::Number(_) => {
-            let v = value(&RType::F64, rng);
+            let v = value(&RType::F64, rng, false);
             if v.is_number() && rng.below(2) == 0 {
                 v
             } else {
@@ -381,7 +381,7 @@ fn random_leaf(leaf: &Value, local: bool, rng: &mut Rng, depth: usize) -> Value 
             }
         }
         Value::Bool(_) => Value::Bool(rng.below(2) == 0),
-        _ => value(&RType::Json, rng),
+        _ => value(&RType::Json, rng, false),
     }
 }
 
