@@ -489,11 +489,54 @@ pub fn diff(crate_dir: &Path, m: &Manifest) -> Result<DiffOutcome> {
     Ok(outcome)
 }
 
-pub fn bench(_crate_dir: &Path, _m: &Manifest, _min_ms: u64) -> Result<Vec<BenchRow>> {
-    bail!(
-        "`bench` does not time Swift units yet; `diff` checks them. Time the wrapper in your own \
-         Swift benchmark (each call crosses as JSON)"
-    )
+pub fn bench(crate_dir: &Path, m: &Manifest, min_ms: u64) -> Result<Vec<BenchRow>> {
+    // Two runs of the same driver: once against the original, once through the Rust library, as the
+    // C# and PHP harnesses do. The driver's third argument puts it in bench mode and names how long
+    // to keep calling for (issue #1052).
+    let path = crate_dir.join(CASES);
+    if !path.exists() {
+        bail!(
+            "no {CASES} in {} (run `rust-anything record` first)",
+            crate_dir.display()
+        );
+    }
+    // The driver reads one JSON array, while `cases.jsonl` holds one case per line. A case the
+    // original trapped on cannot be timed: the trap ends the whole process, which is why `diff`
+    // restarts the driver after one (review of #1052).
+    let cases: Vec<serde_json::Value> = std::fs::read_to_string(&path)?
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(crate::harness::parse_deep)
+        .collect::<serde_json::Result<Vec<serde_json::Value>>>()?;
+    let cases: Vec<serde_json::Value> = cases
+        .into_iter()
+        .filter(|c| c["error_type"].as_str() != Some("trap"))
+        .collect();
+    let work = crate_dir.join(WORK_DIR);
+    std::fs::create_dir_all(&work)?;
+    let inputs = work.join("bench-cases.json");
+    std::fs::write(&inputs, serde_json::to_string(&cases)?)?;
+    let inputs = inputs.to_string_lossy().to_string();
+    let mut timings = Vec::new();
+    for rust in [false, true] {
+        let exe = prepare(crate_dir, m, rust)?;
+        let out = work.join(if rust {
+            "bench-rust.json"
+        } else {
+            "bench-original.json"
+        });
+        let mut cmd = Command::new(&exe);
+        cmd.arg(&inputs).arg(&out).arg(min_ms.to_string());
+        cmd.stdin(Stdio::null()).stdout(Stdio::null());
+        run(&mut cmd, "Swift driver (bench)")?;
+        timings.push(serde_json::from_str::<serde_json::Value>(
+            &std::fs::read_to_string(&out)?,
+        )?);
+    }
+    let (Some(original), Some(rust)) = (timings[0].as_object(), timings[1].as_object()) else {
+        bail!("the Swift bench wrote something that is not a JSON object");
+    };
+    Ok(crate::harness::bench_rows(m, original, rust))
 }
 
 #[cfg(test)]
