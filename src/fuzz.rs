@@ -639,12 +639,16 @@ pub fn fuzz(opts: &FuzzOptions) -> Result<FuzzOutcome> {
 /// has run would block ports for the wrong reason, so the others skip and say so.
 pub fn unsupported(language: crate::lang::Lang, kind: crate::bridge::Kind) -> Option<String> {
     use crate::lang::Lang;
-    if language == Lang::Ts && kind == crate::bridge::Kind::Napi {
+    // Python joins: its driver takes the same JSON array of cases, and the generator writes the
+    // arguments the signature asks for either way (issue #1094).
+    if (language == Lang::Ts && kind == crate::bridge::Kind::Napi)
+        || (language == Lang::Python && kind == crate::bridge::Kind::Pyo3)
+    {
         return None;
     }
     Some(format!(
-        "fuzz is only tested for TypeScript/JavaScript napi ports, and this one is {} ({}); \
-         the recorded cases are the only inputs checked",
+        "fuzz is only tested for TypeScript/JavaScript napi and Python PyO3 ports, and this one is \
+         {} ({}); the recorded cases are the only inputs checked",
         language.name(),
         kind.label(),
     ))
@@ -1595,7 +1599,8 @@ mod tests {
         use crate::lang::Lang;
         assert!(unsupported(Lang::Ts, Kind::Wasm).is_some());
         assert_eq!(unsupported(Lang::Ts, Kind::Napi), None);
-        let why = unsupported(Lang::Python, Kind::Pyo3).unwrap();
+        assert_eq!(unsupported(Lang::Python, Kind::Pyo3), None);
+        let why = unsupported(Lang::Ruby, Kind::Ffi).unwrap();
         assert!(
             why.contains("only tested for TypeScript/JavaScript"),
             "{why}"
