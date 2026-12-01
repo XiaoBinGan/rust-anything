@@ -543,7 +543,13 @@ pub fn fuzz(opts: &FuzzOptions) -> Result<FuzzOutcome> {
                 let salt = splitmix(seed.wrapping_add(outcome.rounds)) | 0x100;
                 outcome.rounds += 1;
                 let generated =
-                    harness::generate_cases_salted(&record_opts, &manifest, salt, &recorded)?;
+                    harness::generate_cases_salted(
+                        &record_opts,
+                        &manifest,
+                        salt,
+                        &recorded,
+                        narrow_ints(&manifest),
+                    )?;
                 let fresh: Vec<Value> = generated
                     .cases
                     .into_iter()
@@ -637,6 +643,12 @@ pub fn fuzz(opts: &FuzzOptions) -> Result<FuzzOutcome> {
 /// every language's record and diff drivers, but it has been run end to end against a real port
 /// only for TypeScript/JavaScript (`tests/fuzz.rs`); a check that fails a gate on a path nobody
 /// has run would block ports for the wrong reason, so the others skip and say so.
+/// A language whose integers are unbounded needs the narrow list: two draws have to fit an `i64` in the
+/// port, or a correct port fails on the overflow instead of on a mistake (review of #1144).
+pub(crate) fn narrow_ints(manifest: &Manifest) -> bool {
+    manifest.language == crate::lang::Lang::Python
+}
+
 pub fn unsupported(language: crate::lang::Lang, kind: crate::bridge::Kind) -> Option<String> {
     use crate::lang::Lang;
     // Python joins: its driver takes the same JSON array of cases, and the generator writes the
@@ -996,11 +1008,13 @@ pub fn held_out(opts: &HeldOutOptions) -> Result<HeldOutOutcome> {
     // The same salt as the first round of `fuzz --seed`, so the fresh half replays with it.
     let salt = splitmix(seed) | 0x100;
     let recorded: Vec<Value> = lines(&original).map(|(_, c)| c).collect();
-    // A language whose integers are unbounded must not be handed two draws that add up past `i64`
-    // (review of #1144).
-    harness::set_narrow_ints(manifest.language == crate::lang::Lang::Python);
-    let generated = harness::generate_cases_salted(&record_opts, &manifest, salt, &recorded)?;
-    harness::set_narrow_ints(false);
+    let generated = harness::generate_cases_salted(
+        &record_opts,
+        &manifest,
+        salt,
+        &recorded,
+        narrow_ints(&manifest),
+    )?;
     let signatures = Signatures::of(&manifest);
     let mut fresh_ids = HashSet::new();
     let mut cases: Vec<Value> = generated
