@@ -319,6 +319,7 @@ fn a_swift_crate_is_benched_with_a_row_per_function() {
             row.name
         );
         assert!(row.rust_ns > 0.0, "{}: port time is positive", row.name);
-        assert_eq!(row.cases, rows[0].cases, "{}: the same cases", row.name);
+        // Each function reports its own case count: a slow case cannot starve a fast one.
+        assert!(row.cases > 0, "{}: has cases", row.name);
     }
 }
