@@ -27,16 +27,19 @@ for (const name of names) {
     throw new Error(`${name}.html did not load: ${errors.join('; ') || 'no frameCount'}`)
   }
   const frames = fs.mkdtempSync(path.join(os.tmpdir(), 'rust-anything-gif-'))
-  const target = page.locator('body > *:first-child')
-  for (let i = 0; i < count; i++) {
-    await page.evaluate(i => window.render(i), i)
-    await target.screenshot({ path: path.join(frames, `f${String(i).padStart(4, '0')}.png`) })
-  }
   const out = path.join(root, 'docs', 'assets', name + '.gif')
-  const input = ['-y', '-framerate', String(fps), '-i', path.join(frames, 'f%04d.png')]
-  execFileSync('ffmpeg', [...input, '-vf', 'palettegen=max_colors=96:stats_mode=diff', path.join(frames, 'palette.png')], { stdio: 'ignore' })
-  execFileSync('ffmpeg', [...input, '-i', path.join(frames, 'palette.png'), '-lavfi', 'paletteuse=dither=none:diff_mode=rectangle', '-loop', '0', out], { stdio: 'ignore' })
-  fs.rmSync(frames, { recursive: true })
+  try {
+    const target = page.locator('body > *:first-child')
+    for (let i = 0; i < count; i++) {
+      await page.evaluate(i => window.render(i), i)
+      await target.screenshot({ path: path.join(frames, `f${String(i).padStart(4, '0')}.png`) })
+    }
+    const input = ['-y', '-framerate', String(fps), '-i', path.join(frames, 'f%04d.png')]
+    execFileSync('ffmpeg', [...input, '-vf', 'palettegen=max_colors=96:stats_mode=diff', path.join(frames, 'palette.png')], { stdio: 'ignore' })
+    execFileSync('ffmpeg', [...input, '-i', path.join(frames, 'palette.png'), '-lavfi', 'paletteuse=dither=none:diff_mode=rectangle', '-loop', '0', out], { stdio: 'ignore' })
+  } finally {
+    fs.rmSync(frames, { recursive: true, force: true })
+  }
   console.log(`wrote docs/assets/${name}.gif (${count} frames, ${(fs.statSync(out).size / 1024).toFixed(0)} KB)`)
   await page.close()
 }

@@ -544,8 +544,10 @@ pub fn wrapper(m: &Manifest, api: &crate::codegen::PortApi) -> String {
          /*\n#cgo LDFLAGS: -L${{SRCDIR}}/../target/release -l{lib} -Wl,-rpath,${{SRCDIR}}/../target/release\n\
          #include <stdbool.h>\n#include <stdint.h>\n#include <stdlib.h>\n\
          char *rust_anything_call(const char *name, const char *args);\n\
-         void rust_anything_free(char *ptr);\n{typed_c}*/\nimport \"C\"\n\n\
-         import (\n\t\"encoding/binary\"\n\t\"encoding/json\"\n\t\"errors\"\n{extra_imports}\t\"math\"\n\t\"reflect\"\n\t\"runtime\"\n\t\"sync\"\n\t\"unsafe\"\n)\n\nvar _ = binary.LittleEndian\nvar _ = runtime.KeepAlive\nvar _ sync.RWMutex\n",
+         void rust_anything_free(char *ptr);\n\
+         void rust_anything_take(void *held, uint8_t *out);\n{typed_c}*/\nimport \"C\"\n\n\
+         import (\n\t\"encoding/binary\"\n\t\"encoding/json\"\n\t\"errors\"\n{extra_imports}\t\"math\"\n\t\"reflect\"\n\t\"runtime\"\n\t\"sync\"\n\t\"unsafe\"\n)\n\nvar _ = binary.LittleEndian\nvar _ = runtime.KeepAlive\nvar _ sync.RWMutex\n\n\
+         var RustAnythingStdout interface{{ Write([]byte) (int, error) }}\n",
         pkg = package_name(m),
         unit = m.unit,
         typed_c = typed_prototypes(m, api),
@@ -686,7 +688,7 @@ func rustAnythingMust(err error) {
                 }
             }
             out.push_str(
-                "\tos.Stdout.WriteString(fx.Stdout)\n\tvar raw json.RawMessage = fx.Ret\n\tvar err2 error\n\
+                "\tif RustAnythingStdout != nil {\n\t\tRustAnythingStdout.Write([]byte(fx.Stdout))\n\t} else {\n\t\tos.Stdout.WriteString(fx.Stdout)\n\t}\n\tvar raw json.RawMessage = fx.Ret\n\tvar err2 error\n\
                  \tif fx.Error != nil {\n\t\terr2 = rustAnythingToErr(*fx.Error)\n\t}\n\t_ = raw\n",
             );
         }
@@ -823,7 +825,7 @@ fn typed_prototypes(m: &Manifest, api: &crate::codegen::PortApi) -> String {
         }
         match results(e).0.first().and_then(|r| typed_type(r)) {
             Some(t) if t.c == "string" => {
-                params.push("uint8_t *out, size_t out_cap, size_t *out_len".into())
+                params.push("uint8_t *out, size_t out_cap, size_t *out_len, void **held".into())
             }
             Some(t) => params.push(format!("{} *out", t.c)),
             None => {}
@@ -840,7 +842,7 @@ fn typed_prototypes(m: &Manifest, api: &crate::codegen::PortApi) -> String {
     for (e, ..) in wire_fns(m, api) {
         let _ = writeln!(
             out,
-            "int rust_anything_w_{}(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap, size_t *out_len, char **err);",
+            "int rust_anything_w_{}(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap, size_t *out_len, void **held, char **err);",
             e.name
         );
     }
@@ -976,18 +978,17 @@ fn typed_go(e: &ExportedFn) -> String {
                 a.push(format!("(*C.uint8_t)(unsafe.Pointer(&{buf}[0]))"));
                 a.push(format!("C.size_t(len({buf}))"));
                 a.push("&n".into());
+                a.push("&held".into());
                 a.push("&errp".into());
                 format!("C.rust_anything_t_{}({})", e.name, a.join(", "))
             };
             let _ = writeln!(
                 body,
-                "\tvar stack [256]byte\n\tbuf := stack[:]\n\tvar n C.size_t\n\tstatus := {}",
+                "\tvar stack [256]byte\n\tbuf := stack[:]\n\tvar n C.size_t\n\tvar held unsafe.Pointer\n\tstatus := {}",
                 call("buf")
             );
-            let _ = writeln!(
-                body,
-                "\tfor status == 2 {{\n\t\tbuf = make([]byte, int(n))\n\t\tstatus = {}\n\t}}",
-                call("buf")
+            body.push_str(
+                "\tif status == 2 {\n\t\tbuf = make([]byte, int(n))\n\t\tC.rust_anything_take(held, (*C.uint8_t)(unsafe.Pointer(&buf[0])))\n\t\tstatus = 0\n\t}\n",
             );
             fail(&mut body);
             let _ = writeln!(body, "\treturn string(buf[:n]){ok_tail}");
@@ -1086,6 +1087,41 @@ unsafe fn fail(err: *mut *mut c_char, message: String) -> i32 {
     unsafe { *err = message.into_raw() };
     1
 }
+
+/// Copies `bytes` into Go's buffer, or keeps them for `rust_anything_take` and answers 2.
+///
+/// # Safety
+///
+/// `out` has `out_cap` writable bytes; `out_len` and `held` are valid to write.
+#[allow(dead_code)]
+// SAFETY: unsafe to call; callers uphold the contract above.
+unsafe fn give(bytes: Vec<u8>, out: *mut u8, out_cap: usize, out_len: *mut usize, held: *mut *mut std::ffi::c_void) -> i32 {
+    // SAFETY: valid pointers (see above).
+    unsafe {
+        *out_len = bytes.len();
+        if bytes.len() > out_cap {
+            *held = Box::into_raw(Box::new(bytes)).cast();
+            return 2;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+    }
+    0
+}
+
+/// Copies the bytes a call kept with status 2 into Go's buffer, and frees them.
+///
+/// # Safety
+///
+/// `held` is what that call wrote, taken once; `out` has room for the bytes.
+// SAFETY: exported unmangled under a name only rust-anything defines.
+#[unsafe(no_mangle)]
+// SAFETY: callers uphold the contract under `# Safety`.
+pub unsafe extern "C" fn rust_anything_take(held: *mut std::ffi::c_void, out: *mut u8) {
+    // SAFETY: `held` came from `give` (see above).
+    let bytes = unsafe { Box::from_raw(held.cast::<Vec<u8>>()) };
+    // SAFETY: `out` has room for the bytes (see above).
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
+}
 "#,
     );
     for f in &api.functions {
@@ -1110,7 +1146,7 @@ unsafe fn fail(err: *mut *mut c_char, message: String) -> i32 {
         let rt = results(e).0.first().and_then(|r| typed_type(r));
         match rt.as_ref().map(|t| t.c) {
             Some("string") => {
-                params.push("out: *mut u8, out_cap: usize, out_len: *mut usize".into())
+                params.push("out: *mut u8, out_cap: usize, out_len: *mut usize, held: *mut *mut std::ffi::c_void".into())
             }
             Some(_) => params.push(format!(
                 "out: *mut {}",
@@ -1128,10 +1164,9 @@ unsafe fn fail(err: *mut *mut c_char, message: String) -> i32 {
             format!("run(|| Ok({call}))")
         };
         let ok = match rt.as_ref().map(|t| t.c) {
-            Some("string") => "{\n            let bytes = value.as_bytes();\n            \
-                // SAFETY: Go passes a buffer of `out_cap` bytes and a valid `out_len`.\n            \
-                unsafe {\n                *out_len = bytes.len();\n                if bytes.len() > out_cap {\n                    \
-                return 2;\n                }\n                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());\n            }\n            0\n        }".to_string(),
+            Some("string") => "{\n            \
+                // SAFETY: Go passes a buffer of `out_cap` bytes and valid `out_len` and `held`.\n            \
+                unsafe { give(value.into_bytes(), out, out_cap, out_len, held) }\n        }".to_string(),
             Some(_) => "{\n            // SAFETY: Go passes a valid `out`.\n            unsafe { *out = value };\n            0\n        }".to_string(),
             None => "{\n            let () = value;\n            0\n        }".to_string(),
         };
@@ -1371,16 +1406,15 @@ fn wire_go(e: &ExportedFn, params: &[(String, Ty)], result: Option<&Ty>) -> Stri
     }
     let call = |buf: &str| {
         format!(
-            "C.rust_anything_w_{}(cwPtr(cwb), C.size_t(len(cwb)), (*C.uint8_t)(unsafe.Pointer(&{buf}[0])), C.size_t(len({buf})), &n, &errp)",
+            "C.rust_anything_w_{}(cwPtr(cwb), C.size_t(len(cwb)), (*C.uint8_t)(unsafe.Pointer(&{buf}[0])), C.size_t(len({buf})), &n, &held, &errp)",
             e.name
         )
     };
     let _ = writeln!(
         body,
-        "\tvar cwStack [512]byte\n\tcwOut := cwStack[:]\n\tvar n C.size_t\n\tvar errp *C.char\n\tstatus := {}\n\
-         \tfor status == 2 {{\n\t\tcwOut = make([]byte, int(n))\n\t\tstatus = {}\n\t}}",
+        "\tvar cwStack [512]byte\n\tcwOut := cwStack[:]\n\tvar n C.size_t\n\tvar errp *C.char\n\tvar held unsafe.Pointer\n\tstatus := {}\n\
+         \tif status == 2 {{\n\t\tcwOut = make([]byte, int(n))\n\t\tC.rust_anything_take(held, (*C.uint8_t)(unsafe.Pointer(&cwOut[0])))\n\t\tstatus = 0\n\t}}",
         call("cwOut"),
-        call("cwOut")
     );
     let mut fail_ret: Vec<String> = names.clone();
     if fallible {
@@ -1490,15 +1524,13 @@ fn wire_rs_fn(
         "\n{statics}\n/// `{proto}`: binary wire.\n///\n/// # Safety\n///\n/// Called by the generated Go wrapper with valid pointers.\n\
          // SAFETY: exported unmangled under a name only rust-anything defines.\n#[unsafe(no_mangle)]\n\
          // SAFETY: callers uphold the contract under `# Safety`.\n\
-         pub unsafe extern \"C\" fn rust_anything_w_{name}(in_ptr: *const u8, in_len: usize, out: *mut u8, out_cap: usize, out_len: *mut usize, err: *mut *mut c_char) -> i32 {{\n    \
+         pub unsafe extern \"C\" fn rust_anything_w_{name}(in_ptr: *const u8, in_len: usize, out: *mut u8, out_cap: usize, out_len: *mut usize, held: *mut *mut std::ffi::c_void, err: *mut *mut c_char) -> i32 {{\n    \
          let input: &[u8] = if in_len == 0 {{\n        &[]\n    }} else {{\n        \
          // SAFETY: Go passes its buffer and length.\n        unsafe {{ std::slice::from_raw_parts(in_ptr, in_len) }}\n    }};\n    \
          let result = run(|| {{\n        let r = &mut wire::Reader::new(input);\n{reads}        let w = &mut wire::Writer::default();\n{write}        \
          Ok(std::mem::take(&mut w.0))\n    }});\n    \
-         match result {{\n        Ok(bytes) => {{\n            \
-         // SAFETY: Go passes a buffer of `out_cap` bytes and a valid `out_len`.\n            unsafe {{\n                \
-         *out_len = bytes.len();\n                if bytes.len() > out_cap {{\n                    return 2;\n                }}\n                \
-         std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());\n            }}\n            0\n        }}\n        \
+         match result {{\n        \
+         // SAFETY: Go passes a buffer of `out_cap` bytes and valid `out_len` and `held`.\n        Ok(bytes) => unsafe {{ give(bytes, out, out_cap, out_len, held) }},\n        \
          // SAFETY: Go passes a valid `err`.\n        Err(message) => unsafe {{ fail(err, message) }},\n    }}\n}}",
         proto = e.prototype.as_deref().unwrap_or(&e.name),
         name = f.js_name,
@@ -2227,6 +2259,10 @@ pub fn shadow(m: &Manifest, original: &str) -> String {
         }
         out.push_str("\treturn err\n}\n");
     }
+    out.push_str(
+        "\ntype rustAnythingHeld struct{}\n\nfunc (rustAnythingHeld) Write(p []byte) (int, error) { return len(p), nil }\n\n\
+         func init() {\n\tif mode != \"new\" {\n\t\tport.RustAnythingStdout = rustAnythingHeld{}\n\t}\n}\n",
+    );
     for f in &m.exports {
         let (results, fallible) = results(f);
         let params: Vec<String> = f
@@ -2346,15 +2382,10 @@ pub fn shadow(m: &Manifest, original: &str) -> String {
             want.push(f.params[*i].name.clone());
             got.push(format!("rc{i}"));
         }
-        let hold = if effectful {
-            "\t\t\tquiet, _ := os.OpenFile(os.DevNull, os.O_WRONLY, 0)\n\t\t\tsaved := os.Stdout\n\t\t\tos.Stdout = quiet\n\t\t\tdefer func() { os.Stdout = saved; quiet.Close() }()\n"
-        } else {
-            ""
-        };
         let _ = writeln!(
             out,
             "\tif mode != \"old\" {{\n\t\tfunc() {{\n\t\t\tdefer func() {{\n\t\t\t\tif r := recover(); r != nil {{\n\
-             \t\t\t\t\tcompare(\"{name}\", []any{{\"no panic\"}}, []any{{r}})\n\t\t\t\t}}\n\t\t\t}}()\n{hold}\
+             \t\t\t\t\tcompare(\"{name}\", []any{{\"no panic\"}}, []any{{r}})\n\t\t\t\t}}\n\t\t\t}}()\n\
              \t\t\t{}port.{name}({})\n\t\t\tcompare(\"{name}\", []any{{{}}}, []any{{{}}})\n\t\t}}()\n\t}}\n\t{ret_old}\n}}",
             lhs(&rust_names),
             port_args.join(", "),
@@ -2548,6 +2579,10 @@ func Lookup(id int) (string, error) {
         assert!(s.contains("var ErrNotFound = orig.ErrNotFound"), "{s}");
         assert!(s.contains("func remapErr(err error) error"), "{s}");
         assert!(s.contains("remapErr(n1)"), "{s}");
+        assert!(
+            s.contains("port.RustAnythingStdout = rustAnythingHeld{}"),
+            "a port that prints though the original does not would write to os.Stdout: {s}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

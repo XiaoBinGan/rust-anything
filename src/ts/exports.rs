@@ -373,12 +373,12 @@ fn functions(path: &str, source: &str, declarations: bool) -> Vec<ExportedFn> {
         };
         let params = params(fn_params, doc);
         let code = text(span);
-        let block_body = !matches!(
-            declarator.init,
-            Some(Expression::ArrowFunctionExpression(_))
-        ) || code
-            .split_once("=>")
-            .is_some_and(|(_, body)| body.trim_start().starts_with('{'));
+        let block_body = match &declarator.init {
+            Some(Expression::ArrowFunctionExpression(f)) => {
+                matches!(f.body, oxc_ast::ast::ArrowFunctionBody::FunctionBody(_))
+            }
+            _ => true,
+        };
         let returns = inferred_returns(returns_of(returns, doc), &code, is_generator, block_body);
         let (mutates, prints) = observed_effects(crate::lang::Lang::Ts, &params, &code);
         Some(ExportedFn {
@@ -757,6 +757,18 @@ mod tests {
         assert_eq!(by("quiet").returns, "void");
         assert_eq!(by("arrow").returns, "unknown");
         assert_eq!(by("pure").blocker, None);
+    }
+
+    #[test]
+    fn an_arrow_parameter_default_does_not_decide_the_body() {
+        let found = exported_functions(
+            "d.ts",
+            "export const expr = (s: string, g = () => {}) => s.length\n\
+             export const block = (s: string, g = (x: number) => x) => { g(1) }\n",
+        );
+        let by = |n: &str| found.iter().find(|f| f.name == n).unwrap();
+        assert_eq!(by("expr").returns, "unknown");
+        assert_eq!(by("block").returns, "void");
     }
 
     #[test]

@@ -148,10 +148,10 @@ pub struct DiffOutcome {
     pub batches: Vec<crate::batch_check::BatchDiff>,
 }
 
-/// Stamps a diff of the crate's own port and saves it as `.rust-anything/last-diff.json`, with
-/// the first mismatches only, as `diff` prints it.
-fn keep_last(crate_dir: &Path, outcome: &mut DiffOutcome) {
-    let stamp = crate::state::Stamp::new(crate_dir, "diff");
+/// Stamps a diff of the crate's own port with `port`, the version taken before it ran, and saves
+/// it as `.rust-anything/last-diff.json`, with the first mismatches only, as `diff` prints it.
+fn keep_last(crate_dir: &Path, outcome: &mut DiffOutcome, port: String) {
+    let stamp = crate::state::Stamp::of(port, "diff");
     outcome.schema = Some(stamp.schema);
     outcome.at = Some(stamp.at);
     outcome.port = Some(stamp.port);
@@ -553,23 +553,37 @@ fn discard_recording(path: &Path) -> std::io::Result<&'static str> {
     }
 }
 
-/// Fails, after removing the recording, when `cases.jsonl` holds the value of a secret-looking
-/// environment variable. The file is meant to be committed. Variables whose name or value is not
-/// valid Unicode cannot be searched for as text and are skipped.
-fn refuse_recorded_secrets(cases_path: &Path) -> Result<()> {
+/// Fails when `cases.jsonl` holds the value of a secret-looking environment variable: the file
+/// is meant to be committed. The recording that was there before (`previous`) is put back when it
+/// holds none; else the new one is removed. Variables whose name or value is not valid Unicode
+/// cannot be searched for as text and are skipped.
+fn refuse_recorded_secrets(
+    cases_path: &Path,
+    previous: Option<Vec<u8>>,
+    environment: impl IntoIterator<Item = (String, String)>,
+) -> Result<()> {
     let Ok(cases) = std::fs::read_to_string(cases_path) else {
         return Ok(());
     };
-    let found = recorded_secrets(&cases, unicode_env());
+    let environment: Vec<(String, String)> = environment.into_iter().collect();
+    let found = recorded_secrets(&cases, environment.iter().cloned());
     if found.is_empty() {
         return Ok(());
     }
-    let done = discard_recording(cases_path).with_context(|| {
-        format!(
-            "the recording holds an environment secret and {} could be neither removed nor emptied: delete it by hand",
-            cases_path.display()
-        )
-    })?;
+    let clean_previous = previous.filter(|bytes| {
+        recorded_secrets(&String::from_utf8_lossy(bytes), environment.iter().cloned()).is_empty()
+    });
+    let done = match clean_previous {
+        Some(bytes) if std::fs::write(cases_path, &bytes).is_ok() => {
+            "removed, and the previous recording put back"
+        }
+        _ => discard_recording(cases_path).with_context(|| {
+            format!(
+                "the recording holds an environment secret and {} could be neither removed nor emptied: delete it by hand",
+                cases_path.display()
+            )
+        })?,
+    };
     let listed: Vec<String> = found
         .iter()
         .map(|(name, functions)| format!("{name} (in {})", functions.join(", ")))
@@ -585,25 +599,30 @@ fn refuse_recorded_secrets(cases_path: &Path) -> Result<()> {
 }
 
 pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
+    record_allowing_dropped(opts, 0)
+}
+
+/// [`record`] that may leave out up to `allowed` generated inputs it could not record
+/// (`--allow-dropped N`); `RUST_ANYTHING_ALLOW_DROPPED` raises it. With 0 a recording that lost
+/// an input fails and the previous one is kept.
+pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<RecordOutcome> {
     check_count(opts)?;
     let crate_dir = std::path::absolute(opts.crate_dir)?;
-    // Before recording: a copy left by an interrupted `fuzz` must not be put back over the new
-    // recording later.
-    if let Some(msg) = crate::fuzz::recover_interrupted(&crate_dir)? {
-        eprintln!("{msg}");
-    }
+    let _lock = crate::fuzz::RecordingLock::take_recovered(&crate_dir)?;
     let opts = &RecordOptions {
         crate_dir: &crate_dir,
         ..*opts
     };
     let manifest = Manifest::load(opts.crate_dir)?;
     check_module(opts.module, &manifest)?;
+    let fingerprint = crate::recording::fingerprint(&manifest);
     let Generated {
         cases,
         traps,
         regex_functions,
         nested,
     } = generate_cases(opts, &manifest)?;
+    check_original(opts.module, &manifest)?;
 
     let timed_out_path = opts.crate_dir.join(WORK_DIR).join(TIMED_OUT);
     let _ = std::fs::remove_file(&timed_out_path);
@@ -624,7 +643,7 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     };
     let (inapplicable, dropped): (Vec<DroppedCase>, Vec<DroppedCase>) =
         counted.into_iter().partition(|d| d.kind == INAPPLICABLE);
-    if dropped.len() > allow_dropped() {
+    if dropped.len() > allow_dropped(allowed) {
         restore_recording(&out, previous);
         bail!("{}", dropped_message(generated, &dropped));
     }
@@ -638,10 +657,21 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
             inapplicable.len()
         );
     }
-    refuse_recorded_secrets(&out)?;
+    refuse_recorded_secrets(&out, previous, unicode_env())?;
     let coverage = crate::recording::node_coverage(&coverage_dir, &manifest);
-    crate::recording::save_fingerprint(opts.crate_dir, &manifest, coverage.as_ref())?;
-    add_record_counts(opts.crate_dir, generated, dropped.len(), inapplicable.len());
+    if let Some(fingerprint) = &fingerprint {
+        crate::recording::save_recorded_from(
+            opts.crate_dir,
+            &manifest,
+            fingerprint,
+            coverage.as_ref(),
+            serde_json::json!({
+                "generated": generated,
+                "dropped": dropped.len(),
+                "inapplicable": inapplicable.len(),
+            }),
+        )?;
+    }
     let mut outcome = summarize(opts, &out, traps, regex_functions, coverage)?;
     outcome.nested = nested;
     outcome.pinned = crate::pin::load(opts.crate_dir)?.filter(|_| crate::pin::supported(&manifest));
@@ -651,21 +681,27 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     Ok(outcome)
 }
 
-static ALLOW_DROPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// How many generated inputs `record` may leave out of the recording (`--allow-dropped N`); also
-/// read from `RUST_ANYTHING_ALLOW_DROPPED`. 0 by default: a recording that lost an input fails.
-pub fn set_allow_dropped(n: usize) {
-    ALLOW_DROPPED.store(n, std::sync::atomic::Ordering::Relaxed);
+/// Refuses a recording with no original to run: the unit is not where the manifest says (a
+/// repository cloned or moved since `bridge`), and a driver would record its failure to load it.
+fn check_original(module: Option<&Path>, manifest: &Manifest) -> Result<()> {
+    let unit = manifest.root.join(&manifest.unit);
+    if module.is_none() && matches!(unit.try_exists(), Ok(false)) {
+        bail!(
+            "the original {} is not at {}: there is nothing to record. If the repository moved \
+             or was cloned since `bridge`, run `rust-anything bridge` again from where it is now",
+            manifest.unit,
+            unit.display()
+        );
+    }
+    Ok(())
 }
 
-fn allow_dropped() -> usize {
-    let flag = ALLOW_DROPPED.load(std::sync::atomic::Ordering::Relaxed);
+fn allow_dropped(allowed: usize) -> usize {
     let env = std::env::var("RUST_ANYTHING_ALLOW_DROPPED")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(0);
-    flag.max(env)
+    allowed.max(env)
 }
 
 /// What the drivers left out of the recording: what they counted themselves, or, when a path
@@ -717,30 +753,6 @@ fn dropped_message(generated: usize, dropped: &[DroppedCase]) -> String {
     text
 }
 
-/// Writes `"generated"` and `"dropped"` into the `recorded-from.json` this `record` just saved.
-fn add_record_counts(crate_dir: &Path, generated: usize, dropped: usize, inapplicable: usize) {
-    let path = crate_dir.join(crate::recording::RECORDED_FROM);
-    let Some(mut saved) = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-    else {
-        return;
-    };
-    let lines = std::fs::read_to_string(crate_dir.join(CASES))
-        .map(|t| t.lines().count())
-        .unwrap_or(0);
-    // Only the file `save_fingerprint` wrote for this recording.
-    if saved["cases"].as_u64() != Some(lines as u64) {
-        return;
-    }
-    saved["generated"] = serde_json::json!(generated);
-    saved["dropped"] = serde_json::json!(dropped);
-    saved["inapplicable"] = serde_json::json!(inapplicable);
-    if let Ok(text) = serde_json::to_string_pretty(&saved) {
-        let _ = std::fs::write(&path, text + "\n");
-    }
-}
-
 /// Runs `cases` through the original with the language's driver and writes `cases.jsonl`.
 pub(crate) fn record_with(
     opts: &RecordOptions,
@@ -781,8 +793,10 @@ pub fn record_android(opts: &RecordOptions, device: Option<&str>) -> Result<Reco
         "`--sandbox` runs the original on this machine; it does not apply to `--profile android`"
     );
     check_count(opts)?;
+    let _lock = crate::fuzz::RecordingLock::take_recovered(opts.crate_dir)?;
     let manifest = Manifest::load(opts.crate_dir)?;
     check_module(opts.module, &manifest)?;
+    let fingerprint = crate::recording::fingerprint(&manifest);
     let Generated {
         cases,
         traps,
@@ -791,7 +805,15 @@ pub fn record_android(opts: &RecordOptions, device: Option<&str>) -> Result<Reco
     } = generate_cases(opts, &manifest)?;
     let _ = std::fs::remove_file(opts.crate_dir.join(WORK_DIR).join(TIMED_OUT));
     let out = crate::android_device::record(opts.crate_dir, &manifest, &cases, device)?;
-    crate::recording::save_fingerprint(opts.crate_dir, &manifest, None)?;
+    if let Some(fingerprint) = &fingerprint {
+        crate::recording::save_recorded_from(
+            opts.crate_dir,
+            &manifest,
+            fingerprint,
+            None,
+            serde_json::json!({}),
+        )?;
+    }
     let mut outcome = summarize(opts, &out, traps, regex_functions, None)?;
     outcome.nested = nested;
     Ok(outcome)
@@ -959,10 +981,32 @@ fn transform_flag() -> Option<&'static str> {
 /// source's time (a clone on macOS) would look older than a port written after the library it
 /// came from was built, and `stale_build` would refuse a build that is current.
 pub(crate) fn install(built: &Path, dest: &Path) -> Result<()> {
+    copy_dated(built, dest, std::time::SystemTime::now())
+}
+
+/// [`install`] dated when the build of `crate_dir` that made `built` began (`started`), or when
+/// cargo wrote its `Cargo.lock` if that came later: a source saved while cargo compiled is then
+/// newer than the library, and `stale_build` refuses the library instead of testing the version
+/// before the edit.
+pub(crate) fn install_dated(
+    built: &Path,
+    dest: &Path,
+    crate_dir: &Path,
+    started: std::time::SystemTime,
+) -> Result<()> {
+    let locked = std::fs::metadata(crate_dir.join("Cargo.lock")).and_then(|m| m.modified());
+    let dated = match locked {
+        Ok(at) if at > started => at,
+        _ => started,
+    };
+    copy_dated(built, dest, dated)
+}
+
+fn copy_dated(built: &Path, dest: &Path, at: std::time::SystemTime) -> Result<()> {
     let tmp = dest.with_extension(format!("tmp-{}", std::process::id()));
     std::fs::copy(built, &tmp).with_context(|| format!("copying {}", built.display()))?;
     if let Ok(copy) = std::fs::File::options().write(true).open(&tmp) {
-        let _ = copy.set_modified(std::time::SystemTime::now());
+        let _ = copy.set_modified(at);
     }
     std::fs::rename(&tmp, dest).with_context(|| format!("installing {}", dest.display()))
 }
@@ -1196,6 +1240,7 @@ pub fn build(crate_dir: &Path) -> Result<PathBuf> {
         Kind::CAbi | Kind::Ffi => crate::harness_c::build(crate_dir, &manifest),
         Kind::Napi => {
             let target = crate::cache::target_for(crate_dir)?;
+            let started = std::time::SystemTime::now();
             run(
                 Command::new("cargo")
                     .args(["build", "--release", "--manifest-path"])
@@ -1215,7 +1260,7 @@ pub fn build(crate_dir: &Path) -> Result<PathBuf> {
             .find(|p| p.exists())
             .with_context(|| format!("no native library for `{lib}` in {}", release.display()))?;
             let artifact = crate_dir.join(format!("{lib}.node"));
-            install(&built, &artifact)?;
+            install_dated(&built, &artifact, crate_dir, started)?;
             Ok(artifact)
         }
         Kind::Wasm => {
@@ -1439,6 +1484,7 @@ pub fn bench(opts: &BenchOptions) -> Result<Vec<BenchRow>> {
     if opts.min_ms == 0 {
         bail!("`--min-ms` must be at least 1");
     }
+    let _lock = crate::fuzz::RecordingLock::take_recovered(&std::path::absolute(opts.crate_dir)?)?;
     let resolve_from = opts
         .resolve_from
         .map(|dir| {
@@ -1615,9 +1661,7 @@ fn ignores_key_order(opts: &DiffOptions) -> bool {
 const SHOWN_MISMATCHES: usize = 20;
 
 pub fn diff(opts: &DiffOptions) -> Result<DiffOutcome> {
-    if let Some(msg) = crate::fuzz::recover_interrupted(&std::path::absolute(opts.crate_dir)?)? {
-        eprintln!("{msg}");
-    }
+    let _lock = crate::fuzz::RecordingLock::take_recovered(&std::path::absolute(opts.crate_dir)?)?;
     let mut outcome = diff_full(opts)?;
     outcome.mismatches.truncate(SHOWN_MISMATCHES);
     for b in &mut outcome.batches {
@@ -1628,6 +1672,7 @@ pub fn diff(opts: &DiffOptions) -> Result<DiffOutcome> {
 
 /// Like `diff`, without truncating `mismatches`, so callers can inspect per-function results.
 pub fn diff_full(opts: &DiffOptions) -> Result<DiffOutcome> {
+    let port = crate::state::port_version(opts.crate_dir);
     let mut outcome = located(settle(opts, diff_exact(opts)?)?);
     anyhow::ensure!(
         outcome.total > 0,
@@ -1661,7 +1706,7 @@ pub fn diff_full(opts: &DiffOptions) -> Result<DiffOutcome> {
             }
         }
         outcome.trend = crate::recording::track(opts.crate_dir, outcome.passed, outcome.total);
-        keep_last(opts.crate_dir, &mut outcome);
+        keep_last(opts.crate_dir, &mut outcome, port);
     }
     Ok(outcome)
 }
@@ -1681,6 +1726,7 @@ pub fn per_function_counts(crate_dir: &Path, outcome: &DiffOutcome) -> Result<Fu
 /// Runs `diff_full` and computes [`per_function_counts`] from the exact `cases.jsonl` snapshot
 /// that `diff_full` verified, failing if `cases.jsonl` was modified concurrently.
 pub fn diff_full_with_counts(opts: &DiffOptions) -> Result<(DiffOutcome, FunctionCounts)> {
+    let _lock = crate::fuzz::RecordingLock::take_recovered(&std::path::absolute(opts.crate_dir)?)?;
     let cases_path = opts.crate_dir.join(CASES);
     if !cases_path.exists() {
         bail!(
@@ -1739,13 +1785,16 @@ pub fn diff_android(
 ) -> Result<DiffOutcome> {
     let manifest = Manifest::load(opts.crate_dir)?;
     check_module(opts.module, &manifest)?;
+    let _lock = crate::fuzz::RecordingLock::take_recovered(&std::path::absolute(opts.crate_dir)?)?;
+    let port = crate::state::port_version(opts.crate_dir);
     diff_after(
         opts,
         crate::android_device::diff(opts.crate_dir, &manifest, device, jni_libs)?,
+        port,
     )
 }
 
-fn diff_after(opts: &DiffOptions, exact: DiffOutcome) -> Result<DiffOutcome> {
+fn diff_after(opts: &DiffOptions, exact: DiffOutcome, port: String) -> Result<DiffOutcome> {
     let mut outcome = located(settle(opts, exact)?);
     outcome.mismatches.truncate(SHOWN_MISMATCHES);
     anyhow::ensure!(
@@ -1754,7 +1803,7 @@ fn diff_after(opts: &DiffOptions, exact: DiffOutcome) -> Result<DiffOutcome> {
     );
     if opts.module.is_none() {
         outcome.trend = crate::recording::track(opts.crate_dir, outcome.passed, outcome.total);
-        keep_last(opts.crate_dir, &mut outcome);
+        keep_last(opts.crate_dir, &mut outcome, port);
     }
     Ok(outcome)
 }
@@ -2846,8 +2895,12 @@ pub(crate) fn case_timeout() -> std::time::Duration {
 /// it starts to `RUST_ANYTHING_PROGRESS` and flushes each recorded line. A case that runs past
 /// the time limit (an input that makes the original allocate or loop for ever) stops the driver;
 /// the lines recorded so far are kept, that input is left out, and the driver goes on with the
-/// rest. Returns the inputs left out. With `sandbox`, the repository kept read-only, the driver
-/// runs in a [`crate::process::Sandbox`] that may write only to `work` and its scratch folder.
+/// rest. An input on which the original ends the process with an error status is left out the
+/// same way, and listed as dropped. A new driver first runs again the cases the stopped one ran,
+/// without recording them, so the original's state is what `diff` gives the port when it runs
+/// the recording in one process. Returns the inputs left out by the time limit. With `sandbox`,
+/// the repository kept read-only, the driver runs in a [`crate::process::Sandbox`] that may
+/// write only to `work` and its scratch folder.
 pub(crate) fn record_cases(
     cases: &[Value],
     work: &Path,
@@ -2867,7 +2920,12 @@ pub(crate) fn record_cases(
     let mut dropped = Vec::new();
     let mut start = 0;
     let mut attempt: usize = 0;
+    let mut replay: Vec<Value> = Vec::new();
+    let mut last_failure: Option<(String, String)> = None;
     while start < cases.len() {
+        if crate::mcp::cancelled() {
+            bail!("{what} was stopped: the call was cancelled");
+        }
         attempt += 1;
         let run_dir = if sandbox.is_some() {
             let d = crate::app::temp_dir(&format!("record-{attempt}"))?;
@@ -2879,7 +2937,11 @@ pub(crate) fn record_cases(
         let io_dir = run_dir.as_deref().unwrap_or(work);
         let part = io_dir.join("record-part.jsonl");
         let progress = io_dir.join("record-progress");
-        std::fs::write(&inputs, serde_json::to_string(&cases[start..])?)?;
+        let skip = replay.len();
+        let replayed_lines = recorded.matches('\n').count();
+        let rest = &cases[start..];
+        let given: Vec<&Value> = replay.iter().chain(rest).collect();
+        std::fs::write(&inputs, serde_json::to_string(&given)?)?;
         std::fs::write(&progress, "")?;
         let _ = std::fs::remove_file(&part);
         let mut cmd = command(&inputs, &part)?;
@@ -2905,6 +2967,7 @@ pub(crate) fn record_cases(
         let mut child = cmd
             .spawn()
             .map_err(|e| crate::process::spawn_error(&cmd, what, e))?;
+        let tracked = crate::mcp::track(child.id());
         let spawned_at = Instant::now();
         let mut current: Option<(usize, Instant)> = None;
         let status = loop {
@@ -2919,7 +2982,7 @@ pub(crate) fn record_cases(
             });
             match (started, current) {
                 (Some(i), Some((j, _))) if i == j => {}
-                (Some(i), _) if start.checked_add(i).is_some_and(|idx| idx < cases.len()) => {
+                (Some(i), _) if i < given.len() => {
                     current = Some((i, Instant::now()));
                 }
                 _ => {}
@@ -2942,56 +3005,123 @@ pub(crate) fn record_cases(
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         };
+        drop(tracked);
+        if crate::mcp::cancelled() {
+            if let Some(d) = &run_dir {
+                let _ = std::fs::remove_dir_all(d);
+            }
+            bail!("{what} was stopped: the call was cancelled");
+        }
         let written = std::fs::read_to_string(&part).unwrap_or_default();
         let complete = written.rfind('\n').map_or("", |end| &written[..=end]);
-        recorded.push_str(complete);
+        let own = after_lines(complete, replayed_lines);
+        recorded.push_str(own);
         // A driver writes `N` as it starts input N, and `N invalid` when the arguments do not fit
         // the parameter types the original declares: it cannot be called with them.
         let progress_text = std::fs::read_to_string(&progress).unwrap_or_default();
         if let Some(d) = &run_dir {
             let _ = std::fs::remove_dir_all(d);
         }
-        let reached = progress_text
+        let last_started = progress_text
             .lines()
             .filter_map(|l| l.split_whitespace().next()?.parse::<usize>().ok())
-            .max()
-            .map_or(0, |i| i + 1);
+            .max();
+        let reached = last_started.map_or(0, |i| (i + 1).saturating_sub(skip));
         let invalid: std::collections::BTreeSet<usize> = progress_text
             .lines()
             .filter_map(|l| {
                 let mut words = l.split_whitespace();
                 let index = words.next()?.parse::<usize>().ok()?;
-                (words.next() == Some("invalid")).then_some(index)
+                (words.next() == Some("invalid") && index >= skip).then(|| index - skip)
             })
             .collect();
-        match (status, current) {
+        let stderr_tail = || {
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            let tail: Vec<&str> = stderr.lines().rev().take(25).collect();
+            tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+        };
+        let ran = |upto: usize| {
+            rest[..upto]
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| !invalid.contains(k))
+                .map(|(_, c)| c.clone())
+                .collect::<Vec<_>>()
+        };
+        let stopped_at = match status {
+            Some(_) => last_started.filter(|i| *i < given.len()),
+            None => current.map(|(i, _)| i),
+        };
+        match (status, stopped_at) {
             (Some(status), _) if status.success() => {
-                account_for(&cases[start..], complete, reached, &invalid, &mut dropped);
+                account_for(rest, own, reached, &invalid, &mut dropped);
                 break;
             }
-            (Some(status), _) => {
-                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-                let tail: Vec<&str> = stderr.lines().rev().take(25).collect();
-                bail!(
-                    "{what} failed ({status}):\n{}",
-                    tail.into_iter().rev().collect::<Vec<_>>().join("\n")
-                );
+            (_, Some(i)) if i < skip => bail!(
+                "{what} stopped on a case it had already recorded when it ran the cases before \
+                 input {start} again (that input had stopped it): the original does not do the \
+                 same on the same inputs, so its recording could not go on:\n{}",
+                stderr_tail()
+            ),
+            (Some(status), Some(i)) => {
+                let i = i - skip;
+                let idx = start + i;
+                let lines = own.lines().filter(|l| !l.is_empty()).count();
+                let skipped = invalid.iter().filter(|k| **k < i).count();
+                let failure = stderr_tail();
+                if i == 0
+                    && lines == 0
+                    && !failure.trim().is_empty()
+                    && last_failure
+                        .as_ref()
+                        .is_some_and(|(_, tail)| *tail == failure)
+                {
+                    bail!("{what} failed ({status}):\n{failure}");
+                }
+                if lines + skipped > i {
+                    account_for(&rest[..=i], own, i + 1, &invalid, &mut dropped);
+                    replay.extend(ran(i + 1));
+                } else {
+                    account_for(&rest[..i], own, i, &invalid, &mut dropped);
+                    dropped.push(dropped_case(ENDED, &cases[idx]));
+                    replay.extend(ran(i));
+                }
+                last_failure = Some((status.to_string(), failure));
+                start = idx + 1;
             }
-            (None, Some((i, _))) => {
-                let Some(idx) = start.checked_add(i).filter(|&x| x < cases.len()) else {
-                    bail!("{what} reported out-of-range progress index {i}");
-                };
-                account_for(&cases[start..idx], complete, i, &invalid, &mut dropped);
+            (Some(status), None) => {
+                bail!("{what} failed ({status}):\n{}", stderr_tail());
+            }
+            (None, Some(i)) => {
+                let i = i - skip;
+                let idx = start + i;
+                account_for(&rest[..i], own, i, &invalid, &mut dropped);
                 timed_out.push(cases[idx].clone());
+                replay.extend(ran(i));
                 start = idx + 1;
             }
             (None, None) => bail!("{what} timed out before starting case 0"),
         }
     }
+    if let Some((status, failure)) = last_failure.filter(|_| recorded.is_empty()) {
+        bail!("{what} failed ({status}):\n{failure}");
+    }
     std::fs::write(out, recorded)?;
     std::fs::write(work.join(TIMED_OUT), serde_json::to_string(&timed_out)?)?;
     write_dropped(work, cases.len(), &dropped)?;
     Ok(timed_out)
+}
+
+/// `text` after its first `n` lines.
+fn after_lines(text: &str, n: usize) -> &str {
+    let mut rest = text;
+    for _ in 0..n {
+        match rest.find('\n') {
+            Some(end) => rest = &rest[end + 1..],
+            None => return "",
+        }
+    }
+    rest
 }
 
 /// Inputs the last `record` could not record, other than by the time limit.
@@ -3031,6 +3161,8 @@ fn mostly_threw(cases: usize, errors: usize) -> Option<String> {
 
 pub(crate) const NOT_ENCODED: &str = "not recorded: the driver skipped it (its result could not be encoded as JSON, or the arguments did not decode)";
 const NOT_RUN: &str = "not run: the original ended the run early (exit, abort)";
+const ENDED: &str =
+    "not recorded: the original ended the process with an error status on it (exit, abort)";
 /// Arguments that do not fit the parameter types the original declares (a value out of the range
 /// of its `int`, a non-finite float inside a slice): the original cannot be called with them, so
 /// no behavior is lost. Listed, but not a failure.
@@ -3227,7 +3359,7 @@ pub(crate) fn check_counts(crate_dir: &Path, outcome: &DiffOutcome, what: &str) 
     Ok(())
 }
 
-pub(crate) struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
     pub(crate) fn path(&self) -> &Path {
@@ -3252,9 +3384,7 @@ pub(crate) fn scratch_cwd(cmd: &mut Command) -> Result<Option<Scratch>> {
 
 fn run(cmd: &mut Command, what: &str) -> Result<()> {
     let _scratch = scratch_cwd(cmd)?;
-    let output = cmd
-        .output()
-        .map_err(|e| crate::process::spawn_error(cmd, what, e))?;
+    let output = crate::process::output(cmd, std::time::Duration::MAX)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let tail: Vec<&str> = stderr.lines().rev().take(25).collect();
@@ -4115,6 +4245,186 @@ mod tests {
         );
     }
 
+    /// A driver in `sh` for `record_cases`: input `n` records `{"fn":"f","args":[n],"ok":c}`
+    /// where `c` counts the calls this process made (state the original keeps between calls),
+    /// and a negative `n` ends the process with status 3.
+    #[cfg(unix)]
+    fn counting_driver(
+        inputs: &std::path::Path,
+        part: &std::path::Path,
+    ) -> anyhow::Result<std::process::Command> {
+        let script = r#"i=0; c=0
+for n in $(grep -o '"args":\[[-0-9]*\]' "$1" | sed 's/.*\[//; s/\]//'); do
+  echo $i >> "$RUST_ANYTHING_PROGRESS"
+  if [ "$n" -lt 0 ]; then echo "ended on $n" >&2; exit 3; fi
+  c=$((c+1))
+  echo "{\"fn\":\"f\",\"args\":[$n],\"ok\":$c}" >> "$2"
+  i=$((i+1))
+done"#;
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg(script).arg("sh").arg(inputs).arg(part);
+        Ok(cmd)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_input_that_ends_the_process_is_left_out_and_the_rest_replay_in_one_process() {
+        let work = crate::app::temp_dir("record-ended").unwrap();
+        let out = work.join("cases.jsonl");
+        let cases: Vec<_> = [1, -1, 2, 3]
+            .iter()
+            .map(|n| serde_json::json!({ "fn": "f", "args": [n] }))
+            .collect();
+        let timed_out =
+            super::record_cases(&cases, &work, &out, "sh", None, counting_driver).unwrap();
+        let recorded = std::fs::read_to_string(&out).unwrap();
+        let dropped = super::read_dropped(&work).unwrap();
+        std::fs::remove_dir_all(&work).unwrap();
+        assert!(timed_out.is_empty());
+        assert_eq!(
+            recorded,
+            "{\"fn\":\"f\",\"args\":[1],\"ok\":1}\n\
+             {\"fn\":\"f\",\"args\":[2],\"ok\":2}\n\
+             {\"fn\":\"f\",\"args\":[3],\"ok\":3}\n",
+            "the cases after the restart see the state of the cases before it, as one process \
+             running the recording in order does"
+        );
+        assert_eq!(dropped.1.len(), 1, "{dropped:?}");
+        assert_eq!(dropped.1[0].kind, super::ENDED);
+        assert_eq!(dropped.1[0].input, super::dropped_case("", &cases[1]).input);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_driver_that_ends_on_every_input_fails_with_its_error() {
+        let work = crate::app::temp_dir("record-ended-all").unwrap();
+        let out = work.join("cases.jsonl");
+        let cases: Vec<_> = [-1, -2, -3]
+            .iter()
+            .map(|n| serde_json::json!({ "fn": "f", "args": [n] }))
+            .collect();
+        let err = super::record_cases(&cases, &work, &out, "sh", None, counting_driver)
+            .unwrap_err()
+            .to_string();
+        let one = [serde_json::json!({ "fn": "f", "args": [-1] })];
+        let alone = super::record_cases(&one, &work, &out, "sh", None, counting_driver)
+            .unwrap_err()
+            .to_string();
+        std::fs::remove_dir_all(&work).unwrap();
+        assert!(
+            err.contains("sh failed") && err.contains("ended on"),
+            "{err}"
+        );
+        assert!(
+            alone.contains("sh failed") && alone.contains("ended on -1"),
+            "{alone}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_call_stops_the_record_driver_and_writes_nothing() {
+        let work = crate::app::temp_dir("record-cancelled").unwrap();
+        let out = work.join("cases.jsonl");
+        let started = work.join("started");
+        let cases = [serde_json::json!({ "fn": "f", "args": [1] })];
+        let call = crate::mcp::as_call();
+        let cancel = call.canceller();
+        let watched = started.clone();
+        let canceller = std::thread::spawn(move || {
+            while !watched.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            cancel();
+        });
+        let begun = std::time::Instant::now();
+        let err = super::record_cases(&cases, &work, &out, "sh", None, |_, _| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg("-c")
+                .arg(format!("touch '{}'; sleep 30", started.display()));
+            Ok(cmd)
+        })
+        .unwrap_err()
+        .to_string();
+        canceller.join().unwrap();
+        drop(call);
+        let written = out.exists();
+        std::fs::remove_dir_all(&work).unwrap();
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(
+            begun.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            begun.elapsed()
+        );
+        assert!(!written);
+    }
+
+    #[test]
+    fn a_recording_with_a_secret_puts_the_previous_one_back() {
+        let dir = crate::app::temp_dir("record-secret-back").unwrap();
+        let cases = dir.join("cases.jsonl");
+        let secret = ["EXAMPLE", "1111", "fake"].join("-");
+        let env = || vec![("MY_API_TOKEN".to_string(), secret.clone())];
+        std::fs::write(
+            &cases,
+            format!("{{\"fn\":\"f\",\"args\":[],\"ok\":\"{secret}\"}}\n"),
+        )
+        .unwrap();
+        let previous = b"{\"fn\":\"f\",\"args\":[],\"ok\":\"old\"}\n".to_vec();
+        let err = super::refuse_recorded_secrets(&cases, Some(previous.clone()), env())
+            .unwrap_err()
+            .to_string();
+        let kept = std::fs::read(&cases).unwrap();
+        std::fs::write(
+            &cases,
+            format!("{{\"fn\":\"f\",\"args\":[],\"ok\":\"{secret}\"}}\n"),
+        )
+        .unwrap();
+        let none = super::refuse_recorded_secrets(&cases, None, env());
+        let gone = !cases.exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(err.contains("previous recording put back"), "{err}");
+        assert_eq!(kept, previous);
+        assert!(
+            none.is_err() && gone,
+            "with no previous recording the new one is removed"
+        );
+    }
+
+    #[test]
+    fn a_library_is_dated_when_its_build_started() {
+        let dir = crate::app::temp_dir("install-dated").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        std::fs::write(dir.join("built.so"), b"lib").unwrap();
+        let started = std::time::SystemTime::now();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("src/port.rs"), "pub fn f() {}\n").unwrap();
+        let dest = dir.join("x.node");
+        super::install_dated(&dir.join("built.so"), &dest, &dir, started).unwrap();
+        let newer = super::sources_newer_than(&dir, &dest);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            newer,
+            "a source saved while cargo built is newer than the library it built"
+        );
+    }
+
+    #[test]
+    fn a_diff_is_stamped_with_the_port_it_started_on() {
+        let dir = crate::app::temp_dir("diff-stamp-start").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/port.rs"), "pub fn f() {}\n").unwrap();
+        let checked = crate::state::port_version(&dir);
+        std::fs::write(dir.join("src/port.rs"), "pub fn f() { todo!() }\n").unwrap();
+        let mut outcome = super::DiffOutcome::default();
+        super::keep_last(&dir, &mut outcome, checked.clone());
+        let saved: serde_json::Value = crate::state::load(&dir, crate::state::LAST_DIFF).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(saved["port"], serde_json::json!(checked));
+        assert_eq!(outcome.port.as_deref(), Some(checked.as_str()));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_recording_that_cannot_be_removed_is_emptied() {
@@ -4318,6 +4628,62 @@ assert(round(new Uint8Array([1])) instanceof Uint8Array, 'bytes stay bytes')
         let cases = generate(&f(&[("n", "number")]), 18, &[]);
         let text = serde_json::to_string(&cases).unwrap();
         assert!(text.contains("NaN") && text.contains("-0"));
+    }
+
+    #[test]
+    fn an_android_diff_waits_for_the_recording() {
+        let dir = crate::app::temp_dir("harness-android-lock").unwrap();
+        std::fs::write(
+            dir.join(crate::bridge::MANIFEST),
+            r#"{"schema": "rust-anything/bridge@1", "root": ".", "unit": "src/X.java", "language": "java", "kind": "ffi", "crate_name": "x-rs", "exports": []}"#,
+        )
+        .unwrap();
+        let held = crate::fuzz::RecordingLock::take(&dir).unwrap();
+        let d = dir.clone();
+        let diff = std::thread::spawn(move || {
+            let opts = DiffOptions {
+                crate_dir: &d,
+                module: None,
+                ignore_key_order: false,
+                node_args: &[],
+                float_tolerance: None,
+            };
+            let _ = diff_android(&opts, Some("no-such-device"), None);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let waited = !diff.is_finished();
+        drop(held);
+        diff.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(waited, "the diff read the recording while a record held it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_call_stops_the_driver_it_runs() {
+        let dir = crate::app::temp_dir("harness-run-cancel").unwrap();
+        let started = dir.join("started");
+        let call = crate::mcp::as_call();
+        let cancel = call.canceller();
+        let watched = started.clone();
+        let canceller = std::thread::spawn(move || {
+            while !watched.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            cancel();
+        });
+        let start = std::time::Instant::now();
+        let sh = format!("touch '{}'; sleep 30", started.display());
+        let err = run(Command::new("sh").args(["-c", &sh]), "node").unwrap_err();
+        canceller.join().unwrap();
+        drop(call);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(format!("{err:#}").contains("node failed"), "{err:#}");
     }
 
     #[test]

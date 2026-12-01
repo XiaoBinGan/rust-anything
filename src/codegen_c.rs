@@ -755,7 +755,9 @@ pub fn shadow_c(m: &Manifest) -> String {
             c_prototype(f, &format!("rust_anything_{}", f.name))
         );
         let mut before = String::new();
+        let mut rebase = String::new();
         let mut after = String::new();
+        let mut frees = String::new();
         let mut rust_args = Vec::new();
         for (i, p) in f.params.iter().enumerate() {
             match kind(p) {
@@ -769,9 +771,10 @@ pub fn shadow_c(m: &Manifest) -> String {
                     );
                     let _ = writeln!(
                         after,
-                        "    if ({n} && copy_{n} && memcmp(copy_{n}, {n}, len_{n}) != 0) differ = 1;\n    free(copy_{n});",
+                        "    if ({n} && copy_{n} && memcmp(copy_{n}, {n}, len_{n}) != 0) differ = 1;",
                         n = p.name
                     );
+                    let _ = writeln!(frees, "    free(copy_{});", p.name);
                     rust_args.push(format!("({})copy_{}", native(p), p.name));
                 }
                 CKind::Out => {
@@ -787,6 +790,13 @@ pub fn shadow_c(m: &Manifest) -> String {
                 CKind::OutPtr(t) => {
                     let target = &f.params[t];
                     let base = if kind(target) == CKind::Buffer {
+                        let _ = writeln!(
+                            rebase,
+                            "    if (copy_{n} && copy_{t}) copy_{n} = ({ty})((unsigned char *)copy_{t} + ((const char *)copy_{n} - (const char *){t}));",
+                            n = p.name,
+                            t = target.name,
+                            ty = inner(native(p))
+                        );
                         format!("copy_{}", target.name)
                     } else {
                         target.name.clone()
@@ -869,7 +879,7 @@ pub fn shadow_c(m: &Manifest) -> String {
         };
         let _ = writeln!(
             out,
-            "{prototype} {{\n    int differ = 0;\n{before}{call_original}{call_rust}{compare_ret}{after}\
+            "{prototype} {{\n    int differ = 0;\n{before}{rebase}{call_original}{call_rust}{compare_ret}{after}{frees}\
              \x20   rust_anything_shadow_calls++;\n    if (differ) {{\n\
              \x20       rust_anything_shadow_mismatches++;\n        if (rust_anything_shadow_mismatches <= 10)\n\
              \x20           fprintf(stderr, \"[rust-anything] mismatch in {name}\\n\");\n    }}\n{give}}}\n",
@@ -903,6 +913,82 @@ pub fn cargo_toml(m: &Manifest) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shadow_gives_the_port_a_cursor_into_its_own_copy() {
+        let source = "int adv(char *buf, int size, char **cur) {\n    if (!cur || !*cur) return -1;\n    \
+                      char c = **cur;\n    (*cur)++;\n    return c;\n}\n";
+        let m = Manifest {
+            schema: String::new(),
+            root: std::path::PathBuf::new(),
+            root_written: None,
+            unit: "adv.c".into(),
+            language: crate::lang::Lang::C,
+            kind: crate::bridge::Kind::CAbi,
+            crate_name: "adv-rs".into(),
+            exports: crate::lang::c::exports("adv.c", source),
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            end_state: None,
+        };
+        let shadow = shadow_c(&m);
+        let free = shadow.find("free(copy_buf)").unwrap();
+        let cursor = shadow
+            .find("(const char *)copy_cur - (const char *)copy_buf")
+            .unwrap();
+        assert!(cursor < free, "{shadow}");
+        if !std::process::Command::new("cc")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("rust-anything-c-shadow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("adv.c"), source).unwrap();
+        std::fs::write(dir.join("shadow.c"), &shadow).unwrap();
+        std::fs::write(
+            dir.join("port.c"),
+            "#include <stdlib.h>\nint rust_anything_adv(char *buf, int size, char **cur) {\n    \
+             if (!cur || !*cur) return -1;\n    if (*cur < buf || *cur >= buf + size) abort();\n    \
+             char c = **cur;\n    (*cur)++;\n    return c;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.c"),
+            "#include <stdio.h>\nint adv(char *buf, int size, char **cur);\n\
+             extern long rust_anything_shadow_calls, rust_anything_shadow_mismatches;\n\
+             int main(void) {\n    char b[8] = \"abcdefg\";\n    char *p = b + 2;\n    int r = adv(b, 8, &p);\n    \
+             printf(\"%c %ld %ld %ld\\n\", r, (long)(p - b), rust_anything_shadow_calls, rust_anything_shadow_mismatches);\n    \
+             return 0;\n}\n",
+        )
+        .unwrap();
+        let built = std::process::Command::new("cc")
+            .current_dir(&dir)
+            .args(["-c", "-Dadv=adv__original", "adv.c", "-o", "adv.o"])
+            .status()
+            .unwrap();
+        assert!(built.success());
+        let built = std::process::Command::new("cc")
+            .current_dir(&dir)
+            .args(["main.c", "shadow.c", "port.c", "adv.o", "-o", "app"])
+            .status()
+            .unwrap();
+        assert!(built.success());
+        let out = std::process::Command::new(dir.join("app"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "c 3 1 0\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_pointee() {

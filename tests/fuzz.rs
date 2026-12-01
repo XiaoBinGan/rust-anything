@@ -12,8 +12,6 @@ use std::process::{Child, ExitStatus};
 use rust_anything::bridge::{self, Kind};
 use rust_anything::harness::{self, DiffOptions, RecordOptions};
 
-const CLI: &str = env!("CARGO_BIN_EXE_rust-anything");
-
 /// A TS repository with one file, bridged with napi into `<repo>/rust/unit`.
 fn bridged(name: &str, file: &str, source: &str, port: &str) -> (PathBuf, PathBuf) {
     let repo = std::env::temp_dir().join(format!("rust-anything-{name}-{}", std::process::id()));
@@ -234,7 +232,7 @@ fn fuzz_finds_a_mismatch_the_recording_missed_and_keep_makes_gate_fail() {
     let before = std::fs::read_to_string(dir.join(harness::CASES)).unwrap();
 
     let fuzz = |extra: &[&str]| {
-        let out = Command::new(CLI)
+        let out = common::cli()
             .args(["fuzz", "--seed", "7", "--cases", "100", "--json"])
             .args(extra)
             .arg(&dir)
@@ -329,7 +327,7 @@ fn fuzz_finds_a_mismatch_the_recording_missed_and_keep_makes_gate_fail() {
 
     // Also check the printed line once without --json.
     std::fs::write(dir.join(harness::CASES), &before).unwrap();
-    let raw = Command::new(CLI)
+    let raw = common::cli()
         .args(["fuzz", "--seed", "7", "--cases", "100", "--keep"])
         .arg(&dir)
         .output()
@@ -371,7 +369,7 @@ fn fuzz_finds_a_python_mismatch_the_recording_missed_and_keep_makes_gate_fail() 
     assert!(before.contains("\"kwargs\""), "{before}");
 
     let fuzz = |extra: &[&str]| {
-        let out = Command::new(CLI)
+        let out = common::cli()
             .args(["fuzz", "--seed", "7", "--cases", "100", "--json"])
             .args(extra)
             .arg(&dir)
@@ -484,7 +482,7 @@ fn fuzz_keeps_python_kwargs_cases_with_same_positional_args() {
     harness::build(&dir).unwrap();
     let before = std::fs::read_to_string(dir.join(harness::CASES)).unwrap();
 
-    let out = Command::new(CLI)
+    let out = common::cli()
         .args([
             "fuzz",
             "--seed",
@@ -553,7 +551,7 @@ fn a_fuzz_run_with_no_fresh_cases_says_so_instead_of_reading_like_a_pass() {
     record(&dir, 2);
     harness::build(&dir).unwrap();
     let fuzz = |extra: &[&str]| {
-        Command::new(CLI)
+        common::cli()
             .args(["fuzz", "--seed", "5", "--cases", "3"])
             .args(extra)
             .arg(&dir)
@@ -579,6 +577,62 @@ fn a_fuzz_run_with_no_fresh_cases_says_so_instead_of_reading_like_a_pass() {
     assert_eq!(json["cases"], 0, "{json}");
     assert_eq!(json["failed"], 0, "{json}");
     std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn a_failing_later_round_keeps_the_cases_earlier_rounds_kept() {
+    if !common::have("node") {
+        return;
+    }
+    let marker = std::env::temp_dir().join(format!(
+        "rust-anything-fuzz-later-round-{}.marker",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&marker);
+    let port = format!(
+        "pub fn add(a: f64, b: f64) -> Result<f64, String> {{\n    \
+         static LOOPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();\n    \
+         let marker = std::path::Path::new({marker:?});\n    \
+         if *LOOPS.get_or_init(|| {{ let seen = marker.exists(); let _ = std::fs::write(marker, \"\"); seen }}) {{\n        \
+         loop {{ std::thread::sleep(std::time::Duration::from_secs(1)); }}\n    \
+         }}\n    \
+         Ok(a + b)\n}}\n"
+    );
+    let (repo, dir) = bridged(
+        "fuzz-later-round",
+        "calc.ts",
+        "export function add(a: number, b: number): number {\n  return a + b\n}\n",
+        &port,
+    );
+    record(&dir, 2);
+    harness::build(&dir).unwrap();
+    let recording = dir.join(harness::CASES);
+    let before = std::fs::read_to_string(&recording).unwrap();
+    let out = common::cli()
+        .env("RUST_ANYTHING_COMMAND_TIMEOUT", "5")
+        .args([
+            "fuzz",
+            "--seed",
+            "5",
+            "--cases",
+            "3",
+            "--time",
+            "600",
+            "--keep=all",
+        ])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let after = std::fs::read_to_string(&recording).unwrap();
+    let _ = std::fs::remove_file(&marker);
+    std::fs::remove_dir_all(&repo).unwrap();
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("round 2 failed"), "{stderr}");
+    assert!(
+        after.starts_with(&before) && after.lines().count() > before.lines().count(),
+        "the first round's cases were not kept:\n{stderr}"
+    );
 }
 
 #[test]
@@ -740,7 +794,7 @@ fn a_negative_or_nan_time_names_the_range_and_the_value() {
         (vec!["fuzz", dir_arg, "--time=-1"], "-1"),
         (vec!["fuzz", dir_arg, "--time", "NaN"], "NaN"),
     ] {
-        let out = Command::new(CLI).args(&args).output().unwrap();
+        let out = common::cli().args(&args).output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
         assert!(
@@ -1014,7 +1068,7 @@ fn record_and_fuzz_vary_a_date_inside_a_base64url_json_argument() {
             .replace("]}", "],\"ok\":\"2026-11-25T10:00:00.000Z\"}"),
     )
     .unwrap();
-    let out = Command::new(CLI)
+    let out = common::cli()
         .args(["fuzz", "--seed", "1", "--cases", "30", "--json"])
         .arg(&dir)
         .output()
@@ -1034,6 +1088,7 @@ fn record_and_fuzz_vary_a_date_inside_a_base64url_json_argument() {
 #[cfg(unix)]
 #[test]
 fn ctrl_c_during_fuzz_leaves_the_recording_as_it_was() {
+    use std::os::unix::process::CommandExt as _;
     use std::time::{Duration, Instant};
 
     if !common::have("node") {
@@ -1050,14 +1105,16 @@ fn ctrl_c_during_fuzz_leaves_the_recording_as_it_was() {
     let before = std::fs::read(dir.join(harness::CASES)).unwrap();
 
     let mut child = ChildGuard(Some(
-        Command::new(CLI)
+        common::cli()
             .args(["fuzz", "--time", "600", "--cases", "100", "--seed", "7"])
             .arg(&dir)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .process_group(0)
             .spawn()
             .unwrap(),
     ));
+    let group = format!("-{}", child.child().id());
     let started = Instant::now();
     // Wait until a round has written its fresh cases over the recording.
     while std::fs::read(dir.join(harness::CASES)).unwrap() == before {
@@ -1072,14 +1129,18 @@ fn ctrl_c_during_fuzz_leaves_the_recording_as_it_was() {
         std::thread::sleep(Duration::from_millis(20));
     }
     let status = Command::new("kill")
-        .args(["-INT", &child.child().id().to_string()])
+        .args(["-INT", "--", &group])
         .status()
         .unwrap();
     assert!(status.success());
     child.wait().unwrap();
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &group])
+        .stderr(std::process::Stdio::null())
+        .status();
 
     // The next command that reads the recording puts it back, and says so.
-    let out = Command::new(CLI).arg("diff").arg(&dir).output().unwrap();
+    let out = common::cli().arg("diff").arg(&dir).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         std::fs::read(dir.join(harness::CASES)).unwrap(),

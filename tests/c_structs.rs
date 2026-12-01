@@ -196,7 +196,7 @@ fn bridged(repo: &Path) -> PathBuf {
 }
 
 fn build(dir: &Path) {
-    let built = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let built = common::cli()
         .args(["build", "."])
         .current_dir(dir)
         .output()
@@ -221,7 +221,7 @@ fn diff(dir: &Path) -> harness::DiffOutcome {
 
 #[test]
 fn structs_by_value_and_pointers_into_strings_cross_the_c_bridge() {
-    if !common::have("cc") || common::python().is_none() || !common::have("cargo") {
+    if !common::have("cc") || !common::have("python3") || !common::have("cargo") {
         return;
     }
     let repo = project();

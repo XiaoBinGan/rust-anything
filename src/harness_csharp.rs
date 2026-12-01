@@ -190,6 +190,7 @@ pub fn record(
     cases: &[Value],
     sandbox: Option<&Path>,
 ) -> Result<PathBuf> {
+    let _lock = crate::harness_c::driver_lock(crate_dir)?;
     let driver = prepare(crate_dir, m, false)?;
     let out = crate_dir.join(CASES);
     let pending = crate_dir.join(WORK_DIR).join("recording.jsonl");
@@ -251,6 +252,7 @@ pub fn diff(crate_dir: &Path, m: &Manifest) -> Result<DiffOutcome> {
             crate_dir.display()
         );
     }
+    let _lock = crate::harness_c::driver_lock(crate_dir)?;
     let driver = prepare(crate_dir, m, true)?;
     let out = crate::harness::fresh_result(crate_dir, "diff")?;
     let mut cmd = driver_command(crate_dir, m, &driver, "diff", &cases, &out, 0)?;
@@ -260,6 +262,7 @@ pub fn diff(crate_dir: &Path, m: &Manifest) -> Result<DiffOutcome> {
 
 pub fn bench(crate_dir: &Path, m: &Manifest, min_ms: u64) -> Result<Vec<BenchRow>> {
     let cases = need_cases(crate_dir)?;
+    let _lock = crate::harness_c::driver_lock(crate_dir)?;
     let mut timings = Vec::new();
     for rust in [false, true] {
         let driver = prepare(crate_dir, m, rust)?;
@@ -268,19 +271,21 @@ pub fn bench(crate_dir: &Path, m: &Manifest, min_ms: u64) -> Result<Vec<BenchRow
         } else {
             "bench-original.json"
         });
-        let mut cmd = driver_command(crate_dir, m, &driver, "bench", &cases, &out, min_ms)?;
-        run(&mut cmd, "C# driver (bench)")?;
-        timings.push(serde_json::from_str(&std::fs::read_to_string(&out)?)?);
+        timings.push(crate::harness_c::timings(&out, || {
+            let mut cmd = driver_command(crate_dir, m, &driver, "bench", &cases, &out, min_ms)?;
+            run(&mut cmd, "C# driver (bench)")
+        })?);
     }
     Ok(crate::harness::bench_rows(m, &timings[0], &timings[1]))
 }
 
 pub fn build(crate_dir: &Path, m: &Manifest) -> Result<PathBuf> {
+    let started = std::time::SystemTime::now();
     let lib = crate::harness_c::build(crate_dir, m)?;
     let name = lib.file_name().context("library has no file name")?;
     std::fs::create_dir_all(crate_dir.join("cs"))?;
     let target = crate_dir.join("cs").join(name);
-    crate::harness::install(&lib, &target)?;
+    crate::harness::install_dated(&lib, &target, crate_dir, started)?;
     Ok(target)
 }
 

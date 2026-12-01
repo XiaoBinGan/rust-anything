@@ -5,7 +5,9 @@
 //! cancellation), so it is implemented directly on serde_json instead of pulling in an SDK.
 //!
 //! Each tools/call runs on its own thread, so ping and notifications/cancelled are answered
-//! while a long call runs; one writer thread owns stdout and writes whole lines.
+//! while a long call runs; one writer thread owns stdout and writes whole lines. A cancelled
+//! call has the processes it started killed, and the end of input waits a little for cancelled
+//! calls to stop.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -14,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -26,8 +29,114 @@ pub fn serve() -> Result<()> {
     serve_io(std::io::stdin().lock(), std::io::stdout())
 }
 
-/// In-flight tools/call requests by id, each with its cancelled flag.
-type Running = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+/// In-flight tools/call requests by id, each with its cancellation.
+type Running = Arc<Mutex<HashMap<String, Arc<Cancel>>>>;
+
+/// How long the server, at the end of its input, waits for cancelled calls to stop before it
+/// exits.
+const CANCELLED_GRACE: Duration = Duration::from_secs(5);
+
+/// One tools/call's cancellation: the flag `notifications/cancelled` sets, and the process
+/// groups the call started, which a cancellation kills.
+#[derive(Default)]
+struct Cancel {
+    flag: AtomicBool,
+    groups: Mutex<Vec<u32>>,
+}
+
+impl Cancel {
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        for &pid in lock(&self.groups).iter() {
+            crate::process::kill_group(pid);
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+}
+
+thread_local! {
+    static CURRENT: std::cell::RefCell<Option<Arc<Cancel>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn current() -> Option<Arc<Cancel>> {
+    CURRENT.with(|c| c.borrow().clone())
+}
+
+/// The tools/call this thread runs, to hand to the threads it starts.
+#[derive(Clone)]
+pub(crate) struct Call(Option<Arc<Cancel>>);
+
+pub(crate) fn this_call() -> Call {
+    Call(current())
+}
+
+impl Call {
+    /// Runs `f` on this thread as part of the call: [`cancelled`] and [`track`] see it.
+    pub(crate) fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
+        let before = CURRENT.with(|c| c.replace(self.0.clone()));
+        let out = f();
+        CURRENT.with(|c| *c.borrow_mut() = before);
+        out
+    }
+}
+
+/// Whether the tools/call this thread runs was cancelled: long work checks it and stops.
+pub fn cancelled() -> bool {
+    current().is_some_and(|c| c.is_cancelled())
+}
+
+/// Kills the process group `pid` leads (a child started with `process_group(0)`) when the
+/// tools/call this thread runs is cancelled, at once when it already is, until the guard drops
+/// (after the child was waited for).
+pub fn track(pid: u32) -> Tracked {
+    let Some(cancel) = current() else {
+        return Tracked(None);
+    };
+    lock(&cancel.groups).push(pid);
+    if cancel.is_cancelled() {
+        crate::process::kill_group(pid);
+    }
+    Tracked(Some((cancel, pid)))
+}
+
+/// See [`track`].
+pub struct Tracked(Option<(Arc<Cancel>, u32)>);
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        if let Some((cancel, pid)) = &self.0 {
+            lock(&cancel.groups).retain(|p| p != pid);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn as_call() -> TestCall {
+    let cancel = Arc::new(Cancel::default());
+    CURRENT.with(|c| *c.borrow_mut() = Some(cancel.clone()));
+    TestCall(cancel)
+}
+
+#[cfg(test)]
+pub(crate) struct TestCall(Arc<Cancel>);
+
+#[cfg(test)]
+impl TestCall {
+    pub(crate) fn canceller(&self) -> impl FnOnce() + Send + 'static {
+        let cancel = self.0.clone();
+        move || cancel.cancel()
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestCall {
+    fn drop(&mut self) {
+        CURRENT.with(|c| *c.borrow_mut() = None);
+    }
+}
 
 fn serve_io(input: impl BufRead, output: impl Write + Send + 'static) -> Result<()> {
     let (tx, rx) = std::sync::mpsc::channel::<Value>();
@@ -45,7 +154,7 @@ fn serve_io(input: impl BufRead, output: impl Write + Send + 'static) -> Result<
         Ok(())
     });
     let running = Running::default();
-    let mut workers: Vec<(Arc<AtomicBool>, JoinHandle<()>)> = Vec::new();
+    let mut workers: Vec<(Arc<Cancel>, JoinHandle<()>)> = Vec::new();
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -65,8 +174,8 @@ fn serve_io(input: impl BufRead, output: impl Write + Send + 'static) -> Result<
             }
             Some("notifications/cancelled") => {
                 let key = request["params"]["requestId"].to_string();
-                if let Some(flag) = lock(&running).get(&key) {
-                    flag.store(true, Ordering::SeqCst);
+                if let Some(cancel) = lock(&running).get(&key) {
+                    cancel.cancel();
                 }
             }
             _ => {
@@ -76,9 +185,20 @@ fn serve_io(input: impl BufRead, output: impl Write + Send + 'static) -> Result<
             }
         }
     }
-    for (cancelled, worker) in workers {
-        if !cancelled.load(Ordering::SeqCst) {
+    let (cancelled, live): (Vec<_>, Vec<_>) =
+        workers.into_iter().partition(|(c, _)| c.is_cancelled());
+    for (_, worker) in live {
+        let _ = worker.join();
+    }
+    let deadline = Instant::now() + CANCELLED_GRACE;
+    for (cancel, worker) in cancelled {
+        while !worker.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if worker.is_finished() {
             let _ = worker.join();
+        } else {
+            cancel.cancel();
         }
     }
     let _ = tx.send(Value::Null);
@@ -99,12 +219,13 @@ fn spawn_call(
     request: Value,
     tx: Sender<Value>,
     running: Running,
-) -> (Arc<AtomicBool>, JoinHandle<()>) {
+) -> (Arc<Cancel>, JoinHandle<()>) {
     let key = request["id"].to_string();
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(Cancel::default());
     lock(&running).insert(key.clone(), cancelled.clone());
     let flag = cancelled.clone();
     let worker = std::thread::spawn(move || {
+        CURRENT.with(|c| *c.borrow_mut() = Some(flag.clone()));
         let token = progress_token(&request);
         let name = request["params"]["name"]
             .as_str()
@@ -125,7 +246,7 @@ fn spawn_call(
         if running.get(&key).is_some_and(|f| Arc::ptr_eq(f, &flag)) {
             running.remove(&key);
         }
-        if flag.load(Ordering::SeqCst) {
+        if flag.is_cancelled() {
             return;
         }
         if let Some(token) = &token {
@@ -1062,17 +1183,15 @@ fn call(name: &str, args: &Value) -> Result<Value> {
         match args.get("timeout") {
             None | Some(Value::Null) => Ok(None),
             Some(v) => {
-                // A whole number, or the refusal of one below 1 that `check_timeout` words; a
-                // string or a fraction is the wrong type, not "too small".
-                let secs = match v.as_u64() {
-                    Some(secs) => secs,
-                    None if v.as_i64().is_some() => {
-                        anyhow::bail!("--timeout must be at least 1 second")
+                // A whole number of at least 1; a string or a fraction is the wrong type, not
+                // "too small".
+                match v.as_u64() {
+                    Some(secs) if secs > 0 => Ok(Some(secs)),
+                    _ if v.as_i64().is_some() => {
+                        anyhow::bail!("`timeout` must be at least 1 second, not {v}")
                     }
-                    None => anyhow::bail!("`timeout` must be a whole number of seconds, not {v}"),
-                };
-                app::check_timeout(Some(secs))?;
-                Ok(Some(secs))
+                    _ => anyhow::bail!("`timeout` must be a whole number of seconds, not {v}"),
+                }
             }
         }
     };
@@ -1124,9 +1243,7 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             let ignore_key_order = opt_bool(args, "ignore_key_order")?;
             let pin_clock = opt_bool(args, "pin_clock")?;
             let sandbox = opt_bool(args, "sandbox")?.unwrap_or(false);
-            // A process-wide setting: set it on every call, so one call's allowance never leaks
-            // into the next one on this long-lived server.
-            crate::harness::set_allow_dropped(opt_usize(args, "allow_dropped")?.unwrap_or(0));
+            let allow_dropped = opt_usize(args, "allow_dropped")?.unwrap_or(0);
             let count = opt_usize(args, "count")?.unwrap_or(200);
             let mut inputs = opt_path("inputs")?;
             // Read before the test capture below, which runs the test command and writes files.
@@ -1154,32 +1271,43 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                     "tests_passed": c.tests_passed,
                 }))
             };
-            if let Some(t) = float_tolerance {
-                let mut manifest = bridge::Manifest::load(&crate_dir)?;
-                manifest.float_tolerance = (t > 0.0).then_some(t);
-                manifest.save(&crate_dir)?;
-            }
-            if let Some(on) = ignore_key_order {
-                let mut manifest = bridge::Manifest::load(&crate_dir)?;
-                manifest.ignore_key_order = on;
-                manifest.save(&crate_dir)?;
-            }
-            let helper = match pin_clock {
-                Some(on) => crate::pin::set(&crate_dir, on)?,
-                None => None,
-            };
-            let opts = harness::RecordOptions {
-                crate_dir: &crate_dir,
-                count,
-                inputs: inputs.as_deref(),
-                module: module.as_deref(),
-                resolve_from: resolve_from.as_deref(),
-                node_args: &node_args,
-                sandbox,
-            };
-            let recorded = match profile {
-                Profile::Host => harness::record(&opts)?,
-                Profile::Android => harness::record_android(&opts, device.as_deref())?,
+            let _lock = crate::fuzz::RecordingLock::take_recovered(&crate_dir)?;
+            let settings = crate::recording::Settings::save(&crate_dir)?;
+            let recorded = (|| {
+                if let Some(t) = float_tolerance {
+                    let mut manifest = bridge::Manifest::load(&crate_dir)?;
+                    manifest.float_tolerance = (t > 0.0).then_some(t);
+                    manifest.save(&crate_dir)?;
+                }
+                if let Some(on) = ignore_key_order {
+                    let mut manifest = bridge::Manifest::load(&crate_dir)?;
+                    manifest.ignore_key_order = on;
+                    manifest.save(&crate_dir)?;
+                }
+                let helper = match pin_clock {
+                    Some(on) => crate::pin::set(&crate_dir, on)?,
+                    None => None,
+                };
+                let opts = harness::RecordOptions {
+                    crate_dir: &crate_dir,
+                    count,
+                    inputs: inputs.as_deref(),
+                    module: module.as_deref(),
+                    resolve_from: resolve_from.as_deref(),
+                    node_args: &node_args,
+                    sandbox,
+                };
+                let recorded = match profile {
+                    Profile::Host => harness::record_allowing_dropped(&opts, allow_dropped)?,
+                    Profile::Android => harness::record_android(&opts, device.as_deref())?,
+                };
+                anyhow::Ok((helper, recorded))
+            })();
+            let (helper, recorded) = match recorded {
+                Ok(done) => done,
+                Err(error) => {
+                    return Err(settings.put_back_after(error));
+                }
             };
             let warning = recorded.mostly_threw();
             let mut out = serde_json::to_value(recorded)?;
@@ -1399,6 +1527,8 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             );
             let manifest = bridge::Manifest::load(&crate_dir)?;
             crate::enable::supported(&manifest)?;
+            let _lock = crate::fuzz::RecordingLock::take_recovered(&crate_dir)?;
+            let manifest = bridge::Manifest::load(&crate_dir)?;
             // The recording and the cheat guard first, as `gate` reads them.
             let mut notes =
                 crate::enable::guard(&crate_dir, &manifest, force, !partial && only.is_empty())?;
@@ -1472,7 +1602,7 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                 .iter()
                 .map(|l| serde_json::from_value(json!(l)))
                 .collect::<Result<Vec<crate::lang::Lang>, _>>()
-                .map_err(|e| anyhow::anyhow!("`lang` must name languages: {e}"))?;
+                .map_err(|e| anyhow::anyhow!("`lang` must be language names: {e}"))?;
             serde_json::to_value(crate::selftest::selftest(&crate::selftest::Options {
                 langs: &langs,
                 keep: opt_bool(args, "keep")?.unwrap_or(false),
@@ -1497,18 +1627,7 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             let repo = path("repo")?;
             let timeout_secs = opt_timeout()?;
             let inputs = opt_path("inputs")?;
-            let effect_response = match args.get("effect_response") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(Value::Array(items)) => items
-                    .iter()
-                    .map(|v| {
-                        v.as_str().map(ToString::to_string).ok_or_else(|| {
-                            anyhow::anyhow!("effect_response must be an array of strings")
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?,
-                Some(_) => anyhow::bail!("effect_response must be an array of strings"),
-            };
+            let effect_response = strings("effect_response")?;
             let db_reset = opt_string(args, "db_reset")?;
             let db_dump = opt_string(args, "db_dump")?;
             let name = opt_string(args, "name")?;
@@ -1605,10 +1724,30 @@ fn call(name: &str, args: &Value) -> Result<Value> {
         }
         #[cfg(test)]
         "test_sleep" => {
-            std::thread::sleep(std::time::Duration::from_millis(
-                args["ms"].as_u64().unwrap_or(0),
-            ));
+            let until = Instant::now() + Duration::from_millis(args["ms"].as_u64().unwrap_or(0));
+            while Instant::now() < until && !cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             json!({ "slept": true })
+        }
+        #[cfg(test)]
+        "test_child" => {
+            let _lock = match args["lock"].as_str() {
+                Some(dir) => Some(crate::fuzz::RecordingLock::take(Path::new(dir))?),
+                None => None,
+            };
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", args["sh"].as_str().unwrap_or_default()]);
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+            let mut child = cmd.spawn()?;
+            let tracked = track(child.id());
+            let status = child.wait()?;
+            drop(tracked);
+            if let Some(marker) = args["marker"].as_str() {
+                std::fs::write(marker, "stopped")?;
+            }
+            json!({ "success": status.success() })
         }
         _ => anyhow::bail!("unknown tool `{name}`"),
     })
@@ -2464,6 +2603,163 @@ mod tests {
         }
     }
 
+    /// Input lines, each sent once the file it waits for (if any) exists.
+    struct Gated(std::collections::VecDeque<(Option<PathBuf>, Vec<u8>)>);
+
+    impl std::io::Read for Gated {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some((gate, line)) = self.0.front_mut() else {
+                return Ok(0);
+            };
+            if let Some(gate) = gate.take() {
+                let until = Instant::now() + Duration::from_secs(20);
+                while !gate.exists() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let n = buf.len().min(line.len());
+            buf[..n].copy_from_slice(&line[..n]);
+            line.drain(..n);
+            if line.is_empty() {
+                self.0.pop_front();
+            }
+            Ok(n)
+        }
+    }
+
+    fn serve_lines(lines: &[(Option<&Path>, Value)]) -> (Vec<Value>, Duration) {
+        let input = Gated(
+            lines
+                .iter()
+                .map(|(gate, m)| (gate.map(Path::to_path_buf), format!("{m}\n").into_bytes()))
+                .collect(),
+        );
+        let out = Shared::default();
+        let start = Instant::now();
+        serve_io(std::io::BufReader::new(input), out.clone()).unwrap();
+        let elapsed = start.elapsed();
+        let text = String::from_utf8(lock(&out.0).clone()).unwrap();
+        let messages = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        (messages, elapsed)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_call_has_its_child_killed_and_is_waited_for_at_the_end_of_input() {
+        let dir = std::env::temp_dir().join(format!("ra-mcp-cancel-kill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("stopped");
+        let (messages, elapsed) = serve_lines(&[
+            (
+                None,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "test_child", "arguments": { "sh": "sleep 30", "marker": marker } } }),
+            ),
+            (
+                None,
+                json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 1 } }),
+            ),
+        ]);
+        assert!(elapsed < CANCELLED_GRACE, "{elapsed:?}");
+        assert!(
+            marker.exists(),
+            "the server exited while the cancelled call ran"
+        );
+        assert!(messages.iter().all(|m| m["id"] != 1), "{messages:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_record_waits_for_the_recording_before_it_changes_the_settings() {
+        let dir = crate::app::temp_dir("mcp-record-lock").unwrap();
+        let manifest = r#"{"schema": "rust-anything/bridge@1", "root": ".", "unit": "src/x.ts", "kind": "napi", "crate_name": "x-rs", "exports": []}"#;
+        let path = dir.join(crate::bridge::MANIFEST);
+        std::fs::write(&path, manifest).unwrap();
+        let held = crate::fuzz::RecordingLock::take(&dir).unwrap();
+        let d = dir.clone();
+        let record = std::thread::spawn(move || {
+            let _ = call("record", &json!({ "crate": d, "float_tolerance": 1e-9 }));
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let during = std::fs::read_to_string(&path).unwrap();
+        drop(held);
+        record.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(during, manifest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_call_lets_go_of_the_recording_lock() {
+        let dir = std::env::temp_dir().join(format!("ra-mcp-cancel-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::bridge::MANIFEST), "{}").unwrap();
+        let started = dir.join("started");
+        let sh = format!("touch '{}'; sleep 30", started.display());
+        let (messages, elapsed) = serve_lines(&[
+            (
+                None,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "test_child", "arguments": { "sh": sh, "lock": dir } } }),
+            ),
+            (
+                Some(&started),
+                json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 1 } }),
+            ),
+            (
+                None,
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "test_child", "arguments": { "sh": "true", "lock": dir } } }),
+            ),
+        ]);
+        assert!(elapsed < CANCELLED_GRACE, "{elapsed:?}");
+        let second = messages
+            .iter()
+            .find(|m| m["id"] == 2)
+            .expect("call 2 answered");
+        assert_eq!(
+            second["result"]["structuredContent"]["success"], true,
+            "{second}"
+        );
+        assert!(messages.iter().all(|m| m["id"] != 1), "{messages:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bad_timeout_effect_response_or_selftest_lang_is_invalid_arguments() {
+        let cases = [
+            ("app_record", json!({ "repo": ".", "timeout": 0 })),
+            ("app_replay", json!({ "repo": ".", "timeout": -1 })),
+            ("app_drift", json!({ "repo": ".", "timeout": 0 })),
+            (
+                "app_record",
+                json!({ "repo": ".", "effect_response": "GET /x=201" }),
+            ),
+            (
+                "app_record",
+                json!({ "repo": ".", "effect_response": ["GET /x=201", 42] }),
+            ),
+            ("selftest", json!({ "lang": ["klingon"] })),
+            ("selftest", json!({ "lang": "python" })),
+        ];
+        let mut wrong = Vec::new();
+        for (tool, arguments) in cases {
+            let response = handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": tool, "arguments": arguments } }))
+            .unwrap();
+            let s = &response["result"]["structuredContent"];
+            if s["code"] != "invalid_arguments" || s["retryable"] != false {
+                wrong.push(format!("{tool} {arguments}: {s}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn answers_ping_during_a_slow_call_and_honors_cancel() {
         let input = [
@@ -2630,7 +2926,7 @@ mod tests {
                 let err = call(tool, &json!({ "repo": dir, "timeout": timeout })).unwrap_err();
                 let msg = format!("{err:#}");
                 assert!(
-                    msg.contains("--timeout") && msg.contains("1 second"),
+                    msg.contains("`timeout`") && msg.contains("1 second"),
                     "{tool} with {timeout}: {msg}"
                 );
             }
@@ -2680,8 +2976,13 @@ mod tests {
         assert!(refused(json!({ "only": "no-op-port" })).contains("only"));
         assert!(refused(json!({ "keep": "yes" })).contains("keep"));
         assert!(refused(json!({ "strict": 1 })).contains("strict"));
-        assert!(refused(json!({ "lang": ["klingon"] })).contains("`lang` must name languages"));
-        assert!(refused(json!({ "lang": ["go"] })).contains("no built-in original for Go"));
+        assert!(refused(json!({ "lang": ["klingon"] })).contains("`lang` must be language names"));
+        // The wording depends on whether `go` is on PATH; both say Go has no built-in original.
+        let go = refused(json!({ "lang": ["go"] }));
+        assert!(
+            go.contains("Go") && go.contains("no built-in original"),
+            "{go}"
+        );
         assert!(call("bench", &json!({ "crate": ".", "min_ms": -5 })).is_err());
         assert!(call("report", &json!({ "crate": ".", "min_ms": "100" })).is_err());
         assert!(call("diff", &json!({ "crate": ".", "float_tolerance": "1e-9" })).is_err());

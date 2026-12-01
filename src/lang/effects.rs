@@ -302,6 +302,13 @@ pub fn blank(lang: Lang, code: &str) -> String {
             let end = code[i + 2..].find("*/").map_or(b.len(), |p| i + 2 + p + 2);
             blank_range(&mut out, i, end);
             i = end;
+        } else if lang == Lang::Ts
+            && c == b'/'
+            && regex_can_start(&out[..i])
+            && let Some(end) = regex_end(b, i)
+        {
+            blank_range(&mut out, i + 1, end - 1);
+            i = end;
         } else if lang == Lang::Powershell && rest.starts_with(b"<#") {
             let end = code[i + 2..].find("#>").map_or(b.len(), |p| i + 2 + p + 2);
             blank_range(&mut out, i, end);
@@ -356,6 +363,68 @@ pub fn blank(lang: Lang, code: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether a `/` after `before` (already blanked) starts a JS regular expression literal rather
+/// than a division.
+fn regex_can_start(before: &[u8]) -> bool {
+    let text = before.trim_ascii_end();
+    let Some(&last) = text.last() else {
+        return true;
+    };
+    if last.is_ascii_alphanumeric() || matches!(last, b'_' | b'$') {
+        let word_start = text
+            .iter()
+            .rposition(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$')))
+            .map_or(0, |p| p + 1);
+        return matches!(
+            &text[word_start..],
+            b"return"
+                | b"typeof"
+                | b"instanceof"
+                | b"in"
+                | b"of"
+                | b"new"
+                | b"delete"
+                | b"void"
+                | b"throw"
+                | b"case"
+                | b"do"
+                | b"else"
+                | b"yield"
+                | b"await"
+        );
+    }
+    if text.ends_with(b"++") || text.ends_with(b"--") {
+        return false;
+    }
+    if last == b'!'
+        && text[..text.len() - 1]
+            .last()
+            .is_some_and(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b')' | b']'))
+    {
+        return false;
+    }
+    b"(,=:[!&|?{};+-*%<>~^".contains(&last)
+}
+
+/// The byte after the closing `/` of the regular expression literal opened at `open`, or `None`
+/// when the line ends first.
+fn regex_end(b: &[u8], open: usize) -> Option<usize> {
+    let mut j = open + 1;
+    let mut class = false;
+    while j < b.len() {
+        match b[j] {
+            b'\n' => return None,
+            b'\\' => j += 1,
+            b'[' => class = true,
+            b']' => class = false,
+            b'/' if !class => return Some(j + 1),
+            _ => {}
+        }
+        j += 1;
+    }
+    None
 }
 
 /// Where the interpolation that starts at `at` inside the string literal opened at `open` ends
@@ -604,7 +673,7 @@ fn mutated_param(lang: Lang, params: &[&str], code: &str) -> Option<String> {
         }
         // `del p[0]`, `delete p.x`, `unset($p[0])`
         for pat in [format!("del {needle}"), format!("delete {needle}")] {
-            if hay.contains(&pat) {
+            if find_all(&hay, &pat).any(|at| !hay[at + pat.len()..].starts_with(is_ident)) {
                 return found("deletes from it".into());
             }
         }
@@ -1439,5 +1508,62 @@ mod tests {
             Lang::Python,
             "def f():\n    return None\n"
         ));
+    }
+
+    #[test]
+    fn a_regex_literal_does_not_open_a_comment_or_a_string() {
+        let cases = [
+            "function f(s){ const re = /\\/*$/; return s.replace(re, '') + process.env.HOME }",
+            "function f(s){ return s.split(/[/*]/).join(process.env.SEP) }",
+            "function f(s){ if (/'/.test(s)) return 1; return process.env.HOME }",
+            "function f(s){ return typeof s === 'string' && /\\/*/.test(s) ? process.env.A : '' }",
+            "function f(x: number | undefined) { return x! / Number(process.env.N) / 2 }",
+            "function f(s){ if (!/x/.test(s)) return 1; return process.env.HOME }",
+        ];
+        for code in cases {
+            let why = reason(Lang::Ts, &["s"], code);
+            assert!(
+                why.as_deref().is_some_and(|w| w.contains("environment")),
+                "{code}: {why:?}"
+            );
+        }
+        assert_eq!(
+            reason(
+                Lang::Ts,
+                &["a"],
+                "function f(a){ return a / 2 + 1 / /* process.env.X */ 3 }"
+            ),
+            None
+        );
+        assert_eq!(
+            reason(
+                Lang::Ts,
+                &["s"],
+                "function f(s){ return /process.env.X/.test(s) }"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn deleting_from_another_name_is_not_a_mutation() {
+        for code in [
+            "function f(a){ const aa = {...a}; delete aa.x; return aa }",
+            "function f(a){ const o = {...a}; delete o.a; return o }",
+        ] {
+            assert_eq!(reason(Lang::Ts, &["a"], code), None, "{code}");
+        }
+        assert!(
+            reason(Lang::Ts, &["a"], "function f(a){ delete a.x; return 1 }")
+                .is_some_and(|w| w.contains("deletes"))
+        );
+        assert_eq!(
+            reason(
+                Lang::Python,
+                &["d"],
+                "def f(d):\n    dd = dict(d)\n    del dd['k']\n    return dd"
+            ),
+            None
+        );
     }
 }

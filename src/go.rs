@@ -309,6 +309,40 @@ pub fn task(crate_dir: &Path, pick: &Pick, command: &[String]) -> String {
     )
 }
 
+fn waiting_for_port(
+    function: &str,
+    port: &Path,
+    task: &Path,
+    agent: Option<&str>,
+    turns: usize,
+) -> (Vec<String>, String) {
+    match agent {
+        None => (
+            Vec::new(),
+            format!(
+                "Port `{function}` in {} as {} says (or pass --agent claude), then run the same \
+                 `rust-anything go` again.",
+                port.display(),
+                task.display()
+            ),
+        ),
+        Some(agent) => (
+            vec![format!(
+                "{} still has `todo!`, `unimplemented!` or functions that only panic after {} \
+                 of `{agent}`",
+                port.display(),
+                crate::report::count(turns, "turn")
+            )],
+            format!(
+                "Finish `{function}` in {} as {} says, then run the same `rust-anything go` \
+                 again (a higher `--rounds` gives `{agent}` more turns).",
+                port.display(),
+                task.display()
+            ),
+        ),
+    }
+}
+
 /// The agent's command line: `claude` and `codex` run headless with edits allowed in the crate;
 /// anything else runs as given, reading the prompt on stdin.
 pub fn agent_command(agent: &str) -> Result<Command> {
@@ -402,6 +436,7 @@ pub fn go(opts: &Options) -> Result<Outcome> {
         );
     }
     let manifest = Manifest::load(&crate_dir)?;
+    let mut _lock = Some(crate::fuzz::RecordingLock::take_recovered(&crate_dir)?);
 
     let cases = crate_dir.join(crate::harness::CASES);
     let stale = crate::recording::stale(&crate_dir, &manifest);
@@ -528,19 +563,20 @@ pub fn go(opts: &Options) -> Result<Outcome> {
         if need_port {
             let Some(agent) = opts.agent.filter(|_| round < rounds) else {
                 say(&mut steps, format!("wrote {}", task_path.display()));
+                let (failed, next) = waiting_for_port(
+                    &pick.function,
+                    &crate_dir.join("src/port.rs"),
+                    &task_path,
+                    opts.agent.filter(|_| round > 0),
+                    round,
+                );
                 return Ok(outcome(
                     Stage::WaitingForPort,
                     steps,
                     None,
                     None,
-                    Vec::new(),
-                    format!(
-                        "Port `{}` in {} as {} says (or pass --agent claude), then run the same \
-                         `rust-anything go` again.",
-                        pick.function,
-                        crate_dir.join("src/port.rs").display(),
-                        task_path.display()
-                    ),
+                    failed,
+                    next,
                 ));
             };
             round += 1;
@@ -550,11 +586,13 @@ pub fn go(opts: &Options) -> Result<Outcome> {
             );
             let mut cmd = agent_command(agent)?;
             cmd.current_dir(&crate_dir).stdout(std::io::stderr());
+            _lock = None;
             let status = crate::process::status_with_input(
                 &mut cmd,
                 prompt.as_bytes(),
                 crate::process::TESTS,
             )?;
+            _lock = Some(crate::fuzz::RecordingLock::take_recovered(&crate_dir)?);
             if !status.success() {
                 bail!("`{agent}` failed ({status})");
             }
@@ -1524,6 +1562,24 @@ mod tests {
     fn crate_names_follow_the_function() {
         assert_eq!(crate_name("fuzzyScore"), "fuzzy-score-rs");
         assert_eq!(crate_name("dedupe_names"), "dedupe-names-rs");
+    }
+
+    #[test]
+    fn waiting_for_the_port_after_agent_turns_does_not_ask_for_an_agent() {
+        let port = Path::new("rust/fx-rs/src/port.rs");
+        let task = Path::new("rust/fx-rs/TASK.md");
+        let (failed, next) = waiting_for_port("fx", port, task, None, 0);
+        assert!(failed.is_empty());
+        assert!(next.contains("--agent claude"), "{next}");
+        let (failed, next) = waiting_for_port("fx", port, task, Some("claude"), 3);
+        assert!(!next.contains("pass --agent"), "{next}");
+        assert!(next.contains("--rounds"), "{next}");
+        assert_eq!(failed.len(), 1);
+        assert!(
+            failed[0].contains("after 3 turns of `claude`"),
+            "{}",
+            failed[0]
+        );
     }
 
     #[test]

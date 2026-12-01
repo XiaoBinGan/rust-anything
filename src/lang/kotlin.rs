@@ -657,38 +657,8 @@ impl MutableState {
                         }
                     }
                 }
-                "object_declaration" => {
-                    let Some(object) = child
-                        .child_by_field_name("name")
-                        .map(|n| text(n, source).to_string())
-                    else {
-                        continue;
-                    };
-                    for member in named_children(child) {
-                        if member.kind() != "class_body" {
-                            continue;
-                        }
-                        for field in named_children(member) {
-                            if field.kind() != "property_declaration" || !is_var(field, source) {
-                                continue;
-                            }
-                            let Some(field_name) = declared_name(field, source) else {
-                                continue;
-                            };
-                            vars.push(MutVar {
-                                qualified: format!("{object}.{field_name}"),
-                                name: field_name.clone(),
-                                owner: Some(object.clone()),
-                            });
-                            if let Some(pkg) = package {
-                                vars.push(MutVar {
-                                    qualified: format!("{pkg}.{object}.{field_name}"),
-                                    name: String::new(),
-                                    owner: Some(object.clone()),
-                                });
-                            }
-                        }
-                    }
+                "object_declaration" | "class_declaration" => {
+                    object_state(child, source, package, &mut vars);
                 }
                 _ => {}
             }
@@ -860,13 +830,72 @@ fn is_declaration_name(node: Node<'_>) -> bool {
     }
 }
 
+fn object_state(container: Node<'_>, source: &str, package: Option<&str>, vars: &mut Vec<MutVar>) {
+    let object = matches!(container.kind(), "object_declaration" | "companion_object")
+        .then(|| object_path(container, source))
+        .flatten();
+    let class = (container.kind() == "companion_object")
+        .then(|| container.parent().and_then(|b| b.parent()))
+        .flatten()
+        .and_then(|c| object_path(c, source));
+    for member in named_children(container) {
+        if member.kind() != "class_body" {
+            continue;
+        }
+        for item in named_children(member) {
+            match item.kind() {
+                "property_declaration" if is_var(item, source) => {
+                    let (Some(object), Some(field)) = (&object, declared_name(item, source)) else {
+                        continue;
+                    };
+                    let mut paths = vec![object.clone()];
+                    paths.extend(class.clone());
+                    for path in paths {
+                        vars.push(MutVar {
+                            qualified: format!("{path}.{field}"),
+                            name: field.clone(),
+                            owner: Some(object.clone()),
+                        });
+                        if let Some(pkg) = package {
+                            vars.push(MutVar {
+                                qualified: format!("{pkg}.{path}.{field}"),
+                                name: String::new(),
+                                owner: Some(object.clone()),
+                            });
+                        }
+                    }
+                }
+                "object_declaration" | "companion_object" | "class_declaration" => {
+                    object_state(item, source, package, vars);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn object_path(node: Node<'_>, source: &str) -> Option<String> {
+    let own = match (node.kind(), node.child_by_field_name("name")) {
+        ("object_declaration" | "class_declaration", Some(name)) => text(name, source).to_string(),
+        ("companion_object", Some(name)) => text(name, source).to_string(),
+        ("companion_object", None) => "Companion".to_string(),
+        _ => return None,
+    };
+    match node
+        .parent()
+        .filter(|p| p.kind() == "class_body")
+        .and_then(|b| b.parent())
+    {
+        Some(outer) => Some(format!("{}.{own}", object_path(outer, source)?)),
+        None => Some(own),
+    }
+}
+
 /// The `object` a container declares its functions in, when it is one: `object Config { fun f() }`
 /// reaches `Config`'s own `var`s by bare name.
-fn owner_of<'s>(container: Node<'_>, source: &'s str) -> Option<&'s str> {
+fn owner_of(container: Node<'_>, source: &str) -> Option<String> {
     match container.kind() {
-        "object_declaration" | "companion_object" => container
-            .child_by_field_name("name")
-            .map(|n| text(n, source)),
+        "object_declaration" | "companion_object" => object_path(container, source),
         _ => None,
     }
 }
@@ -1064,7 +1093,7 @@ fn collect(
             blocker = super::reads_singleton(&calls);
         }
         if blocker.is_none() {
-            blocker = state.touched_by(function, source, owner_of(container, source));
+            blocker = state.touched_by(function, source, owner_of(container, source).as_deref());
         }
         if blocker.is_none() {
             let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
@@ -1223,7 +1252,11 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
                                     collect(
                                         decl,
                                         source,
-                                        &owner(text(nested, source)),
+                                        &owner(&format!(
+                                            "{}${}",
+                                            text(name, source),
+                                            text(nested, source)
+                                        )),
                                         path,
                                         false,
                                         &state,
@@ -1698,5 +1731,51 @@ fun anyLen(xs: List<*>): Int = xs.size
             None
         );
         assert_eq!(jvm_name("package text\n\nfun f() = 1\n"), None);
+    }
+
+    #[test]
+    fn a_companion_or_nested_object_var_is_state() {
+        let source = "package a\n\
+             \n\
+             class Counter {\n\
+             companion object {\n\
+             var n = 0\n\
+             @JvmStatic fun next(): Int { n = n + 1; return n }\n\
+             }\n\
+             object Inner {\n\
+             var c = 0\n\
+             @JvmStatic fun bump(): Int { c = c + 1; return c }\n\
+             }\n\
+             }\n\
+             object Top {\n\
+             var t = 0\n\
+             @JvmStatic fun tick(): Int { t = t + 1; return t }\n\
+             @JvmStatic fun peek(): Int = Counter.n + Counter.Inner.c\n\
+             }\n";
+        let fns = exports("src/a/Counter.kt", source);
+        let blocker = |n: &str| {
+            fns.iter()
+                .find(|f| f.name == n)
+                .and_then(|f| f.blocker.clone())
+        };
+        for name in ["tick", "next", "bump", "peek"] {
+            assert!(blocker(name).is_some(), "{name}: {fns:?}");
+        }
+    }
+
+    #[test]
+    fn a_nested_object_lives_on_its_binary_jvm_class() {
+        let source = "package a\n\
+             \n\
+             class Counter {\n\
+             object Inner {\n\
+             @JvmStatic fun twice(x: Int): Int = x * 2\n\
+             }\n\
+             }\n";
+        let fns = exports("src/a/Counter.kt", source);
+        assert_eq!(
+            receiver(&fns[0]),
+            ("a.Counter$Inner".to_string(), "twice".to_string())
+        );
     }
 }

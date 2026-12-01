@@ -218,16 +218,60 @@ fn py_out(f: &PortFn) -> &'static str {
 /// A port's `Err("KeyError: missing")` raises that built-in exception type with the message, and
 /// so does any other built-in exception's name (`Err("FileNotFoundError: x")`). The original's own
 /// classes go by their dotted path, `Err("sqlparse.exceptions.SQLParseError: x")`: the module is
-/// imported and the class raised, so the caller (and `diff`) sees the class the original raises.
+/// imported and the class raised, so the caller (and `diff`) sees the class the original raises,
+/// also when its constructor takes other arguments than the message (`ParseError(position, token)`).
 /// Anything else, or a name that is not an `Exception` subclass, is a `ValueError` with the whole
 /// message. Panics become `PanicException`.
 const PY_ERROR: &str = r#"
 fn error(message: String) -> PyErr {
     use pyo3::exceptions as e;
     const ORIGINAL_PACKAGES: &[&str] = &ORIGINAL_PACKAGES_LIST;
+    /// The class made without running its `__init__`, for a constructor that takes other arguments
+    /// than the message (or none): `__new__` keeps the message as the exception's `args`. A class
+    /// whose own `__str__` reads what its `__init__` would have set is raised through a subclass of
+    /// the same name and module that prints the message, so `except` on the class still catches it.
+    fn without_init<'py>(
+        py: Python<'py>,
+        class: &Bound<'py, pyo3::types::PyType>,
+        text: &str,
+    ) -> Option<Bound<'py, PyAny>> {
+        let builtins = py.import("builtins").ok()?;
+        let base_str = builtins.getattr("BaseException").ok()?.getattr("__str__").ok()?;
+        let target = if class.getattr("__str__").ok()?.is(&base_str) {
+            class.clone()
+        } else {
+            let attrs = pyo3::types::PyDict::new(py);
+            attrs.set_item("__str__", &base_str).ok()?;
+            for key in ["__module__", "__qualname__", "__doc__"] {
+                attrs.set_item(key, class.getattr(key).ok()?).ok()?;
+            }
+            builtins
+                .getattr("type")
+                .ok()?
+                .call1((class.name().ok()?, (class,), attrs))
+                .ok()?
+                .cast_into::<pyo3::types::PyType>()
+                .ok()?
+        };
+        let value = target.call_method1("__new__", (&target, text)).ok()?;
+        // A `__new__` of the class's own may hand back another object: leave that one alone.
+        if !value.is_instance(class).ok()? {
+            return None;
+        }
+        // It may also drop its arguments: the message goes in `args` either way, through
+        // `BaseException.args` itself, since the class may override `__setattr__`.
+        builtins
+            .getattr("BaseException")
+            .ok()?
+            .getattr("args")
+            .ok()?
+            .call_method1("__set__", (&value, (text,)))
+            .ok()?;
+        Some(value)
+    }
     /// `Err("Kind: text")` for a `Kind` the match below does not know: a built-in exception's name or
-    /// `package.module.Class`, called with the text. None when it names no `Exception` subclass or the
-    /// class cannot be made from the text alone (its constructor takes more arguments).
+    /// `package.module.Class`, called with the text, or made without its `__init__` when that takes
+    /// other arguments. None when it names no `Exception` subclass or no instance can be made.
     fn named_error(kind: &str, text: &str) -> Option<PyErr> {
         Python::attach(|py| {
             // Each dotted part must be a Python identifier, by Python's own rules (`str.isidentifier`).
@@ -257,10 +301,10 @@ fn error(message: String) -> PyErr {
             if !class.is_subclass_of::<pyo3::exceptions::PyException>().ok()? {
                 return None;
             }
-            let value = class.call1((text,)).ok()?;
-            if !value.is_instance(&class).ok()? {
-                return None;
-            }
+            let value = match class.call1((text,)) {
+                Ok(value) if value.is_instance(&class).ok()? => value,
+                _ => without_init(py, &class, text)?,
+            };
             Some(PyErr::from_value(value))
         })
     }
@@ -976,8 +1020,10 @@ fn py_string_value(obj: &Bound<'_, PyAny>) -> Result<Value, String> {
         .map_err(|e| e.to_string())?
         .as_bytes();
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .collect();
     Ok(json!({"$utf16": units}))
 }
@@ -1464,14 +1510,21 @@ impl Num {
         }
     }
 
-    /// Python's `max(a, b, ...)`: the first value no later value is greater than.
-    pub fn max(values: &[Self]) -> Self {
-        values[1..].iter().fold(values[0], |m, &x| if x > m { x } else { m })
+    /// Python's `max(a, b, ...)`: the first value no later value is greater than;
+    /// `ValueError` for no values.
+    pub fn max(values: &[Self]) -> Result<Self, String> {
+        let (&first, rest) = values
+            .split_first()
+            .ok_or_else(|| "ValueError: max() iterable argument is empty".to_string())?;
+        Ok(rest.iter().fold(first, |m, &x| if x > m { x } else { m }))
     }
 
-    /// Python's `min(a, b, ...)`.
-    pub fn min(values: &[Self]) -> Self {
-        values[1..].iter().fold(values[0], |m, &x| if x < m { x } else { m })
+    /// Python's `min(a, b, ...)`; `ValueError` for no values.
+    pub fn min(values: &[Self]) -> Result<Self, String> {
+        let (&first, rest) = values
+            .split_first()
+            .ok_or_else(|| "ValueError: min() iterable argument is empty".to_string())?;
+        Ok(rest.iter().fold(first, |m, &x| if x < m { x } else { m }))
     }
 }
 
@@ -1831,5 +1884,41 @@ mod tests {
             "{lib}"
         );
         assert!(!lib.contains("serde_json::to_value"), "{lib}");
+    }
+
+    #[test]
+    fn max_and_min_of_no_values_raise_value_error_instead_of_panicking() {
+        let dir = std::env::temp_dir().join(format!("rust-anything-pynum-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("pynum.rs"), PYNUM_RS).unwrap();
+        std::fs::write(
+            dir.join("main.rs"),
+            "mod pynum;\nuse pynum::Num;\nfn main() {\n    \
+             assert_eq!(Num::max(&[]).unwrap_err(), \"ValueError: max() iterable argument is empty\");\n    \
+             assert_eq!(Num::min(&[]).unwrap_err(), \"ValueError: min() iterable argument is empty\");\n    \
+             assert!(matches!(Num::max(&[Num::Int(1), Num::Float(2.5)]), Ok(Num::Float(x)) if x == 2.5));\n    \
+             assert!(matches!(Num::min(&[Num::Int(1), Num::Float(2.5)]), Ok(Num::Int(1))));\n}\n",
+        )
+        .unwrap();
+        let bin = dir.join("pynum-check");
+        let compiled = std::process::Command::new("rustc")
+            .args(["--edition=2024", "-o"])
+            .arg(&bin)
+            .arg(dir.join("main.rs"))
+            .output()
+            .expect("rustc must run");
+        assert!(
+            compiled.status.success(),
+            "compiling PYNUM_RS failed:\n{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let ran = std::process::Command::new(&bin).output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
     }
 }

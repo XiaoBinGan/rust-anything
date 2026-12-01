@@ -53,8 +53,10 @@ changing `gate`, and never make it quiet: off (`--held-out-cases 0`), skipped (`
 tested for TS/JS napi ports) and "nothing new to try" are printed as such, and inputs that were
 generated but not one recorded fail. A zero-case diff reads as a pass. The check puts its cases
 into `cases.jsonl` and puts the recording back, so `fuzz` and `held-out` take a per-crate lock
-(`.rust-anything/recording.lock`); `diff` and `record` do not, so do not run them on a crate
-while its gate is in its held-out step. The port's run is stopped after twelve case timeouts
+(`.rust-anything/recording.lock`). `record`, `diff`, `bench`, `gate`, `report`, `enable` and `go`
+take it too, so one of them started while a gate is in its held-out step waits for the recording
+to be put back instead of reading the step's cases. `go` lets go of it while its agent runs, since
+the agent runs `diff` and `gate` itself. The port's run is stopped after twelve case timeouts
 (two minutes by default), so a port that loops on an unseen input fails the check. A test that
 needs the draw to reach one region (a planted port that differs only where all three arguments are
 above 1) pins `--held-out-seed`: a seed from the clock missed that region in 32 of 20,000 draws.

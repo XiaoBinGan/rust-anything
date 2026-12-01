@@ -173,18 +173,20 @@ pub fn bench(crate_dir: &Path, m: &Manifest, min_ms: u64) -> Result<Vec<BenchRow
         } else {
             "bench-original.json"
         });
-        driver(crate_dir, m, "bench", &cases, &out, min_ms, rust)?;
-        timings.push(serde_json::from_str(&std::fs::read_to_string(&out)?)?);
+        timings.push(crate::harness_c::timings(&out, || {
+            driver(crate_dir, m, "bench", &cases, &out, min_ms, rust)
+        })?);
     }
     Ok(crate::harness::bench_rows(m, &timings[0], &timings[1]))
 }
 
 pub fn build(crate_dir: &Path, m: &Manifest) -> Result<PathBuf> {
+    let started = std::time::SystemTime::now();
     let lib = crate::harness_c::build(crate_dir, m)?;
     let name = lib.file_name().context("library has no file name")?;
     std::fs::create_dir_all(crate_dir.join("ps"))?;
     let target = crate_dir.join("ps").join(name);
-    crate::harness::install(&lib, &target)?;
+    crate::harness::install_dated(&lib, &target, crate_dir, started)?;
     Ok(target)
 }
 
@@ -308,5 +310,47 @@ mod tests {
         let tmp = TempDir::new("ps-nowrap");
         let m = manifest(Path::new("proj"), Vec::new(), Vec::new());
         assert!(files(&tmp.0, &m, true).is_err());
+    }
+
+    #[test]
+    fn a_script_with_its_own_param_block_records() {
+        if !crate::setup::on_path("pwsh") {
+            return;
+        }
+        let tmp = TempDir::new("ps-param-block");
+        std::fs::write(
+            tmp.0.join("Tools.ps1"),
+            "param([ValidateSet('interactive', 'batch')][string]$Mode = 'interactive', [string]$OutPath = 'x')\n\
+             $targets = 'clobbered'\n\
+             function Get-Double { param([int]$n) $n * 2 }\n",
+        )
+        .unwrap();
+        let crate_dir = tmp.0.join("rust/tools");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        let mut f = export("Get-Double", "Tools.ps1");
+        f.params = vec![crate::ts::exports::Param {
+            name: "n".into(),
+            ts_type: "int".into(),
+            ..Default::default()
+        }];
+        let m = manifest(&tmp.0, vec![f], Vec::new());
+        let cases: Vec<Value> = (1..=3)
+            .map(|a| serde_json::json!({"fn": "Get-Double", "args": [a]}))
+            .collect();
+        let recorded = record(&crate_dir, &m, &cases, None);
+        assert!(recorded.is_ok(), "{recorded:?}");
+        let text = std::fs::read_to_string(crate_dir.join(CASES)).unwrap();
+        let oks: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["ok"].clone())
+            .collect();
+        assert_eq!(
+            oks,
+            [
+                serde_json::json!(2),
+                serde_json::json!(4),
+                serde_json::json!(6)
+            ]
+        );
     }
 }

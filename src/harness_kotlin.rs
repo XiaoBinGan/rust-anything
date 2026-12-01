@@ -240,6 +240,7 @@ pub fn record(
 ) -> Result<PathBuf> {
     std::fs::create_dir_all(crate_dir.join(WORK_DIR))?;
     let out = crate_dir.join(CASES);
+    let _lock = crate::harness_c::driver_lock(crate_dir)?;
     crate::harness::record_cases(
         cases,
         &crate_dir.join(WORK_DIR),
@@ -260,6 +261,7 @@ pub fn diff(crate_dir: &Path, m: &Manifest) -> Result<DiffOutcome> {
         );
     }
     let out = crate::harness::fresh_result(crate_dir, "diff")?;
+    let _lock = crate::harness_c::driver_lock(crate_dir)?;
     driver(crate_dir, m, "diff", &cases, &out, 0, true)?;
     crate::harness::read_result(crate_dir, &out, "Kotlin driver (diff)")
 }
@@ -272,6 +274,7 @@ pub fn bench(crate_dir: &Path, m: &Manifest, min_ms: u64) -> Result<Vec<BenchRow
             crate_dir.display()
         );
     }
+    let _lock = crate::harness_c::driver_lock(crate_dir)?;
     let mut timings = Vec::new();
     for rust in [false, true] {
         let out = crate_dir.join(WORK_DIR).join(if rust {
@@ -279,8 +282,9 @@ pub fn bench(crate_dir: &Path, m: &Manifest, min_ms: u64) -> Result<Vec<BenchRow
         } else {
             "bench-original.json"
         });
-        driver(crate_dir, m, "bench", &cases, &out, min_ms, rust)?;
-        timings.push(serde_json::from_str(&std::fs::read_to_string(&out)?)?);
+        timings.push(crate::harness_c::timings(&out, || {
+            driver(crate_dir, m, "bench", &cases, &out, min_ms, rust)
+        })?);
     }
     Ok(crate::harness::bench_rows(m, &timings[0], &timings[1]))
 }

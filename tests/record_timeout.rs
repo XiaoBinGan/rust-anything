@@ -4,7 +4,6 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
@@ -23,9 +22,8 @@ fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
 /// Bridges and records `unit` with the CLI, with a one-second limit per case. Returns what
 /// `record` printed and the recorded cases.
 fn record_stuck(root: &Path, unit: &str) -> (String, Vec<serde_json::Value>) {
-    let cli = env!("CARGO_BIN_EXE_rust-anything");
     let crate_dir = root.join("port");
-    let bridged = Command::new(cli)
+    let bridged = common::cli()
         .arg("bridge")
         .arg(root)
         .arg(unit)
@@ -34,7 +32,7 @@ fn record_stuck(root: &Path, unit: &str) -> (String, Vec<serde_json::Value>) {
         .output()
         .unwrap();
     assert!(bridged.status.success(), "{bridged:?}");
-    let recorded = Command::new(cli)
+    let recorded = common::cli()
         .arg("record")
         .arg(&crate_dir)
         .env("RUST_ANYTHING_CASE_TIMEOUT", "1")

@@ -1,13 +1,9 @@
 //! `diff` must not suggest `record` when the crate folder has no manifest.
 
-use std::process::Command;
+mod common;
 
 fn run_diff(dir: &std::path::Path) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
-        .arg("diff")
-        .arg(dir)
-        .output()
-        .unwrap();
+    let out = common::cli().arg("diff").arg(dir).output().unwrap();
     assert!(!out.status.success());
     String::from_utf8_lossy(&out.stderr).into_owned()
 }

@@ -9,12 +9,11 @@ use std::process::Command;
 use rust_anything::bridge::{self, Kind};
 use rust_anything::harness::{self, DiffOptions, RecordOptions};
 
-fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
+fn project(name: &str, files: &[(&str, &str)]) -> common::Scratch {
+    let root = common::Scratch::new(std::env::temp_dir().join(format!(
         "rust-anything-native-{name}-{}",
         std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&root);
+    )));
     for (path, text) in files {
         let path = root.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -24,14 +23,14 @@ fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
 }
 
 /// Bridge `unit`, record the original, port `name` with `body`, build, and replay.
-fn round_trip(root: &Path, unit: &str, kind: Kind, name: &str, body: &str) {
+fn round_trip(root: &Path, unit: &str, crate_name: &str, kind: Kind, name: &str, body: &str) {
     let dir = root.join("port");
     bridge::bridge(&bridge::Options {
         root,
         unit,
         kind: Some(kind),
         out: Some(dir.clone()),
-        name: None,
+        name: Some(crate_name.to_string()),
         force: false,
         keep: Vec::new(),
         lang: None,
@@ -112,6 +111,7 @@ fn napi_addon_builds_loads_and_matches_in_space_and_unicode_path() {
     round_trip(
         &root,
         "src/shout.ts",
+        "shout-napi-rs",
         Kind::Napi,
         "shout",
         "Ok(format!(\"{text}!\"))",
@@ -139,6 +139,7 @@ fn pyo3_extension_builds_imports_and_matches() {
     round_trip(
         &root,
         "shout/",
+        "shout-pyo3-rs",
         Kind::Pyo3,
         "shout",
         "Ok(format!(\"{text}!\"))",
@@ -671,7 +672,7 @@ fn pyo3_dataclass_argument_crosses_as_its_fields() {
     harness::build(&dir).unwrap();
 
     // What a caller of the shadow module passes is the instance itself.
-    let paths = std::env::join_paths([dir.join("python"), root.clone()]).unwrap();
+    let paths = std::env::join_paths([dir.join("python"), root.to_path_buf()]).unwrap();
     let check = Command::new(python)
         .env("PYTHONPATH", paths)
         .args([
@@ -706,12 +707,19 @@ fn pyo3_float_param_with_integer_default_builds_and_matches() {
             "def scale(x: float, factor: float = 2) -> float:\n    return float(x) * float(factor)\n",
         )],
     );
-    round_trip(&root, "scale.py", Kind::Pyo3, "scale", "Ok(x * factor)");
+    round_trip(
+        &root,
+        "scale.py",
+        "scale-rs",
+        Kind::Pyo3,
+        "scale",
+        "Ok(x * factor)",
+    );
 }
 
 /// A freshly bridged crate is all `unimplemented!` stubs: replaying it must pass no case, even
 /// where the original throws the same kind of error a panic turns into.
-fn stubs_fail(root: &Path, unit: &str, kind: Option<Kind>, program: &str) {
+fn stubs_fail(root: &Path, unit: &str, name: &str, kind: Option<Kind>, program: &str) {
     if !common::have(program) {
         return;
     }
@@ -721,12 +729,13 @@ fn stubs_fail(root: &Path, unit: &str, kind: Option<Kind>, program: &str) {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
+    let _gone = common::Scratch(dir.clone());
     bridge::bridge(&bridge::Options {
         root,
         unit,
         kind,
         out: Some(dir.clone()),
-        name: None,
+        name: Some(name.to_string()),
         force: false,
         keep: Vec::new(),
         lang: None,
@@ -774,6 +783,7 @@ fn unported_stubs_never_match_in_typescript() {
     stubs_fail(
         &fixture("classes"),
         "src/stats.ts",
+        "stats-rs",
         Some(Kind::Napi),
         "node",
     );
@@ -784,7 +794,13 @@ fn unported_stubs_never_match_in_python() {
     let Some(python) = common::python() else {
         return;
     };
-    stubs_fail(&fixture("python"), "src/textkit/", None, python);
+    stubs_fail(
+        &fixture("python"),
+        "src/textkit/",
+        "textkit-rs",
+        None,
+        python,
+    );
 }
 
 #[test]
@@ -808,7 +824,7 @@ fn unported_stubs_never_match_a_ruby_runtime_error() {
             ),
         ],
     );
-    stubs_fail(&root, "lib/shout.rb", None, "ruby");
+    stubs_fail(&root, "lib/shout.rb", "shout-ruby-rs", None, "ruby");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -827,7 +843,13 @@ fn unported_stubs_never_match_a_java_runtime_exception() {
             ),
         ],
     );
-    stubs_fail(&root, "src/main/java/com/example/shout/", None, "java");
+    stubs_fail(
+        &root,
+        "src/main/java/com/example/shout/",
+        "shout-java-rs",
+        None,
+        "java",
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -843,7 +865,7 @@ fn unported_stubs_never_match_a_go_panic() {
             ),
         ],
     );
-    stubs_fail(&root, "shout/", None, "go");
+    stubs_fail(&root, "shout/", "shout-go-rs", None, "go");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -861,7 +883,7 @@ fn unported_stubs_never_match_a_go_panic_on_the_json_path() {
             ),
         ],
     );
-    stubs_fail(&root, "bang/", None, "go");
+    stubs_fail(&root, "bang/", "bang-rs", None, "go");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -887,7 +909,7 @@ fn napi_errors_keep_their_class_and_async_exports_reject() {
         unit: "src/guard.ts",
         kind: Some(Kind::Napi),
         out: Some(dir.clone()),
-        name: None,
+        name: Some("guard-napi-rs".to_string()),
         force: false,
         keep: Vec::new(),
         lang: None,
@@ -933,6 +955,87 @@ out.push(!threw && p instanceof Promise)
     assert_eq!(
         stdout.trim(),
         r#"[true,"empty",true,true,"TypeError","RUST_PANIC"]"#,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn napi_wire_survives_a_second_load_a_reentrant_getter_and_a_proto_key() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "napi-wire-state",
+        &[
+            ("package.json", r#"{"name":"geo","version":"0.1.0"}"#),
+            (
+                "src/geo.ts",
+                "export interface Rect { w: number; h: number }\n\
+                 export function area(r: Rect): number {\n  return r.w * r.h\n}\n\
+                 export function tally(words: string[]): Record<string, number> {\n  \
+                 const out: Record<string, number> = Object.create(null)\n  \
+                 for (const w of words) out[w] = (out[w] ?? 0) + 1\n  return out\n}\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/geo.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let mut port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    for (name, body) in [
+        (
+            "area",
+            "Ok(r[\"w\"].as_f64().unwrap_or(f64::NAN) * r[\"h\"].as_f64().unwrap_or(f64::NAN))",
+        ),
+        (
+            "tally",
+            "let mut m = serde_json::Map::new();\n    \
+             for w in words {\n        \
+             let n = m.get(&w).and_then(|v| v.as_f64()).unwrap_or(0.0) + 1.0;\n        \
+             m.insert(w, serde_json::json!(n));\n    }\n    \
+             Ok(serde_json::Value::Object(m))",
+        ),
+    ] {
+        let stub = format!("unimplemented!(\"port `{name}` from src/geo.ts\")");
+        assert!(port.contains(&stub), "{port}");
+        port = port.replacen(&stub, body, 1);
+    }
+    std::fs::write(dir.join("src/port.rs"), &port).unwrap();
+    harness::build(&dir).unwrap();
+    let script = r#"
+const idx = require.resolve(process.argv[1])
+const a = require(idx)
+delete require.cache[idx]
+const b = require(idx)
+const out = [b.area({ w: 10, h: 10 }), a.area({ w: 4, h: 5 }), b.area({ w: 3, h: 3 })]
+const arg = { get w() { a.area({ w: 5, h: 7 }); return 2 }, h: 3 }
+out.push(a.area(arg))
+const t = a.tally(['__proto__', 'a', '__proto__'])
+out.push(Object.keys(t).join(','), t['__proto__'], Object.getPrototypeOf(t) === Object.prototype)
+console.log(JSON.stringify(out))
+"#;
+    let output = Command::new("node")
+        .args(["-e", script])
+        .arg(dir.join("index.cjs"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        r#"[100,20,9,6,"__proto__,a",2,true]"#,
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -1408,13 +1511,71 @@ print(ShoutBatch(items).run() == [shout(t) for t in items])
     let output = Command::new("python3")
         .args(["-c", script])
         .arg(&dir)
-        .arg(&root)
+        .arg(&*root)
         .output()
         .unwrap();
     std::fs::remove_dir_all(&root).unwrap();
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
         "True",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_bridged_pyo3_crate_passes_clippy() {
+    // `gate` runs `cargo clippy --all-targets -- -D warnings` on the crate, generated code included.
+    if common::python().is_none() || !common::have("cargo") {
+        return;
+    }
+    let root = project(
+        "pyo3-clippy",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"lint\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "lint/__init__.py",
+                "def same(data: dict) -> dict:\n    return data\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "lint/",
+        kind: Some(Kind::Pyo3),
+        out: Some(dir.clone()),
+        name: Some("lint-pyo3-rs".to_string()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let port = std::fs::read_to_string(dir.join("src/port.rs"))
+        .unwrap()
+        .replacen(
+            "unimplemented!(\"port `same` from lint/__init__.py\")",
+            "Ok(data)",
+            1,
+        );
+    std::fs::write(dir.join("src/port.rs"), &port).unwrap();
+    assert!(
+        dir.join("src/pyconv.rs").exists(),
+        "a JSON-valued unit uses pyconv"
+    );
+    let output = Command::new("cargo")
+        .args(["clippy", "--all-targets", "--", "-D", "warnings"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -1435,13 +1596,25 @@ fn python_errors_raise_the_originals_own_classes() {
             (
                 "guard/errors.py",
                 "class GuardError(Exception):\n    \"\"\"The package's own error.\"\"\"\n\n\n\
-                 class q\u{301}Error(Exception):\n    \"\"\"A name Python allows: a combining mark after q.\"\"\"\n",
+                 class q\u{301}Error(Exception):\n    \"\"\"A name Python allows: a combining mark after q.\"\"\"\n\n\n\
+                 class FieldError(Exception):\n    def __init__(self, field, reason):\n        \
+                 super().__init__(field, reason)\n        self.field = field\n        self.reason = reason\n\n    \
+                 def __str__(self):\n        return f\"{self.field}: {self.reason}\"\n\n\n\
+                 class EmptyError(Exception):\n    def __init__(self):\n        super().__init__(\"nothing given\")\n\n\n\
+                 class DroppedError(Exception):\n    def __new__(cls, *args):\n        return super().__new__(cls)\n\n    \
+                 def __init__(self):\n        super().__init__(\"dropped\")\n\n\n\
+                 class FrozenError(Exception):\n    def __init__(self):\n        super().__init__(\"fixed\")\n\n    \
+                 def __setattr__(self, name, value):\n        raise AttributeError(\"read-only\")\n\n\n\
+                 SAVED = ValueError(\"keep\")\n\n\n\
+                 class RedirectError(Exception):\n    def __new__(cls, *args):\n        return SAVED\n",
             ),
             (
                 "guard/__init__.py",
-                "from guard.errors import GuardError\n\n\n\
+                "from guard.errors import EmptyError, FieldError, GuardError\n\n\n\
                  def check(text: str) -> str:\n    if not text:\n        raise GuardError(\"blank\")\n    return text\n\n\n\
-                 def need(text: str) -> str:\n    if not text:\n        raise FileNotFoundError(\"nothing to open\")\n    return text\n",
+                 def need(text: str) -> str:\n    if not text:\n        raise FileNotFoundError(\"nothing to open\")\n    return text\n\n\n\
+                 def name_of(text: str) -> str:\n    if not text:\n        raise EmptyError()\n    \
+                 if len(text) > 3:\n        raise FieldError(\"name\", \"too long\")\n    return text\n",
             ),
         ],
     );
@@ -1451,7 +1624,7 @@ fn python_errors_raise_the_originals_own_classes() {
         unit: "guard/",
         kind: Some(Kind::Pyo3),
         out: Some(dir.clone()),
-        name: None,
+        name: Some("guard-pyo3-rs".to_string()),
         force: false,
         keep: Vec::new(),
         lang: None,
@@ -1464,7 +1637,8 @@ fn python_errors_raise_the_originals_own_classes() {
     std::fs::write(
         &inputs,
         "{\"fn\": \"check\", \"args\": [\"\"]}\n{\"fn\": \"check\", \"args\": [\"ok\"]}\n\
-         {\"fn\": \"need\", \"args\": [\"\"]}\n",
+         {\"fn\": \"need\", \"args\": [\"\"]}\n{\"fn\": \"name_of\", \"args\": [\"\"]}\n\
+         {\"fn\": \"name_of\", \"args\": [\"long name\"]}\n{\"fn\": \"name_of\", \"args\": [\"ok\"]}\n",
     )
     .unwrap();
     harness::record(&RecordOptions {
@@ -1494,7 +1668,16 @@ fn python_errors_raise_the_originals_own_classes() {
              \"sentence\" => Err(\"Could not open it: no such file\".into()),\n        \
              \"combining\" => Err(\"guard.errors.q\u{301}Error: marked\".into()),\n        \
              \"needs-more\" => Err(\"json.decoder.JSONDecodeError: takes a document and a position\".into()),\n        \
+             \"args-dropped\" => Err(\"guard.errors.DroppedError: dropped\".into()),\n        \
+             \"frozen\" => Err(\"guard.errors.FrozenError: fixed\".into()),\n        \
+             \"redirect\" => Err(\"guard.errors.RedirectError: moved\".into()),\n        \
              _ => Ok(text),\n    }",
+            1,
+        )
+        .replacen(
+            "unimplemented!(\"port `name_of` from guard/__init__.py\")",
+            "if text.is_empty() {\n        return Err(\"guard.errors.EmptyError: nothing given\".into());\n    }\n    \
+             if text.chars().count() > 3 {\n        return Err(\"guard.errors.FieldError: name: too long\".into());\n    }\n    Ok(text)",
             1,
         );
     assert!(port.contains("guard.errors.GuardError"), "{port}");
@@ -1514,27 +1697,36 @@ fn python_errors_raise_the_originals_own_classes() {
         "{:#?}",
         outcome.mismatches
     );
-    // Names that are not an exception class keep today's ValueError with the whole message.
+    // A class whose constructor wants more than the message (or nothing) is raised as itself,
+    // printing the message, and `except` on it catches it. Names that are not an exception class
+    // keep today's ValueError with the whole message.
     let script = r#"
 import sys
 sys.path[:0] = [sys.argv[1] + "/python", sys.argv[2]]
-from guard_rs import check, need
-from guard.errors import GuardError
+from guard_pyo3_rs import check, name_of, need
+from guard.errors import FieldError, GuardError
 out = []
+try:
+    name_of("long name")
+except FieldError as e:
+    out.append(f"caught {type(e).__name__}: {e}")
 for f, arg in [(check, ""), (need, ""), (need, "not-a-class"), (need, "not-an-error"),
                (need, "no-module"), (need, "sentence"), (need, "needs-more"),
-               (need, "combining")]:
+               (need, "combining"), (name_of, ""), (name_of, "long name"),
+               (need, "args-dropped"), (need, "frozen"), (need, "redirect")]:
     try:
         f(arg)
     except Exception as e:
         name = type(e).__name__.encode("ascii", "backslashreplace").decode()
         out.append(f"{type(e).__module__}.{name}: {e}")
+from guard.errors import SAVED
+out.append(f"saved: {SAVED}")
 print("\n".join(out))
 "#;
     let output = Command::new(python)
         .args(["-c", script])
         .arg(&dir)
-        .arg(&root)
+        .arg(&*root)
         .output()
         .unwrap();
     std::fs::remove_dir_all(&root).unwrap();
@@ -1542,14 +1734,21 @@ print("\n".join(out))
         String::from_utf8_lossy(&output.stdout)
             .replace("\r\n", "\n")
             .trim(),
-        "guard.errors.GuardError: blank\n\
+        "caught FieldError: name: too long\n\
+         guard.errors.GuardError: blank\n\
          builtins.FileNotFoundError: nothing to open\n\
          builtins.ValueError: os.path: a module\n\
          builtins.ValueError: builtins.int: a class, not an exception\n\
          builtins.ValueError: no_such_module.Error: gone\n\
          builtins.ValueError: Could not open it: no such file\n\
-         builtins.ValueError: json.decoder.JSONDecodeError: takes a document and a position\n\
-         guard.errors.q\\u0301Error: marked",
+         json.decoder.JSONDecodeError: takes a document and a position\n\
+         guard.errors.q\\u0301Error: marked\n\
+         guard.errors.EmptyError: nothing given\n\
+         guard.errors.FieldError: name: too long\n\
+         guard.errors.DroppedError: dropped\n\
+         guard.errors.FrozenError: fixed\n\
+         builtins.ValueError: guard.errors.RedirectError: moved\n\
+         saved: keep",
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -1863,7 +2062,7 @@ fn napi_plain_marker_objects_round_trip_nested_and_side_by_side() {
         (\"$map\".to_string(), BTreeMap::from([(\"$set\".to_string(), vec![one(\"$date\"), one(\"a\"), two])])),\n        \
         (\"c\".to_string(), BTreeMap::from([(\"$bytes\".to_string(), vec![])])),\n    \
         ]))\n}\n";
-    let outcome = build_and_diff(&root, "src/marker.ts", Kind::Napi, port);
+    let outcome = build_and_diff(&root, "src/marker.ts", "marker-rs", Kind::Napi, port);
     let lib = std::fs::read_to_string(root.join("port/src/lib.rs")).unwrap();
     assert!(lib.contains("crate::js::to_plain_json(&out)"), "{lib}");
     assert_eq!(
@@ -1876,7 +2075,13 @@ fn napi_plain_marker_objects_round_trip_nested_and_side_by_side() {
 }
 
 /// Bridges `unit`, records the original, writes `port` as `src/port.rs`, builds and replays.
-fn build_and_diff(root: &Path, unit: &str, kind: Kind, port: &str) -> harness::DiffOutcome {
+fn build_and_diff(
+    root: &Path,
+    unit: &str,
+    name: &str,
+    kind: Kind,
+    port: &str,
+) -> harness::DiffOutcome {
     let dir = root.join("port");
     if !dir.exists() {
         bridge::bridge(&bridge::Options {
@@ -1884,7 +2089,7 @@ fn build_and_diff(root: &Path, unit: &str, kind: Kind, port: &str) -> harness::D
             unit,
             kind: Some(kind),
             out: Some(dir.clone()),
-            name: None,
+            name: Some(name.to_string()),
             force: false,
             keep: Vec::new(),
             lang: None,
@@ -1958,13 +2163,13 @@ fn napi_addon_changes_the_callers_arguments_and_prints_through_the_caller() {
         "{header}pub fn sort_in_place(xs: &mut Vec<f64>) -> Result<(), String> {{\n    \
          let _ = xs;\n    Ok(())\n}}\n{say}    let _ = stdout;\n    Ok(s.encode_utf16().count() as f64)\n}}\n"
     );
-    let ok = build_and_diff(&root, "src/fx.ts", Kind::Napi, &faithful);
+    let ok = build_and_diff(&root, "src/fx.ts", "fx-napi-rs", Kind::Napi, &faithful);
     // `total_cmp` orders -0 before 0 and NaN last, where `a - b` leaves NaN where it is: judge the
     // cases that do not hold those. The point is that mutation and output arrive at all.
     let wrong: Vec<_> = ok.mismatches.iter().filter(|m| m["fn"] == "say").collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert!(ok.passed > ok.failed, "{:#?}", ok.mismatches);
-    let bad = build_and_diff(&root, "src/fx.ts", Kind::Napi, &no_op);
+    let bad = build_and_diff(&root, "src/fx.ts", "fx-napi-rs", Kind::Napi, &no_op);
     assert_eq!(
         names_failing(&bad),
         ["say", "sortInPlace"],
@@ -2003,9 +2208,9 @@ fn pyo3_extension_changes_the_callers_arguments_and_prints_through_the_caller() 
         "{header}pub fn sort_in_place(xs: &mut Vec<i64>) -> Result<(), String> {{\n    let _ = xs;\n    Ok(())\n}}\n\
          {say}    let _ = stdout;\n    Ok(s.chars().count() as i64)\n}}\n"
     );
-    let ok = build_and_diff(&root, "fx.py", Kind::Pyo3, &faithful);
+    let ok = build_and_diff(&root, "fx.py", "fx-pyo3-rs", Kind::Pyo3, &faithful);
     assert_eq!(ok.failed, 0, "{:#?}", ok.mismatches);
-    let bad = build_and_diff(&root, "fx.py", Kind::Pyo3, &no_op);
+    let bad = build_and_diff(&root, "fx.py", "fx-pyo3-rs", Kind::Pyo3, &no_op);
     assert_eq!(
         names_failing(&bad),
         ["say", "sort_in_place"],
@@ -2050,9 +2255,9 @@ fn magnus_extension_changes_the_callers_arguments_and_prints_through_the_caller(
         "stdout.push_str(&s); stdout.push('\\n');",
     );
     let no_op = port("let _ = xs;", "let _ = s;", "let _ = stdout;");
-    let ok = build_and_diff(&root, "fx.rb", Kind::Ffi, &faithful);
+    let ok = build_and_diff(&root, "fx.rb", "fx-magnus-rs", Kind::Ffi, &faithful);
     assert_eq!(ok.failed, 0, "{:#?}", ok.mismatches);
-    let bad = build_and_diff(&root, "fx.rb", Kind::Ffi, &no_op);
+    let bad = build_and_diff(&root, "fx.rb", "fx-magnus-rs", Kind::Ffi, &no_op);
     assert_eq!(
         names_failing(&bad),
         ["mark", "say", "sort_in_place"],
@@ -2089,9 +2294,9 @@ fn go_cgo_library_changes_the_callers_slice_and_prints_through_the_caller() {
     };
     let faithful = port("xs.sort();", "stdout.push_str(&s); stdout.push('\\n');");
     let no_op = port("let _ = xs;", "let _ = stdout;");
-    let ok = build_and_diff(&root, "fx/", Kind::Ffi, &faithful);
+    let ok = build_and_diff(&root, "fx/", "fx-go-rs", Kind::Ffi, &faithful);
     assert_eq!(ok.failed, 0, "{:#?}", ok.mismatches);
-    let bad = build_and_diff(&root, "fx/", Kind::Ffi, &no_op);
+    let bad = build_and_diff(&root, "fx/", "fx-go-rs", Kind::Ffi, &no_op);
     assert_eq!(
         names_failing(&bad),
         ["Say", "SortInPlace"],
@@ -2099,6 +2304,113 @@ fn go_cgo_library_changes_the_callers_slice_and_prints_through_the_caller() {
         bad.mismatches
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn go_port_rebuilt_after_its_name_owner_leaves_runs_the_new_library() {
+    if !common::have("go") {
+        return;
+    }
+    let root = project(
+        "go-owner",
+        &[
+            ("go.mod", "module example.com/fx\n\ngo 1.22\n"),
+            (
+                "fx/fx.go",
+                "package fx\n\nimport (\n\t\"fmt\"\n\t\"sort\"\n)\n\n\
+                 func SortInPlace(xs []int) { sort.Ints(xs) }\n\n\
+                 func Say(s string) int {\n\tfmt.Println(s)\n\treturn len(s)\n}\n",
+            ),
+        ],
+    );
+    let shared = root.join("shared");
+    let other = root.join("other-owner");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(
+        other.join("Cargo.toml"),
+        "[package]\nname = \"fx-owner-rs\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    assert!(
+        rust_anything::cache::target_in(&shared, &other)
+            .unwrap()
+            .shared
+    );
+
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "fx/",
+        kind: Some(Kind::Ffi),
+        out: Some(dir.clone()),
+        name: Some("fx-owner-rs".to_string()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let recorded = harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 30,
+        inputs: None,
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .unwrap();
+    assert!(recorded.cases > 0, "{recorded:?}");
+    let port = |sort: &str, say: &str| {
+        format!(
+            "#![forbid(unsafe_code)]\n\n/// Port of `SortInPlace` (`fx.go:9`).\n\
+             pub fn sort_in_place(xs: &mut Vec<i64>) -> Result<(), String> {{\n    {sort}\n    Ok(())\n}}\n\n\
+             /// Port of `Say` (`fx.go:11`).\npub fn say(s: String, stdout: &mut String) -> Result<i64, String> {{\n    {say}\n    \
+             Ok(s.len() as i64)\n}}\n"
+        )
+    };
+    let build_and_diff = |port: &str| -> serde_json::Value {
+        std::fs::write(dir.join("src/port.rs"), port).unwrap();
+        bridge::refresh(&dir).unwrap();
+        let cli = |args: &[&str]| {
+            common::cli()
+                .args(args)
+                .arg(&dir)
+                .env("CARGO_TARGET_DIR", &shared)
+                .output()
+                .unwrap()
+        };
+        let built = cli(&["build"]);
+        assert!(built.status.success(), "{built:?}");
+        let diffed = cli(&["diff", "--json"]);
+        serde_json::from_slice(&diffed.stdout).unwrap_or_else(|e| panic!("{e}: {diffed:?}"))
+    };
+    let failing = |outcome: &serde_json::Value| {
+        let mut names: Vec<String> = outcome["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|g| g["fn"].as_str().map(str::to_string))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    };
+
+    let ok = build_and_diff(&port(
+        "xs.sort();",
+        "stdout.push_str(&s); stdout.push('\\n');",
+    ));
+    assert_eq!(ok["failed"], 0, "{ok:#}");
+    std::fs::remove_dir_all(&other).unwrap();
+    let bad = build_and_diff(&port("let _ = xs;", "let _ = stdout;"));
+    assert_eq!(
+        failing(&bad),
+        ["Say", "SortInPlace"],
+        "the no-op port passed: the Go driver ran the library of the build before: {bad:#}"
+    );
 }
 
 #[test]
@@ -2132,9 +2444,9 @@ fn jni_library_changes_the_callers_collection_and_prints_through_the_caller() {
     let faithful = port("xs.sort();", "stdout.push_str(&s); stdout.push('\\n');");
     let no_op = port("let _ = xs;", "let _ = stdout;");
     let unit = "src/main/java/com/acme/Fx.java";
-    let ok = build_and_diff(&root, unit, Kind::Ffi, &faithful);
+    let ok = build_and_diff(&root, unit, "fx-jni-rs", Kind::Ffi, &faithful);
     assert_eq!(ok.failed, 0, "{:#?}", ok.mismatches);
-    let bad = build_and_diff(&root, unit, Kind::Ffi, &no_op);
+    let bad = build_and_diff(&root, unit, "fx-jni-rs", Kind::Ffi, &no_op);
     assert_eq!(
         names_failing(&bad),
         ["say", "sortInPlace"],
@@ -2176,9 +2488,9 @@ fn php_ffi_library_changes_the_callers_reference_and_prints_through_the_caller()
     };
     let faithful = port("xs.sort();", "stdout.push_str(&s); stdout.push('\\n');");
     let no_op = port("let _ = xs;", "let _ = stdout;");
-    let ok = build_and_diff(&root, "fx.php", Kind::Ffi, &faithful);
+    let ok = build_and_diff(&root, "fx.php", "fx-php-rs", Kind::Ffi, &faithful);
     assert_eq!(ok.failed, 0, "{:#?}", ok.mismatches);
-    let bad = build_and_diff(&root, "fx.php", Kind::Ffi, &no_op);
+    let bad = build_and_diff(&root, "fx.php", "fx-php-rs", Kind::Ffi, &no_op);
     assert_eq!(
         names_failing(&bad),
         ["say", "sort_in_place"],
@@ -2212,9 +2524,9 @@ fn csharp_pinvoke_library_changes_the_callers_list_and_prints_through_the_caller
     };
     let faithful = port("xs.sort();", "stdout.push_str(&s); stdout.push('\\n');");
     let no_op = port("let _ = xs;", "let _ = stdout;");
-    let ok = build_and_diff(&root, "Fx.cs", Kind::Ffi, &faithful);
+    let ok = build_and_diff(&root, "Fx.cs", "fx-csharp-rs", Kind::Ffi, &faithful);
     assert_eq!(ok.failed, 0, "{:#?}", ok.mismatches);
-    let bad = build_and_diff(&root, "Fx.cs", Kind::Ffi, &no_op);
+    let bad = build_and_diff(&root, "Fx.cs", "fx-csharp-rs", Kind::Ffi, &no_op);
     assert_eq!(
         names_failing(&bad),
         ["Say", "SortInPlace"],
@@ -2247,9 +2559,9 @@ fn kotlin_jni_library_changes_the_callers_list_and_prints_through_the_caller() {
     };
     let faithful = port("xs.sort();", "stdout.push_str(&s); stdout.push('\\n');");
     let no_op = port("let _ = xs;", "let _ = stdout;");
-    let ok = build_and_diff(&root, "Fx.kt", Kind::Ffi, &faithful);
+    let ok = build_and_diff(&root, "Fx.kt", "fx-kotlin-rs", Kind::Ffi, &faithful);
     assert_eq!(ok.failed, 0, "{:#?}", ok.mismatches);
-    let bad = build_and_diff(&root, "Fx.kt", Kind::Ffi, &no_op);
+    let bad = build_and_diff(&root, "Fx.kt", "fx-kotlin-rs", Kind::Ffi, &no_op);
     assert_eq!(
         names_failing(&bad),
         ["say", "sortInPlace"],

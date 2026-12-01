@@ -48,7 +48,7 @@ user. So the new mode is **spec first, approved by the user, then frozen**:
 | Concept | Fits? | In rust-anything |
 | --- | --- | --- |
 | Spec or oracle first | Yes, core | `spec/cases/`: examples of what the app does, written before the code. |
-| Proof has a source | Yes, core | A case counts only once the user approved it (`spec approve`, a CLI step the MCP server does not offer). Drafts run and are reported, but never make the app done. An approved case edited later fails until approved again. |
+| Proof has a source | Yes, core | A case counts only once the user approved it (`spec approve`, a CLI step the MCP server does not offer). Drafts run and are reported, but never make the app done. An approved case edited later fails until approved again, and so does one whose `fs.base` input folder changed: its hash covers that folder's files. |
 | The agent's check is the run's check | Yes | `spec check` is the only verdict, the same for the agent, the user and CI. |
 | Claims, counted | Yes | "7 of 9 approved cases pass", with drafts and checks listed apart. |
 | Unknowns, written down | Yes | `## Open questions` in `spec/SPEC.md` as `- [ ]` items. An open one keeps the app from done. |

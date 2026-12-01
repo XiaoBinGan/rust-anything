@@ -75,4 +75,6 @@ jobs:
       - if: steps.secret.outputs.present == 'true'
         run: npm ci --ignore-scripts
       - if: steps.secret.outputs.present == 'true'
+        run: npm run build
+      - if: steps.secret.outputs.present == 'true'
         run: npx void deploy

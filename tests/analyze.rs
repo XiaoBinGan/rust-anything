@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::Path;
 
 use rust_anything::analyze::{Bridge, Report, Status, UnitReport, analyze};
@@ -1161,7 +1163,7 @@ fn a_unit_importing_another_workspace_package_is_not_a_leaf() {
 
 #[test]
 fn map_names_a_path_that_does_not_exist() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let out = common::cli()
         .args(["map", "/no/such/rust-anything-path"])
         .output()
         .unwrap();
@@ -1175,7 +1177,7 @@ fn map_refuses_write_and_json_together() {
     let root = std::env::temp_dir().join(format!("ra-map-write-json-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let out = common::cli()
         .args(["map", "--write", "--json"])
         .arg(&root)
         .output()
@@ -1349,10 +1351,7 @@ fn analyze_cli_names_a_missing_folder_once_and_fails() {
         vec!["analyze", "--lang", "python", path],
         vec!["analyze", path],
     ] {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rust-anything"))
-            .args(&args)
-            .output()
-            .unwrap();
+        let out = common::cli().args(&args).output().unwrap();
         assert!(!out.status.success(), "{args:?}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(err.trim(), format!("error: no folder {path}"), "{args:?}");
@@ -1473,4 +1472,50 @@ fn a_ruby_unit_is_bridged_with_magnus_and_json_keeps_its_old_value() {
     let json = serde_json::to_value(ruby).unwrap();
     assert_eq!(json["bridge"], "fiddle", "{json}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn the_port_folder_is_not_part_of_the_original() {
+    // Everything a port writes lives in `rust/`: its scripts are not the app's entry points or units.
+    let root = std::env::temp_dir().join(format!("ra-port-folder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for dir in ["pkg", "rust/app-cases", "rust/tools"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    std::fs::write(
+        root.join("pkg/__init__.py"),
+        "def double(x):\n    return x * 2\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("rust/app-cases/rust-anything.json"), "{}\n").unwrap();
+    std::fs::write(
+        root.join("rust/tools/compare.py"),
+        "import pkg_rs\n\n\nif __name__ == '__main__':\n    print(pkg_rs.double(2))\n",
+    )
+    .unwrap();
+    let report = analyze(&root).unwrap();
+    let app = rust_anything::whole_app::whole_app(&root, &report);
+    let units: Vec<&str> = report.units.iter().map(|u| u.id.as_str()).collect();
+    assert_eq!(units, ["pkg/"], "{units:?}");
+    assert!(
+        app.entry_points
+            .iter()
+            .all(|e| !e.path.starts_with("rust/")),
+        "{:?}",
+        app.entry_points
+    );
+    assert!(
+        app.dependencies.iter().all(|d| d.name != "pkg_rs"),
+        "{:?}",
+        app.dependencies
+    );
+    // A project's own `rust/` folder, without rust-anything's state in it, is still read.
+    std::fs::remove_file(root.join("rust/app-cases/rust-anything.json")).unwrap();
+    let report = analyze(&root).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(
+        report.units.iter().any(|u| u.id.starts_with("rust/")),
+        "{:?}",
+        report.units.iter().map(|u| &u.id).collect::<Vec<_>>()
+    );
 }

@@ -135,16 +135,8 @@ fn build_driver(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<PathBuf> {
         std::fs::write(dir.join("go.sum"), sum)?;
     }
     std::fs::write(dir.join("main.go"), crate::codegen_go::driver(m, &import))?;
-    if rust {
-        let stale = crate_dir
-            .join("target/release")
-            .join(format!("lib{}.a", m.lib_name()));
-        if stale.is_file() {
-            std::fs::remove_file(&stale)
-                .with_context(|| format!("removing {}", stale.display()))?;
-        }
-    }
     let bin = dir.join("driver");
+    remove_stale(crate_dir, m, &bin, rust)?;
     let mut command = go();
     command
         .args(["build", "-o"])
@@ -163,6 +155,19 @@ fn build_driver(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<PathBuf> {
         },
     )?;
     Ok(bin)
+}
+
+fn remove_stale(crate_dir: &Path, m: &Manifest, bin: &Path, rust: bool) -> Result<()> {
+    let mut stale = vec![bin.to_path_buf()];
+    if rust {
+        let release = crate_dir.join("target/release");
+        stale.push(release.join(format!("lib{}.a", m.lib_name())));
+        stale.push(release.join(format!("{}.lib", m.lib_name())));
+    }
+    for path in stale.into_iter().filter(|p| p.is_file()) {
+        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// The driver built over the Rust wrapper loads the port's shared library. Windows finds a DLL
@@ -187,6 +192,7 @@ pub fn record(
     cases: &[Value],
     sandbox: Option<&Path>,
 ) -> Result<PathBuf> {
+    let _lock = crate::harness_c::driver_lock(crate_dir)?;
     let bin = build_driver(crate_dir, m, false)?;
     let slim: Vec<Value> = cases
         .iter()
@@ -217,6 +223,7 @@ pub fn diff(crate_dir: &Path, m: &Manifest) -> Result<DiffOutcome> {
         );
     }
     crate::harness_c::built_library(crate_dir, m)?;
+    let _lock = crate::harness_c::driver_lock(crate_dir)?;
     let bin = build_driver(crate_dir, m, true)?;
     let out = crate::harness::fresh_result(crate_dir, "diff")?;
     run(
@@ -238,6 +245,7 @@ pub fn bench(crate_dir: &Path, m: &Manifest, min_ms: u64) -> Result<Vec<BenchRow
         );
     }
     crate::harness_c::built_library(crate_dir, m)?;
+    let _lock = crate::harness_c::driver_lock(crate_dir)?;
     let mut timings = Vec::new();
     for rust in [false, true] {
         let bin = build_driver(crate_dir, m, rust)?;
@@ -246,17 +254,16 @@ pub fn bench(crate_dir: &Path, m: &Manifest, min_ms: u64) -> Result<Vec<BenchRow
         } else {
             "bench-original.json"
         });
-        run(
-            driver_command(crate_dir, &bin)
-                .arg("bench")
-                .arg(&cases)
-                .arg(&out)
-                .arg(min_ms.to_string()),
-            "Go driver (bench)",
-        )?;
-        let parsed: serde_json::Map<String, Value> =
-            serde_json::from_str(&std::fs::read_to_string(&out)?)?;
-        timings.push(parsed);
+        timings.push(crate::harness_c::timings(&out, || {
+            run(
+                driver_command(crate_dir, &bin)
+                    .arg("bench")
+                    .arg(&cases)
+                    .arg(&out)
+                    .arg(min_ms.to_string()),
+                "Go driver (bench)",
+            )
+        })?);
     }
     Ok(crate::harness::bench_rows(m, &timings[0], &timings[1]))
 }
@@ -276,5 +283,44 @@ mod tests {
         ] {
             assert_eq!(local_module_version(module), version, "{module}");
         }
+    }
+
+    #[test]
+    fn a_rebuild_relinks_the_driver_and_drops_foreign_static_libraries() {
+        let dir = crate::app::temp_dir("go-stale").unwrap();
+        let m = Manifest {
+            schema: String::new(),
+            root: dir.clone(),
+            root_written: None,
+            unit: "fx".into(),
+            language: crate::lang::Lang::Go,
+            kind: crate::bridge::Kind::CAbi,
+            crate_name: "fx-rs".into(),
+            exports: Vec::new(),
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            end_state: None,
+        };
+        let release = dir.join("target/release");
+        std::fs::create_dir_all(&release).unwrap();
+        let lib = m.lib_name();
+        let bin = dir.join("driver");
+        let files = [
+            bin.clone(),
+            release.join(format!("lib{lib}.a")),
+            release.join(format!("{lib}.lib")),
+            release.join(format!("lib{lib}.dylib")),
+        ];
+        for f in &files {
+            std::fs::write(f, "x").unwrap();
+        }
+        remove_stale(&dir, &m, &bin, true).unwrap();
+        let left: Vec<bool> = files.iter().map(|f| f.exists()).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, [false, false, false, true]);
     }
 }

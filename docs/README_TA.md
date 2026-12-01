@@ -38,10 +38,13 @@
 
 <p align="center">
   Türkiye-ல 🇹🇷 <a href="https://github.com/erkamyaman">erKam Yaman</a> உருவாக்கியது<br>
+  X: <a href="https://x.com/RustAnything">@RustAnything</a> · <a href="https://x.com/erkamyaman_ng">@erkamyaman_ng</a><br>
   Rust Anything free மற்றும் open source. உங்க வேலைக்கு இது உதவுதுன்னா, sponsor பண்றது இதைத் தொடர்ந்து கொண்டு போக உதவும்.
 </p>
 
-<p align="center"><sub>உங்க safety தான் முக்கியம்: sponsors-க்கு இங்க ஒரு logo-வும் link-உம் மட்டும் தான் கிடைக்கும், வேற எதுவும் இல்ல. Paid recommendations இல்ல, third-party AI API resellers-க்கான setup guides-உம் இல்ல; அதனால உங்க code, keys இல்ல data-வை நீங்க தேர்வு செய்யாத இடத்துக்கு எதுவும் திருப்பி விடாது.</sub></p>
+<p align="center"><sub>உங்க safety தான் முக்கியம்: sponsors-க்கு இங்க ஒரு logo-வும் link-உம், social media-ல ஒரு shout-out-உம் கிடைக்கும். Paid recommendations இல்ல, third-party AI API resellers-க்கான setup guides-உம் இல்ல; அதனால உங்க code, keys இல்ல data-வை நீங்க தேர்வு செய்யாத இடத்துக்கு எதுவும் திருப்பி விடாது.</sub></p>
+
+<p align="center"><sub><b>Rust Anything-க்கு எந்த coin-உம் token-உம் இல்ல.</b> அப்படி ஏதாவது offer பண்றவங்களோ விக்கறவங்களோ இந்த project-ஓட சம்பந்தப்பட்டவங்க இல்ல; அதனால இந்த பேரை use பண்ற சந்தேகமான எதையும் நம்பாதீங்க.</sub></p>
 
 <p align="center">
   <a href="https://coderabbit.link/er-kam">
@@ -65,7 +68,7 @@
   <a href="https://github.com/sponsors/erkamyaman">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/sponsors-dark.svg">
-      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="Sponsors: Santosh Yadav, Hakan Soytürk, Ali Yilmaz, Ashley Hunter, Fatih Uzuntaş, bugrcvi">
+      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="Sponsors: Santosh Yadav, Hakan Soytürk, Ali Yilmaz, Ashley Hunter, Fatih Uzuntaş, bugrcvi, starwish.ing, omerrgoren">
     </picture>
   </a>
 </p>

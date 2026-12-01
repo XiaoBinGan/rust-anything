@@ -5,11 +5,7 @@
 
 mod common;
 
-use std::process::Command;
-
 use serde_json::Value;
-
-const CLI: &str = env!("CARGO_BIN_EXE_rust-anything");
 
 /// Every planted bug, in the order they run.
 const BUGS: [&str; 17] = [
@@ -46,11 +42,7 @@ const OUTSIDE: &str = "differs-outside-recording";
 const LEGACY: &str = "marked-legacy-recording";
 
 fn selftest(args: &[&str]) -> std::process::Output {
-    Command::new(CLI)
-        .arg("selftest")
-        .args(args)
-        .output()
-        .unwrap()
+    common::cli().arg("selftest").args(args).output().unwrap()
 }
 
 fn row<'a>(report: &'a Value, language: &str, id: &str) -> &'a Value {
@@ -204,7 +196,7 @@ fn an_unknown_bug_or_a_language_without_an_original_is_an_error() {
 fn a_missing_toolchain_is_a_visible_line() {
     let empty = std::env::temp_dir().join(format!("ra-selftest-empty-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
-    let out = Command::new(CLI)
+    let out = common::cli()
         .arg("selftest")
         .env("PATH", &empty)
         .output()

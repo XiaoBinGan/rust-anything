@@ -4,14 +4,14 @@
 //! `report.json` need a recorded port; they are checked where one is built, in `tests/fuzz.rs`
 //! and `tests/report.rs`.
 
+mod common;
+
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 use rust_anything::bridge;
 use rust_anything::walk::Canonical;
 use serde_json::Value;
-
-const CLI: &str = env!("CARGO_BIN_EXE_rust-anything");
 
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
@@ -59,7 +59,7 @@ fn bridged(name: &str) -> (PathBuf, PathBuf) {
 }
 
 fn run(args: &[&str], path: Option<&Path>) -> Output {
-    let mut cmd = Command::new(CLI);
+    let mut cmd = common::cli();
     cmd.args(args);
     if let Some(p) = path {
         cmd.arg(p);

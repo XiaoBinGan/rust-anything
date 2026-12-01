@@ -39,18 +39,43 @@ fn run(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
+/// `driver.py`, written whole before it is put in place: another run starting Python on it at
+/// the same time never reads a cut script.
 fn driver(crate_dir: &Path) -> Result<PathBuf> {
-    let work = crate_dir.join(WORK_DIR);
-    std::fs::create_dir_all(&work)?;
-    let path = work.join("driver.py");
-    std::fs::write(&path, DRIVER_PY)?;
+    let path = crate_dir.join(WORK_DIR).join("driver.py");
+    let tmp = RunFile::new(crate_dir, "driver", "py")?;
+    std::fs::write(&tmp.0, DRIVER_PY)?;
+    std::fs::rename(&tmp.0, &path)?;
     Ok(path)
+}
+
+/// A file under `.rust-anything/` that only this run uses, removed when dropped: two runs on
+/// one crate never read each other's.
+struct RunFile(PathBuf);
+
+impl RunFile {
+    fn new(crate_dir: &Path, stem: &str, extension: &str) -> Result<Self> {
+        static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let work = crate_dir.join(WORK_DIR);
+        std::fs::create_dir_all(&work)?;
+        let count = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Self(work.join(format!(
+            "{stem}-{:x}-{count}.{extension}",
+            std::process::id()
+        ))))
+    }
+}
+
+impl Drop for RunFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// The unit's source files, written as a JSON list for the driver (a file, not an argument: any path
 /// survives, and a large unit cannot outgrow the command line): their packages stay importable during
 /// `diff`.
-fn source_files(crate_dir: &Path, manifest: &Manifest) -> Result<PathBuf> {
+fn source_files(crate_dir: &Path, manifest: &Manifest) -> Result<RunFile> {
     let files: std::collections::BTreeSet<&str> = manifest
         .exports
         .iter()
@@ -61,8 +86,8 @@ fn source_files(crate_dir: &Path, manifest: &Manifest) -> Result<PathBuf> {
         .into_iter()
         .map(|f| manifest.root.join(f).to_string_lossy().into_owned())
         .collect();
-    let path = crate_dir.join(WORK_DIR).join("diff-sources.json");
-    std::fs::write(&path, serde_json::to_string(&paths)?)?;
+    let path = RunFile::new(crate_dir, "diff-sources", "json")?;
+    std::fs::write(&path.0, serde_json::to_string(&paths)?)?;
     Ok(path)
 }
 
@@ -74,10 +99,11 @@ pub fn package(crate_dir: &Path, manifest: &Manifest) -> (PathBuf, String) {
 pub fn record(crate_dir: &Path, cases: &[Value], sandbox: Option<&Path>) -> Result<PathBuf> {
     let driver = driver(crate_dir)?;
     let out = crate_dir.join(CASES);
+    let pending = crate_dir.join(WORK_DIR).join("recording.jsonl");
     crate::harness::record_cases(
         cases,
         &crate_dir.join(WORK_DIR),
-        &out,
+        &pending,
         "python",
         sandbox,
         |inputs, part| {
@@ -94,11 +120,13 @@ pub fn record(crate_dir: &Path, cases: &[Value], sandbox: Option<&Path>) -> Resu
             Ok(cmd)
         },
     )?;
+    std::fs::rename(&pending, &out).with_context(|| format!("publishing {}", out.display()))?;
     Ok(out)
 }
 
 pub fn build(crate_dir: &Path, manifest: &Manifest) -> Result<PathBuf> {
     let target = crate::cache::target_for(crate_dir)?.dir;
+    let started = std::time::SystemTime::now();
     let mut cmd = Command::new("cargo");
     cmd.args(["build", "--release", "--manifest-path"])
         .arg(crate_dir.join("Cargo.toml"))
@@ -126,7 +154,12 @@ pub fn build(crate_dir: &Path, manifest: &Manifest) -> Result<PathBuf> {
     let (dir, name) = package(crate_dir, manifest);
     let package_dir = dir.join(&name);
     std::fs::create_dir_all(&package_dir)?;
-    crate::harness::install(&built, &native_file(crate_dir, manifest))?;
+    crate::harness::install_dated(
+        &built,
+        &native_file(crate_dir, manifest),
+        crate_dir,
+        started,
+    )?;
     Ok(package_dir)
 }
 
@@ -160,6 +193,7 @@ pub fn diff(crate_dir: &Path, manifest: &Manifest, ignore_key_order: bool) -> Re
     let driver = driver(crate_dir)?;
     let (dir, name) = package(crate_dir, manifest);
     let out = crate::harness::fresh_result(crate_dir, "diff")?;
+    let sources = source_files(crate_dir, manifest)?;
     let mut cmd = Command::new(python());
     cmd.arg(&driver)
         .arg("diff")
@@ -168,7 +202,7 @@ pub fn diff(crate_dir: &Path, manifest: &Manifest, ignore_key_order: bool) -> Re
         .arg(dir)
         .arg(name)
         .arg(if ignore_key_order { "sort" } else { "keep" })
-        .arg(source_files(crate_dir, manifest)?)
+        .arg(&sources.0)
         .env("PYTHONHASHSEED", "0")
         // Recording must not leave `__pycache__` folders in the source tree.
         .env("PYTHONDONTWRITEBYTECODE", "1");
@@ -213,26 +247,24 @@ pub fn bench(crate_dir: &Path, manifest: &Manifest, min_ms: u64) -> Result<Vec<B
             )
         }))
         .collect();
-    let modules_path = crate_dir.join(WORK_DIR).join("bench-modules.json");
-    std::fs::write(&modules_path, serde_json::to_string(&modules)?)?;
-    let out = crate_dir.join(WORK_DIR).join("bench.json");
-    // A run that ends early must not leave the previous timings to be read as its own.
-    let _ = std::fs::remove_file(&out);
+    let modules_path = RunFile::new(crate_dir, "bench-modules", "json")?;
+    std::fs::write(&modules_path.0, serde_json::to_string(&modules)?)?;
+    let out = RunFile(crate::harness::fresh_result(crate_dir, "bench")?);
     let mut cmd = Command::new(python());
     crate::enable::original_only(&mut cmd, manifest);
     run(cmd
         .arg(&driver)
         .arg("bench")
         .arg(&cases)
-        .arg(&out)
+        .arg(&out.0)
         .arg(dir)
         .arg(name)
-        .arg(&modules_path)
+        .arg(&modules_path.0)
         .arg(min_ms.to_string())
         .env("PYTHONHASHSEED", "0")
         // Recording must not leave `__pycache__` folders in the source tree.
         .env("PYTHONDONTWRITEBYTECODE", "1"))?;
-    Ok(serde_json::from_str(&std::fs::read_to_string(&out)?)?)
+    Ok(serde_json::from_str(&std::fs::read_to_string(&out.0)?)?)
 }
 
 /// record / diff / bench for Python. Cases and markers match the Node scripts.
@@ -784,6 +816,28 @@ if __name__ == "__main__":
 mod tests {
     use super::*;
     use crate::lang::Lang;
+
+    #[test]
+    fn two_runs_get_their_own_work_files_and_a_whole_driver() {
+        let dir = crate::app::temp_dir("py-run-files").unwrap();
+        let (a, b) = (
+            RunFile::new(&dir, "bench-modules", "json").unwrap(),
+            RunFile::new(&dir, "bench-modules", "json").unwrap(),
+        );
+        assert_ne!(a.0, b.0);
+        std::fs::write(&a.0, "x").unwrap();
+        drop(a);
+        let driver = driver(&dir).unwrap();
+        let text = std::fs::read_to_string(&driver).unwrap();
+        let left: Vec<String> = std::fs::read_dir(dir.join(WORK_DIR))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(text, DRIVER_PY);
+        assert_eq!(left, ["driver.py"], "nothing but the driver is left");
+    }
 
     fn manifest(crate_name: &str) -> Manifest {
         Manifest {

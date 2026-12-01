@@ -196,7 +196,7 @@ fn record_rejects_a_device_on_host_before_saving_settings() {
     let dir = bridged("record-host-device");
     let manifest = dir.join(bridge::MANIFEST);
     let before = std::fs::read(&manifest).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let out = common::cli()
         .arg("record")
         .arg(&dir)
         .args(["--ignore-key-order", "--device", "x"])
@@ -979,6 +979,8 @@ fn python_required_optional_port_local_type_compiles() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/python");
     let dir =
         std::env::temp_dir().join(format!("rust-anything-python-local-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _gone = common::Scratch(dir.clone());
     bridge::bridge(&bridge::Options {
         root: &root,
         unit: "src/textkit/",
@@ -1155,8 +1157,7 @@ fn module_is_refused_for_a_python_crate() {
     )
     .unwrap();
     std::fs::write(root.join("built.js"), "module.exports = {}\n").unwrap();
-    let bin = env!("CARGO_BIN_EXE_rust-anything");
-    let bridged = Command::new(bin)
+    let bridged = common::cli()
         .args(["bridge", ".", "words.py"])
         .current_dir(&root)
         .output()
@@ -1172,7 +1173,7 @@ fn module_is_refused_for_a_python_crate() {
         vec!["record", "--count", "2", "--module", "built.js"],
         vec!["diff", "--module", "built.js"],
     ] {
-        let mut cmd = Command::new(bin);
+        let mut cmd = common::cli();
         cmd.arg(args[0]).arg(&crate_dir).args(&args[1..]);
         let out = cmd.current_dir(&root).output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -1875,7 +1876,7 @@ fn java_record_reads_classpath_for_classes_outside_the_tree() {
     let inputs = tmp.join("inputs.jsonl");
     std::fs::write(&inputs, "{\"fn\": \"pad\", \"args\": [\"ab\", 4]}\n").unwrap();
     let record = |classpath: Option<&Path>| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rust-anything"));
+        let mut cmd = common::cli();
         cmd.arg("record")
             .arg(&crate_dir)
             .arg("--inputs")
@@ -2402,11 +2403,7 @@ fn custom_batch_index_is_checked_by_diff_and_gate_while_default_index_is_not_che
     assert_eq!(wrong_diff.batches[0].index, "CountIndex");
     assert!(wrong_diff.batches[0].failed > 0, "{:?}", wrong_diff.batches);
 
-    let cli_diff = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
-        .arg("diff")
-        .arg(&dir)
-        .output()
-        .unwrap();
+    let cli_diff = common::cli().arg("diff").arg(&dir).output().unwrap();
     assert!(!cli_diff.status.success());
     let cli_out = String::from_utf8_lossy(&cli_diff.stdout);
     assert!(
@@ -4049,4 +4046,69 @@ fn gate_catches_hard_coded_results_edited_recordings_and_removed_tests() {
         "assertions 2 -> 1 since the last passing gate"
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn go_lets_its_agent_run_diff_while_it_holds_the_recording() {
+    let Some(python) = common::python() else {
+        return;
+    };
+    let repo = std::env::temp_dir().join(format!("rust-anything-go-agent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join("pyproject.toml"),
+        "[project]\nname = \"calc\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("calc.py"),
+        "def score(s: str) -> int:\n    total = 0\n    for ch in s:\n        total += ord(ch) % 7\n    return total\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("main.py"),
+        "from calc import score\n\nfor i in range(20000):\n    score(\"hello world %d\" % i)\n",
+    )
+    .unwrap();
+    let agent = repo.join("agent.sh");
+    std::fs::write(
+        &agent,
+        "cat > /dev/null\n\
+         cat > src/port.rs <<'RS'\n\
+         pub fn score(s: String) -> Result<i64, String> {\n    \
+         Ok(s.chars().map(|c| i64::from(u32::from(c) % 7)).sum())\n\
+         }\n\
+         RS\n\
+         (\"$RA_TEST_BIN\" build . && \"$RA_TEST_BIN\" diff .) > /dev/null 2>&1 &\n\
+         pid=$!\n\
+         (sleep 120; kill $pid) > /dev/null 2>&1 &\n\
+         watchdog=$!\n\
+         wait $pid\n\
+         echo $? > diffed\n\
+         kill $watchdog 2> /dev/null\n",
+    )
+    .unwrap();
+    let out = common::cli()
+        .current_dir(&repo)
+        .env("RA_TEST_BIN", env!("CARGO_BIN_EXE_rust-anything"))
+        .args(["go", "--root", ".", "--json", "--agent"])
+        .arg(format!("sh {}", agent.display()))
+        .args(["--", python, "main.py"])
+        .output()
+        .unwrap();
+    let diffed = std::fs::read_to_string(repo.join("rust/score-rs/diffed")).unwrap_or_default();
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    std::fs::remove_dir_all(&repo).unwrap();
+    assert_eq!(
+        diffed.trim(),
+        "0",
+        "the agent's diff did not finish: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        matches!(json["stage"].as_str(), Some("on" | "slower")),
+        "{json}"
+    );
 }

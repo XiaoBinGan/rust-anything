@@ -33,11 +33,62 @@ const SKIP_DIRS: &[&str] = &[
 
 /// Whether a Ruby line opens a block that its own `end` closes.
 fn opens_a_block(line: &str) -> bool {
-    line.ends_with(" do")
-        || line.contains(" do |")
-        || ["if ", "unless ", "while ", "until ", "case "]
+    let keyword = line == "begin"
+        || ["if ", "unless ", "while ", "until ", "case ", "begin "]
             .iter()
-            .any(|kw| line.starts_with(kw))
+            .any(|kw| line.starts_with(kw));
+    if keyword {
+        return block_balance(line) > 0;
+    }
+    line.ends_with(" do") || line.contains(" do |")
+}
+
+/// How many more blocks a line opens than its `end`s close: `if`, `unless`, `while`, `until`,
+/// `case` and `begin` where a statement starts, and `do` outside a loop's own condition.
+fn block_balance(line: &str) -> i32 {
+    let mut code = String::with_capacity(line.len());
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(_) if c == '\\' => {
+                let _ = chars.next();
+            }
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                code.push(' ');
+            }
+            None if c == '#' => break,
+            None if c == ';' || c == '(' => code.push_str(" ; "),
+            None => code.push(c),
+        }
+    }
+    let mut balance = 0;
+    let mut statement_start = true;
+    let mut in_loop = false;
+    for word in code.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '?' | '!' | ';'))) {
+        if word.is_empty() {
+            continue;
+        }
+        match word {
+            "if" | "unless" | "case" | "begin" if statement_start => balance += 1,
+            "while" | "until" if statement_start => {
+                balance += 1;
+                in_loop = true;
+            }
+            "do" if in_loop => in_loop = false,
+            "do" => balance += 1,
+            "end" => balance -= 1,
+            _ => {}
+        }
+        if word == ";" {
+            in_loop = false;
+        }
+        statement_start = matches!(word, ";" | "then" | "else" | "do" | "begin");
+    }
+    balance
 }
 
 /// Whether the trailing options on a `gem` line assign it to a Bundler group (`group:`,
@@ -574,13 +625,13 @@ pub fn scan(source: &str) -> FileFacts {
             }
         }
         "element_reference" => add(&mut facts, Risk::StringOffsets, node),
-        "binary" => {
+        "binary" | "operator_assignment" => {
             let op = node
                 .child_by_field_name("operator")
                 .map_or("", |o| text(o, source));
             match op {
-                "/" | "%" => add(&mut facts, Risk::DivisionSemantics, node),
-                "**" | "<<" => add(&mut facts, Risk::IntegerSemantics, node),
+                "/" | "%" | "/=" | "%=" => add(&mut facts, Risk::DivisionSemantics, node),
+                "**" | "<<" | "**=" | "<<=" => add(&mut facts, Risk::IntegerSemantics, node),
                 _ => {}
             }
         }
@@ -850,8 +901,11 @@ fn method_fn(
     let mut params = Vec::new();
     let mut signature = String::new();
     if let Some(list) = node.child_by_field_name("parameters") {
-        signature = text(list, source)
-            .trim_matches(|c| c == '(' || c == ')')
+        let list_text = text(list, source);
+        signature = list_text
+            .strip_prefix('(')
+            .and_then(|t| t.strip_suffix(')'))
+            .unwrap_or(list_text)
             .to_string();
         for p in named_children(list) {
             let pname = p.child_by_field_name("name").map_or_else(
@@ -960,7 +1014,8 @@ fn infer_numbers(params: &mut [Param], node: Node, source: &str) {
         };
         let literal = |x: Node| matches!(x.kind(), "integer" | "float");
         if matches!(op, "-" | "*" | "/" | "**")
-            || (matches!(op, "+" | "%" | "<" | ">" | "<=" | ">=") && (literal(l) || literal(r)))
+            || (matches!(op, "+" | "<" | ">" | "<=" | ">=") && (literal(l) || literal(r)))
+            || (op == "%" && literal(l))
         {
             for side in [l, r] {
                 if side.kind() == "identifier" {
@@ -1025,6 +1080,8 @@ fn namespace(
     let mut module_function = false;
     let mut private = false;
     let mut hidden: Vec<String> = Vec::new();
+    let mut private_names: Vec<String> = Vec::new();
+    let mut extended: Vec<String> = Vec::new();
     let mut found = Vec::new();
     // Instance methods so far, for `module_function :name` after them.
     let mut instance: Vec<Node> = Vec::new();
@@ -1035,9 +1092,33 @@ fn namespace(
             }
             "identifier" if matches!(text(item, source), "private" | "protected") => {
                 private = true;
+                module_function = false;
+            }
+            "identifier" if text(item, source) == "public" => {
+                private = false;
+                module_function = false;
             }
             "call" if text(item, source).starts_with("private_class_method") => {
                 hidden.push(text(item, source).to_string());
+            }
+            "call"
+                if matches!(
+                    text(item, source)
+                        .split(|c: char| c.is_whitespace() || c == '(')
+                        .next(),
+                    Some("private" | "protected")
+                ) =>
+            {
+                private_names.extend(symbols(text(item, source)));
+            }
+            "call"
+                if text(item, source)
+                    .split(|c: char| c.is_whitespace() || c == '(')
+                    .next()
+                    == Some("public") =>
+            {
+                let public = symbols(text(item, source));
+                private_names.retain(|n| !public.contains(n));
             }
             "call" if is_module && text(item, source).starts_with("module_function") => {
                 let call = text(item, source);
@@ -1058,7 +1139,11 @@ fn namespace(
                 found.extend(method_fn(path, &receiver, item, source, lines));
             }
             "method" if (module_function || extend_self) && !private => {
+                let before = found.len();
                 found.extend(method_fn(path, &receiver, item, source, lines));
+                if !module_function {
+                    extended.extend(found[before..].iter().map(|f| f.name.clone()));
+                }
             }
             "method" if !private => instance.push(item),
             "singleton_class" => {
@@ -1081,9 +1166,18 @@ fn namespace(
         }
     }
     found.retain(|f| !hidden.iter().any(|h| h.contains(&format!(":{}", f.name))));
+    found.retain(|f| !(extended.contains(&f.name) && private_names.contains(&f.name)));
     found.sort_by_key(|f| f.line);
     out.extend(found);
     scope.pop();
+}
+
+/// The `:name` symbols a call names (`private :a, :b`).
+fn symbols(call: &str) -> Vec<String> {
+    call.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | ':' | '?')))
+        .filter_map(|w| w.strip_prefix(':'))
+        .map(str::to_string)
+        .collect()
 }
 
 /// `extend self` or `extend(self)`, not `extend OtherModule`.
@@ -1298,5 +1392,73 @@ group :test {
         let src = "module Slug\n  extend Helpers\n\n  def make(text) = text\nend\n\n\
                    class Box\n  extend self\n\n  def make(text) = text\nend\n";
         assert!(exports("lib/slug.rb", src).is_empty());
+    }
+
+    #[test]
+    fn a_default_in_parentheses_keeps_its_parentheses() {
+        let src = "module Pad\n  def self.left(text, width = (4 * 2))\n    text.rjust(width)\n  end\n  \
+                   def self.right text, width = (4 * 2)\n    text.ljust(width)\n  end\nend\n";
+        let fns = exports("lib/pad.rb", src);
+        assert_eq!(signature(&fns[0]), "text, width = (4 * 2)");
+        assert_eq!(signature(&fns[1]), "text, width = (4 * 2)");
+    }
+
+    #[test]
+    fn gemfile_blocks_that_open_and_close_on_one_line_or_with_begin_keep_the_group() {
+        let one_line = "source \"https://rubygems.org\"\ngroup :test do\n  if ENV[\"CI\"] then gem \"ci_reporter\" end\n  gem \"rspec\"\nend\ngem \"rack\"\n";
+        let (deps, dev) = gem_names(one_line);
+        assert_eq!(deps, ["rack"]);
+        assert_eq!(dev, ["ci_reporter", "rspec"]);
+        let begin = "source \"https://rubygems.org\"\ngroup :development do\n  begin\n    gem \"pry\"\n  rescue LoadError\n  end\n  gem \"rubocop\"\nend\ngem \"rack\"\n";
+        let (deps, dev) = gem_names(begin);
+        assert_eq!(deps, ["rack"]);
+        assert_eq!(dev, ["pry", "rubocop"]);
+        let nested = "group :test do\n  if true then if false then gem \"optional\" end\n  end\n  gem \"rspec\"\nend\ngem \"rack\"\n";
+        let (deps, dev) = gem_names(nested);
+        assert_eq!(deps, ["rack"]);
+        assert_eq!(dev, ["optional", "rspec"]);
+        let same_line = "group :test do\n  begin gem \"pry\"; end\nend\ngem \"rack\"\n";
+        let (deps, dev) = gem_names(same_line);
+        assert_eq!(deps, ["rack"]);
+        assert_eq!(dev, ["pry"]);
+    }
+
+    #[test]
+    fn private_with_a_name_hides_it_and_public_ends_a_private_section() {
+        let src = "module Slug\n  extend self\n\n  def make(text) = text\n\n  def helper(text) = text\n  private :helper\n\n  \
+                   private\n\n  def hidden(text) = text\n\n  public\n\n  def shown(text) = text\nend\n";
+        let fns = exports("lib/slug.rb", src);
+        let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["make", "shown"]);
+        let src = "module Slug\n  extend self\n\n  def helper(text) = text\n  private :helper\n  public :helper\nend\n";
+        let fns = exports("lib/slug.rb", src);
+        assert_eq!(fns.len(), 1, "public :helper makes it public again");
+        let src =
+            "module Slug\n  module_function\n  private\n  public\n\n  def make(text) = text\nend\n";
+        assert!(
+            exports("lib/slug.rb", src).is_empty(),
+            "an instance method after `public` is no module function"
+        );
+    }
+
+    #[test]
+    fn a_format_string_is_not_typed_as_a_number() {
+        let src = "module Fmt\n  def self.show(fmt)\n    fmt % 3\n  end\n\n  def self.half(n)\n    10 % n\n  end\nend\n";
+        let fns = exports("lib/fmt.rb", src);
+        assert_eq!(fns[0].params[0].ts_type, "unknown");
+        assert_eq!(fns[1].params[0].ts_type, "number");
+    }
+
+    #[test]
+    fn scans_division_and_integer_operator_assignments() {
+        let facts = scan("x = a / b\nx /= 2\nx %= 3\ny = a ** b\ny **= 2\ny <<= 1\n");
+        assert_eq!(
+            facts.risks.get(&Risk::DivisionSemantics).map(Vec::as_slice),
+            Some(&[1, 2, 3][..])
+        );
+        assert_eq!(
+            facts.risks.get(&Risk::IntegerSemantics).map(Vec::as_slice),
+            Some(&[4, 5, 6][..])
+        );
     }
 }

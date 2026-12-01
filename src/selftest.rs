@@ -1115,6 +1115,9 @@ fn run_language(lang: Lang, scratch: &Path, opts: &Options) -> Result<Vec<Row>> 
         if !opts.only.is_empty() && !opts.only.iter().any(|id| id == kind.id()) {
             continue;
         }
+        if crate::mcp::cancelled() {
+            break;
+        }
         say(&format!("{}: {}", lang.name(), kind.bug()));
         let row = run_row(&c, &spec, kind).unwrap_or_else(|e| Row {
             language: lang.name(),
@@ -1127,6 +1130,12 @@ fn run_language(lang: Lang, scratch: &Path, opts: &Options) -> Result<Vec<Row>> 
         rows.push(row);
     }
     Ok(rows)
+}
+
+/// An empty scratch folder of this run's own: two runs in one process (the MCP server runs each
+/// call on its own thread) never plant ports in each other's crates.
+fn scratch_dir() -> Result<PathBuf> {
+    crate::app::temp_dir("selftest").context("creating the scratch folder")
 }
 
 pub fn selftest(opts: &Options) -> Result<Report> {
@@ -1175,12 +1184,12 @@ pub fn selftest(opts: &Options) -> Result<Report> {
         });
     }
 
-    let scratch =
-        std::env::temp_dir().join(format!("rust-anything-selftest-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).context("creating the scratch folder")?;
+    let scratch = scratch_dir()?;
     let mut rows = Vec::new();
     for lang in to_run {
+        if crate::mcp::cancelled() {
+            break;
+        }
         match run_language(lang, &scratch, opts) {
             Ok(r) => rows.extend(r),
             Err(e) => {
@@ -1300,6 +1309,16 @@ mod tests {
             by: "diff".into(),
             detail: String::new(),
         }
+    }
+
+    #[test]
+    fn each_run_plants_in_a_scratch_folder_of_its_own() {
+        let a = scratch_dir().unwrap();
+        let b = scratch_dir().unwrap();
+        assert_ne!(a, b);
+        assert!(a.is_dir() && b.is_dir());
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     #[test]

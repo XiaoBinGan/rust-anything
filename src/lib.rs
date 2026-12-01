@@ -58,6 +58,10 @@ pub mod harness_swift;
 pub mod http;
 #[cfg(test)]
 mod js_number;
+mod path_params {
+    use std::collections::HashMap;
+    include!("path_params.rs");
+}
 pub mod lang;
 pub mod library;
 pub mod lift;

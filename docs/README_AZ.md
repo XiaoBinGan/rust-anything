@@ -37,7 +37,10 @@ Tətbiqinizi Rust-da yenidən yazın və onun hələ də eyni davrandığını s
 ## Sponsorlar
 
 <p align="center">Türkiyədə 🇹🇷 <a href="https://github.com/erkamyaman">erKam Yaman</a> tərəfindən hazırlanıb<br>
+X: <a href="https://x.com/RustAnything">@RustAnything</a> · <a href="https://x.com/erkamyaman_ng">@erkamyaman_ng</a><br>
 Rust Anything pulsuz və açıq mənbəlidir. İşinizə yarayırsa, sponsorluğunuz onun inkişafını davam etdirir.</p>
+
+<p align="center"><sub><b>Rust Anything-in heç bir coin və ya token-i yoxdur.</b> Belə bir şey təklif edən və ya satan hər kəsin bu layihə ilə əlaqəsi yoxdur, ona görə də bu adı istifadə edən şübhəli heç nəyə güvənməyin.</sub></p>
 
 <p align="center">
   <a href="https://coderabbit.link/er-kam">
@@ -61,7 +64,7 @@ Rust Anything pulsuz və açıq mənbəlidir. İşinizə yarayırsa, sponsorluğ
   <a href="https://github.com/sponsors/erkamyaman">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/sponsors-dark.svg">
-      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="Sponsorlar: Santosh Yadav, Hakan Soytürk, Ali Yilmaz, Ashley Hunter, Fatih Uzuntaş, bugrcvi">
+      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="Sponsorlar: Santosh Yadav, Hakan Soytürk, Ali Yilmaz, Ashley Hunter, Fatih Uzuntaş, bugrcvi, starwish.ing, omerrgoren">
     </picture>
   </a>
 </p>

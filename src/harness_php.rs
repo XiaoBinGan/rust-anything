@@ -201,18 +201,20 @@ pub fn bench(crate_dir: &Path, m: &Manifest, min_ms: u64) -> Result<Vec<BenchRow
         } else {
             "bench-original.json"
         });
-        driver(crate_dir, m, "bench", &cases, &out, min_ms, rust)?;
-        timings.push(serde_json::from_str(&std::fs::read_to_string(&out)?)?);
+        timings.push(crate::harness_c::timings(&out, || {
+            driver(crate_dir, m, "bench", &cases, &out, min_ms, rust)
+        })?);
     }
     Ok(crate::harness::bench_rows(m, &timings[0], &timings[1]))
 }
 
 pub fn build(crate_dir: &Path, m: &Manifest) -> Result<PathBuf> {
+    let started = std::time::SystemTime::now();
     let lib = crate::harness_c::build(crate_dir, m)?;
     let name = lib.file_name().context("library has no file name")?;
     std::fs::create_dir_all(crate_dir.join("php"))?;
     let target = crate_dir.join("php").join(name);
-    crate::harness::install(&lib, &target)?;
+    crate::harness::install_dated(&lib, &target, crate_dir, started)?;
     Ok(target)
 }
 

@@ -210,7 +210,7 @@ fn split_multipart<'a>(body: &'a str, boundary: &str) -> Vec<&'a str> {
                 parts.push(&body[start..end]);
             }
             if trimmed == close {
-                break;
+                return parts;
             }
             part_start = Some(next_pos.min(body.len()));
         }
@@ -218,6 +218,9 @@ fn split_multipart<'a>(body: &'a str, boundary: &str) -> Vec<&'a str> {
             break;
         }
         pos = next_pos;
+    }
+    if let Some(start) = part_start.filter(|&start| start < body.len()) {
+        parts.push(&body[start..]);
     }
     parts
 }
@@ -687,6 +690,26 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("1 bytes"), "{out}");
+    }
+
+    #[test]
+    fn a_multipart_body_without_its_closing_boundary_keeps_its_last_part() {
+        let mail = "From: a@b.test\r\n\
+             Subject: cut\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=b1\r\n\
+             \r\n\
+             --b1\r\n\
+             Content-Type: text/plain\r\n\
+             \r\n\
+             first part\r\n\
+             --b1\r\n\
+             Content-Type: text/plain\r\n\
+             \r\n\
+             last part\r\n";
+        let out = format_email(mail);
+        assert!(out.contains("first part"), "{out}");
+        assert!(out.contains("last part"), "{out}");
     }
 
     #[test]

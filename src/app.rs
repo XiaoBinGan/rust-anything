@@ -6,7 +6,7 @@
 
 use crate::walk::Canonical;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -501,6 +501,38 @@ pub(crate) fn temp_dir(tag: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Removes the `temp_dir(tag)` folders whose process is gone.
+pub(crate) fn sweep_temp_dirs(tag: &str) {
+    if !cfg!(unix) {
+        return;
+    }
+    let prefix = format!("rust-anything-app-{tag}-");
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(&prefix))
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let gone = pid != std::process::id()
+            && Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "pid="])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| !s.success());
+        if gone {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 pub(crate) fn resolve_word(repo: &Path, word: &str) -> String {
     if word.starts_with('-') {
         return word.to_string();
@@ -634,9 +666,16 @@ fn run_in(
         use std::os::unix::process::CommandExt as _;
         cmd.process_group(0);
     }
+    if crate::mcp::cancelled() {
+        bail!(
+            "`{}` was not started: the call was cancelled",
+            command.join(" ")
+        );
+    }
     let mut child = cmd
         .spawn()
         .with_context(|| format!("running `{}`", command.join(" ")))?;
+    let _tracked = crate::mcp::track(child.id());
     let stdin = child.stdin.take();
     let input = case.stdin.clone().unwrap_or_default();
     let writer = std::thread::spawn(move || {
@@ -644,18 +683,10 @@ fn run_in(
             let _ = pipe.write_all(&input);
         }
     });
-    let mut out_pipe = child.stdout.take().context("no stdout pipe")?;
-    let mut err_pipe = child.stderr.take().context("no stderr pipe")?;
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = out_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = err_pipe.read_to_end(&mut buf);
-        buf
-    });
+    let out_pipe = child.stdout.take().context("no stdout pipe")?;
+    let err_pipe = child.stderr.take().context("no stderr pipe")?;
+    let out_reader = crate::process::Drain::start(Some(out_pipe), usize::MAX);
+    let err_reader = crate::process::Drain::start(Some(err_pipe), usize::MAX);
     let start = Instant::now();
     let status = loop {
         if let Some(s) = child.try_wait()? {
@@ -668,7 +699,7 @@ fn run_in(
                 break s.code().map_or(Status::Killed, Status::Code);
             }
         }
-        if start.elapsed() > timeout {
+        if start.elapsed() > timeout || crate::mcp::cancelled() {
             #[cfg(unix)]
             {
                 let _ = Command::new("/bin/kill")
@@ -682,9 +713,22 @@ fn run_in(
         }
         std::thread::sleep(Duration::from_millis(2));
     };
-    let _ = writer.join();
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
+    if crate::mcp::cancelled() {
+        bail!(
+            "`{}` was stopped: the call was cancelled",
+            command.join(" ")
+        );
+    }
+    let (stdout, stderr) = if status == Status::Timeout {
+        crate::process::settle(&[&out_reader, &err_reader]);
+        if writer.is_finished() {
+            let _ = writer.join();
+        }
+        (out_reader.take(), err_reader.take())
+    } else {
+        let _ = writer.join();
+        (out_reader.finish(), err_reader.finish())
+    };
 
     let mut cwd_forms = vec![work.to_string_lossy().into_owned()];
     if let Ok(real) = work.canonical() {
@@ -782,17 +826,20 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> 
         .clamp(1, 8);
     let next = AtomicUsize::new(0);
     let results: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    let call = crate::mcp::this_call();
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::SeqCst);
-                    let Some(item) = items.get(i) else { break };
-                    let r = f(item);
-                    if let Ok(mut slot) = results[i].lock() {
-                        *slot = Some(r);
+                call.enter(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::SeqCst);
+                        let Some(item) = items.get(i) else { break };
+                        let r = f(item);
+                        if let Ok(mut slot) = results[i].lock() {
+                            *slot = Some(r);
+                        }
                     }
-                }
+                });
             });
         }
     });
@@ -1838,6 +1885,11 @@ pub struct RecordOutcome {
     pub noise: Vec<Noise>,
     /// Cases whose exit code or written files differed between the two runs.
     pub unstable: Vec<String>,
+    /// Every case (two or more) failed with the same exit code and the same standard error: the
+    /// original most likely never ran (a missing module, a wrong path in the command). The last
+    /// line of that error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_failure: Option<String>,
     /// Cases not written: the original timed out or did not answer.
     pub timed_out: Vec<String>,
     /// The cases this recording wrote.
@@ -2029,6 +2081,26 @@ pub(crate) fn settle_text(
     }
 }
 
+/// The last line of the standard error every recorded case printed, when there are two or more
+/// and all failed the same way: same non-zero exit code, same error output.
+fn same_failure<'a>(mut recorded: impl Iterator<Item = &'a Recorded>) -> Option<String> {
+    let first = recorded.next()?;
+    let mut count = 1;
+    for rec in recorded {
+        if rec.status != first.status || rec.stderr != first.stderr {
+            return None;
+        }
+        count += 1;
+    }
+    let failed = !matches!(first.status, Status::Code(0));
+    let last = String::from_utf8_lossy(&first.stderr)
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().to_string())?;
+    (count >= 2 && failed).then_some(last)
+}
+
 fn settle(norm: &Normalizers, case: &Case, one: &Run, two: &Run) -> Recorded {
     let binary = [&one.stdout, &one.stderr, &two.stdout, &two.stderr]
         .iter()
@@ -2204,6 +2276,61 @@ pub(crate) fn reserve_case_name(
     name
 }
 
+/// A `--fresh` snapshot taken beside `dest`, which it replaces only once committed.
+struct PendingSnapshot {
+    dir: Option<PathBuf>,
+    dest: PathBuf,
+}
+
+impl PendingSnapshot {
+    fn take(repo: &Path, fresh: &[String], dest: PathBuf) -> Result<Self> {
+        let mut name = dest.file_name().unwrap_or_default().to_os_string();
+        name.push(".pending");
+        let pending = dest.with_file_name(name);
+        let mut snapshot = PendingSnapshot {
+            dir: Some(pending.clone()),
+            dest,
+        };
+        if crate::http::snapshot_to(repo, fresh, &pending)?.is_none() {
+            snapshot.dir = None;
+        }
+        Ok(snapshot)
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
+    fn commit(mut self) -> Result<()> {
+        let Some(dir) = self.dir.take() else {
+            return Ok(());
+        };
+        let mut name = self.dest.file_name().unwrap_or_default().to_os_string();
+        name.push(".old");
+        let old = self.dest.with_file_name(name);
+        let _ = std::fs::remove_dir_all(&old);
+        let moved = std::fs::rename(&self.dest, &old).is_ok();
+        let renamed = std::fs::rename(&dir, &self.dest);
+        if renamed.is_ok() {
+            let _ = std::fs::remove_dir_all(&old);
+        } else {
+            if moved {
+                let _ = std::fs::rename(&old, &self.dest);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        renamed.with_context(|| format!("replacing {}", self.dest.display()))
+    }
+}
+
+impl Drop for PendingSnapshot {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     check_timeout(opts.timeout_secs)?;
     let repo = opts
@@ -2311,8 +2438,15 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         config.fresh = c.fresh.clone();
     }
     let norm = Normalizers::new(&config)?;
-    if config.http.is_some() {
-        let mut outcome = crate::http::record(&repo, &config, &norm, opts)?;
+    if let Some(http) = &config.http {
+        let snapshot = PendingSnapshot::take(
+            &repo,
+            &http.fresh,
+            cases_dir(&repo)
+                .join(crate::http::HTTP_DIR)
+                .join(crate::http::FILES_DIR),
+        )?;
+        let mut outcome = crate::http::record(&repo, &config, &norm, opts, snapshot.path())?;
         config.unordered = unordered_of(&outcome.noise);
         let dropped = recording_dropped(&outcome);
         let kept_before = if previous_http { &previous[..] } else { &[] };
@@ -2332,6 +2466,7 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
             cases_dir(&repo).join(CONFIG_FILE),
             serde_json::to_string_pretty(&config)? + "\n",
         )?;
+        snapshot.commit()?;
         if let Some(message) = dropped {
             bail!("{message}");
         }
@@ -2410,8 +2545,8 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     };
     let timeout = Duration::from_secs(config.timeout_secs);
     let effects = config.effects.as_ref();
-    let base = crate::http::snapshot_to(&repo, &config.fresh, &cases_dir(&repo).join(FRESH_DIR))?;
-    let base = base.as_deref();
+    let snapshot = PendingSnapshot::take(&repo, &config.fresh, cases_dir(&repo).join(FRESH_DIR))?;
+    let base = snapshot.path();
     let run_twice = |(_, case): &(String, Case)| -> Result<(Run, Run)> {
         let one = run_case(
             &config.run,
@@ -2452,6 +2587,7 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         noisy: Vec::new(),
         noise: Vec::new(),
         unstable: Vec::new(),
+        same_failure: None,
         timed_out: Vec::new(),
         recorded: Vec::new(),
         skipped_examples: Vec::new(),
@@ -2502,6 +2638,7 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         "the recording holds the value of an environment variable whose name says it is a secret, in {}: it would be committed with the cases. Record with `env -u NAME` for each variable named, or change the inputs. Nothing was written",
         leaked.join(", ")
     );
+    outcome.same_failure = same_failure(settled.iter().map(|(_, _, rec)| rec));
     let mut meta = CaseMeta::load(&dir).unwrap_or_default().unwrap_or_default();
     meta.original = original_runtime(&repo, &config.run);
     for (name, case, rec) in settled {
@@ -2563,6 +2700,7 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         dir.join(CONFIG_FILE),
         serde_json::to_string_pretty(&config)? + "\n",
     )?;
+    snapshot.commit()?;
     meta.save(&dir)?;
     if let Some(message) = dropped {
         bail!("{message}");
@@ -2622,12 +2760,21 @@ fn leaked_secrets(case: &Case, rec: &Recorded) -> Vec<String> {
     texts.extend(rec.written.values().cloned());
     texts.extend(case.stdin.clone());
     texts.push(case.args.join("\n").into_bytes());
+    leaked_values(&texts, case.env.clone())
+}
+
+/// The secret-looking environment variables (this process's, and `extra`) whose value is in one
+/// of `texts`. Names only, never values.
+pub(crate) fn leaked_values(
+    texts: &[Vec<u8>],
+    extra: impl IntoIterator<Item = (String, String)>,
+) -> Vec<String> {
     let texts: Vec<String> = texts
         .iter()
         .map(|t| String::from_utf8_lossy(t).into_owned())
         .collect();
     let mut found: BTreeSet<String> = BTreeSet::new();
-    let own = std::env::vars().chain(case.env.clone());
+    let own = std::env::vars().chain(extra);
     for (name, value) in own {
         let upper = name.to_uppercase();
         if value.chars().count() >= 8
@@ -2785,6 +2932,58 @@ pub(crate) fn cases_with_normalized_file_names(
     }
     cases.sort();
     Ok(cases)
+}
+
+/// Whether a normalizer pattern can match a line break. Its `[..]` then stands for several
+/// lines, which trycmd (a wildcard inside one line) cannot match again.
+pub(crate) fn spans_lines(pattern: &str) -> bool {
+    use regex_syntax::hir::{Class, Hir, HirKind};
+    fn walk(hir: &Hir) -> bool {
+        match hir.kind() {
+            HirKind::Literal(lit) => lit.0.contains(&b'\n'),
+            HirKind::Class(Class::Unicode(class)) => class
+                .ranges()
+                .iter()
+                .any(|r| r.start() <= '\n' && '\n' <= r.end()),
+            HirKind::Class(Class::Bytes(class)) => class
+                .ranges()
+                .iter()
+                .any(|r| r.start() <= b'\n' && b'\n' <= r.end()),
+            HirKind::Repetition(rep) => walk(&rep.sub),
+            HirKind::Capture(cap) => walk(&cap.sub),
+            HirKind::Concat(all) | HirKind::Alternation(all) => all.iter().any(walk),
+            HirKind::Empty | HirKind::Look(_) => false,
+        }
+    }
+    regex_syntax::parse(pattern).is_ok_and(|hir| walk(&hir))
+}
+
+/// The cases trycmd cannot check because a saved normalizer that spans lines may have rewritten
+/// what they print or write: with such a normalizer, every case whose standard output or error
+/// (in its `.stdout`/`.stderr` file or inline in its `.toml`) or a file it wrote holds a `[..]`.
+pub(crate) fn cases_normalized_across_lines(repo: &Path, config: &Config) -> Vec<String> {
+    if !config.normalizers.values().any(|p| spans_lines(p)) {
+        return Vec::new();
+    }
+    let wild = |bytes: &Option<Vec<u8>>| {
+        bytes
+            .as_deref()
+            .is_some_and(|b| String::from_utf8_lossy(b).contains("[..]"))
+    };
+    load_specs(&cases_dir(repo))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|spec| {
+            wild(&spec.stdout)
+                || wild(&spec.stderr)
+                || spec.out_dir.as_deref().is_some_and(|dir| {
+                    read_files(dir)
+                        .values()
+                        .any(|bytes| String::from_utf8_lossy(bytes).contains("[..]"))
+                })
+        })
+        .map(|spec| spec.name)
+        .collect()
 }
 
 fn load_spec(dir: &Path, path: &Path) -> Result<Spec> {
@@ -3225,7 +3424,7 @@ pub(crate) fn only_case<T>(
     Ok(kept)
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Problem {
     pub field: String,
     pub detail: String,
@@ -3253,7 +3452,7 @@ impl Problem {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Failure {
     pub case: String,
     pub args: Vec<String>,
@@ -3262,7 +3461,7 @@ pub struct Failure {
 
 /// Cases the build handed to the original: the front door appends a line to the file named by
 /// `RUST_ANYTHING_FALLBACK_LOG` for every fallback (and may create it empty to report none).
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Fallback {
     pub cases: usize,
     pub total: usize,
@@ -3271,7 +3470,7 @@ pub struct Fallback {
     pub names: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ReplayOutcome {
     pub build: Vec<String>,
     pub passed: usize,
@@ -3281,7 +3480,7 @@ pub struct ReplayOutcome {
     pub fallback: Option<Fallback>,
     pub report: PathBuf,
     /// The distinct differences among the failing cases, most cases first.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<crate::mismatch::Group>,
 }
 
@@ -3877,6 +4076,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_snapshot_that_cannot_be_put_in_place_keeps_the_last_one() {
+        let dir = temp_dir("snapshot-commit").unwrap();
+        let dest = dir.join("files");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("seed.json"), "{}").unwrap();
+        let snapshot = PendingSnapshot {
+            dir: Some(dir.join("files.pending")),
+            dest: dest.clone(),
+        };
+        let committed = snapshot.commit();
+        let kept = std::fs::read_to_string(dest.join("seed.json")).ok();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(committed.is_err());
+        assert_eq!(kept.as_deref(), Some("{}"));
+    }
+
+    #[test]
     fn a_byte_order_mark_at_the_start_of_an_inputs_file_is_skipped() {
         // Windows PowerShell 5 (`-Encoding utf8`) and older Notepad save a UTF-8 file with one.
         let path =
@@ -4033,6 +4249,92 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_cancelled_call_stops_its_cases_on_every_worker() {
+        let dir = temp_dir("app-cancel").unwrap();
+        let started = dir.join("started");
+        let call = crate::mcp::as_call();
+        let cancel = call.canceller();
+        let watched = started.clone();
+        let canceller = std::thread::spawn(move || {
+            while !watched.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            cancel();
+        });
+        let command = [
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("touch '{}'; sleep 30", started.display()),
+        ];
+        let start = Instant::now();
+        let runs = par_map(&[0, 1], |_| {
+            run_case(
+                &command,
+                Path::new("."),
+                &Case::new(Vec::new()),
+                Duration::from_secs(60),
+                None,
+                None,
+                false,
+            )
+        });
+        canceller.join().unwrap();
+        drop(call);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(runs.iter().all(Result::is_err));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_call_does_not_wait_for_a_detached_child_holding_stdout() {
+        let dir = temp_dir("app-cancel-detached").unwrap();
+        let started = dir.join("started");
+        let call = crate::mcp::as_call();
+        let cancel = call.canceller();
+        let watched = started.clone();
+        let canceller = std::thread::spawn(move || {
+            while !watched.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            cancel();
+        });
+        let command = [
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "perl -e 'setpgrp(0,0); sleep 15' & touch '{}'; exit 0",
+                started.display()
+            ),
+        ];
+        let start = Instant::now();
+        let run = run_case(
+            &command,
+            Path::new("."),
+            &Case::new(Vec::new()),
+            Duration::from_secs(60),
+            None,
+            None,
+            false,
+        );
+        canceller.join().unwrap();
+        drop(call);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(run.is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn replay_deadline_covers_descendants_that_keep_pipes_open() {
         for script in ["sleep 6 & wait", "sleep 6 & exit 0"] {
             let command = ["/bin/sh".into(), "-c".into(), script.into()];
@@ -4050,6 +4352,59 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(3), "{script}");
             assert!(run.status == Status::Timeout, "{script}: {}", run.status);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_deadline_covers_a_daemon_that_left_the_process_group() {
+        if Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let command = [
+            "python3".into(),
+            "-c".into(),
+            "import os, time\nif os.fork() == 0:\n    os.setsid()\n    time.sleep(8)\n".into(),
+        ];
+        let start = Instant::now();
+        let run = run_case(
+            &command,
+            Path::new("."),
+            &Case::new(Vec::new()),
+            Duration::from_millis(300),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(run.status == Status::Timeout, "{}", run.status);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_folders_of_runs_that_are_gone_are_swept() {
+        let mut done = Command::new("true").spawn().unwrap();
+        let dead = done.id();
+        done.wait().unwrap();
+        let base = std::env::temp_dir();
+        let gone = base.join(format!("rust-anything-app-sweep-check-{dead}-0"));
+        let ours = base.join(format!(
+            "rust-anything-app-sweep-check-{}-0",
+            std::process::id()
+        ));
+        for dir in [&gone, &ours] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        sweep_temp_dirs("sweep-check");
+        let (gone_left, ours_left) = (gone.exists(), ours.exists());
+        let _ = std::fs::remove_dir_all(&gone);
+        let _ = std::fs::remove_dir_all(&ours);
+        assert!(!gone_left, "the folder of a finished run stayed");
+        assert!(ours_left, "the folder of this run was removed");
     }
 
     #[test]
@@ -4334,6 +4689,65 @@ mod tests {
         assert_eq!(found, ["named", "plain"]);
         config.normalize.push("nope".into());
         assert!(Normalizers::new(&config).is_err());
+    }
+
+    #[test]
+    fn a_normalizer_across_lines_leaves_its_cases_to_replay() {
+        assert!(spans_lines(
+            r"Traceback \(most recent call last\):\n(?:  [^\n]*\n)*"
+        ));
+        assert!(spans_lines(r"[^x]+"));
+        assert!(spans_lines(r"\s+"));
+        assert!(!spans_lines(TIMESTAMP));
+        assert!(!spans_lines(r"id-[0-9]+"));
+        assert!(!spans_lines(r".*"));
+        let repo = temp_dir("across-lines").unwrap();
+        let dir = cases_dir(&repo);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in [
+            ("crash.toml", "bin.name = \"tool\"\n"),
+            ("crash.stderr", "[..]ValueError: bad\n"),
+            ("noise.toml", "bin.name = \"tool\"\n"),
+            ("noise.stdout", "took [..] ms\n"),
+            ("plain.toml", "bin.name = \"tool\"\n"),
+            ("plain.stdout", "42\n"),
+            ("plain.stderr", ""),
+            // Expected output inline in the case file, as a hand-written case may have it.
+            (
+                "inline.toml",
+                "bin.name = \"tool\"\nstdout = \"[..]ValueError: bad\\n\"\n",
+            ),
+            // A written file the normalizer folded is compared by trycmd as well.
+            ("report.toml", "bin.name = \"tool\"\n"),
+            ("report.out/log.txt", "[..]done\n"),
+        ] {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let mut config = Config {
+            schema: SCHEMA.to_string(),
+            name: "app".to_string(),
+            run: Vec::new(),
+            normalize: vec!["timestamps".into()],
+            normalizers: BTreeMap::from([("id".to_string(), r"id-[0-9]+".to_string())]),
+            timeout_secs: 30,
+            http: None,
+            float_tolerance: None,
+            float_files: BTreeMap::new(),
+            unordered: BTreeMap::new(),
+            effects: None,
+            fresh: Vec::new(),
+            recorded: Vec::new(),
+        };
+        assert!(cases_normalized_across_lines(&repo, &config).is_empty());
+        config.normalizers.insert(
+            "traceback".into(),
+            r"Traceback \(most recent call last\):\n(?:  [^\n]*\n)*".into(),
+        );
+        let found = cases_normalized_across_lines(&repo, &config);
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert_eq!(found, ["crash", "inline", "noise", "report"]);
     }
 
     #[test]

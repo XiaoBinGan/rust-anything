@@ -1,6 +1,6 @@
 //! `doctor --json`: one entry per check, and the exit code follows the required checks.
 
-use std::process::Command;
+mod common;
 
 use serde_json::Value;
 
@@ -9,7 +9,7 @@ fn doctor_json_lists_every_check_with_a_fix_for_each_problem() {
     let home = std::env::temp_dir().join(format!("rust-anything-doctor-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let out = common::cli()
         .args(["doctor", "--json"])
         .env("HOME", &home)
         .env("USERPROFILE", &home)
@@ -79,7 +79,7 @@ fn doctor_reports_whether_php_has_the_ffi_extension() {
         std::fs::set_permissions(&php, std::fs::Permissions::from_mode(0o755)).unwrap();
     };
     let run_doctor = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+        common::cli()
             .args(args)
             .env("PATH", &bin)
             .env("HOME", &home)
