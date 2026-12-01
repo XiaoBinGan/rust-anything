@@ -229,7 +229,7 @@ fn a_port_that_loops_on_an_unseen_input_fails_the_check_instead_of_hanging_gate(
 }
 
 #[test]
-fn a_python_unit_skips_the_check_and_says_why() {
+fn a_python_unit_is_checked_and_another_language_says_why_it_is_not() {
     let repo =
         std::env::temp_dir().join(format!("rust-anything-held-out-py-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&repo);
@@ -255,13 +255,16 @@ fn a_python_unit_skips_the_check_and_says_why() {
     })
     .unwrap();
     let manifest = bridge::Manifest::load(&dir).unwrap();
-    let why = rust_anything::fuzz::unsupported(manifest.language, manifest.kind)
-        .expect("Python is not tested");
-    assert!(
-        why.contains("only tested for TypeScript/JavaScript"),
-        "{why}"
+    // Issue #1094: Python used to skip the check ("only tested for TypeScript/JavaScript").
+    assert_eq!(
+        rust_anything::fuzz::unsupported(manifest.language, manifest.kind),
+        None
     );
-    assert!(why.contains("Python"), "{why}");
+    // A language with no driver of its own still skips, and says which one it is.
+    let why = rust_anything::fuzz::unsupported(rust_anything::lang::Lang::Ruby, Kind::Ffi)
+        .expect("Ruby is not tested");
+    assert!(why.contains("only tested for"), "{why}");
+    assert!(why.contains("Ruby"), "{why}");
     std::fs::remove_dir_all(&repo).unwrap();
 }
 
