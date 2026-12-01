@@ -1623,7 +1623,7 @@ fn continued(line: &str) -> Option<&str> {
     (!escaped).then_some(head)
 }
 
-fn read_inputs(path: &Path) -> Result<Vec<(Option<String>, Case)>> {
+fn read_inputs(path: &Path) -> Result<Vec<(Option<String>, usize, Case)>> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut out = Vec::new();
@@ -1654,7 +1654,8 @@ fn read_inputs(path: &Path) -> Result<Vec<(Option<String>, Case)>> {
             );
             case.remove.push(PathBuf::from(file));
         }
-        out.push((input.name, case));
+        // The physical line, so a report can point at it even with blank lines between cases.
+        out.push((input.name, n + 1, case));
     }
     Ok(out)
 }
@@ -2503,11 +2504,11 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
             bases.push(case);
         }
     }
-    for (n, (given, case)) in inputs.iter().enumerate() {
+    for (given, line_no, case) in inputs.iter() {
         let label = given
             .clone()
             .filter(|g| !given_slug(g).is_empty())
-            .unwrap_or_else(|| format!("line {}", n + 1));
+            .unwrap_or_else(|| format!("line {line_no}"));
         match push("input", counts[1] + 1, given.clone(), case.clone()) {
             Some(name) => {
                 counts[1] += 1;
