@@ -216,13 +216,10 @@ fn python_types(root: &Path, file: &str) -> Vec<LocalType> {
 
 /// Generates the cases a recording runs, shared by the host and on-device drivers.
 fn generate_cases(opts: &RecordOptions, manifest: &Manifest) -> Result<Generated> {
-    // A recording for a language with unbounded integers is generated the same way the held-out check
-    // draws its inputs, or the recording itself holds values an `i64` port cannot produce (review of
-    // #1144).
-    set_narrow_ints(manifest.language == crate::lang::Lang::Python);
-    let out = generate_cases_salted(opts, manifest, 0, &[]);
-    set_narrow_ints(false);
-    out
+    // A language with unbounded integers gets the narrow list: the recording must not hold values an
+    // `i64` port cannot produce (review of #1144).
+    let narrow = manifest.language == crate::lang::Lang::Python;
+    generate_cases_salted(opts, manifest, 0, &[], narrow)
 }
 
 pub(crate) struct Generated {
@@ -239,6 +236,7 @@ pub(crate) fn generate_cases_salted(
     manifest: &Manifest,
     salt: u64,
     seeds: &[Value],
+    narrow: bool,
 ) -> Result<Generated> {
     let mut cases: Vec<Value> = Vec::new();
     let mut inputs: Vec<Value> = Vec::new();
@@ -275,7 +273,7 @@ pub(crate) fn generate_cases_salted(
             regex_functions.push(f.name.clone());
         }
         let types = &scopes[&f.file];
-        let mut all = generate_salted(f, opts.count, types, salt);
+        let mut all = generate_salted(f, opts.count, types, salt, narrow);
         let mut seen: std::collections::HashSet<String> = all
             .iter()
             .map(|a| serde_json::to_string(a).unwrap_or_default())
@@ -285,7 +283,7 @@ pub(crate) fn generate_cases_salted(
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        for args in trap_args(&f.params, &base, regex)
+        for args in trap_args(&f.params, &base, regex, narrow)
             .into_iter()
             .filter(|_| salt == 0)
         {
@@ -310,7 +308,7 @@ pub(crate) fn generate_cases_salted(
         let module = module_for(&class.file)?;
         let text = std::fs::read_to_string(manifest.root.join(&class.file)).unwrap_or_default();
         let types = crate::bridge::types_in_scope(&manifest.root, &class.file, &text);
-        for mut scenario in scenarios_salted(class, opts.count.max(20), &types, salt) {
+        for mut scenario in scenarios_salted(class, opts.count.max(20), &types, salt, narrow) {
             scenario["module"] = Value::String(module.clone());
             cases.push(scenario);
         }
@@ -2195,7 +2193,7 @@ pub fn generate(
     count: usize,
     types: &[LocalType],
 ) -> Vec<Value> {
-    generate_salted(f, count, types, 0)
+    generate_salted(f, count, types, 0, false)
 }
 
 /// [`generate`] from another seed: `salt` 0 gives the recorded inputs, any other value fresh ones.
@@ -2204,6 +2202,7 @@ pub fn generate_salted(
     count: usize,
     types: &[LocalType],
     salt: u64,
+    narrow: bool,
 ) -> Vec<Value> {
     let mut rng = Rng::new(
         f.name.bytes().fold(0x9E37_79B9_7F4A_7C15, |h, b| {
@@ -2215,7 +2214,7 @@ pub fn generate_salted(
     let mut attempts = 0;
     while out.len() < count && attempts < count * 20 {
         attempts += 1;
-        let args = args_for(&f.params, types, &mut rng);
+        let args = args_for(&f.params, types, &mut rng, narrow);
         let key = serde_json::to_string(&args).unwrap_or_default();
         if seen.insert(key) {
             out.push(Value::Array(args));
@@ -2242,7 +2241,7 @@ const PATHS: &[&str] = &[
 
 /// The semantic traps for a value of type `t`: what most often behaves differently once ported
 /// (string length and case, signed division and overflow, float printing, map and sort order).
-pub(crate) fn trap_values(t: &RType) -> Vec<Value> {
+pub(crate) fn trap_values(t: &RType, narrow: bool) -> Vec<Value> {
     match t {
         RType::Str => crate::app::STRING_TRAPS
             .iter()
@@ -2264,7 +2263,6 @@ pub(crate) fn trap_values(t: &RType) -> Vec<Value> {
             // The `i64` edges are traps for a language whose integers are bounded; for one whose
             // integers are unbounded they make a *correct* port fail, because the trap value records
             // as `{"$int": …}` and no `i64` port can produce it (review of #1144).
-            let narrow = NARROW_INTS.load(std::sync::atomic::Ordering::Relaxed);
             let mut out: Vec<Value> = [
                 -7i64,
                 -1,
@@ -2307,7 +2305,7 @@ pub(crate) fn trap_values(t: &RType) -> Vec<Value> {
         },
         RType::Opt(inner) => {
             let mut out = vec![json!({ "$undefined": true })];
-            out.extend(trap_values(inner));
+            out.extend(trap_values(inner, narrow));
             out
         }
         RType::Json => crate::app::JSON_TRAPS
@@ -2332,6 +2330,7 @@ pub fn trap_args(
     params: &[crate::ts::exports::Param],
     base: &[Value],
     regex: bool,
+    narrow: bool,
 ) -> Vec<Vec<Value>> {
     let mut out = Vec::new();
     let params: Vec<&crate::ts::exports::Param> = params
@@ -2364,7 +2363,7 @@ pub fn trap_args(
             let mut values: Vec<Value> = if n == 0 || item.contains_json() {
                 Vec::new()
             } else {
-                trap_values(item)
+                trap_values(item, narrow)
                     .into_iter()
                     .map(|v| {
                         let mut a = items.clone();
@@ -2391,7 +2390,7 @@ pub fn trap_args(
         if structured || (matches!(t, RType::Json) && !any) {
             continue;
         }
-        let mut values = trap_values(&t);
+        let mut values = trap_values(&t, narrow);
         if regex && t == RType::Str {
             values.extend(crate::risks::REGEX_TRAPS.iter().map(|s| json!(s)));
         }
@@ -2581,6 +2580,7 @@ fn args_for(
     params: &[crate::ts::exports::Param],
     types: &[LocalType],
     rng: &mut Rng,
+    narrow: bool,
 ) -> Vec<Value> {
     let mut args: Vec<Value> = Vec::new();
     // The arguments before this index belong to parameters a call cannot leave out.
@@ -2608,13 +2608,13 @@ fn args_for(
                 (0..n)
                     .map(|_| {
                         if item.contains_json() {
-                            shaped(&shape::parse(item_ts), types, rng, 0)
-                        } else if let (Some(range), Some(v)) = (range, value(item, rng).as_i64()) {
+                            shaped(&shape::parse(item_ts), types, rng, 0, narrow)
+                        } else if let (Some(range), Some(v)) = (range, value(item, rng, narrow).as_i64()) {
                             // One item out of a `byte`'s range would make Go refuse the whole
                             // list, and with 32 of them nearly every list would be refused.
                             json!(fold_into(v, range))
                         } else {
-                            value(item, rng)
+                            value(item, rng, narrow)
                         }
                     })
                     .collect(),
@@ -2626,9 +2626,9 @@ fn args_for(
         // that does not, so error paths get recorded too.
         let structured = |rng: &mut Rng| {
             if rng.below(100) < 15 {
-                value(&RType::Json, rng)
+                value(&RType::Json, rng, narrow)
             } else {
-                shaped(&shape::parse(&p.ts_type), types, rng, 0)
+                shaped(&shape::parse(&p.ts_type), types, rng, 0, narrow)
             }
         };
         if p.rest {
@@ -2637,7 +2637,7 @@ fn args_for(
                 other => other,
             };
             for _ in 0..rng.below(3) {
-                args.push(value(&inner, rng));
+                args.push(value(&inner, rng, narrow));
             }
         } else if t.contains_json() {
             let v = structured(rng);
@@ -2647,7 +2647,7 @@ fn args_for(
                 v
             });
         } else {
-            args.push(value(&t, rng));
+            args.push(value(&t, rng, narrow));
         }
         if !p.optional && !p.rest {
             required = args.len();
@@ -2689,7 +2689,7 @@ pub fn scenarios(
     count: usize,
     types: &[LocalType],
 ) -> Vec<Value> {
-    scenarios_salted(class, count, types, 0)
+    scenarios_salted(class, count, types, 0, false)
 }
 
 /// [`scenarios`] from another seed, as [`generate_salted`].
@@ -2698,6 +2698,7 @@ pub fn scenarios_salted(
     count: usize,
     types: &[LocalType],
     salt: u64,
+    narrow: bool,
 ) -> Vec<Value> {
     let mut rng = Rng::new(
         class.name.bytes().fold(0x2545_F491_4F6C_DD1D, |h, b| {
@@ -2706,7 +2707,7 @@ pub fn scenarios_salted(
     );
     (0..count)
         .map(|_| {
-            let ctor = args_for(&class.constructor, types, &mut rng);
+            let ctor = args_for(&class.constructor, types, &mut rng, narrow);
             let steps = if class.methods.is_empty() {
                 0
             } else {
@@ -2718,7 +2719,7 @@ pub fn scenarios_salted(
             let calls: Vec<Value> = (0..steps)
                 .map(|_| {
                     let m = &class.methods[rng.below(class.methods.len())];
-                    let mut args = args_for(&m.params, types, &mut rng);
+                    let mut args = args_for(&m.params, types, &mut rng, narrow);
                     for arg in &mut args {
                         if arg.is_string() {
                             if !seen.is_empty() && rng.below(2) == 0 {
@@ -2743,31 +2744,31 @@ const KEYS: &[&str] = &[
 ];
 
 /// A value that fits a TS shape. Named types resolve against `types`; recursion stops at a depth.
-fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value {
+fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize, narrow: bool) -> Value {
     match s {
-        Shape::Str => value(&RType::Str, rng),
-        Shape::Num => value(&RType::F64, rng),
-        Shape::Int => value(&RType::Int, rng),
-        Shape::Bool => value(&RType::Bool, rng),
-        Shape::Bytes => value(&RType::Bytes, rng),
-        Shape::Path => value(&RType::Path, rng),
+        Shape::Str => value(&RType::Str, rng, narrow),
+        Shape::Num => value(&RType::F64, rng, narrow),
+        Shape::Int => value(&RType::Int, rng, narrow),
+        Shape::Bool => value(&RType::Bool, rng, narrow),
+        Shape::Bytes => value(&RType::Bytes, rng, narrow),
+        Shape::Path => value(&RType::Path, rng, narrow),
         Shape::Null => Value::Null,
         Shape::Undefined => json!({ "$undefined": true }),
         Shape::LitStr(text) => Value::String(text.clone()),
         Shape::LitNum(n) => json!(n),
         Shape::LitBool(b) => Value::Bool(*b),
         Shape::Union(items) if !items.is_empty() => {
-            shaped(&items[rng.below(items.len())], types, rng, depth)
+            shaped(&items[rng.below(items.len())], types, rng, depth, narrow)
         }
         Shape::Array(item) if depth < 6 => Value::Array(
             (0..rng.below(4))
-                .map(|_| shaped(item, types, rng, depth + 1))
+                .map(|_| shaped(item, types, rng, depth + 1, narrow))
                 .collect(),
         ),
         Shape::Tuple(items) => Value::Array(
             items
                 .iter()
-                .map(|i| shaped(i, types, rng, depth + 1))
+                .map(|i| shaped(i, types, rng, depth + 1, narrow))
                 .collect(),
         ),
         Shape::Object(props, index) if depth < 6 => {
@@ -2776,37 +2777,28 @@ fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value 
                 if *optional && rng.below(4) == 0 {
                     continue;
                 }
-                out.insert(name.clone(), shaped(prop, types, rng, depth + 1));
+                out.insert(name.clone(), shaped(prop, types, rng, depth + 1, narrow));
             }
             if let Some(item) = index {
                 for _ in 0..rng.below(4) {
                     out.insert(
                         KEYS[rng.below(KEYS.len())].to_string(),
-                        shaped(item, types, rng, depth + 1),
+                        shaped(item, types, rng, depth + 1, narrow),
                     );
                 }
             }
             Value::Object(out)
         }
         Shape::Ref(name, args) if depth < 6 => {
-            shaped(&shape::resolve(name, args, types), types, rng, depth + 1)
+            shaped(&shape::resolve(name, args, types), types, rng, depth + 1, narrow)
         }
-        Shape::Any => value(&RType::Json, rng),
+        Shape::Any => value(&RType::Json, rng, narrow),
         // Too deep, or empty: a leaf ends the recursion.
         _ => Value::Null,
     }
 }
 
-/// Set for a language whose integers are unbounded: a drawn value then stays inside `i64`, so a correct
-/// port cannot fail because two draws added up past it (review of #1144). A process-wide flag, because
-/// the generator runs on whichever thread the recording loop ended up on.
-static NARROW_INTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn set_narrow_ints(on: bool) {
-    NARROW_INTS.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub(crate) fn value(t: &RType, rng: &mut Rng) -> Value {
+pub(crate) fn value(t: &RType, rng: &mut Rng, narrow: bool) -> Value {
     match t {
         RType::Str => {
             let a = STRINGS[rng.below(STRINGS.len())];
@@ -2833,7 +2825,7 @@ pub(crate) fn value(t: &RType, rng: &mut Rng) -> Value {
                 i64::from(i32::MIN),
                 i64::MAX,
             ];
-            let narrow: [i64; 11] = [
+            let narrow_values: [i64; 11] = [
                 0,
                 1,
                 -1,
@@ -2846,8 +2838,8 @@ pub(crate) fn value(t: &RType, rng: &mut Rng) -> Value {
                 i64::from(i32::MAX),
                 i64::from(i32::MIN),
             ];
-            let n = if NARROW_INTS.load(std::sync::atomic::Ordering::Relaxed) {
-                &narrow[..]
+            let n = if narrow {
+                &narrow_values[..]
             } else {
                 &wide[..]
             };
@@ -2886,12 +2878,12 @@ pub(crate) fn value(t: &RType, rng: &mut Rng) -> Value {
         }
         RType::Path => json!({ "$path": PATHS[rng.below(PATHS.len())] }),
         RType::Unit => json!({ "$undefined": true }),
-        RType::Vec(inner) => Value::Array((0..rng.below(4)).map(|_| value(inner, rng)).collect()),
+        RType::Vec(inner) => Value::Array((0..rng.below(4)).map(|_| value(inner, rng, narrow)).collect()),
         RType::Opt(inner) => {
             if rng.below(4) == 0 {
                 json!({ "$undefined": true })
             } else {
-                value(inner, rng)
+                value(inner, rng, narrow)
             }
         }
         RType::Json => {
@@ -4085,7 +4077,7 @@ mod tests {
             assert_eq!(case[0].as_array().map(Vec::len), Some(4), "{case}");
         }
         let base = cases[0].as_array().unwrap().clone();
-        let traps = super::trap_args(&f.params, &base, false);
+        let traps = super::trap_args(&f.params, &base, false, false);
         let lengths: Vec<usize> = traps
             .iter()
             .map(|args| args[0].as_array().map_or(0, Vec::len))
