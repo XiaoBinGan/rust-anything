@@ -996,7 +996,11 @@ pub fn held_out(opts: &HeldOutOptions) -> Result<HeldOutOutcome> {
     // The same salt as the first round of `fuzz --seed`, so the fresh half replays with it.
     let salt = splitmix(seed) | 0x100;
     let recorded: Vec<Value> = lines(&original).map(|(_, c)| c).collect();
+    // A language whose integers are unbounded must not be handed two draws that add up past `i64`
+    // (review of #1144).
+    harness::set_narrow_ints(manifest.language == crate::lang::Lang::Python);
     let generated = harness::generate_cases_salted(&record_opts, &manifest, salt, &recorded)?;
+    harness::set_narrow_ints(false);
     let signatures = Signatures::of(&manifest);
     let mut fresh_ids = HashSet::new();
     let mut cases: Vec<Value> = generated
