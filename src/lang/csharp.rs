@@ -960,6 +960,15 @@ mod tests {
         // An element the bridge cannot carry keeps its own refusal, with the element named.
         let keys = csharp_to_ts("(Dictionary<int, string>, int)").unwrap_err();
         assert!(keys.contains("keys are strings"), "{keys}");
+        // A collection of tuples follows: the element becomes a JSON value like the tuple itself.
+        assert_eq!(
+            csharp_to_ts("List<(int, string)>").as_deref(),
+            Ok("unknown[]")
+        );
+        assert_eq!(
+            csharp_to_ts("Dictionary<string, (int, int)>").as_deref(),
+            Ok("Record<string, unknown>")
+        );
         // An element that cannot cross is still refused, and the element is named.
         let refusal = csharp_to_ts("(decimal, int)").unwrap_err();
         assert!(refusal.contains("decimal"), "{refusal}");
