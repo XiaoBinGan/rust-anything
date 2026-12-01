@@ -302,15 +302,15 @@ fn front_door_then_wire(repo: &Path) {
 
     let exe = &replay.build[0];
     let log = repo.join("fallback.log");
-    let run = |switch: Option<&str>, input: &[u8]| {
+    let run = |switch: Option<(&str, &str)>, input: &[u8]| {
         let _ = std::fs::remove_file(&log);
         let mut cmd = Command::new(exe);
         cmd.arg("words")
             .env(rust_anything::app::FALLBACK_ENV, &log)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped());
-        if let Some(value) = switch {
-            cmd.env("RUST_ANYTHING_UNIT_WORDCOUNT", value);
+        if let Some((name, value)) = switch {
+            cmd.env(name, value);
         }
         let mut child = cmd.spawn().unwrap();
         child.stdin.take().unwrap().write_all(input).unwrap();
@@ -326,9 +326,17 @@ fn front_door_then_wire(repo: &Path) {
     };
     assert_eq!(run(None, b"one two  three\n"), "", "Rust answered");
     assert_eq!(
-        run(Some("original"), b"one two  three\n"),
+        run(
+            Some(("RUST_ANYTHING_UNIT_WORDCOUNT", "original")),
+            b"one two  three\n"
+        ),
         "words\n",
         "the kill switch fell back"
+    );
+    assert_eq!(
+        run(Some(("RUST_ANYTHING_MODE", "old")), b"one two  three\n"),
+        "words\n",
+        "RUST_ANYTHING_MODE=old ran the original"
     );
     assert_eq!(
         run(None, b"#original two three\n"),
@@ -451,8 +459,7 @@ fn the_command_exits_non_zero_on_a_mismatch() {
          {\"args\": [\"div\", \"1\", \"0\"]}\n",
     )
     .unwrap();
-    let bin = env!("CARGO_BIN_EXE_rust-anything");
-    let record = Command::new(bin)
+    let record = common::cli()
         .args(["app", "record"])
         .arg(&repo)
         .args([
@@ -489,7 +496,7 @@ fn the_command_exits_non_zero_on_a_mismatch() {
     assert!(config.contains("\"timestamps\""), "{config}");
 
     let replay = |build: Option<&str>| {
-        let mut cmd = Command::new(bin);
+        let mut cmd = common::cli();
         cmd.args(["app", "replay"]).arg(&repo);
         if let Some(b) = build {
             cmd.args(["--build", b]);
@@ -1180,8 +1187,7 @@ fn replay_fails_on_every_planted_difference() {
             ),
         ],
     );
-    let bin = env!("CARGO_BIN_EXE_rust-anything");
-    let record = Command::new(bin)
+    let record = common::cli()
         .args([
             "app",
             "record",
@@ -1196,7 +1202,7 @@ fn replay_fails_on_every_planted_difference() {
         .unwrap();
     assert!(record.status.success(), "{record:?}");
     let replay = |build: &str| -> String {
-        let out = Command::new(bin)
+        let out = common::cli()
             .args(["app", "replay", ".", "--build", build])
             .current_dir(&repo)
             .output()
@@ -1285,9 +1291,8 @@ fn app_record_refuses_to_write_a_secret_from_the_environment() {
             "import os\nprint(os.environ.get('API_TOKEN', 'unset'))\n",
         )],
     );
-    let bin = env!("CARGO_BIN_EXE_rust-anything");
     let record = |token: Option<&str>| {
-        let mut cmd = Command::new(bin);
+        let mut cmd = common::cli();
         cmd.args([
             "app",
             "record",
@@ -1331,7 +1336,7 @@ fn app_record_prints_one_case_in_the_singular() {
             ("inputs.jsonl", "{\"args\": [\"hi\"]}\n"),
         ],
     );
-    let out = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let out = common::cli()
         .args(["app", "record", "."])
         .args([
             "--no-traps",
@@ -1359,9 +1364,8 @@ fn app_record_without_examples_names_the_no_arguments_run() {
         "no-examples",
         &[("cli.py", "import sys\nprint(\"args:\", sys.argv[1:])\n")],
     );
-    let bin = env!("CARGO_BIN_EXE_rust-anything");
     let record = |args: &[&str]| {
-        Command::new(bin)
+        common::cli()
             .args(args)
             .current_dir(&repo)
             .output()
@@ -1396,9 +1400,8 @@ fn app_record_without_examples_and_a_timeout_fails_and_writes_no_case() {
         "no-examples-timeout",
         &[("cli.py", "import time\ntime.sleep(30)\n")],
     );
-    let bin = env!("CARGO_BIN_EXE_rust-anything");
     let record = |args: &[&str]| {
-        Command::new(bin)
+        common::cli()
             .args(args)
             .current_dir(&repo)
             .output()
@@ -1434,15 +1437,14 @@ fn app_replay_counts_a_case_with_two_differences_once() {
         "two-differences-one-case",
         &[("cli.py", "import sys\nprint(\"args:\", sys.argv[1:])\n")],
     );
-    let bin = env!("CARGO_BIN_EXE_rust-anything");
-    let recorded = Command::new(bin)
+    let recorded = common::cli()
         .args(["app", "record", ".", "--", "python3", "cli.py"])
         .current_dir(&repo)
         .output()
         .unwrap();
     assert!(recorded.status.success(), "{recorded:?}");
     // `false` exits 1 with no output, so the one case differs in its status and its stdout.
-    let replayed = Command::new(bin)
+    let replayed = common::cli()
         .args(["app", "replay", ".", "--build", "false"])
         .current_dir(&repo)
         .output()
@@ -1480,8 +1482,7 @@ fn a_written_file_named_by_a_normalized_value_replays() {
             ("inputs.jsonl", "{\"name\": \"save\", \"args\": []}\n"),
         ],
     );
-    let bin = env!("CARGO_BIN_EXE_rust-anything");
-    let record = Command::new(bin)
+    let record = common::cli()
         .args([
             "app",
             "record",
@@ -1496,7 +1497,7 @@ fn a_written_file_named_by_a_normalized_value_replays() {
         .unwrap();
     let printed = String::from_utf8_lossy(&record.stdout).into_owned();
     let replay = |build: Option<&str>| {
-        let mut cmd = Command::new(bin);
+        let mut cmd = common::cli();
         cmd.args(["app", "replay", "."]).current_dir(&repo);
         if let Some(build) = build {
             cmd.args(["--build", build]);
@@ -1530,7 +1531,7 @@ fn a_library_front_door_prints_one_export_in_the_singular() {
             ("one.ts", "export function one(): number {\n  return 1\n}\n"),
         ],
     );
-    let out = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let out = common::cli()
         .args(["app", "front-door", ".", "--library", "--no-check"])
         .current_dir(&repo)
         .output()
@@ -1556,7 +1557,7 @@ fn app_record_and_replay_cli_reject_zero_timeout_without_touching_cases() {
     std::fs::write(&cfg_path, original_cfg).unwrap();
     std::fs::write(&case_path, original_case).unwrap();
 
-    let rec = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let rec = common::cli()
         .args([
             "app",
             "record",
@@ -1576,7 +1577,7 @@ fn app_record_and_replay_cli_reject_zero_timeout_without_touching_cases() {
         "{rec_err}"
     );
 
-    let rep = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let rep = common::cli()
         .args(["app", "replay", ".", "--timeout", "0"])
         .current_dir(&repo)
         .output()
@@ -1605,7 +1606,7 @@ fn app_replay_with_a_port_on_a_cli_recording_fails_before_running() {
     std::fs::write(&cfg_path, original_cfg).unwrap();
     std::fs::write(&case_path, original_case).unwrap();
 
-    let rep = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let rep = common::cli()
         .args(["app", "replay", ".", "--port", "9"])
         .current_dir(&repo)
         .output()
@@ -1712,7 +1713,7 @@ fn drift_finds_upstream_changes_and_new_examples() {
         readme.replace("$ tcli nope\n", "$ tcli nope\n$ tcli upper again\n"),
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let out = common::cli()
         .args(["app", "drift", ".", "--build", "node tcli_copy.js"])
         .current_dir(&repo)
         .output()
@@ -1765,7 +1766,7 @@ fn drift_prints_singular_case_for_one_case_recording() {
     })
     .unwrap();
 
-    let out = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let out = common::cli()
         .args(["app", "drift", ".", "--build", "node tcli_copy.js"])
         .current_dir(&repo)
         .output()
@@ -1776,4 +1777,65 @@ fn drift_prints_singular_case_for_one_case_recording() {
         "{printed}"
     );
     std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn record_warns_when_every_case_fails_the_same_way() {
+    // A command that never gets to the app (here a module it cannot import) records a failure
+    // per case and nothing else; the recording says so instead of reading as complete.
+    if !common::have("python3") {
+        return;
+    }
+    let repo = std::env::temp_dir().join(format!("ra-same-failure-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join("broken.py"),
+        "import no_such_module_ra_test\nprint('never')\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("picky.py"),
+        "import sys\nsys.exit('bad input: ' + sys.argv[1]) if sys.argv[1] != 'ok' else print('fine')\n",
+    )
+    .unwrap();
+    let inputs = repo.join("inputs.jsonl");
+    std::fs::write(
+        &inputs,
+        "{\"name\": \"one\", \"args\": [\"a\"]}\n{\"name\": \"two\", \"args\": [\"b\"]}\n\
+         {\"name\": \"three\", \"args\": [\"ok\"]}\n",
+    )
+    .unwrap();
+    let record = |run: &str| {
+        app::record(&RecordOptions {
+            repo: &repo,
+            run: &words(run),
+            inputs: Some(&inputs),
+            normalize: &[],
+            name: None,
+            traps: false,
+            timeout_secs: None,
+            http: None,
+            server_args: None,
+            fresh: None,
+            pace_ms: None,
+            port: None,
+            float_tolerance: None,
+            float_files: &[],
+            effects: None,
+            ready_secs: None,
+            ready_request: None,
+            sandbox: false,
+        })
+        .unwrap()
+    };
+    let broken = record("python3 broken.py");
+    // Cases that fail in different ways, or succeed, are the app answering: no warning.
+    let picky = record("python3 picky.py");
+    std::fs::remove_dir_all(&repo).unwrap();
+    assert_eq!(
+        broken.same_failure.as_deref(),
+        Some("ModuleNotFoundError: No module named 'no_such_module_ra_test'")
+    );
+    assert_eq!(picky.same_failure, None);
 }

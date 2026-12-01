@@ -230,36 +230,92 @@ impl Drop for Leftovers {
 }
 
 /// An exclusive lock on one crate's recording for as long as it lives. `fuzz` and `held_out`
-/// put their cases into `cases.jsonl` and put the recording back, so two of them on one crate
-/// (two `gate` calls from the MCP server, which runs each call on its own thread) must not
-/// overlap: the second would take the first's temporary cases for the recording and put them
-/// back. Other commands that read `cases.jsonl` (`diff`, `record`) do not take it.
-pub(crate) struct RecordingLock(std::fs::File);
+/// put their cases into `cases.jsonl` and put the recording back, and `record` replaces it, so
+/// none of them may overlap another, nor a command that reads the recording more than once
+/// (`diff`, `bench`, `gate`, `report`): it would see a round's temporary cases, or a recording
+/// put back over a newer one. The MCP server runs each call on its own thread, so the lock is a
+/// file lock; a thread that already holds it takes it again at no cost, so `gate` can hold it
+/// across its checks and still call `diff` and `held_out`.
+pub struct RecordingLock(Option<(std::fs::File, PathBuf)>);
+
+thread_local! {
+    static HELD: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn lock_file(crate_dir: &Path) -> Result<PathBuf> {
+    let work = crate_dir.join(WORK_DIR);
+    std::fs::create_dir_all(&work)?;
+    Ok(work.canonicalize()?.join("recording.lock"))
+}
+
+fn held_here(path: &Path) -> bool {
+    HELD.with(|held| held.borrow().iter().any(|p| p == path))
+}
+
+fn open_lock(path: &Path) -> Result<std::fs::File> {
+    Ok(std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?)
+}
 
 impl RecordingLock {
-    pub(crate) fn take(crate_dir: &Path) -> Result<Self> {
-        let work = crate_dir.join(WORK_DIR);
-        std::fs::create_dir_all(&work)?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(work.join("recording.lock"))?;
-        file.lock()?;
-        Ok(Self(file))
+    /// Waits for the lock on `crate_dir`'s recording. A folder that is no bridged crate has no
+    /// recording to hold, and nothing is written in it.
+    pub fn take(crate_dir: &Path) -> Result<Self> {
+        if !crate_dir.join(crate::bridge::MANIFEST).is_file() {
+            return Ok(Self(None));
+        }
+        let path = lock_file(crate_dir)?;
+        if held_here(&path) {
+            return Ok(Self(None));
+        }
+        let file = open_lock(&path)?;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if crate::mcp::cancelled() => {
+                    bail!("the wait for the recording lock was stopped: the call was cancelled")
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(50))
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+        HELD.with(|held| held.borrow_mut().push(path.clone()));
+        Ok(Self(Some((file, path))))
     }
 
-    /// [`RecordingLock::take`] without waiting: `None` when another run holds the lock.
+    /// [`RecordingLock::take`], then puts back what an interrupted `fuzz` or `held-out` left in
+    /// the recording, unless this thread already held the lock (its own run is not interrupted).
+    pub fn take_recovered(crate_dir: &Path) -> Result<Self> {
+        let lock = Self::take(crate_dir)?;
+        if lock.0.is_some() && crate::mcp::cancelled() {
+            bail!("the recording was left as it was: the call was cancelled");
+        }
+        if lock.0.is_some()
+            && let Some(msg) = put_back_locked(crate_dir)?
+        {
+            eprintln!("{msg}");
+        }
+        Ok(lock)
+    }
+
+    /// [`RecordingLock::take`] without waiting: `None` when another run holds the lock, this
+    /// thread's own included.
     fn try_take(crate_dir: &Path) -> Result<Option<Self>> {
-        let work = crate_dir.join(WORK_DIR);
-        std::fs::create_dir_all(&work)?;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(work.join("recording.lock"))?;
+        let path = lock_file(crate_dir)?;
+        if held_here(&path) {
+            return Ok(None);
+        }
+        let file = open_lock(&path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(Self(file))),
+            Ok(()) => {
+                HELD.with(|held| held.borrow_mut().push(path.clone()));
+                Ok(Some(Self(Some((file, path)))))
+            }
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
         }
@@ -268,7 +324,10 @@ impl RecordingLock {
 
 impl Drop for RecordingLock {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        if let Some((file, path)) = self.0.take() {
+            HELD.with(|held| held.borrow_mut().retain(|p| *p != path));
+            let _ = file.unlock();
+        }
     }
 }
 
@@ -444,10 +503,7 @@ pub fn fuzz(opts: &FuzzOptions) -> Result<FuzzOutcome> {
     if opts.sandbox {
         crate::process::sandbox_tool()?;
     }
-    let _lock = RecordingLock::take(&crate_dir)?;
-    if let Some(msg) = put_back_locked(&crate_dir)? {
-        eprintln!("{msg}");
-    }
+    let _lock = RecordingLock::take_recovered(&crate_dir)?;
     let _point = RestorePoint::save(&crate_dir)?;
     let seed = opts.seed.unwrap_or_else(random_seed);
     let recording = crate_dir.join(CASES);
@@ -477,70 +533,90 @@ pub fn fuzz(opts: &FuzzOptions) -> Result<FuzzOutcome> {
     let mut empty_rounds = 0;
     let mut unrecorded = 0;
     let started = Instant::now();
-    {
+    let rounds = {
         let _restore = Restore::new(&round_files(&crate_dir));
-        loop {
-            let salt = splitmix(seed.wrapping_add(outcome.rounds)) | 0x100;
-            outcome.rounds += 1;
-            let generated =
-                harness::generate_cases_salted(&record_opts, &manifest, salt, &recorded)?;
-            let fresh: Vec<Value> = generated
-                .cases
-                .into_iter()
-                .filter(|c| seen.insert(case_id(c)))
-                .collect();
-            if fresh.is_empty() {
-                // This round's seed made nothing new. With a time budget the next round has
-                // another seed; a generator that stays exhausted is given up on.
-                empty_rounds += 1;
-                let more = opts.time.is_some_and(|budget| started.elapsed() < budget);
-                if more && empty_rounds < 1000 {
-                    continue;
+        (|| -> Result<()> {
+            loop {
+                if crate::mcp::cancelled() {
+                    bail!("fuzz was stopped: the call was cancelled");
                 }
-                break;
-            }
-            let (ran, d) = record_and_diff(&record_opts, &diff_opts, &manifest, &fresh)?;
-            if lines(&ran).next().is_none() {
-                // Nothing of this round could be recorded: keep what earlier rounds found, and
-                // let the check after the loop say so if no round compared anything.
-                unrecorded += fresh.len();
-            }
-            outcome.dropped += harness::last_dropped(&crate_dir);
-            outcome.cases += d.total;
-            outcome.passed += d.passed;
-            outcome.failed += d.failed;
-            for m in &d.missing {
-                if !outcome.missing.contains(m) {
-                    outcome.missing.push(m.clone());
+                let salt = splitmix(seed.wrapping_add(outcome.rounds)) | 0x100;
+                outcome.rounds += 1;
+                let generated =
+                    harness::generate_cases_salted(&record_opts, &manifest, salt, &recorded)?;
+                let fresh: Vec<Value> = generated
+                    .cases
+                    .into_iter()
+                    .filter(|c| seen.insert(case_id(c)))
+                    .collect();
+                if fresh.is_empty() {
+                    // This round's seed made nothing new. With a time budget the next round has
+                    // another seed; a generator that stays exhausted is given up on.
+                    empty_rounds += 1;
+                    let more = opts.time.is_some_and(|budget| started.elapsed() < budget);
+                    if more && empty_rounds < 1000 {
+                        continue;
+                    }
+                    break;
+                }
+                let (ran, d) = record_and_diff(&record_opts, &diff_opts, &manifest, &fresh)?;
+                if lines(&ran).next().is_none() {
+                    // Nothing of this round could be recorded: keep what earlier rounds found, and
+                    // let the check after the loop say so if no round compared anything.
+                    unrecorded += fresh.len();
+                }
+                outcome.dropped += harness::last_dropped(&crate_dir);
+                outcome.cases += d.total;
+                outcome.passed += d.passed;
+                outcome.failed += d.failed;
+                for m in &d.missing {
+                    if !outcome.missing.contains(m) {
+                        outcome.missing.push(m.clone());
+                    }
+                }
+                let failing: HashSet<String> = d
+                    .mismatches
+                    .iter()
+                    .map(|m| key(&m["fn"], &m["args"]))
+                    .collect();
+                for (line, c) in lines(&ran) {
+                    let wanted = match opts.keep {
+                        Some(Keep::All) => true,
+                        Some(Keep::Mismatches) => case_keys(&c).iter().any(|k| failing.contains(k)),
+                        None => false,
+                    };
+                    if wanted {
+                        keep.push_str(line);
+                        keep.push('\n');
+                        outcome.kept += 1;
+                    }
+                }
+                let room = SHOWN.saturating_sub(outcome.mismatches.len());
+                outcome
+                    .mismatches
+                    .extend(d.mismatches.into_iter().take(room));
+                if opts.time.is_none_or(|budget| started.elapsed() >= budget) {
+                    break;
                 }
             }
-            let failing: HashSet<String> = d
-                .mismatches
-                .iter()
-                .map(|m| key(&m["fn"], &m["args"]))
-                .collect();
-            for (line, c) in lines(&ran) {
-                let wanted = match opts.keep {
-                    Some(Keep::All) => true,
-                    Some(Keep::Mismatches) => case_keys(&c).iter().any(|k| failing.contains(k)),
-                    None => false,
-                };
-                if wanted {
-                    keep.push_str(line);
-                    keep.push('\n');
-                    outcome.kept += 1;
-                }
-            }
-            let room = SHOWN.saturating_sub(outcome.mismatches.len());
-            outcome
-                .mismatches
-                .extend(d.mismatches.into_iter().take(room));
-            if opts.time.is_none_or(|budget| started.elapsed() >= budget) {
-                break;
-            }
-        }
-    }
+            Ok(())
+        })()
+    };
     let _ = std::fs::remove_dir_all(crate_dir.join(WORK_DIR).join("coverage"));
+    if let Err(e) = rounds {
+        if outcome.kept == 0 {
+            return Err(e);
+        }
+        append_kept(&recording, original, &keep, harness::unicode_env())?;
+        return Err(e.context(format!(
+            "round {} failed; the {} case{} kept from the rounds before it {} appended to {}",
+            outcome.rounds,
+            outcome.kept,
+            if outcome.kept == 1 { "" } else { "s" },
+            if outcome.kept == 1 { "was" } else { "were" },
+            CASES,
+        )));
+    }
     // Inputs were generated but none could be recorded and compared: nothing was verified, and
     // that is a failure of the run, not "nothing new to try" (which `main` reports as such).
     if outcome.cases == 0 && (outcome.dropped > 0 || unrecorded > 0) {
@@ -896,10 +972,7 @@ pub fn held_out(opts: &HeldOutOptions) -> Result<HeldOutOutcome> {
     let manifest = Manifest::load(&crate_dir)?;
     harness::ensure_built(&crate_dir, &manifest)?;
     anyhow::ensure!(opts.cases > 0, "held-out cases must be at least 1");
-    let _lock = RecordingLock::take(&crate_dir)?;
-    if let Some(msg) = put_back_locked(&crate_dir)? {
-        eprintln!("{msg}");
-    }
+    let _lock = RecordingLock::take_recovered(&crate_dir)?;
     let _point = RestorePoint::save(&crate_dir)?;
     let seed = opts.seed.unwrap_or_else(random_seed);
     let recording = crate_dir.join(CASES);
@@ -1186,6 +1259,7 @@ mod tests {
     fn two_runs_on_one_crate_do_not_overlap() {
         let dir = std::env::temp_dir().join(format!("rust-anything-lock-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::bridge::MANIFEST), "{}").unwrap();
         let first = RecordingLock::take(&dir).unwrap();
         let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let waiter = {
@@ -1201,6 +1275,80 @@ mod tests {
             "the second run waits while the first holds the recording"
         );
         drop(first);
+        waiter.join().unwrap();
+        assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_call_stops_waiting_for_the_lock_and_puts_nothing_back() {
+        let dir =
+            std::env::temp_dir().join(format!("rust-anything-lock-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::bridge::MANIFEST), "{}").unwrap();
+        let first = RecordingLock::take(&dir).unwrap();
+        let waiter = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                let call = crate::mcp::as_call();
+                let cancel = call.canceller();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(200));
+                    cancel();
+                });
+                let taken = RecordingLock::take_recovered(&dir).map(|_| ());
+                drop(call);
+                taken
+            })
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done_tx.send(waiter.join().unwrap()).unwrap());
+        let taken = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the cancelled call still waits for the lock");
+        assert!(
+            taken.unwrap_err().to_string().contains("cancelled"),
+            "a cancelled call does not go on with the lock"
+        );
+        drop(first);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_is_no_crate_gets_no_lock_file() {
+        let dir = std::env::temp_dir().join(format!("rust-anything-nolock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _lock = RecordingLock::take_recovered(&dir).unwrap();
+        assert!(!dir.exists(), "taking the lock made the folder");
+    }
+
+    #[test]
+    fn a_thread_that_holds_the_lock_takes_it_again_and_others_still_wait() {
+        let dir = std::env::temp_dir().join(format!("rust-anything-relock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::bridge::MANIFEST), "{}").unwrap();
+        let outer = RecordingLock::take(&dir).unwrap();
+        let inner = RecordingLock::take_recovered(&dir).unwrap();
+        assert!(
+            RecordingLock::try_take(&dir).unwrap().is_none(),
+            "a try from the holding thread does not recover a live run"
+        );
+        drop(inner);
+        let entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter = {
+            let (dir, entered) = (dir.clone(), entered.clone());
+            std::thread::spawn(move || {
+                let _other = RecordingLock::take(&dir).unwrap();
+                entered.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !entered.load(std::sync::atomic::Ordering::SeqCst),
+            "dropping the inner take keeps the outer one"
+        );
+        drop(outer);
         waiter.join().unwrap();
         assert!(entered.load(std::sync::atomic::Ordering::SeqCst));
         std::fs::remove_dir_all(&dir).unwrap();

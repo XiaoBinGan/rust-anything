@@ -165,14 +165,16 @@ pub fn bench(crate_dir: &Path, m: &Manifest, min_ms: u64) -> Result<Vec<BenchRow
         } else {
             "bench-original.json"
         });
-        driver(crate_dir, m, "bench", &cases, &out, min_ms, rust)?;
-        timings.push(serde_json::from_str(&std::fs::read_to_string(&out)?)?);
+        timings.push(crate::harness_c::timings(&out, || {
+            driver(crate_dir, m, "bench", &cases, &out, min_ms, rust)
+        })?);
     }
     Ok(crate::harness::bench_rows(m, &timings[0], &timings[1]))
 }
 
 /// Builds the extension and puts it beside the wrapper as `ruby/<lib>_native.so`.
 pub fn build(crate_dir: &Path, m: &Manifest) -> Result<PathBuf> {
+    let started = std::time::SystemTime::now();
     let lib = crate::harness_c::build(crate_dir, m).map_err(explain_old_ruby)?;
     let ext = if cfg!(target_os = "macos") {
         "bundle"
@@ -181,7 +183,7 @@ pub fn build(crate_dir: &Path, m: &Manifest) -> Result<PathBuf> {
     };
     let target = crate_dir.join(format!("ruby/{}_native.{ext}", m.lib_name()));
     std::fs::create_dir_all(crate_dir.join("ruby"))?;
-    crate::harness::install(&lib, &target)?;
+    crate::harness::install_dated(&lib, &target, crate_dir, started)?;
     Ok(target)
 }
 

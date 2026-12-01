@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 mod common;
 
@@ -92,7 +92,7 @@ assert total == 9000
     )
     .unwrap();
 
-    let _guard = PROFILE_LOCK.lock().unwrap();
+    let _guard = PROFILE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let cmd = vec![py.to_string(), "app.py".to_string()];
     let report = profile::profile(tmp.path(), &cmd, Some(Lang::Python)).unwrap();
     assert_eq!(report.language, Lang::Python);
@@ -156,7 +156,7 @@ if (total !== 240000) throw new Error(`unexpected ${total}`);
     )
     .unwrap();
 
-    let _guard = PROFILE_LOCK.lock().unwrap();
+    let _guard = PROFILE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let cmd = vec!["node".to_string(), "app.js".to_string()];
     let report = profile::profile(tmp.path(), &cmd, Some(Lang::Ts)).unwrap();
     assert_eq!(report.language, Lang::Ts);
@@ -259,7 +259,7 @@ public class Main {
 "#,
     );
 
-    let _guard = PROFILE_LOCK.lock().unwrap();
+    let _guard = PROFILE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let cmd: Vec<String> = ["java", "-cp", "out", "demo.Main"]
         .map(String::from)
         .to_vec();
@@ -307,7 +307,7 @@ public class Main {
 "#,
     );
 
-    let _guard = PROFILE_LOCK.lock().unwrap();
+    let _guard = PROFILE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     let cmd: Vec<String> = ["java", "-cp", "out", "demo.Main"]
         .map(String::from)
         .to_vec();

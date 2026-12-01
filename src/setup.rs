@@ -274,7 +274,8 @@ pub fn setup(opts: &Options) -> Result<Report> {
     })
 }
 
-/// Copies an existing settings file to `<file>.rust-anything.bak` before it is changed.
+/// Copies an existing settings file to `<file>.rust-anything.bak` before it is changed. A copy
+/// already there is the file as it was before the first change, and is kept.
 fn backup(path: &Path) -> Result<Option<PathBuf>> {
     if !path.is_file() {
         return Ok(None);
@@ -282,14 +283,21 @@ fn backup(path: &Path) -> Result<Option<PathBuf>> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".rust-anything.bak");
     let copy = path.with_file_name(name);
-    std::fs::copy(path, &copy).with_context(|| format!("backing up {}", path.display()))?;
+    if !copy.exists() {
+        std::fs::copy(path, &copy).with_context(|| format!("backing up {}", path.display()))?;
+    }
     Ok(Some(copy))
 }
 
 /// Writes `text` to `path` through a temporary file, so a failed write never leaves half a file.
 /// A symlinked file (a dotfiles repo) is written at its target, and an existing file keeps its
 /// permissions (a settings file holding tokens stays private).
-fn write(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write(path: &Path, text: &str) -> Result<()> {
+    write_bytes(path, text.as_bytes())
+}
+
+/// [`write`] for bytes that need not be text.
+pub(crate) fn write_bytes(path: &Path, text: &[u8]) -> Result<()> {
     static NEXT_TMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if let Some(dir) = path.parent() {
@@ -314,7 +322,7 @@ fn write(path: &Path, text: &str) -> Result<()> {
             file.set_permissions(meta.permissions())
                 .with_context(|| format!("writing {}", tmp.display()))?;
         }
-        std::io::Write::write_all(&mut file, text.as_bytes())
+        std::io::Write::write_all(&mut file, text)
             .with_context(|| format!("writing {}", tmp.display()))?;
         Ok(())
     })();
@@ -749,6 +757,25 @@ mod tests {
         let files: Vec<&PathBuf> = r.changes.iter().map(|c| &c.file).collect();
         let unique: std::collections::HashSet<&&PathBuf> = files.iter().collect();
         assert_eq!(unique.len(), files.len(), "a file appears twice: {files:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_backup_keeps_the_file_as_it_was_before_the_first_change() {
+        let home = temp_home("first-backup");
+        let cursor = home.join(".cursor/mcp.json");
+        std::fs::create_dir_all(cursor.parent().unwrap()).unwrap();
+        let pristine = r#"{"mcpServers":{"other":{"command":"x"}}}"#;
+        std::fs::write(&cursor, pristine).unwrap();
+        let copy = home.join(".cursor/mcp.json.rust-anything.bak");
+
+        let mut options = opts(&home, vec![Agent::Cursor]);
+        setup(&options).unwrap();
+        options.remove = true;
+        setup(&options).unwrap();
+        options.remove = false;
+        setup(&options).unwrap();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), pristine);
         let _ = std::fs::remove_dir_all(&home);
     }
 

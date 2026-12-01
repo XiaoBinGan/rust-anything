@@ -42,6 +42,8 @@
 X: <a href="https://x.com/RustAnything">@RustAnything</a> · <a href="https://x.com/erkamyaman_ng">@erkamyaman_ng</a><br>
 Rust Anything مجاني ومفتوح المصدر. إن كان يفيدك في عملك، فرعايتك تبقيه مستمرًا.</p>
 
+<p align="center"><sub><b>لا توجد عملة أو توكن لـ Rust Anything.</b> أي شخص يعرض أو يبيع واحدة لا علاقة له بهذا المشروع، فلا تثق بأي شيء مشبوه يستخدم اسمه.</sub></p>
+
 <p align="center">
   <a href="https://coderabbit.link/er-kam">
     <picture>
@@ -64,7 +66,7 @@ Rust Anything مجاني ومفتوح المصدر. إن كان يفيدك في 
   <a href="https://github.com/sponsors/erkamyaman">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/sponsors-dark.svg">
-      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="الرعاة: Santosh Yadav, Hakan Soytürk, Ali Yilmaz, Ashley Hunter, Fatih Uzuntaş, bugrcvi">
+      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="الرعاة: Santosh Yadav, Hakan Soytürk, Ali Yilmaz, Ashley Hunter, Fatih Uzuntaş, bugrcvi, starwish.ing, omerrgoren">
     </picture>
   </a>
 </p>

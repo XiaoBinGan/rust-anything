@@ -185,6 +185,24 @@ fn case_hash(cases: &Path, name: &str) -> String {
     for side in ["in", "out"] {
         files_in(&cases.join(format!("{name}.{side}")), &mut files);
     }
+    let base = std::fs::read_to_string(cases.join(format!("{name}.toml")))
+        .ok()
+        .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
+        .and_then(|doc| {
+            doc.get("fs")
+                .and_then(|f| f.get("base"))
+                .and_then(toml_edit::Item::as_str)
+                .map(str::to_string)
+        });
+    if let Some(base) = base {
+        let mut inputs = Vec::new();
+        files_in(&cases.join(base), &mut inputs);
+        for file in inputs {
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+    }
     for file in files {
         let rel = file.strip_prefix(cases).unwrap_or(&file);
         h.update([0]);
@@ -657,4 +675,37 @@ pub fn approve_text(outcome: &ApproveOutcome) -> String {
     }
     out.push_str(&format!("Saved in {}\n", outcome.file.display()));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_edited_input_folder_named_by_fs_base_needs_a_new_approval() {
+        let root = crate::app::temp_dir("spec-fs-base").unwrap();
+        let app = root.join("demo");
+        new_app(&app, Some("demo")).unwrap();
+        let cases = app.join(CASES);
+        std::fs::create_dir_all(cases.join("shared")).unwrap();
+        std::fs::write(cases.join("shared/input.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(
+            cases.join("count.toml"),
+            "bin.name = \"demo\"\nargs = [\"input.txt\"]\nfs.base = \"shared\"\nfs.sandbox = true\n",
+        )
+        .unwrap();
+        std::fs::write(cases.join("count.stdout"), "3\n").unwrap();
+        let first = approve(&app, &[]).unwrap();
+        let same = approve(&app, &["count".to_string()]).unwrap();
+        std::fs::write(cases.join("shared/input.txt"), "a different input\n").unwrap();
+        let again = approve(&app, &["count".to_string()]).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(first.approved.iter().any(|s| s.name == "count"));
+        assert_eq!(same.unchanged, ["count"]);
+        assert!(
+            again.approved.iter().any(|s| s.name == "count"),
+            "the input changed, so the approval is new: {:?}",
+            again.unchanged
+        );
+    }
 }

@@ -40,6 +40,8 @@
 X: <a href="https://x.com/RustAnything">@RustAnything</a> · <a href="https://x.com/erkamyaman_ng">@erkamyaman_ng</a><br>
 Rust Anything 免费且开源。如果它对你的工作有帮助，你的赞助能让它持续发展。</p>
 
+<p align="center"><sub><b>Rust Anything 没有任何币或代币。</b>任何推销或出售此类东西的人都与本项目无关，请不要相信任何借用这个名字的可疑东西。</sub></p>
+
 <p align="center">
   <a href="https://coderabbit.link/er-kam">
     <picture>
@@ -62,7 +64,7 @@ Rust Anything 免费且开源。如果它对你的工作有帮助，你的赞助
   <a href="https://github.com/sponsors/erkamyaman">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/sponsors-dark.svg">
-      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="赞助商：Santosh Yadav、Hakan Soytürk、Ali Yilmaz、Ashley Hunter、Fatih Uzuntaş、bugrcvi">
+      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="赞助商：Santosh Yadav、Hakan Soytürk、Ali Yilmaz、Ashley Hunter、Fatih Uzuntaş、bugrcvi、starwish.ing、omerrgoren">
     </picture>
   </a>
 </p>

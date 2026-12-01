@@ -131,7 +131,8 @@ pub fn read(root: &Path) -> Result<Log> {
 }
 
 /// Appends one line. A file whose last line was torn gets a newline first, so the new entry
-/// stays readable; nothing already in the file changes.
+/// stays readable; nothing already in the file changes. The file is locked from that check to the
+/// write, so another process's line cannot come between them.
 pub fn append(repo: &Path, entry: &Entry) -> Result<()> {
     let path = repo.join(FILE);
     if let Some(dir) = path.parent() {
@@ -143,6 +144,8 @@ pub fn append(repo: &Path, entry: &Entry) -> Result<()> {
         .create(true)
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
     let mut line = serde_json::to_string(entry)?;
     line.push('\n');
     if file.metadata()?.len() > 0 {
@@ -159,16 +162,18 @@ pub fn append(repo: &Path, entry: &Entry) -> Result<()> {
 
 /// Stamps the entry with the time, the version and the commit, and appends it. The change it
 /// records has already happened, so a log that cannot be written is a warning, not an error.
-fn record(repo: &Path, mut entry: Entry) {
+fn record(repo: &Path, mut entry: Entry) -> bool {
     let repo = repo.canonical().unwrap_or_else(|_| repo.to_path_buf());
     entry.time = utc(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs()));
     entry.version = env!("CARGO_PKG_VERSION").to_string();
     entry.commit = commit(&repo);
-    if let Err(e) = append(&repo, &entry) {
+    let appended = append(&repo, &entry);
+    if let Err(e) = &appended {
         eprintln!("warning: the audit log was not written: {e:#}");
     }
+    appended.is_ok()
 }
 
 fn commit(repo: &Path) -> Option<String> {
@@ -324,9 +329,10 @@ pub fn wired(repo: &Path, outcome: &WireOutcome, skipped_gate: bool) {
 }
 
 /// `app lift` made `rust/app` pure Rust. A refused lift changed nothing and is not logged.
-pub fn lifted(repo: &Path, outcome: &LiftOutcome) {
+/// Whether the lift was logged.
+pub fn lifted(repo: &Path, outcome: &LiftOutcome) -> bool {
     if !outcome.lifted {
-        return;
+        return false;
     }
     let entry = Entry {
         command: "app lift".into(),
@@ -338,7 +344,7 @@ pub fn lifted(repo: &Path, outcome: &LiftOutcome) {
         }),
         ..Entry::default()
     };
-    record(repo, entry);
+    record(repo, entry)
 }
 
 fn count(c: Option<Count>) -> String {
@@ -437,7 +443,7 @@ pub fn text(log: &Log) -> String {
             e.version,
             e.commit.as_deref().map_or_else(String::new, |c| format!(
                 ", commit {}",
-                &c[..c.len().min(12)]
+                c.chars().take(12).collect::<String>()
             ))
         );
     }
@@ -500,6 +506,63 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(log.entries, [entry.clone(), entry]);
         assert_eq!(log.unreadable, 1);
+    }
+
+    #[test]
+    fn a_commit_that_is_not_ascii_is_shown_without_a_panic() {
+        let log = Log {
+            file: PathBuf::from(FILE),
+            entries: vec![Entry {
+                change: "gate".into(),
+                commit: Some("aaaaaaaaaaa\u{20ac}bbb".into()),
+                ..Entry::default()
+            }],
+            unreadable: 0,
+        };
+        assert!(
+            text(&log).contains("commit aaaaaaaaaaa\u{20ac}\n"),
+            "{}",
+            text(&log)
+        );
+    }
+
+    #[test]
+    fn an_entry_waits_for_a_writer_holding_the_log() {
+        let dir = crate::app::temp_dir("audit-held").unwrap();
+        let entry = Entry {
+            command: "gate".into(),
+            change: "gate".into(),
+            version: "1.0.0".into(),
+            ..Entry::default()
+        };
+        append(&dir, &entry).unwrap();
+        let mut held = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join(FILE))
+            .unwrap();
+        held.lock().unwrap();
+        held.write_all(b"{\"time\":\"\",\"command\":\"gate\",")
+            .unwrap();
+        let started = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let other = {
+            let (dir, entry, started) = (dir.clone(), entry.clone(), started.clone());
+            std::thread::spawn(move || {
+                started.wait();
+                append(&dir, &entry).unwrap();
+            })
+        };
+        started.wait();
+        for _ in 0..10_000 {
+            std::thread::yield_now();
+        }
+        held.write_all(b"\"change\":\"gate\",\"version\":\"1.0.0\"}\n")
+            .unwrap();
+        held.unlock().unwrap();
+        other.join().unwrap();
+        let log = read(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(log.unreadable, 0);
+        assert_eq!(log.entries, [entry.clone(), entry.clone(), entry]);
     }
 
     #[test]

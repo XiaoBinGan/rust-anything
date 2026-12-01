@@ -4,6 +4,7 @@
 //! and map, and every agent prompt rust-anything writes includes them, so a correction made once
 //! reaches every later unit and every agent.
 
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -38,18 +39,21 @@ pub fn repo_of(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-pub fn file(root: &Path) -> PathBuf {
-    let repo = repo_of(root);
-    if crate::spec::is_new_app(&repo) {
-        repo.join(crate::spec::RULES)
+/// The rules file of `repo`, relative to it: a new app keeps it with its spec.
+fn relative(repo: &Path) -> &'static str {
+    if crate::spec::is_new_app(repo) {
+        crate::spec::RULES
     } else {
-        repo.join(FILE)
+        FILE
     }
 }
 
-/// The rules in the repository's rules file, in order; none when it does not exist.
-pub fn load(root: &Path) -> Vec<String> {
-    let text = std::fs::read_to_string(file(root)).unwrap_or_default();
+pub fn file(root: &Path) -> PathBuf {
+    let repo = repo_of(root);
+    repo.join(relative(&repo))
+}
+
+fn parse(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|l| l.trim_start().strip_prefix("- "))
         .map(|r| r.trim().to_string())
@@ -57,17 +61,51 @@ pub fn load(root: &Path) -> Vec<String> {
         .collect()
 }
 
+/// The rules in the repository's rules file, in order; none when it does not exist.
+pub fn load(root: &Path) -> Vec<String> {
+    parse(&std::fs::read_to_string(file(root)).unwrap_or_default())
+}
+
 /// Appends each rule that is not in the file yet, creating the file when needed. With no rules
-/// to add it only reads.
+/// to add it only reads. The file is locked from the read to the write, so two adds at once keep
+/// both rules.
 pub fn add(root: &Path, rules: &[String]) -> Result<RulesOutcome> {
     anyhow::ensure!(root.is_dir(), "no folder {}", root.display());
     let file = self::file(root);
-    let mut have = load(root);
+    let rules: Vec<String> = rules
+        .iter()
+        .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    anyhow::ensure!(rules.iter().all(|r| !r.is_empty()), "a rule needs text");
+    if rules.is_empty() {
+        return Ok(RulesOutcome {
+            rules: load(root),
+            file,
+            added: Vec::new(),
+            skipped: Vec::new(),
+        });
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let mut handle = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&file)
+        .with_context(|| format!("opening {}", file.display()))?;
+    handle
+        .lock()
+        .with_context(|| format!("locking {}", file.display()))?;
+    let mut text = String::new();
+    handle
+        .read_to_string(&mut text)
+        .with_context(|| format!("reading {}", file.display()))?;
+    let mut have = parse(&text);
     let mut added = Vec::new();
     let mut skipped = Vec::new();
     for rule in rules {
-        let rule = rule.split_whitespace().collect::<Vec<_>>().join(" ");
-        anyhow::ensure!(!rule.is_empty(), "a rule needs text");
         if have.contains(&rule) {
             skipped.push(rule);
         } else {
@@ -76,17 +114,19 @@ pub fn add(root: &Path, rules: &[String]) -> Result<RulesOutcome> {
         }
     }
     if !added.is_empty() {
-        let mut text = std::fs::read_to_string(&file).unwrap_or_else(|_| HEADER.to_string());
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+        let mut tail = String::new();
+        if text.is_empty() {
+            tail.push_str(HEADER);
+        } else if !text.ends_with('\n') {
+            tail.push('\n');
         }
         for rule in &added {
-            text.push_str(&format!("- {rule}\n"));
+            tail.push_str(&format!("- {rule}\n"));
         }
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        std::fs::write(&file, text).with_context(|| format!("writing {}", file.display()))?;
+        handle
+            .seek(SeekFrom::End(0))
+            .and_then(|_| handle.write_all(tail.as_bytes()))
+            .with_context(|| format!("writing {}", file.display()))?;
     }
     Ok(RulesOutcome {
         file,
@@ -103,8 +143,9 @@ pub fn section(root: &Path) -> String {
         return String::new();
     }
     let mut out = format!(
-        "## Project rules\n\nFrom `{FILE}`: behavior the port must keep exactly, learned from \
-         corrections. Follow every one.\n\n"
+        "## Project rules\n\nFrom `{}`: behavior the port must keep exactly, learned from \
+         corrections. Follow every one.\n\n",
+        relative(&repo_of(root))
     );
     for rule in rules {
         out.push_str(&format!("- {rule}\n"));
@@ -132,6 +173,47 @@ mod tests {
         assert_eq!(out.added, ["one more rule"]);
         assert!(text.starts_with("# Port rules\n\nSome text."), "{text}");
         assert!(text.ends_with("-\n- one more rule\n"), "{text}");
+    }
+
+    #[test]
+    fn rules_added_at_once_are_all_kept() {
+        for run in 0..50 {
+            let dir = crate::app::temp_dir(&format!("rules-race-{run}")).unwrap();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let handles: Vec<_> = ["rule one", "rule two"]
+                .into_iter()
+                .map(|rule| {
+                    let (dir, barrier) = (dir.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        add(&dir, &[rule.to_string()]).unwrap()
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            let rules = load(&dir);
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(rules.len(), 2, "run {run}: {rules:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_apps_section_names_its_own_rules_file() {
+        let root = crate::app::temp_dir("rules-new-app").unwrap();
+        let app = root.join("demo");
+        crate::spec::new_app(&app, Some("demo")).unwrap();
+        let out = add(&app, &["keep it".to_string()]).unwrap();
+        let text = section(&app);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(
+            out.file.ends_with(crate::spec::RULES),
+            "{}",
+            out.file.display()
+        );
+        assert!(text.contains(crate::spec::RULES), "{text}");
+        assert!(!text.contains(FILE), "{text}");
     }
 
     #[test]

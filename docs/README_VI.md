@@ -40,6 +40,8 @@ Viết lại ứng dụng bằng Rust, và chứng minh nó vẫn hoạt động
 X: <a href="https://x.com/RustAnything">@RustAnything</a> · <a href="https://x.com/erkamyaman_ng">@erkamyaman_ng</a><br>
 Rust Anything miễn phí và mã nguồn mở. Nếu nó giúp ích cho công việc của bạn, tài trợ sẽ giúp dự án tiếp tục.</p>
 
+<p align="center"><sub><b>Rust Anything không có coin hay token nào.</b> Bất kỳ ai chào mời hoặc bán thứ đó đều không liên quan đến dự án này, nên đừng tin bất cứ thứ gì mờ ám dùng tên này.</sub></p>
+
 <p align="center">
   <a href="https://coderabbit.link/er-kam">
     <picture>
@@ -62,7 +64,7 @@ Rust Anything miễn phí và mã nguồn mở. Nếu nó giúp ích cho công v
   <a href="https://github.com/sponsors/erkamyaman">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/sponsors-dark.svg">
-      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="Nhà tài trợ: Santosh Yadav, Hakan Soytürk, Ali Yilmaz, Ashley Hunter, Fatih Uzuntaş, bugrcvi">
+      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="Nhà tài trợ: Santosh Yadav, Hakan Soytürk, Ali Yilmaz, Ashley Hunter, Fatih Uzuntaş, bugrcvi, starwish.ing, omerrgoren">
     </picture>
   </a>
 </p>

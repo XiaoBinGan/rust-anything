@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::bridge::Manifest;
@@ -53,22 +53,37 @@ pub fn fingerprint(m: &Manifest) -> Option<(String, usize)> {
         let relative = file.strip_prefix(&m.root).unwrap_or(file);
         eat(relative.to_string_lossy().replace('\\', "/").as_bytes());
         eat(&[0]);
-        eat(&original_bytes(file, &m.crate_name)?);
+        eat(&original_bytes(file)?);
         eat(&[0]);
     }
     Some((format!("{hash:016x}"), files.len()))
 }
 
-/// The file as the original wrote it: without the block `enable` put there, so switching a unit
-/// on or off never makes its recording look stale (`disable` restores the file byte for byte).
-fn original_bytes(file: &Path, crate_name: &str) -> Option<Vec<u8>> {
+/// The file as the original wrote it: without any block `enable` put there, this unit's or
+/// another's whose file it imports, so switching a unit on or off never makes a recording look
+/// stale (`disable` restores the file byte for byte). The last block goes first, as `disable`
+/// in the reverse order of `enable` does.
+fn original_bytes(file: &Path) -> Option<Vec<u8>> {
     let bytes = std::fs::read(file).ok()?;
-    if let Ok(text) = std::str::from_utf8(&bytes)
-        && let Some(restored) = crate::enable::remove(text, crate_name)
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Some(bytes);
+    };
+    let mut text = text.to_string();
+    while let Some(owner) = last_block_owner(&text)
+        && let Some(restored) = crate::enable::remove(&text, &owner)
     {
-        return Some(restored.into_bytes());
+        text = restored;
     }
-    Some(bytes)
+    Some(text.into_bytes())
+}
+
+/// The crate whose `enable` block starts last in `text`.
+fn last_block_owner(text: &str) -> Option<String> {
+    const START: &str = ">>> rust-anything: ";
+    text.lines().rev().find_map(|line| {
+        let after = &line[line.find(START)? + START.len()..];
+        Some(after.split_once(" is on.")?.0.to_string())
+    })
 }
 
 /// FNV-1a over the first `n` lines of `cases.jsonl`, each with its line end.
@@ -86,10 +101,23 @@ fn cases_hash(text: &str, n: usize) -> String {
 /// Saves the fingerprint of the original next to `cases.jsonl`, with how much of it the recorded
 /// cases ran when that was measured, and the recorded cases' own hash.
 pub fn save_fingerprint(crate_dir: &Path, m: &Manifest, coverage: Option<&Value>) -> Result<()> {
-    let path = crate_dir.join(RECORDED_FROM);
-    let Some((hash, files)) = fingerprint(m) else {
+    let Some(fingerprint) = fingerprint(m) else {
         return Ok(());
     };
+    save_recorded_from(crate_dir, m, &fingerprint, coverage, json!({}))
+}
+
+/// Writes `recorded-from.json` in one step: `fingerprint` (taken before the recording ran), the
+/// comparison settings, the hash of `cases.jsonl` as it is now, the coverage, and the fields of
+/// `counts` (`generated`, `dropped`). A reader sees the old file or the whole new one.
+pub(crate) fn save_recorded_from(
+    crate_dir: &Path,
+    m: &Manifest,
+    (hash, files): &(String, usize),
+    coverage: Option<&Value>,
+    counts: Value,
+) -> Result<()> {
+    let path = crate_dir.join(RECORDED_FROM);
     let mut saved = json!({ "unit": m.unit, "files": files, "fingerprint": hash });
     // What the comparison allowed when the recording was made: a later change to either setting
     // (a hand edit of rust-anything.json) fails `verify` instead of loosening every diff.
@@ -105,8 +133,15 @@ pub fn save_fingerprint(crate_dir: &Path, m: &Manifest, coverage: Option<&Value>
     if let Some(c) = coverage {
         saved["coverage"] = c.clone();
     }
-    std::fs::write(&path, serde_json::to_string_pretty(&saved)? + "\n")
-        .with_context(|| format!("writing {}", path.display()))
+    if let Value::Object(fields) = counts {
+        for (key, value) in fields {
+            saved[key] = value;
+        }
+    }
+    let tmp = crate_dir.join(format!(".{RECORDED_FROM}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&saved)? + "\n")
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))
 }
 
 /// The coverage `record` saved: `{"lines", "reached", "files": [{"file", "lines", "reached",
@@ -592,6 +627,60 @@ pub fn verify(crate_dir: &Path, m: &Manifest, opts: VerifyOptions) -> Verificati
     v
 }
 
+/// The files `record --float-tolerance`, `--ignore-key-order` and `--pin-clock` change, as they
+/// were before, to put back when the record fails and the old recording stays.
+pub struct Settings(Vec<(std::path::PathBuf, Option<Vec<u8>>)>);
+
+impl Settings {
+    pub fn save(crate_dir: &Path) -> Result<Self> {
+        [
+            crate::bridge::MANIFEST,
+            crate::pin::FILE,
+            crate::pin::HELPER,
+        ]
+        .iter()
+        .map(|f| crate_dir.join(f))
+        .map(|p| match std::fs::read(&p) {
+            Ok(bytes) => Ok((p, Some(bytes))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((p, None)),
+            Err(e) => Err(e).with_context(|| format!("cannot read {}", p.display())),
+        })
+        .collect::<Result<_>>()
+        .map(Self)
+    }
+
+    pub fn put_back(self) -> Result<()> {
+        let mut failed = Vec::new();
+        for (path, bytes) in self.0 {
+            let restored = match bytes {
+                Some(bytes) => crate::setup::write_bytes(&path, &bytes),
+                None => match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                    _ => Ok(()),
+                },
+            };
+            if let Err(e) = restored {
+                failed.push(format!("{} ({e:#})", path.display()));
+            }
+        }
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            bail!(
+                "the settings this run changed were not put back, restore them by hand: {}",
+                failed.join(", ")
+            )
+        }
+    }
+
+    pub fn put_back_after(self, error: anyhow::Error) -> anyhow::Error {
+        match self.put_back() {
+            Ok(()) => error,
+            Err(restore) => error.context(format!("{restore:#}")),
+        }
+    }
+}
+
 /// The comparison settings a recording is judged under, for the first lines of every verdict.
 #[derive(Debug, Default, Clone, PartialEq, serde::Serialize)]
 pub struct Loosening {
@@ -807,6 +896,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_refuse_a_file_they_cannot_read_and_put_back_a_missing_one() {
+        let dir = std::env::temp_dir().join(format!("ra-settings-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(crate::bridge::MANIFEST)).unwrap();
+        let err = Settings::save(&dir).err().map(|e| e.to_string());
+        std::fs::remove_dir_all(dir.join(crate::bridge::MANIFEST)).unwrap();
+        let saved = Settings::save(&dir).unwrap();
+        std::fs::write(dir.join(crate::pin::FILE), "x").unwrap();
+        saved.put_back().unwrap();
+        let left = dir.join(crate::pin::FILE).exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(err.is_some_and(|e| e.contains("cannot read")));
+        assert!(!left);
+    }
+    #[test]
+    fn a_setting_that_cannot_be_put_back_is_part_of_the_error() {
+        let dir = std::env::temp_dir().join(format!("ra-settings-back-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(crate::bridge::MANIFEST), "{}").unwrap();
+        let saved = Settings::save(&dir).unwrap();
+        std::fs::remove_file(dir.join(crate::bridge::MANIFEST)).unwrap();
+        std::fs::create_dir_all(dir.join(crate::bridge::MANIFEST).join("in-the-way")).unwrap();
+        let error = format!(
+            "{:#}",
+            saved.put_back_after(anyhow::anyhow!("recording failed"))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(error.contains("recording failed"), "{error}");
+        assert!(error.contains("not put back"), "{error}");
+        assert!(error.contains(crate::bridge::MANIFEST), "{error}");
+    }
+
+    #[test]
     fn the_coverage_line_counts_one_line_in_the_singular() {
         assert_eq!(
             coverage_line(&json!({"lines": 1, "reached": 1})).as_deref(),
@@ -983,6 +1105,82 @@ mod verify_tests {
         .unwrap();
         save_fingerprint(&dir, &m, None).unwrap();
         (dir, m)
+    }
+
+    #[test]
+    fn another_units_block_in_an_imported_file_leaves_the_fingerprint_as_it_was() {
+        let dir = crate::app::temp_dir("fingerprint-other-block").unwrap();
+        std::fs::write(dir.join("b.py"), "def g(x):\n    return x\n").unwrap();
+        std::fs::write(
+            dir.join("a.py"),
+            "from b import g\n\ndef f(x):\n    return g(x)\n",
+        )
+        .unwrap();
+        let m: Manifest = serde_json::from_value(json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "a.py",
+            "language": "python",
+            "kind": "pyo3",
+            "crate_name": "a-rs",
+            "exports": [{"name": "f", "file": "a.py", "line": 3, "params": [], "returns": "unknown", "is_async": false}],
+        }))
+        .unwrap();
+        let (before, files) = fingerprint(&m).unwrap();
+        assert_eq!(files, 2, "a.py's fingerprint covers the b.py it imports");
+        let block = |name: &str| {
+            format!(
+                "# >>> rust-anything: {name} is on. `rust-anything disable {name}` removes this block.\nfrom {name} import *\n# <<< rust-anything: {name}\n"
+            )
+        };
+        std::fs::write(
+            dir.join("b.py"),
+            format!(
+                "def g(x):\n    return x\n{}{}",
+                block("b-rs"),
+                block("c-rs")
+            ),
+        )
+        .unwrap();
+        let (after, _) = fingerprint(&m).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(before, after, "switching other units on is not a change");
+    }
+
+    #[test]
+    fn the_counts_are_saved_in_the_same_write_as_the_fingerprint() {
+        let (dir, m) = recorded("fingerprint-counts");
+        let fingerprint = fingerprint(&m).unwrap();
+        std::fs::write(
+            dir.join("lib.ts"),
+            "export function f(x: number) { return -x }\n",
+        )
+        .unwrap();
+        save_recorded_from(
+            &dir,
+            &m,
+            &fingerprint,
+            None,
+            json!({"generated": 4, "dropped": 1}),
+        )
+        .unwrap();
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(RECORDED_FROM)).unwrap())
+                .unwrap();
+        let v = verify(&dir, &m, VerifyOptions::default());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(saved["fingerprint"], json!(fingerprint.0));
+        assert_eq!(
+            (saved["generated"].as_u64(), saved["dropped"].as_u64()),
+            (Some(4), Some(1))
+        );
+        assert!(
+            v.problems
+                .iter()
+                .any(|p| p.contains("changed since it was recorded")),
+            "the fingerprint taken before the edit makes the recording stale: {:?}",
+            v.problems
+        );
     }
 
     fn per_export() -> VerifyOptions {

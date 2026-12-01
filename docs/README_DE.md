@@ -40,6 +40,8 @@ Schreibe deine App in Rust neu und beweise, dass sie sich weiterhin genauso verh
 X: <a href="https://x.com/RustAnything">@RustAnything</a> · <a href="https://x.com/erkamyaman_ng">@erkamyaman_ng</a><br>
 Rust Anything ist kostenlos und Open Source. Wenn es dir bei der Arbeit hilft, hält dein Sponsoring es am Laufen.</p>
 
+<p align="center"><sub><b>Es gibt keinen Rust-Anything-Coin oder -Token.</b> Wer einen anbietet oder verkauft, hat nichts mit diesem Projekt zu tun. Vertraue also nichts Zwielichtigem, das diesen Namen benutzt.</sub></p>
+
 <p align="center">
   <a href="https://coderabbit.link/er-kam">
     <picture>
@@ -62,7 +64,7 @@ Rust Anything ist kostenlos und Open Source. Wenn es dir bei der Arbeit hilft, h
   <a href="https://github.com/sponsors/erkamyaman">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/sponsors-dark.svg">
-      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="Sponsoren: Santosh Yadav, Hakan Soytürk, Ali Yilmaz, Ashley Hunter, Fatih Uzuntaş, bugrcvi">
+      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="Sponsoren: Santosh Yadav, Hakan Soytürk, Ali Yilmaz, Ashley Hunter, Fatih Uzuntaş, bugrcvi, starwish.ing, omerrgoren">
     </picture>
   </a>
 </p>

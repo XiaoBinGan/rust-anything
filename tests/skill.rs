@@ -1,9 +1,10 @@
 //! The skill tells an agent which commands to run, so a command it names that the CLI does not
 //! have sends every run down a dead end. These checks read the skill files like an agent would.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::process::Command;
 
 fn skill_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("skills/rust-anything")
@@ -11,11 +12,7 @@ fn skill_dir() -> PathBuf {
 
 /// Subcommand names listed under `Commands:` of `rust-anything <args> --help`.
 fn subcommands(args: &[&str]) -> BTreeSet<String> {
-    let out = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
-        .args(args)
-        .arg("--help")
-        .output()
-        .unwrap();
+    let out = common::cli().args(args).arg("--help").output().unwrap();
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let mut names = BTreeSet::new();
     let mut in_commands = false;
@@ -157,7 +154,7 @@ fn links_between_skill_files_resolve() {
 fn mcp_tool_names() -> Vec<String> {
     use std::io::Write as _;
     use std::process::Stdio;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let mut child = common::cli()
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

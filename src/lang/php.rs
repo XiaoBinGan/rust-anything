@@ -729,9 +729,11 @@ fn function_fn(
     let mut by_reference: Vec<String> = Vec::new();
     let mut signature = String::new();
     if let Some(list) = node.child_by_field_name("parameters") {
-        signature = text(list, source)
-            .trim_start_matches('(')
-            .trim_end_matches(')')
+        let list_text = text(list, source);
+        signature = list_text
+            .strip_prefix('(')
+            .and_then(|t| t.strip_suffix(')'))
+            .unwrap_or(list_text)
             .to_string();
         for p in named_children(list) {
             let pname = p
@@ -1209,5 +1211,15 @@ use Other\Three;
         // A class constant, a global constant or a bare name is not a literal default.
         assert_eq!(literal_type("self::X"), None);
         assert_eq!(literal_type("PHP_EOL"), None);
+    }
+
+    #[test]
+    fn a_default_in_parentheses_keeps_its_parentheses() {
+        let src = "<?php\nfunction pad(string $s, $opts = array()) { return $s; }\n";
+        let fns = exports("src/pad.php", src);
+        assert_eq!(
+            fns[0].prototype.as_deref(),
+            Some("pad(string $s, $opts = array())")
+        );
     }
 }

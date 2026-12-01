@@ -40,6 +40,8 @@ Uygulamanızı Rust ile yeniden yazın ve hâlâ aynı davrandığını kanıtla
 X: <a href="https://x.com/RustAnything">@RustAnything</a> · <a href="https://x.com/erkamyaman_ng">@erkamyaman_ng</a><br>
 Rust Anything ücretsiz ve açık kaynaktır. İşinize yarıyorsa, sponsor olmanız geliştirmeyi sürdürür.</p>
 
+<p align="center"><sub><b>Rust Anything'in hiçbir coin'i veya token'ı yok.</b> Böyle bir şey teklif eden ya da satan kimsenin bu projeyle ya da benimle bir ilgisi yok; bu isimleri kullanan şüpheli hiçbir şeye güvenmeyin.</sub></p>
+
 <p align="center">
   <a href="https://coderabbit.link/er-kam">
     <picture>
@@ -62,7 +64,7 @@ Rust Anything ücretsiz ve açık kaynaktır. İşinize yarıyorsa, sponsor olma
   <a href="https://github.com/sponsors/erkamyaman">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/sponsors-dark.svg">
-      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="Sponsorlar: Santosh Yadav, Hakan Soytürk, Ali Yilmaz, Ashley Hunter, Fatih Uzuntaş, bugrcvi">
+      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="Sponsorlar: Santosh Yadav, Hakan Soytürk, Ali Yilmaz, Ashley Hunter, Fatih Uzuntaş, bugrcvi, starwish.ing, omerrgoren">
     </picture>
   </a>
 </p>

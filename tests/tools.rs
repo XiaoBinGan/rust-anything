@@ -2,13 +2,13 @@
 //! flag or argument and every CLI option has a tool parameter, and `docs/tools.md` is generated
 //! from the tool list (`UPDATE_TOOLS_DOC=1 cargo test --test tools` rewrites it).
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::io::Write as _;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use serde_json::Value;
-
-const CLI: &str = env!("CARGO_BIN_EXE_rust-anything");
 
 /// Options only the terminal needs: how output is printed, and `analyze`'s output file.
 fn cli_only(tool: &str, option: &str) -> bool {
@@ -18,7 +18,7 @@ fn cli_only(tool: &str, option: &str) -> bool {
 }
 
 fn tools() -> Vec<Value> {
-    let mut child = Command::new(CLI)
+    let mut child = common::cli()
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -69,7 +69,7 @@ fn canonical(name: &str) -> String {
 
 /// The CLI's flags and arguments for a subcommand, read from its `--help`.
 fn cli_options(tool: &str, sub: &[String]) -> BTreeSet<String> {
-    let out = Command::new(CLI).args(sub).arg("--help").output().unwrap();
+    let out = common::cli().args(sub).arg("--help").output().unwrap();
     let help = String::from_utf8(out.stdout).unwrap();
     let flags = regex::Regex::new(r"(?m)^\s+(?:-[a-zA-Z], )?--([a-z][a-z-]*)").unwrap();
     let args = regex::Regex::new(r"[<\[]([A-Z][A-Z_]*)[>\].]").unwrap();
@@ -207,10 +207,7 @@ fn docs_tools_md_matches_the_tool_list() {
 #[test]
 fn app_record_and_front_door_help_name_servers_and_libraries_like_the_mcp_tools() {
     let help_of = |sub: &str| {
-        let out = Command::new(CLI)
-            .args(["app", sub, "--help"])
-            .output()
-            .unwrap();
+        let out = common::cli().args(["app", sub, "--help"]).output().unwrap();
         let help = String::from_utf8(out.stdout).unwrap();
         help.split_whitespace().collect::<Vec<_>>().join(" ")
     };
@@ -228,7 +225,7 @@ fn app_record_and_front_door_help_name_servers_and_libraries_like_the_mcp_tools(
 #[test]
 fn replay_timeout_says_its_default_is_the_one_record_saved() {
     // Replay falls back to the timeout `app record` saved, not to a fixed 30 seconds.
-    let out = Command::new(CLI)
+    let out = common::cli()
         .args(["app", "replay", "--help"])
         .output()
         .unwrap();

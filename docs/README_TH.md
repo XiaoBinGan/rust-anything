@@ -42,6 +42,8 @@ Rust Anything ฟรีและเป็นโอเพนซอร์ส ถ�
 
 <p align="center"><sub>ความปลอดภัยของคุณมาเป็นอันดับแรก: ผู้สนับสนุนจะได้รับโลโก้และลิงก์ในส่วนนี้ และการขอบคุณบนโซเชียลมีเดีย ไม่มีการรับเงินเพื่อเชียร์สินค้าและไม่มีคู่มือแนะนำผู้ให้บริการ AI API ภายนอก ดังนั้นจะไม่มีสิ่งใดในนี้ชี้นำโค้ด คีย์ หรือข้อมูลของคุณไปยังที่ที่คุณไม่ได้เลือก</sub></p>
 
+<p align="center"><sub><b>Rust Anything ไม่มีเหรียญหรือโทเคนใด ๆ</b> ใครก็ตามที่เสนอหรือขายสิ่งนี้ไม่เกี่ยวข้องกับโปรเจกต์นี้ อย่าไว้ใจสิ่งที่น่าสงสัยที่ใช้ชื่อนี้</sub></p>
+
 <p align="center">
   <a href="https://coderabbit.link/er-kam">
     <picture>
@@ -64,7 +66,7 @@ Rust Anything ฟรีและเป็นโอเพนซอร์ส ถ�
   <a href="https://github.com/sponsors/erkamyaman">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/sponsors-dark.svg">
-      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="Sponsors: Santosh Yadav, Hakan Soytürk, Ali Yilmaz, Ashley Hunter, Fatih Uzuntaş, bugrcvi">
+      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="Sponsors: Santosh Yadav, Hakan Soytürk, Ali Yilmaz, Ashley Hunter, Fatih Uzuntaş, bugrcvi, starwish.ing, omerrgoren">
     </picture>
   </a>
 </p>

@@ -3,8 +3,6 @@
 
 mod common;
 
-use std::process::Command;
-
 use rust_anything::bridge::Manifest;
 use rust_anything::recording;
 
@@ -26,10 +24,9 @@ fn a_changed_original_makes_the_recording_stale() {
         "def twice(n: int) -> int:\n    return n * 2\n",
     )
     .unwrap();
-    let cli = env!("CARGO_BIN_EXE_rust-anything");
     let crate_dir = root.join("port");
     let run = |args: &[&std::ffi::OsStr]| {
-        let out = Command::new(cli).args(args).output().unwrap();
+        let out = common::cli().args(args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
     };
     run(&[
@@ -71,9 +68,8 @@ fn project(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
 /// Bridges `unit`, records with `--from-tests -- <test>`, and returns what `record` printed and
 /// the captured inputs.
 fn from_tests(root: &std::path::Path, unit: &str, test: &[&str]) -> (String, String) {
-    let cli = env!("CARGO_BIN_EXE_rust-anything");
     let crate_dir = root.join("port");
-    let bridged = Command::new(cli)
+    let bridged = common::cli()
         .arg("bridge")
         .arg(root)
         .arg(unit)
@@ -82,7 +78,7 @@ fn from_tests(root: &std::path::Path, unit: &str, test: &[&str]) -> (String, Str
         .output()
         .unwrap();
     assert!(bridged.status.success(), "{bridged:?}");
-    let recorded = Command::new(cli)
+    let recorded = common::cli()
         .arg("record")
         .arg(&crate_dir)
         .args(["--count", "5", "--from-tests", "--"])
@@ -387,10 +383,9 @@ fn record_reports_lines_of_the_original_no_case_reached() {
             ),
         ],
     );
-    let cli = env!("CARGO_BIN_EXE_rust-anything");
     let crate_dir = root.join("port");
     let run = |args: &[&std::ffi::OsStr]| {
-        let out = Command::new(cli).args(args).output().unwrap();
+        let out = common::cli().args(args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
@@ -430,10 +425,9 @@ fn record_prints_one_case_in_the_singular() {
             ("one.ts", "export function one(): number {\n  return 1\n}\n"),
         ],
     );
-    let cli = env!("CARGO_BIN_EXE_rust-anything");
     let crate_dir = root.join("port");
     let run = |args: &[&std::ffi::OsStr]| {
-        let out = Command::new(cli).args(args).output().unwrap();
+        let out = common::cli().args(args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
@@ -461,7 +455,7 @@ fn record_count_zero_without_inputs_is_refused_and_keeps_the_cases() {
     let cases = dir.join("cases.jsonl");
     let recorded = "{\"fn\":\"add\",\"args\":[1,2],\"ok\":3}\n";
     std::fs::write(&cases, recorded).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let out = common::cli()
         .args([
             "record".as_ref(),
             dir.as_os_str(),
@@ -498,11 +492,10 @@ fn record_count_zero_with_inputs_records_only_given_cases() {
             ("inputs.jsonl", "{\"fn\": \"twice\", \"args\": [21]}\n"),
         ],
     );
-    let cli = env!("CARGO_BIN_EXE_rust-anything");
     let crate_dir = root.join("port");
     let inputs = root.join("inputs.jsonl");
     let run_ok = |args: &[&std::ffi::OsStr]| {
-        let out = Command::new(cli).args(args).output().unwrap();
+        let out = common::cli().args(args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
@@ -1079,9 +1072,8 @@ fn record_fails_and_keeps_the_old_recording_when_the_original_ends_the_run_early
             ),
         ],
     );
-    let cli = env!("CARGO_BIN_EXE_rust-anything");
     let crate_dir = root.join("port");
-    let bridged = Command::new(cli)
+    let bridged = common::cli()
         .arg("bridge")
         .arg(&root)
         .arg("half.ts")
@@ -1092,7 +1084,7 @@ fn record_fails_and_keeps_the_old_recording_when_the_original_ends_the_run_early
     assert!(bridged.status.success(), "{bridged:?}");
     let inputs = root.join("inputs.jsonl");
     let record = |allow: Option<&str>| {
-        let mut cmd = Command::new(cli);
+        let mut cmd = common::cli();
         cmd.arg("record")
             .arg(&crate_dir)
             .args(["--count", "0", "--inputs"])
@@ -1131,6 +1123,90 @@ fn record_fails_and_keeps_the_old_recording_when_the_original_ends_the_run_early
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(saved["generated"], 3, "{saved}");
     assert_eq!(saved["dropped"], 2, "{saved}");
+}
+
+#[test]
+fn a_failed_record_puts_its_comparison_settings_back_from_the_cli_and_mcp() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "settings-back",
+        &[
+            (
+                "package.json",
+                "{\"name\": \"half\", \"type\": \"module\"}\n",
+            ),
+            (
+                "half.ts",
+                "export function half(n: number): number {\n  if (n === 42) process.exit(0)\n  return n / 2\n}\n",
+            ),
+            (
+                "inputs.jsonl",
+                "{\"fn\": \"half\", \"args\": [2]}\n{\"fn\": \"half\", \"args\": [42]}\n",
+            ),
+        ],
+    );
+    let crate_dir = root.join("port");
+    let bridged = common::cli()
+        .arg("bridge")
+        .arg(&root)
+        .arg("half.ts")
+        .arg("--out")
+        .arg(&crate_dir)
+        .output()
+        .unwrap();
+    assert!(bridged.status.success(), "{bridged:?}");
+    let inputs = root.join("inputs.jsonl");
+    let manifest_path = crate_dir.join(rust_anything::bridge::MANIFEST);
+    let manifest = std::fs::read(&manifest_path).unwrap();
+    let pin = crate_dir.join(rust_anything::pin::FILE);
+
+    let refused = common::cli()
+        .arg("record")
+        .arg(&crate_dir)
+        .args(["--count", "0", "--inputs"])
+        .arg(&inputs)
+        .args([
+            "--float-tolerance",
+            "0.5",
+            "--allow-large-tolerance",
+            "--ignore-key-order",
+            "--pin-clock",
+        ])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(std::fs::read(&manifest_path).unwrap(), manifest);
+    assert!(!pin.exists());
+
+    let response = rust_anything::mcp::handle(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "record",
+            "arguments": {
+                "crate": crate_dir,
+                "count": 0,
+                "inputs": inputs,
+                "float_tolerance": 0.5,
+                "allow_large_tolerance": true,
+                "ignore_key_order": true,
+                "pin_clock": true,
+            },
+        },
+    }))
+    .unwrap();
+    let manifest_after = std::fs::read(&manifest_path).unwrap();
+    let pinned = pin.exists();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert_eq!(
+        String::from_utf8_lossy(&manifest_after),
+        String::from_utf8_lossy(&manifest)
+    );
+    assert!(!pinned);
 }
 
 /// The fingerprint covers what the unit imports: a changed helper outside the unit file makes
@@ -1180,10 +1256,9 @@ fn a_changed_helper_makes_the_recording_stale() {
                 (helper, helper_text),
             ],
         );
-        let cli = env!("CARGO_BIN_EXE_rust-anything");
         let crate_dir = root.join("port");
         let run = |args: &[&std::ffi::OsStr]| {
-            let out = Command::new(cli).args(args).output().unwrap();
+            let out = common::cli().args(args).output().unwrap();
             assert!(out.status.success(), "{name}: {out:?}");
         };
         run(&[
@@ -1219,7 +1294,6 @@ fn recorded_twice(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
             ("twice.py", "def twice(n: int) -> int:\n    return n * 2\n"),
         ],
     );
-    let cli = env!("CARGO_BIN_EXE_rust-anything");
     let crate_dir = root.join("port");
     for args in [
         vec![
@@ -1231,7 +1305,7 @@ fn recorded_twice(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
         ],
         vec!["record".as_ref(), crate_dir.as_os_str()],
     ] {
-        let out = Command::new(cli).args(&args).output().unwrap();
+        let out = common::cli().args(&args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
     }
     (root, crate_dir)
@@ -1278,8 +1352,7 @@ fn a_float_tolerance_changed_after_recording_is_tampering() {
         "{why}"
     );
     // Recording under the tolerance makes it the recorded one; any later change is refused.
-    let cli = env!("CARGO_BIN_EXE_rust-anything");
-    let out = Command::new(cli)
+    let out = common::cli()
         .args([
             "record",
             "--float-tolerance",

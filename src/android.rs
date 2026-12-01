@@ -4,8 +4,9 @@
 //! its ABIs instead. This links with the NDK's clang directly, so `cargo-ndk` is not needed:
 //! the only moving parts are the linker path and the Rust target.
 //!
-//! The recording step still runs on a desktop JVM (phase 3, on-device recording, is not
-//! implemented). What this adds is a library Gradle can package: `<crate>/jniLibs/<abi>/lib*.so`.
+//! `record` and `diff` run on a desktop JVM, or under ART on a connected device with `--profile
+//! android --device` (see `android_device`). What this adds is a library Gradle can package:
+//! `<crate>/jniLibs/<abi>/lib*.so`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -172,6 +173,7 @@ pub fn build(crate_dir: &Path, manifest: &Manifest, opts: &Options) -> Result<Re
                 MIN_API
             );
         }
+        let started = std::time::SystemTime::now();
         let mut cmd = Command::new("cargo");
         cmd.args([
             "build",
@@ -211,7 +213,7 @@ pub fn build(crate_dir: &Path, manifest: &Manifest, opts: &Options) -> Result<Re
         if let Some(dir) = dest.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        crate::harness::install(&built, &dest)?;
+        crate::harness::install_dated(&built, &dest, crate_dir, started)?;
         libraries.push(Library {
             abi: abi.name(),
             path: dest,

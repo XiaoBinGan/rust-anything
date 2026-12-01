@@ -565,8 +565,33 @@ fn without_context(at: &Value) -> Value {
     let mut at = at.clone();
     if let Value::Object(map) = &mut at {
         map.remove("context");
+        if let Some(Value::String(path)) = map.get_mut("path") {
+            *path = redact_path(path);
+        }
     }
     at
+}
+
+fn redact_path(path: &str) -> String {
+    let mut out = String::new();
+    let mut rest = path;
+    while let Some(at) = rest.find("[\"") {
+        out.push_str(&rest[..at]);
+        let mut keys = serde_json::Deserializer::from_str(&rest[at + 1..]).into_iter::<String>();
+        match keys.next() {
+            Some(Ok(key)) => {
+                let end = at + 1 + keys.byte_offset();
+                out.push_str(&format!("[\"#{}\"", hash(&Value::String(key))));
+                rest = &rest[end..];
+            }
+            _ => {
+                out.push_str(&rest[at..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A mismatch as its shape: the function, a hash of the arguments, hashes of the results and
@@ -597,6 +622,7 @@ pub fn redact_diff(outcome: &mut DiffOutcome) {
     }
     for g in &mut outcome.groups {
         g.example = redact_mismatch(&g.example);
+        g.path = g.path.as_deref().map(redact_path);
     }
     for b in &mut outcome.batches {
         if let Some(err) = &b.error {
@@ -637,6 +663,7 @@ pub fn redact_replay(outcome: &mut ReplayOutcome) {
         for p in &mut f.problems {
             if let Some(at) = &mut p.at {
                 at.context = None;
+                at.path = at.path.as_deref().map(redact_path);
             }
             p.detail = match &p.at {
                 Some(at) => format!("{}\n", at.shape()),
@@ -843,5 +870,34 @@ mod tests {
         let m = &outcome.batches[0].mismatches[0];
         assert_ne!(m["other_args"], "secret-factor");
         assert_eq!(m["kind"], "rank");
+    }
+
+    #[test]
+    fn a_redacted_path_hides_the_keys_that_hold_data() {
+        let m = json!({
+            "fn": "balances",
+            "args": [],
+            "expected": { "ok": { "alice@example.com": 1, "rows": [{ "id": 1 }] } },
+            "actual": { "ok": { "alice@example.com": 2, "rows": [{ "id": 1 }] } }
+        });
+        let r = redact_mismatch(&m);
+        assert!(!r.to_string().contains("alice"), "{r}");
+        let mut outcome = DiffOutcome {
+            mismatches: vec![m.clone()],
+            groups: group_mismatches(std::slice::from_ref(&m)),
+            ..Default::default()
+        };
+        redact_diff(&mut outcome);
+        let text = serde_json::to_string(&outcome).unwrap();
+        assert!(!text.contains("alice"), "{text}");
+        let nested = redact_mismatch(&json!({
+            "fn": "f",
+            "args": [],
+            "expected": { "ok": { "rows": [{ "a b": 1 }] } },
+            "actual": { "ok": { "rows": [{ "a b": 2 }] } }
+        }));
+        let path = nested["at"]["path"].as_str().unwrap();
+        assert!(path.starts_with("$.rows[0][\"#"), "{path}");
+        assert!(!path.contains("a b"), "{path}");
     }
 }

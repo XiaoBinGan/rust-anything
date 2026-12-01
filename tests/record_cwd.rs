@@ -1,7 +1,5 @@
 mod common;
 
-use std::process::Command;
-
 #[test]
 fn record_leaves_the_callers_working_directory_untouched() {
     if common::python().is_none() {
@@ -24,8 +22,7 @@ fn record_leaves_the_callers_working_directory_untouched() {
     )
     .unwrap();
 
-    let cli = env!("CARGO_BIN_EXE_rust-anything");
-    let bridged = Command::new(cli)
+    let bridged = common::cli()
         .arg("bridge")
         .arg(".")
         .arg("notes.py")
@@ -33,7 +30,7 @@ fn record_leaves_the_callers_working_directory_untouched() {
         .output()
         .unwrap();
     assert!(bridged.status.success(), "{bridged:?}");
-    let recorded = Command::new(cli)
+    let recorded = common::cli()
         .arg("record")
         .arg("../notes/rust/notes-rs")
         .current_dir(&elsewhere)

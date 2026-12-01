@@ -412,6 +412,9 @@ fn with_arg(seed: &Value, index: usize, text: String) -> Value {
 }
 
 pub(crate) fn cases(seeds: &[Value], count: usize, salt: u64, local: bool) -> Vec<Value> {
+    if count == 0 {
+        return Vec::new();
+    }
     let mut slots: BTreeMap<&str, Vec<(&Value, usize)>> = BTreeMap::new();
     for seed in seeds {
         let (Some(name), Some(args)) = (seed["fn"].as_str(), seed["args"].as_array()) else {
@@ -590,5 +593,12 @@ mod tests {
                 .all(|c| decode(c["args"][0].as_str().unwrap()).is_some())
         );
         assert!(cases(&[json!({ "fn": "f", "args": ["plain"] })], 50, 7, false).is_empty());
+    }
+
+    #[test]
+    fn a_count_of_zero_makes_no_cases() {
+        let seed = json!({ "fn": "payloadDate", "args": [PAYLOAD] });
+        assert!(cases(std::slice::from_ref(&seed), 0, 0, false).is_empty());
+        assert!(cases(std::slice::from_ref(&seed), 0, 7, false).is_empty());
     }
 }

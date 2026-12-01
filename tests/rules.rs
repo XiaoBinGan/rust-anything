@@ -1,14 +1,13 @@
 //! Port rules: `rules --add` appends to rust/RULES.md once per rule, a crate folder stands for its
 //! original's repository, and the agent prompt `go` writes carries them.
 
+mod common;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use rust_anything::bridge::{self, Manifest};
 use rust_anything::go::{self, Pick};
 use rust_anything::rules;
-
-const CLI: &str = env!("CARGO_BIN_EXE_rust-anything");
 
 fn temp(name: &str) -> PathBuf {
     let dir =
@@ -52,7 +51,7 @@ fn rules_are_added_once_and_listed() {
         ["Dates print in the user's local time zone."]
     );
 
-    let out = Command::new(CLI)
+    let out = common::cli()
         .args([
             "rules",
             "--add",
@@ -82,7 +81,7 @@ fn rules_are_added_once_and_listed() {
     assert!(text.starts_with("# Port rules\n"), "{text}");
     assert_eq!(text.matches("- Dates print").count(), 1, "{text}");
 
-    let shown = Command::new(CLI).arg("rules").arg(&repo).output().unwrap();
+    let shown = common::cli().arg("rules").arg(&repo).output().unwrap();
     let shown = String::from_utf8_lossy(&shown.stdout);
     assert!(
         shown.contains("- Empty input prints nothing, not a blank line."),
@@ -106,7 +105,7 @@ fn a_missing_folder_is_named_and_nothing_is_created() {
     }
 
     for args in [vec!["rules"], vec!["rules", "--add", "keep NaN as null"]] {
-        let mut cmd = Command::new(CLI);
+        let mut cmd = common::cli();
         cmd.args(args).arg(&missing);
         let out = cmd.output().unwrap();
         assert!(!out.status.success(), "{out:?}");
@@ -156,13 +155,13 @@ fn a_crate_folder_adds_to_its_repository_and_task_md_carries_the_rules() {
 #[test]
 fn empty_rules_hint_includes_passed_folder_unless_dot() {
     let repo = temp("empty-hint");
-    let shown = Command::new(CLI).arg("rules").arg(&repo).output().unwrap();
+    let shown = common::cli().arg("rules").arg(&repo).output().unwrap();
     assert!(shown.status.success());
     let stdout = String::from_utf8_lossy(&shown.stdout);
     let expected = format!("rust-anything rules {} --add", repo.display());
     assert!(stdout.contains(&expected), "{stdout}");
 
-    let dot = Command::new(CLI)
+    let dot = common::cli()
         .args(["rules", "."])
         .current_dir(&repo)
         .output()

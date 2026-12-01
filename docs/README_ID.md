@@ -42,6 +42,8 @@ Rust Anything gratis dan open source. Jika membantu pekerjaan Anda, sponsor Anda
 
 <p align="center"><sub>Keamanan Anda yang utama: sponsor mendapat logo dan tautan di sini, serta shout-out di media sosial. Tidak ada rekomendasi berbayar dan tidak ada panduan setup untuk reseller API AI pihak ketiga, jadi tidak ada apa pun di sini yang mengarahkan kode, key, atau data Anda ke tempat yang tidak Anda pilih.</sub></p>
 
+<p align="center"><sub><b>Tidak ada koin atau token Rust Anything.</b> Siapa pun yang menawarkan atau menjualnya tidak berafiliasi dengan proyek ini, jadi jangan percaya apa pun yang mencurigakan yang memakai namanya.</sub></p>
+
 <p align="center">
   <a href="https://coderabbit.link/er-kam">
     <picture>
@@ -64,7 +66,7 @@ Rust Anything gratis dan open source. Jika membantu pekerjaan Anda, sponsor Anda
   <a href="https://github.com/sponsors/erkamyaman">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/sponsors-dark.svg">
-      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="Sponsors: Santosh Yadav, Hakan Soytürk, Ali Yilmaz, Ashley Hunter, Fatih Uzuntaş, bugrcvi">
+      <img src="assets/sponsors/sponsors-light.svg" width="800" alt="Sponsors: Santosh Yadav, Hakan Soytürk, Ali Yilmaz, Ashley Hunter, Fatih Uzuntaş, bugrcvi, starwish.ing, omerrgoren">
     </picture>
   </a>
 </p>

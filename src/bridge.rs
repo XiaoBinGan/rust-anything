@@ -109,6 +109,12 @@ pub fn set_end_state(crate_dir: &Path, end_state: EndState) -> Result<()> {
 /// is (and ties the manifest to one machine).
 fn relative_root(crate_dir: &Path, root: &Path) -> Option<PathBuf> {
     let inside = crate_dir.strip_prefix(root).ok()?;
+    if !inside
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
     let depth = inside.components().count();
     Some(if depth == 0 {
         PathBuf::from(".")
@@ -721,7 +727,7 @@ impl Manifest {
             m.root = written;
         }
         let path = crate_dir.join(MANIFEST);
-        std::fs::write(&path, serde_json::to_string_pretty(&m)? + "\n")
+        write_atomic(&path, &(serde_json::to_string_pretty(&m)? + "\n"))
             .with_context(|| format!("writing {}", path.display()))
     }
 
@@ -1010,6 +1016,7 @@ struct ScopedFile {
 #[derive(Default)]
 pub struct TypeCache {
     files: std::collections::HashMap<String, std::rc::Rc<ScopedFile>>,
+    packages: Option<std::collections::HashMap<String, String>>,
     /// Files parsed, hits not counted: what the tests check the sharing against.
     #[cfg(test)]
     parses: usize,
@@ -1037,7 +1044,7 @@ impl TypeCache {
         };
         let scoped = std::rc::Rc::new(ScopedFile {
             types: local_types(file, text),
-            imports: imported_files(root, file, text),
+            imports: imported_files(root, file, text, &mut self.packages),
         });
         #[cfg(test)]
         {
@@ -1085,7 +1092,12 @@ fn collect_types(
 }
 
 /// The files `file` imports or re-exports that exist, root-relative and in import order.
-fn imported_files(root: &Path, file: &str, text: &str) -> Vec<String> {
+fn imported_files(
+    root: &Path,
+    file: &str,
+    text: &str,
+    packages: &mut Option<std::collections::HashMap<String, String>>,
+) -> Vec<String> {
     let dir = file.rsplit_once('/').map_or("", |(d, _)| d);
     let mut found_files = Vec::new();
     for import in crate::ts::scan::scan(file, text).imports {
@@ -1103,7 +1115,11 @@ fn imported_files(root: &Path, file: &str, text: &str) -> Vec<String> {
             }
         } else {
             let name = crate::ts::deps::package_name(&spec);
-            let Some(pkg_dir) = workspace_packages(root).get(name).cloned() else {
+            let Some(pkg_dir) = packages
+                .get_or_insert_with(|| workspace_packages(root))
+                .get(name)
+                .cloned()
+            else {
                 continue;
             };
             let sub = spec[name.len()..].trim_start_matches('/');
@@ -1134,24 +1150,11 @@ fn imported_files(root: &Path, file: &str, text: &str) -> Vec<String> {
     found_files
 }
 
-/// Workspace package names and their root-relative folders, read once per root.
+/// Workspace package names and their root-relative folders.
 fn workspace_packages(root: &Path) -> std::collections::HashMap<String, String> {
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<
-        Mutex<std::collections::HashMap<PathBuf, std::collections::HashMap<String, String>>>,
-    > = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    let mut cache = cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache
-        .entry(root.to_path_buf())
-        .or_insert_with(|| {
-            crate::ts::discover::discover(root)
-                .map(|ws| ws.packages.into_iter().map(|p| (p.name, p.dir)).collect())
-                .unwrap_or_default()
-        })
-        .clone()
+    crate::ts::discover::discover(root)
+        .map(|ws| ws.packages.into_iter().map(|p| (p.name, p.dir)).collect())
+        .unwrap_or_default()
 }
 
 /// Collapses `.` and `..` in a root-relative path.
@@ -1484,10 +1487,10 @@ pub fn add_batches(crate_dir: &Path, specs: &[String]) -> Result<Refreshed> {
     if let Some(written) = manifest.root_written.clone() {
         manifest.root = written;
     }
-    std::fs::write(&path, serde_json::to_string_pretty(&manifest)? + "\n")?;
+    write_atomic(&path, &(serde_json::to_string_pretty(&manifest)? + "\n"))?;
     // A batch the port cannot serve leaves the crate as it was.
     refresh(crate_dir).inspect_err(|_| {
-        let _ = std::fs::write(&path, &before);
+        let _ = write_atomic(&path, &before);
     })
 }
 
@@ -1718,13 +1721,7 @@ pub fn refresh(crate_dir: &Path) -> Result<Refreshed> {
         .map_err(anyhow::Error::msg)?;
     let cargo = with_rayon(&manifest, cargo)?;
     files.push(("Cargo.toml".into(), cargo));
-    for (path, text) in &files {
-        let target = crate_dir.join(path);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&target, text).with_context(|| format!("writing {path}"))?;
-    }
+    write_files(crate_dir, &files)?;
     format_rust(crate_dir);
     Ok(Refreshed {
         functions: fns
@@ -2117,12 +2114,26 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
         ignore_key_order: false,
         end_state: None,
     };
+    // A crate inside its repository names the root relatively, so the committed manifest is
+    // the same in every clone and holds no path of this machine.
+    let mut on_disk = manifest.clone();
+    let absolute_dir = std::path::absolute(&crate_dir).unwrap_or_else(|_| crate_dir.clone());
+    let canonical_dir = absolute_dir
+        .ancestors()
+        .find_map(|a| Some(a.canonical().ok()?.join(absolute_dir.strip_prefix(a).ok()?)))
+        .unwrap_or_else(|| absolute_dir.clone());
+    if let Some(relative) = relative_root(
+        &canonical_dir,
+        &root.canonical().unwrap_or_else(|_| root.clone()),
+    ) {
+        on_disk.root = relative;
+    }
     if kind == Kind::CAbi {
-        return bridge_c(&manifest, &crate_dir, &js_only)
+        return bridge_c(&manifest, &on_disk, &crate_dir, &js_only)
             .map(|outcome| with_parse_warning(outcome, unit.parse_errors));
     }
     if kind == Kind::Ffi {
-        return bridge_ffi(&manifest, &crate_dir, &js_only)
+        return bridge_ffi(&manifest, &on_disk, &crate_dir, &js_only)
             .map(|outcome| with_parse_warning(outcome, unit.parse_errors));
     }
     let port = codegen::port_rs(&manifest);
@@ -2131,16 +2142,6 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
         utf16,
         js: needs_js(&fns),
     };
-    // A crate inside its repository names the root relatively, so the committed manifest is
-    // the same in every clone and holds no path of this machine.
-    let mut on_disk = manifest.clone();
-    let absolute_dir = std::path::absolute(&crate_dir).unwrap_or_else(|_| crate_dir.clone());
-    if let Some(relative) = relative_root(
-        &absolute_dir.canonical().unwrap_or(absolute_dir),
-        &root.canonical().unwrap_or_else(|_| root.clone()),
-    ) {
-        on_disk.root = relative;
-    }
     let mut files: Vec<(String, String)> = vec![
         (
             "Cargo.toml".into(),
@@ -2180,13 +2181,7 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
         files.push(("src/pyconv.rs".into(), crate::codegen_py::PYCONV_RS.into()));
         files.push(("src/pynum.rs".into(), crate::codegen_py::PYNUM_RS.into()));
     }
-    for (path, text) in &files {
-        let target = crate_dir.join(path);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&target, text).with_context(|| format!("writing {}", target.display()))?;
-    }
+    write_files(&crate_dir, &files)?;
 
     format_rust(&crate_dir);
     let mut notes = vec![format!(
@@ -2231,9 +2226,24 @@ fn write_files(crate_dir: &Path, files: &[(String, String)]) -> Result<()> {
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&target, text).with_context(|| format!("writing {}", target.display()))?;
+        write_atomic(&target, text).with_context(|| format!("writing {}", target.display()))?;
     }
     Ok(())
+}
+
+/// Writes `text` to `path` through a temporary file and a rename, so a reader (cargo, the shared
+/// build cache) never sees a half-written file.
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".rust-anything.{}.{seq}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// The generated C-side files: the `extern "C"` layer and its header. C signatures are fixed
@@ -2328,13 +2338,13 @@ fn ffi_bindings(m: &Manifest, api: &codegen::PortApi) -> Result<Vec<(String, Str
         crate::lang::Lang::Php => {
             files.push((
                 crate::codegen_php::wrapper_path(m),
-                crate::codegen_php::wrapper(m),
+                crate::codegen_php::wrapper(m, api),
             ));
         }
         crate::lang::Lang::Csharp => {
             files.push((
                 crate::codegen_csharp::wrapper_path(m),
-                crate::codegen_csharp::wrapper(m),
+                crate::codegen_csharp::wrapper(m, api),
             ));
         }
         crate::lang::Lang::Powershell => {
@@ -2380,7 +2390,12 @@ fn ffi_bindings(m: &Manifest, api: &codegen::PortApi) -> Result<Vec<(String, Str
     Ok(files)
 }
 
-fn bridge_ffi(manifest: &Manifest, crate_dir: &Path, kept: &[JsOnly]) -> Result<Outcome> {
+fn bridge_ffi(
+    manifest: &Manifest,
+    on_disk: &Manifest,
+    crate_dir: &Path,
+    kept: &[JsOnly],
+) -> Result<Outcome> {
     let port = codegen::port_rs(manifest);
     let api = codegen::parse_port(&port);
     let mut files = vec![
@@ -2403,7 +2418,7 @@ fn bridge_ffi(manifest: &Manifest, crate_dir: &Path, kept: &[JsOnly]) -> Result<
         ("README.md".into(), readme(manifest)),
         (
             MANIFEST.into(),
-            serde_json::to_string_pretty(manifest)? + "\n",
+            serde_json::to_string_pretty(on_disk)? + "\n",
         ),
     ];
     files.extend(ffi_bindings(manifest, &api)?);
@@ -2448,7 +2463,12 @@ fn with_parse_warning(mut outcome: Outcome, parse_errors: usize) -> Outcome {
     outcome
 }
 
-fn bridge_c(manifest: &Manifest, crate_dir: &Path, kept: &[JsOnly]) -> Result<Outcome> {
+fn bridge_c(
+    manifest: &Manifest,
+    on_disk: &Manifest,
+    crate_dir: &Path,
+    kept: &[JsOnly],
+) -> Result<Outcome> {
     let mut files = vec![
         (
             "Cargo.toml".to_string(),
@@ -2462,7 +2482,7 @@ fn bridge_c(manifest: &Manifest, crate_dir: &Path, kept: &[JsOnly]) -> Result<Ou
         ("README.md".into(), readme(manifest)),
         (
             MANIFEST.into(),
-            serde_json::to_string_pretty(manifest)? + "\n",
+            serde_json::to_string_pretty(on_disk)? + "\n",
         ),
     ];
     let port = crate::codegen_c::port_rs(manifest);
@@ -2895,6 +2915,113 @@ mod tests {
         assert_eq!(relative("/work/repo"), Some(PathBuf::from(".")));
         assert_eq!(relative("/elsewhere/x-rs"), None);
         assert_eq!(relative("/work/repo-two/x-rs"), None);
+        assert_eq!(relative("/work/repo/../x-rs"), None);
+    }
+
+    #[test]
+    fn c_and_ffi_crates_inside_their_repository_name_the_root_relatively() {
+        let dir = crate::app::temp_dir("bridge-c-ffi-root").unwrap();
+        std::fs::write(
+            dir.join("add.c"),
+            "int add(int a, int b) { return a + b; }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("go.mod"), "module example.com/pkg\n\ngo 1.22\n").unwrap();
+        std::fs::write(
+            dir.join("main.go"),
+            "package main\n\nfunc Add(a, b int) int { return a + b }\n",
+        )
+        .unwrap();
+        for (unit, lang, kind, out) in [
+            ("add.c", crate::lang::Lang::C, Kind::CAbi, "rust/add-rs"),
+            (
+                "main.go",
+                crate::lang::Lang::Go,
+                Kind::Ffi,
+                "rust/go/main-rs",
+            ),
+        ] {
+            let outcome = bridge(&Options {
+                root: &dir,
+                unit,
+                kind: Some(kind),
+                out: Some(dir.join(out)),
+                name: None,
+                force: true,
+                lang: Some(lang),
+                keep: vec![],
+                batch: vec![],
+                allocator: Allocator::default(),
+                as_json: vec![],
+            })
+            .unwrap();
+            assert_eq!(outcome.kind, kind);
+            let written: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.join(out).join(MANIFEST)).unwrap(),
+            )
+            .unwrap();
+            let depth = Path::new(out).components().count();
+            assert_eq!(written["root"], vec![".."; depth].join("/"), "{unit}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_a_manifest_replaces_the_file_instead_of_truncating_it() {
+        let dir = crate::app::temp_dir("bridge-save-atomic").unwrap();
+        std::fs::write(
+            dir.join(MANIFEST),
+            r#"{"schema": "rust-anything/bridge@1", "root": ".", "unit": "src/x.ts", "kind": "napi", "crate_name": "x-rs", "exports": []}"#,
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
+        let mut reader = std::fs::File::open(dir.join(MANIFEST)).unwrap();
+        let mut m = Manifest::load(&dir).unwrap();
+        m.unit = "src/y.ts".into();
+        m.save(&dir).unwrap();
+        let mut seen = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut seen).unwrap();
+        assert_eq!(seen, before, "a reader of the old file sees all of it");
+        assert!(
+            std::fs::read_to_string(dir.join(MANIFEST))
+                .unwrap()
+                .contains("src/y.ts")
+        );
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "no temporary file is left");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_workspace_package_added_later_is_followed_by_the_next_run() {
+        let root = crate::app::temp_dir("bridge-ws-later").unwrap();
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("package.json", r#"{"name":"app","version":"1.0.0"}"#);
+        let text =
+            "import { Opts } from '@x/opts'\nexport function f(o: Opts): number { return o.n }\n";
+        write("src/f.ts", text);
+        let names = || -> Vec<String> {
+            types_in_scope(&root, "src/f.ts", text)
+                .into_iter()
+                .map(|t| t.name)
+                .collect()
+        };
+        assert!(names().is_empty());
+        write(
+            "packages/opts/package.json",
+            r#"{"name":"@x/opts","version":"1.0.0"}"#,
+        );
+        write(
+            "packages/opts/src/index.ts",
+            "export interface Opts { n: number }\n",
+        );
+        assert_eq!(names(), ["Opts"]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

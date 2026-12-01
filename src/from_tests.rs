@@ -5,8 +5,9 @@
 //! TS/JS: test runners (Jest, Vitest, ts-jest) load sources through their own module systems, so
 //! no Node hook sees the calls. The unit's files get a few lines appended for the run instead,
 //! wrapping each exported function declaration, and are restored from a backup afterwards (also
-//! at the start of the next run, if a run was killed). Python: an import hook on `PYTHONPATH`
-//! wraps the functions when their module loads; no file changes.
+//! at the start of the next run, if a run was killed and the file was not edited since).
+//! Python: an import hook on `PYTHONPATH` wraps the functions when their module loads; no file
+//! changes.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -141,13 +142,18 @@ pub fn with_own_inputs(crate_dir: &Path, own: Option<&Path>, captured: &Path) ->
     Ok(combined)
 }
 
-/// Restores the instrumented files when dropped.
-struct Restore(Vec<PathBuf>);
+/// Restores the instrumented files when dropped, then lets go of their capture locks.
+struct Restore {
+    files: Vec<PathBuf>,
+    _locks: Vec<std::fs::File>,
+}
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        for file in &self.0 {
-            restore(file);
+        for file in &self.files {
+            if let Err(e) = restore(file) {
+                eprintln!("{e:#}");
+            }
         }
     }
 }
@@ -158,25 +164,102 @@ fn backup_of(file: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn restore(file: &Path) {
+/// Waits for, then holds, the capture lock of one source file: two captures (two MCP calls, two
+/// terminals) of units that share the file take turns instead of backing up each other's
+/// capture block.
+fn lock_source(file: &Path) -> Result<std::fs::File> {
+    use sha2::{Digest, Sha256};
+    let file = std::path::absolute(file)?;
+    let file = file.canonicalize().unwrap_or(file);
+    let hash = Sha256::digest(file.as_os_str().as_encoded_bytes());
+    let hex: String = hash.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    let path = std::env::temp_dir().join(format!("rust-anything-from-tests-{hex}.lock"));
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    lock.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
+    Ok(lock)
+}
+
+fn is_ts(file: &Path) -> bool {
+    file.extension()
+        .is_some_and(|e| e == "ts" || e == "tsx" || e == "mts")
+}
+
+/// `text` with the capture `block` appended and, for TypeScript, type checking off (after a
+/// `#!` line, which must stay first).
+fn instrumented(text: &str, ts: bool, block: &str) -> String {
+    let split = if text.starts_with("#!") {
+        text.find('\n').map_or(text.len(), |i| i + 1)
+    } else {
+        0
+    };
+    let (shebang, rest) = text.split_at(split);
+    format!(
+        "{shebang}{}{rest}\n{block}",
+        if ts { "// @ts-nocheck\n" } else { "" }
+    )
+}
+
+/// Puts back the copy a capture took (this run's, or a killed run's) when the file is still that
+/// copy with the capture block; a file edited since keeps the edits, and the stale copy goes.
+fn restore(file: &Path) -> Result<()> {
     let backup = backup_of(file);
-    if std::fs::copy(&backup, file).is_ok() {
-        let _ = std::fs::remove_file(backup);
+    let Ok(saved) = std::fs::read_to_string(&backup) else {
+        return Ok(());
+    };
+    let current = std::fs::read_to_string(file).unwrap_or_default();
+    let block = current.rfind(CAPTURE_HEAD).map(|at| &current[at..]);
+    if block.is_some_and(|block| {
+        block.ends_with(CAPTURE_TAIL) && instrumented(&saved, is_ts(file), block) == current
+    }) {
+        crate::setup::write(file, &saved)
+            .with_context(|| format!("restoring {}", file.display()))?;
+    } else if block.is_some() {
+        bail!(
+            "{} still has the capture block of a `record --from-tests` run that was stopped, and \
+             was edited since: remove the block (the file as it was before that run is {}), then \
+             run again",
+            file.display(),
+            backup.display()
+        );
     }
+    std::fs::remove_file(&backup).with_context(|| format!("removing {}", backup.display()))
 }
 
 fn instrument_js(m: &Manifest, skipped: &mut Vec<String>) -> Result<Restore> {
-    let mut by_file: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut by_file: BTreeMap<PathBuf, (&str, Vec<&str>)> = BTreeMap::new();
     for f in &m.exports {
-        by_file.entry(&f.file).or_default().push(&f.name);
+        let path = std::path::absolute(m.root.join(&f.file))?;
+        let key = path.canonicalize().unwrap_or(path);
+        by_file
+            .entry(key)
+            .or_insert((&f.file, Vec::new()))
+            .1
+            .push(&f.name);
     }
-    let mut guard = Restore(Vec::new());
+    let mut guard = Restore {
+        files: Vec::new(),
+        _locks: Vec::new(),
+    };
     let capture = JS_CAPTURE.replace("__CODEC__", &js_codec());
-    for (file, names) in by_file {
+    for (file, names) in by_file.into_values() {
         let path = m.root.join(file);
-        restore(&path);
+        guard._locks.push(lock_source(&path)?);
+        restore(&path)?;
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
+        if text.contains(CAPTURE_HEAD) {
+            bail!(
+                "{} still has the capture block of a `record --from-tests` run that was stopped: \
+                 remove it, then run again",
+                path.display()
+            );
+        }
         let wrappable: Vec<&str> = names
             .into_iter()
             .filter(|name| {
@@ -198,22 +281,21 @@ fn instrument_js(m: &Manifest, skipped: &mut Vec<String>) -> Result<Restore> {
         }
         std::fs::copy(&path, backup_of(&path))
             .with_context(|| format!("backing up {}", path.display()))?;
-        guard.0.push(path.clone());
-        let ts = file.ends_with(".ts") || file.ends_with(".tsx") || file.ends_with(".mts");
+        guard.files.push(path.clone());
         let wraps: String = wrappable
             .iter()
             .map(|n| format!("  {n} = __raWrap('{n}', {n})\n"))
             .collect();
-        let instrumented = format!(
-            "{}{text}\n{}",
-            if ts { "// @ts-nocheck\n" } else { "" },
-            capture.replace("__WRAPS__", &wraps)
-        );
-        std::fs::write(&path, instrumented)
+        let instrumented = instrumented(&text, is_ts(&path), &capture.replace("__WRAPS__", &wraps));
+        crate::setup::write(&path, &instrumented)
             .with_context(|| format!("instrumenting {}", path.display()))?;
     }
     Ok(guard)
 }
+
+/// The first and the last line of the capture block.
+const CAPTURE_HEAD: &str = "// rust-anything record --from-tests: removed when the tests finish.\n";
+const CAPTURE_TAIL: &str = "/* c8 ignore stop */\n";
 
 const JS_CAPTURE: &str = r#"// rust-anything record --from-tests: removed when the tests finish.
 /* c8 ignore start */
@@ -404,6 +486,159 @@ if _OUT and _WANT:
 mod tests {
     use super::*;
 
+    const LIB: &str = "export function add(a: number, b: number): number {\n  return a + b\n}\n";
+
+    fn unit(name: &str, source: &str) -> (PathBuf, Manifest) {
+        let root = std::env::temp_dir().join(format!(
+            "rust-anything-from-tests-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("lib.ts"), source).unwrap();
+        let manifest = Manifest {
+            schema: String::new(),
+            root: root.clone(),
+            root_written: None,
+            unit: "lib.ts".into(),
+            language: Lang::Ts,
+            kind: crate::bridge::Kind::Napi,
+            crate_name: "lib-rs".into(),
+            exports: vec![crate::ts::exports::ExportedFn {
+                name: "add".into(),
+                file: "lib.ts".into(),
+                line: 1,
+                ..Default::default()
+            }],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            end_state: None,
+        };
+        (root.join("lib.ts"), manifest)
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// A run killed in its tests: no `Drop` runs, so the capture block and the backup stay.
+    fn killed_run(m: &Manifest) {
+        let mut run = instrument_js(m, &mut Vec::new()).unwrap();
+        run.files.clear();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_names_for_one_source_share_one_lock_and_both_are_wrapped() {
+        let source = format!(
+            "{LIB}export function sub(a: number, b: number): number {{\n  return a - b\n}}\n"
+        );
+        let (path, mut m) = unit("symlinked", &source);
+        std::os::unix::fs::symlink(&path, m.root.join("alias.ts")).unwrap();
+        m.exports.push(crate::ts::exports::ExportedFn {
+            name: "sub".into(),
+            file: "alias.ts".into(),
+            line: 4,
+            ..Default::default()
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root = m.root.clone();
+        std::thread::spawn(move || {
+            let run = instrument_js(&m, &mut Vec::new()).map(|_| read(&path));
+            let _ = tx.send(run.map_err(|e| e.to_string()));
+        });
+        let text = rx.recv_timeout(std::time::Duration::from_secs(20));
+        let _ = std::fs::remove_dir_all(root);
+        let text = text.expect("the capture waited on its own lock").unwrap();
+        assert!(text.contains("add = __raWrap('add', add)"), "{text}");
+        assert!(text.contains("sub = __raWrap('sub', sub)"), "{text}");
+    }
+
+    #[test]
+    fn a_killed_capture_never_puts_its_copy_over_newer_edits() {
+        let (path, m) = unit("edited", LIB);
+        killed_run(&m);
+        assert!(read(&path).contains(CAPTURE_HEAD));
+        let edited = format!(
+            "{LIB}\nexport function mul(a: number, b: number): number {{\n  return a * b\n}}\n"
+        );
+        std::fs::write(&path, &edited).unwrap();
+        let run = instrument_js(&m, &mut Vec::new()).unwrap();
+        assert!(read(&path).contains("function mul"), "{}", read(&path));
+        drop(run);
+        assert_eq!(read(&path), edited);
+        assert!(!backup_of(&path).exists());
+        let _ = std::fs::remove_dir_all(m.root);
+    }
+
+    #[test]
+    fn the_next_capture_puts_back_what_a_killed_one_changed() {
+        let (path, m) = unit("untouched", LIB);
+        killed_run(&m);
+        let run = instrument_js(&m, &mut Vec::new()).unwrap();
+        assert_eq!(read(&path).matches(CAPTURE_HEAD).count(), 1);
+        drop(run);
+        assert_eq!(read(&path), LIB);
+        assert!(!backup_of(&path).exists());
+        let _ = std::fs::remove_dir_all(m.root);
+    }
+
+    #[test]
+    fn a_file_edited_with_a_stale_capture_block_is_left_for_the_user() {
+        let (path, m) = unit("block-edited", LIB);
+        killed_run(&m);
+        let edited = format!("{}// mine\n", read(&path));
+        std::fs::write(&path, &edited).unwrap();
+        let err = instrument_js(&m, &mut Vec::new()).err().expect("refused");
+        assert!(format!("{err:#}").contains("capture block"), "{err:#}");
+        assert_eq!(read(&path), edited);
+        assert_eq!(read(&backup_of(&path)), LIB);
+        let _ = std::fs::remove_dir_all(m.root);
+    }
+
+    #[test]
+    fn the_shebang_stays_the_first_line() {
+        let source = format!("#!/usr/bin/env node\n{LIB}");
+        let (path, m) = unit("shebang", &source);
+        let run = instrument_js(&m, &mut Vec::new()).unwrap();
+        assert!(
+            read(&path).starts_with("#!/usr/bin/env node\n// @ts-nocheck\n"),
+            "{}",
+            read(&path)
+        );
+        drop(run);
+        assert_eq!(read(&path), source);
+        let _ = std::fs::remove_dir_all(m.root);
+    }
+
+    #[test]
+    fn two_captures_of_one_file_take_turns() {
+        let (path, m) = unit("two", LIB);
+        let first = instrument_js(&m, &mut Vec::new()).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let second_m = m.clone();
+        let second = std::thread::spawn(move || {
+            let run = instrument_js(&second_m, &mut Vec::new()).unwrap();
+            done_tx.send(()).unwrap();
+            drop(run);
+        });
+        assert!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_millis(100))
+                .is_err(),
+            "the second capture instrumented the file while the first ran"
+        );
+        drop(first);
+        second.join().unwrap();
+        assert_eq!(read(&path), LIB);
+        assert!(!backup_of(&path).exists());
+        let _ = std::fs::remove_dir_all(m.root);
+    }
+
     /// `CODEC_JS` and the capture hook's copy of its `enc` must not drift apart in silence.
     #[test]
     fn the_capture_codec_is_the_record_codec_with_its_changes() {
@@ -413,6 +648,7 @@ mod tests {
             let found = codec[..end].matches(from).count();
             assert_eq!(found, 1, "enc no longer has {from:?}");
         }
+        assert!(JS_CAPTURE.starts_with(CAPTURE_HEAD) && JS_CAPTURE.ends_with(CAPTURE_TAIL));
         let capture = js_codec();
         for marker in ["$function", "$symbol", "$cycle", "$regexp", "$error"] {
             assert!(!capture.contains(marker), "{marker} is written:\n{capture}");

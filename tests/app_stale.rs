@@ -227,7 +227,7 @@ fn a_hand_written_case_named_like_an_input_that_times_out_is_kept() {
     )
     .unwrap();
     // A case that did not answer fails the recording; the hand-written one stays.
-    let second = record_within(&repo, &run, false, Some(2)).unwrap_err();
+    let second = record_within(&repo, &run, false, Some(10)).unwrap_err();
     let left = files(&dir);
     std::fs::remove_dir_all(&repo).unwrap();
 
@@ -349,7 +349,7 @@ fn a_recorded_case_whose_input_times_out_now_fails_the_recording_and_stays() {
     assert_eq!(first.cases, 2, "{first:?}");
     std::fs::write(&flag, "").unwrap();
     // The case that now times out fails the recording, and the good recording of it stays.
-    let second = record_within(&repo, &run, false, Some(2)).unwrap_err();
+    let second = record_within(&repo, &run, false, Some(10)).unwrap_err();
     let left = files(&app::cases_dir(&repo));
     let replayed = replay(&repo);
     std::fs::remove_dir_all(&repo).unwrap();

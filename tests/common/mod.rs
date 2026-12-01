@@ -103,25 +103,97 @@ pub fn mark_built(crate_dir: &std::path::Path) {
     }
 }
 
+pub struct Scratch(pub std::path::PathBuf);
+
+impl Scratch {
+    pub fn new(dir: std::path::PathBuf) -> Self {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for Scratch {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A loopback port for a test that fixes the port itself, taken from 20000 to 29999. Every
 /// common ephemeral range starts higher (Linux 32768, macOS and Windows 49152), so a listener
 /// that binds port 0 elsewhere in the run is never handed one of these, which `free_port()`
 /// cannot promise: its port is free again the moment it returns (#963). Each call gives a port
-/// no earlier call in this process gave, and checks it is free on both loopbacks.
+/// no earlier call in this process gave and no other test process holds (a lock file per port,
+/// kept until the process ends), and checks it is free on both loopbacks: nothing answers there,
+/// including a wildcard listener that macOS lets a loopback bind share.
 #[allow(dead_code)]
 pub fn fixed_port() -> u16 {
-    use std::net::{Ipv6Addr, SocketAddr, TcpListener};
+    use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU16, Ordering};
+    use std::time::Duration;
     static NEXT: AtomicU16 = AtomicU16::new(0);
+    static HELD: Mutex<Vec<std::fs::File>> = Mutex::new(Vec::new());
+    let locks = std::env::temp_dir().join("rust-anything-test-ports");
+    std::fs::create_dir_all(&locks).unwrap();
     let base = 20_000 + (std::process::id() % 100) as u16 * 100;
     for _ in 0..10_000 {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let port = 20_000 + (base - 20_000 + n) % 10_000;
-        let v4 = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)));
-        let v6 = TcpListener::bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
-        if v4.is_ok() && !matches!(&v6, Err(e) if e.kind() == std::io::ErrorKind::AddrInUse) {
+        let v4 = SocketAddr::from(([127, 0, 0, 1], port));
+        let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+        let answers = |addr: &SocketAddr| {
+            TcpStream::connect_timeout(addr, Duration::from_millis(200)).is_ok()
+        };
+        if answers(&v4) || answers(&v6) {
+            continue;
+        }
+        let free = TcpListener::bind(v4).is_ok()
+            && !matches!(TcpListener::bind(v6), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse);
+        if !free {
+            continue;
+        }
+        let Ok(lock) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(locks.join(port.to_string()))
+        else {
+            continue;
+        };
+        if lock.try_lock().is_ok() {
+            HELD.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(lock);
             return port;
         }
     }
     panic!("no free loopback port between 20000 and 29999");
+}
+
+pub fn cli() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rust-anything"));
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|k| k.starts_with("RUST_ANYTHING_") && k != "RUST_ANYTHING_REQUIRE")
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
 }

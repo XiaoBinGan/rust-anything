@@ -26,9 +26,8 @@ pub fn java_native_class(m: &Manifest) -> String {
     format!("{out}Native")
 }
 
-fn arg_expr(f: &PortFn, i: usize) -> String {
-    let ty = f.params[i].1.as_str();
-    match ty.strip_prefix("&mut ").unwrap_or(ty) {
+fn arg_expr(ty: &str, i: usize) -> String {
+    match ty.trim().strip_prefix("&mut ").unwrap_or(ty.trim()) {
         "f64" => format!("num(args, {i})?"),
         "Option<f64>" => format!("opt_num(args, {i})?"),
         "Vec<f64>" => format!("num_vec(args, {i})?"),
@@ -42,6 +41,9 @@ fn out_expr(f: &PortFn) -> &'static str {
         "f64" => "out_num(out)",
         "Option<f64>" => "out.map_or(Value::Null, out_num)",
         "Vec<f64>" => "Value::Array(out.into_iter().map(out_num).collect())",
+        "Option<Vec<f64>>" => {
+            "out.map_or(Value::Null, |v| Value::Array(v.into_iter().map(out_num).collect()))"
+        }
         "()" => "Value::Null",
         _ => "serde_json::to_value(out).map_err(|e| e.to_string())?",
     }
@@ -51,8 +53,12 @@ fn out_expr(f: &PortFn) -> &'static str {
 fn json_of(ty: &str, x: &str) -> String {
     match ty.trim() {
         "f64" => format!("out_num({x})"),
+        "Option<f64>" => format!("{x}.map_or(Value::Null, out_num)"),
         "Vec<f64>" => format!("Value::Array({x}.iter().map(|n| out_num(*n)).collect())"),
-        _ => format!("serde_json::to_value(&{x}).map_err(|e| e.to_string())?"),
+        "Option<Vec<f64>>" => format!(
+            "{x}.as_ref().map_or(Value::Null, |v| Value::Array(v.iter().map(|n| out_num(*n)).collect()))"
+        ),
+        _ => format!("serde_json::to_value({x}).map_err(|e| e.to_string())?"),
     }
 }
 
@@ -62,12 +68,12 @@ fn json_of(ty: &str, x: &str) -> String {
 fn effects_arm(f: &PortFn) -> String {
     let visible = f.visible();
     let mut body = String::new();
-    for (i, (n, _, mutable)) in visible.iter().enumerate() {
+    for (i, (n, t, mutable)) in visible.iter().enumerate() {
         let _ = writeln!(
             body,
             "            let {}{n} = {};",
             if *mutable { "mut " } else { "" },
-            arg_expr(f, i)
+            arg_expr(t, i)
         );
     }
     if f.prints() {
@@ -123,7 +129,12 @@ pub fn lib_rs(m: &Manifest, api: &PortApi) -> String {
             arms.push_str(&effects_arm(f));
             continue;
         }
-        let args: Vec<String> = (0..f.params.len()).map(|i| arg_expr(f, i)).collect();
+        let args: Vec<String> = f
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, (_, t))| arg_expr(t, i))
+            .collect();
         let call = format!("port::{}({})", f.rust_name, args.join(", "));
         let call = if f.fallible { format!("{call}?") } else { call };
         let binding = if f.ret == "()" {
@@ -405,12 +416,13 @@ mod tests {
             "()",
         );
 
-        assert_eq!(arg_expr(&f, 0), "num(args, 0)?");
-        assert_eq!(arg_expr(&f, 1), "opt_num(args, 1)?");
-        assert_eq!(arg_expr(&f, 2), "num_vec(args, 2)?");
-        assert_eq!(arg_expr(&f, 3), "opt_num_vec(args, 3)?");
-        assert_eq!(arg_expr(&f, 4), "arg(args, 4)?");
-        assert_eq!(arg_expr(&f, 5), "arg(args, 5)?");
+        let expr = |i: usize| arg_expr(&f.params[i].1, i);
+        assert_eq!(expr(0), "num(args, 0)?");
+        assert_eq!(expr(1), "opt_num(args, 1)?");
+        assert_eq!(expr(2), "num_vec(args, 2)?");
+        assert_eq!(expr(3), "opt_num_vec(args, 3)?");
+        assert_eq!(expr(4), "arg(args, 4)?");
+        assert_eq!(expr(5), "arg(args, 5)?");
     }
 
     #[test]
@@ -441,5 +453,26 @@ mod tests {
             out_expr(&f_custom),
             "serde_json::to_value(out).map_err(|e| e.to_string())?"
         );
+
+        let f_opt_vec = port_fn(vec![], "Option<Vec<f64>>");
+        assert!(out_expr(&f_opt_vec).contains("out_num"));
+    }
+
+    #[test]
+    fn effects_arm_reads_each_argument_by_its_own_type_and_keeps_nan() {
+        let f = port_fn(
+            vec![
+                ("stdout", "&mut String"),
+                ("xs", "&mut Vec<f64>"),
+                ("k", "Option<f64>"),
+                ("o", "&mut Option<f64>"),
+            ],
+            "Option<Vec<f64>>",
+        );
+        let arm = effects_arm(&f);
+        assert!(arm.contains("let mut xs = num_vec(args, 0)?;"), "{arm}");
+        assert!(arm.contains("let k = opt_num(args, 1)?;"), "{arm}");
+        assert!(arm.contains("let mut o = opt_num(args, 2)?;"), "{arm}");
+        assert!(!arm.contains("serde_json::to_value"), "{arm}");
     }
 }

@@ -36,13 +36,27 @@ impl Drop for Device {
     }
 }
 
+/// A device folder no other run uses: the process id alone is shared by two hosts on one device
+/// and by a later run after a crash left its folder behind.
+fn scratch_dir() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "/data/local/tmp/rust-anything-{}-{nanos}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 impl Device {
     fn connect(explicit: Option<&str>) -> Result<Self> {
         let serial = select(explicit)?;
-        let dir = format!("/data/local/tmp/rust-anything-{}", std::process::id());
+        let dir = scratch_dir();
         adb(
             Some(&serial),
-            &["shell", "mkdir", "-p", &dir],
+            &["shell", "mkdir", &dir],
             "device scratch directory",
             Duration::from_secs(10),
         )?;
@@ -302,12 +316,15 @@ pub fn record(
     check_language(m)?;
     let device = Device::connect(device)?;
     let work = work_dir(crate_dir, "record")?;
-    let classes = if m.language == Lang::Java {
-        crate::harness_java::android_classes(crate_dir, m, false)?
-    } else {
-        crate::harness_kotlin::android_classes(crate_dir, m, false)?
+    let jar = {
+        let _lock = crate::harness_c::driver_lock(crate_dir)?;
+        let classes = if m.language == Lang::Java {
+            crate::harness_java::android_classes(crate_dir, m, false)?
+        } else {
+            crate::harness_kotlin::android_classes(crate_dir, m, false)?
+        };
+        package(&classes, &work)?
     };
-    let jar = package(&classes, &work)?;
     let targets = targets(m, &work)?;
     let inputs = work.join("cases.json");
     // The driver's record mode takes one JSON array, as it does on the host.
@@ -376,12 +393,15 @@ pub fn diff(
         );
     }
     let work = work_dir(crate_dir, "diff")?;
-    let classes = if m.language == Lang::Java {
-        crate::harness_java::android_classes(crate_dir, m, true)?
-    } else {
-        crate::harness_kotlin::android_classes(crate_dir, m, true)?
+    let jar = {
+        let _lock = crate::harness_c::driver_lock(crate_dir)?;
+        let classes = if m.language == Lang::Java {
+            crate::harness_java::android_classes(crate_dir, m, true)?
+        } else {
+            crate::harness_kotlin::android_classes(crate_dir, m, true)?
+        };
+        package(&classes, &work)?
     };
-    let jar = package(&classes, &work)?;
     let targets = targets(m, &work)?;
     let remote_jar = device.push(&jar, "driver.jar")?;
     let remote_targets = device.push(&targets, "targets.json")?;
@@ -405,6 +425,13 @@ pub fn diff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_runs_get_two_device_folders() {
+        let (a, b) = (scratch_dir(), scratch_dir());
+        assert_ne!(a, b);
+        assert!(a.starts_with("/data/local/tmp/rust-anything-"), "{a}");
+    }
 
     #[test]
     fn chooses_an_explicit_serial_without_adb() {

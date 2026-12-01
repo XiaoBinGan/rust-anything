@@ -363,20 +363,18 @@ pub fn profile(root: &Path, command: &[String], lang: Option<Lang>) -> Result<Re
     }
     let root = crate::walk::resolve_workload_root(root, "profile")?;
     let lang = lang.unwrap_or_else(|| Lang::detect(&root));
-    let work = std::env::temp_dir().join(format!("rust-anything-profile-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work)?;
+    let work = work_dir()?;
     let no_waits = |(functions, total_ms)| (functions, 0.0, total_ms);
     let (functions, unowned_ms, total_ms) = match lang {
-        Lang::Ts => node(&root, command, &work)?,
-        Lang::Python => python(&root, command, &work)?,
-        Lang::Go => no_waits(go(&root, command, &work)?),
-        Lang::Java => no_waits(java(&root, command, &work)?),
+        Lang::Ts => node(&root, command, work.path())?,
+        Lang::Python => python(&root, command, work.path())?,
+        Lang::Go => no_waits(go(&root, command, work.path())?),
+        Lang::Java => no_waits(java(&root, command, work.path())?),
         Lang::Kotlin => bail!(
             "`profile` does not run Kotlin workloads yet; use JFR (`jfr print --stack-depth 256`) \
              and port the hot loops it shows"
         ),
-        Lang::Ruby => no_waits(ruby(&root, command, &work)?),
+        Lang::Ruby => no_waits(ruby(&root, command, work.path())?),
         Lang::C => bail!(
             "`profile` runs TS/JS, Python, Go, Java and Ruby workloads; for C, use `perf record -g` \
              and port the hot loops it shows"
@@ -401,10 +399,17 @@ pub fn profile(root: &Path, command: &[String], lang: Option<Lang>) -> Result<Re
              `perf record -g` on Linux) and port the hot functions it shows"
         ),
     };
-    let _ = std::fs::remove_dir_all(&work);
+    drop(work);
     Ok(report(
         &root, lang, command, functions, unowned_ms, total_ms,
     ))
+}
+
+/// An empty scratch folder of this call's own: two calls in one process (the MCP server runs
+/// each on its own thread) never read each other's profiles. It goes when dropped, on an error
+/// too.
+fn work_dir() -> Result<crate::harness::Scratch> {
+    Ok(crate::harness::Scratch(crate::app::temp_dir("profile")?))
 }
 
 /// A frame's file: repository-relative, or absolute for user code elsewhere (a workload
@@ -3911,6 +3916,17 @@ mod tests {
             relative(root, "/repo/work area/step%20.mjs").as_deref(),
             Some("step%20.mjs")
         );
+    }
+
+    #[test]
+    fn each_call_profiles_in_a_folder_of_its_own() {
+        let a = work_dir().unwrap();
+        let b = work_dir().unwrap();
+        assert_ne!(a.path(), b.path());
+        assert!(a.path().is_dir() && b.path().is_dir());
+        let a_path = a.path().to_path_buf();
+        drop(a);
+        assert!(!a_path.exists(), "the folder outlived the call");
     }
 
     #[test]

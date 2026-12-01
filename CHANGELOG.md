@@ -2,6 +2,317 @@
 
 ## Unreleased
 
+- `app record` warns when every case (two or more) failed with the same exit code and the same
+  error output, quoting its last line (`same_failure` in `--json`): a command that never reached
+  the app, such as `python3 bin/jp.py` without its package on the path, recorded a
+  `ModuleNotFoundError` per case and read as a complete recording (#1142).
+- `app lift` no longer fails its `cargo test` on a normalizer that spans lines (a traceback's
+  frames folded into one `[..]`): trycmd reads `[..]` inside one line only, so the cases whose
+  output holds a `[..]` are skipped in `rust/app/tests/app_cases.rs` when such a normalizer is
+  saved, `app replay` keeps checking them, and the "replay in CI" note counts them (#1134).
+- `app front-door` no longer takes a CLI's free-text first argument for subcommands: when a
+  successful case starts with an argument that is neither a word nor a flag (`foo.bar[0]`), the
+  app has one root command and its flags come from every successful case. jmespath.py's `jp.py`
+  got 44 "commands" (expressions such as `foo`) and lost `--ast` and `-f`, and those cases could
+  never stop falling back (#1130).
+- Source walks leave out the repository's `rust/` folder once rust-anything works in it (a
+  recording in `rust/app-cases/` or a front door in `rust/app/`), so `analyze` no longer counts
+  the port's own scripts as units, entry points or dependencies: mid-port, jmespath.py read as
+  16 files in 8 units with `rust/inputs/*.py` as entry points, and is 10 files in 3 units again.
+  A project's own `rust/` folder without that state is read as before (#1138).
+- `refresh` puts `cdylib` back in a PyO3, napi or wasm crate's `crate-type` when it is missing,
+  keeping the kinds already there: on a unit crate `app lift` had made a plain library, it
+  regenerated the bindings but `build` then found no extension module (#1150).
+- Python ports can raise the original's own exception class when its constructor takes other
+  arguments than the message, or none (`ParseError(position, token, type)`, `EmptyError()`): the
+  bindings make it without running `__init__`, with the message as its `args`, and a class whose
+  own `__str__` reads what `__init__` sets is raised through a same-named subclass that prints the
+  message, so `except` on the class still catches it. Before, these became `ValueError` and failed
+  `diff`; a jmespath.py port went from 3103/3441 to 3441/3441 (#1128).
+- The generated `pyconv.rs` passes clippy 1.98 (`as_chunks` instead of `chunks_exact(2)` for the
+  UTF-16 units of a string with lone surrogates), so `gate` no longer fails a Python port on
+  generated code; a test runs `clippy -D warnings` on a bridged PyO3 crate (#1132).
+- `analyze` no longer counts Python `%` string formatting (`"x=%s" % x`, implicitly joined
+  literals, bytes, in parentheses) as "Division and modulo": only a `%` whose left side may be a
+  number is. On jmespath.py the 31 false hits are gone and the readiness of `jmespath/` goes from
+  6 to 16 (#1124).
+- `analyze` also flags Ruby `/=` and `%=` as `Division and modulo` and `**=` and `<<=` as
+  `Integer width and overflow`, alongside `/`, `%`, `**` and `<<`.
+- A whole-repository audit for implicit state machines, following Tobi Lütke's advice (list every
+  state machine, model it in TLA+), read every line of `src/`, `tests/`, CI and the scripts,
+  modelled the risky ones with [everystate](https://github.com/mattzcarey/everystate) by
+  @mattzcarey, and confirmed most findings with a repro. Most fixes below come with a regression
+  test that failed before the fix:
+  - `record` holds the per-crate recording lock for its whole run, and `diff`, `bench`, `gate`,
+    `report` and `enable` hold it while they read `cases.jsonl`, so a `fuzz` or `held-out` round
+    can no longer put the old recording back over a new one, or hand a gate its temporary cases
+    between the recording check and the diff.
+  - `record` fingerprints the original before its drivers run and writes the fingerprint and the
+    dropped counts to `recorded-from.json` in one step, so an original edited while `record` runs
+    makes the recording stale instead of trusted.
+  - `--allow-dropped` applies to the one `record` call that gets it: the MCP server no longer
+    keeps one call's allowance for the next.
+  - A `record` that fails no longer leaves its `--float-tolerance`, `--ignore-key-order` or
+    `--pin-clock` settings behind, and a recording refused for holding a secret puts the previous
+    `cases.jsonl` back.
+  - An input on which the original ends the process with an error status (PowerShell `exit 3`,
+    Kotlin `exitProcess`) is dropped and the rest are recorded, instead of failing the whole
+    recording.
+  - After a timeout or such an exit, the new driver first runs again the cases already recorded,
+    so the original's state matches the one-process `diff` replay and a faithful port of a
+    stateful original no longer fails.
+  - `record` refuses when the original's source is not where the manifest says (a moved or cloned
+    repository) instead of recording the driver's failure to load it.
+  - `gate` counts recorded numbers in a file the port includes (`include_str!` of a renamed
+    recording), treats `todo! ()`, `unimplemented!{}` and `todo![]` as stubs, and checks `unsafe`
+    in `tests/`, `build.rs` and every other Rust file of the crate, not only `src/`. Both read
+    whole files, so a string or comment over several lines is not code.
+  - `map` trusts a recording whose dropped cases the last passing gate accepted with
+    `--accept-dropped`.
+  - Switching another unit on no longer makes a recording that imports its file look stale,
+    results are stamped with the port version they started on, and the port version follows
+    symlinked sources.
+  - A library is dated when its build started (TS napi and Python), so a source saved while cargo
+    compiled makes it stale instead of being tested as the old version.
+  - Python records publish `cases.jsonl` by rename, and two Python runs on one crate no longer
+    share `driver.py` or the bench and source-list files.
+  - `--json` after `--` (the test command of `record --from-tests`) no longer turns the CLI's
+    errors into JSON.
+  - `record --from-tests` no longer copies a killed run's backup over a TS/JS file edited since:
+    the backup goes back only while the file is still that copy with the capture block, a file
+    edited around a stale block is left as it is with an error naming the backup, two captures of
+    one file take turns, and a `#!` line stays the first line.
+  - The MCP server kills the processes a cancelled call started, so the call lets go of the
+    recording lock at once, and at the end of its input it waits up to 5 seconds for cancelled
+    calls to stop, so their files are put back.
+  - `profile` and `selftest` work in a folder of their own per call: two at once in the MCP
+    server no longer read each other's profiles or judge each other's planted ports.
+  - `gate`'s fmt, clippy and test checks run under the batch lock, so a `diff` running at the
+    same time no longer puts its generated batch test in front of them. When the lock cannot be
+    taken, a stale generated test is still removed first.
+  - A batch check killed mid-run no longer leaves its temporary copies in `tests/`, and a test
+    someone writes at `tests/rust_anything_batch.rs` while one runs is never replaced.
+  - Python batch checks recognize every built-in exception class, the warning classes among them,
+    so a port raising `UserWarning` like the original no longer fails the batch check.
+  - The error-cases check finds a `throw` after a `'}'` string or char literal, and a `raise` in
+    a Python function whose signature spans several lines (Black's style).
+  - MCP calls with `timeout` 0, a non-list `effect_response` or a bad selftest `lang` fail as
+    `invalid_arguments`, not `failed`.
+  - `app record --http` and `app replay` stop the whole process tree of a server that did not
+    listen in time or failed its `--ready` request, not only the launcher, so a server left
+    running can no longer answer the next replay and make a broken build pass.
+  - A failed `app record` (a secret refused, a `--db-dump` failure, a literal wildcard) no longer
+    replaces the `--fresh` snapshot or rewrites earlier cases: the snapshot is taken beside the
+    saved one and swapped in when the settings are written, and HTTP cases are all checked before
+    any is written.
+  - `app record --http` refuses to write a secret-named environment variable's value and refuses
+    literal `[..]`/`...` text in fields that differ between runs, as the CLI recorder already
+    did.
+  - HTTP requests sent by `app record`, `app replay` and `app shadow` now have `--timeout` for
+    the whole response, so a streaming route (SSE, long poll) times out instead of hanging.
+  - Outside commands (`--db-reset`, `--db-dump`, builds) and CLI cases end at their time limit
+    even when a background or `setsid` descendant keeps their output pipes open.
+  - The HTTP front door's original stops with everything it started whenever the front door exits
+    (a router or bind panic included), receives Ctrl-C, is found on `::1` as well as `127.0.0.1`,
+    gets a new port if another process took the chosen one, and streams fallback answers with a
+    60s per-read timeout instead of buffering them under a 60s total. A SIGTERM while the original
+    starts reaches the original too, and on shutdown a response still streaming gets 10 seconds
+    before the original is stopped.
+  - `app wire` refuses routes whose path parameters clash (`/users/{id}` and `/users/{name}`, or
+    a parameter and a catch-all at one place, which axum rejects at startup), refuses a crate
+    whose unit name, module or switch another wired crate already has, and serializes concurrent
+    wires, and a wire with `app lift`, with a lock outside the repository and an atomic state
+    write.
+  - `app shadow` logs a request the original did not answer (the build was not sent it either),
+    keeps it with `--keep`, and removes its scratch folder on a failed start and the folders of shadows stopped with
+    Ctrl-C.
+  - The Python shadow no longer swaps `sys.stdout` per call: two threads calling a printing
+    export at once could leave `sys.stdout` as a StringIO for good and count other threads'
+    output as the call's. A stdout proxy is installed only while shadowed calls run, and each
+    thread's prints go to its own call.
+  - The Ruby shadow no longer swaps `$stdout` per call, for the same reason under Puma or Sidekiq
+    threads: each thread's prints go to its own call, and `$stdout` is put back when the last
+    shadowed call ends, also when another shadowed file loads during a call.
+  - The Go shadow no longer points `os.Stdout` at `/dev/null` while the port runs. Concurrent
+    calls could leave it on a closed file and swallow the program's output. The port's output is
+    now held back through the wrapper, also when only the port prints.
+  - A Python or TypeScript shadow whose original returns a value too deep to encode returns it to
+    the caller and reports a mismatch, instead of raising `RecursionError` or `RangeError` (or
+    rejecting the caller's promise). In TypeScript, two such values never compare equal.
+  - The Ruby shadow returns binary (non-UTF-8) results instead of raising
+    `Encoding::UndefinedConversionError` into the caller.
+  - A Ruby port returning a `u64` above `i64::MAX` gives Ruby an Integer, not a Float.
+  - Go typed and wire calls whose result is over 256 or 512 bytes no longer run the port twice. A
+    port with state (a counter, a cache) advanced twice per call. The result is now kept for the
+    second read.
+  - The C shadow gives the port a `char **` cursor into the port's own copy of the buffer (the
+    port panicked and aborted the caller), and frees that copy only after comparing.
+  - `app lift` refuses to start or replay while a top-level path of the repository is still named
+    `*.rust-anything-hidden`: a lift stopped during its final replay (Ctrl-C, a CI timeout) left
+    `src/` moved away, and the next lift skipped the missing path, replayed with nothing hidden
+    and lifted anyway. Two lifts at once now refuse the same way.
+  - `app lift` copies the checked crates back through a journal (`rust/lift-commit.json`) that
+    keeps the checked copy until the lift is in `audit.jsonl`: a lift that stops or fails while
+    copying back, or at its final build, is finished by the next `app lift` instead of leaving
+    `rust/app` lifted, a unit still bound and no log entry. Every checked crate is checked before
+    a file goes, the files the copy removes and the replay counts are saved first, a lift whose
+    copy is done only builds again (an edit made to fix the build is kept), and the journal stays
+    until the audit entry is written.
+  - `app lift` still recognises a CLI front door's `src/main.rs` generated before
+    `RUST_ANYTHING_MODE=old` was honoured there, instead of refusing it as changed by hand.
+  - `app lift`'s check that the glue no longer calls `original::` reads escaped char literals
+    (`'\"'`, `'\''`) and raw strings (`r"\"`, `r#"…"…"#`) as Rust does, so the code after them is
+    no longer read as part of a string, and `original::` inside a string is not a call.
+  - `--device` runs use a device folder of their own (process id, time and a counter), so two
+    hosts sharing a device, or a run after a crash, no longer share jars and results.
+  - `enable` and `disable` write a unit's files all or none, each through a temporary file: a
+    failed write leaves that file whole and puts back the files already written, and a file saved while `enable` checked the module is not overwritten. If a
+    file cannot be put back, `rust/audit.jsonl` lists the files that did change.
+  - Two units whose blocks sit at the end of one file without a final newline give the file back
+    byte for byte when disabled in the order they were enabled.
+  - `spec approve` and `spec check` include the input folder a case names with `fs.base`, so
+    editing that input marks an approved case as changed. Cases that set `fs.base` show as
+    changed once after upgrading.
+  - `rules --add` locks the rules file from read to write, so two adds at once (CLI and MCP) keep
+    both rules, and appends, so a failed write leaves the earlier rules. Agent prompts for apps made with `rust-anything new` name `spec/RULES.md` as the
+    rules file.
+  - `rust/audit.jsonl` is locked between the torn-line check and the append, so a partial line
+    from another process can no longer merge with a new entry. `log` no longer panics on a commit
+    field that is not ASCII.
+  - Library front doors give a unit whose module name a numbered one already took (`util`,
+    `util_2`, `util`) the next free name instead of a second `util_2` module.
+  - The shared build folder now gives a library name to one crate only, so `foo-rs` and `foo_rs`
+    (both `libfoo_rs`) no longer install each other's library.
+  - A crate with a path dependency inside its own folder builds in its own `target/`, since cargo
+    shares that dependency's build between crates laid out alike.
+  - An owner of the shared build folder keeps its names while its Cargo.toml is briefly
+    unreadable. `bridge`, `refresh` and manifest saves write files through a temporary file and a
+    rename.
+  - `rust-anything clean` empties the shared folder under the owners lock and keeps
+    `owners.json`, so a build in progress keeps its name.
+  - Built libraries are copied out of the shared folder only for the crate types the crate
+    builds, so a former owner's `<lib>.lib` or `lib<lib>.a` is no longer installed (the Windows
+    go_cgo flake).
+  - C-ABI and FFI crates write their repository root relatively, as napi and PyO3 crates do, so a
+    clone of the repository no longer records against the original machine's path. A crate folder
+    that does not exist yet behind a symlinked path also gets a relative root now.
+  - `rust-anything package` writes its stamp before the package files, so an interrupted run no
+    longer leaves a folder every rerun refuses.
+  - `setup` keeps the first `<file>.rust-anything.bak` instead of overwriting it on every run.
+  - Workspace packages are read again on each run, so a long-running MCP server follows packages
+    added after it started.
+  - The napi wire keeps each loaded copy of a port's `index.cjs` on its own buffers: a second
+    evaluation (Jest `resetModules`, `delete require.cache[...]`) took over the one Rust slot,
+    and calls through the first copy read the other copy's arguments and returned stale results
+    with no error. A call now registers its buffers again when another copy took the slot.
+  - A wired TS/JS export called again from a getter on its own argument (napi and wasm) goes
+    through JSON for the inner call instead of sharing the wire's write cursor, which returned
+    the inner call's answer to the outer one.
+  - `RUST_ANYTHING_MODE=old` runs the original from the CLI front door binary too, as the package
+    README says: once the postinstall put the binary in place of the Node launcher, the variable
+    was ignored. A front door made earlier gets this by regenerating `rust/app/src/main.rs`.
+  - TS/JS regular expression literals are read as one by the effect checks: `/\/*$/` opened a
+    block comment and hid the rest of the function, so an environment read after it was missed
+    and the function bridged.
+  - `analyze` of a TS/JS repository skips an unreadable folder and a `package.json` that is not
+    JSON (a template's `"<%= name %>"`) instead of stopping, and skips `dist`, `build`, `out`,
+    `target` and `coverage` only beside a `package.json`, so code in `src/commands/build` is
+    analyzed.
+  - Object keys named `__proto__` survive the napi and wasm wire as own keys, as on the JSON
+    path, instead of being dropped or setting the prototype.
+  - An exported arrow function whose parameter default is itself an arrow (`(s, g = () => {}) =>
+    s.length`) is judged by its own body: the default's body was taken for the function's, and an
+    expression body was typed `void`.
+  - `delete aa.x` (and Python `del dd[...]`) no longer counts as changing a parameter named `a`
+    (or `d`) in place.
+  - Go and Java JSON dispatchers read each argument of a printing port by its own type when
+    `stdout` is not the last parameter, and keep NaN, infinities and -0 in `Option<f64>` and
+    `Option<Vec<f64>>` results and changed arguments instead of turning them into `null`.
+  - A PHP or Ruby parameter whose default is in parentheses (`$opts = array()`, `width = (4 *
+    2)`) keeps its closing parenthesis, so the generated wrapper parses.
+  - A Gemfile `begin ... end` block or a one-line `if ... then gem "x" end` inside a `group` no
+    longer ends the group early or leaves it open, nested on one line too, so dev and runtime
+    gems are told apart.
+  - Ruby `private :name` hides that method from an `extend self` module's exports until a later
+    `public :name`, and `public` ends a `private` section and `module_function` mode.
+  - The generated PHP wrapper says when PHP refused FFI because of `ffi.enable` (the default
+    `preload` allows FFI only in the CLI) and how to turn it on, instead of a bare
+    `FFI\Exception`.
+  - PHP `diff` reports a recorded function that is no longer exported as missing instead of
+    stopping with a fatal TypeError.
+  - `pynum`'s `Num::max` and `Num::min` return `ValueError` for no values instead of panicking;
+    ports call them with `?`.
+  - A Python or Ruby parameter used as `fmt % 3` is no longer typed as a number: `%` with a
+    number only on the right may format a string.
+  - Java, Kotlin, Go and C# `record`, `diff` and `bench` take a per-crate lock
+    (`.rust-anything/driver.lock`), so two runs in one crate no longer delete or rebuild each
+    other's driver while it runs.
+  - `bench` for Go, Java, Kotlin, C# and PowerShell no longer reads an earlier run's timings when
+    the driver wrote none.
+  - `analyze` loads the project's C# records and classes, as `bridge` does, so a method taking a
+    record counts as bridgeable.
+  - `go --agent` that ran out of turns with stubs left now says so and points to `--rounds`,
+    instead of asking for `--agent`.
+  - The C# and PHP wrappers read each changed argument at its place among the port's `&mut`
+    parameters, not by the order of the manifest's list.
+  - Swift `record` and `diff` runs use their own work files and driver build, so two runs in one
+    crate keep their own answers.
+  - A Swift case that answered just before the time limit is kept instead of marked timed out; a
+    timed-out Swift driver is killed with its whole process group, and gets 30 seconds to start.
+  - PowerShell scripts with their own `param()` block or top-level variables (`$Mode`,
+    `$targets`) no longer overwrite the driver's.
+  - A `var` in a Kotlin companion object or nested object counts as state, and a nested object's
+    functions are called on its JVM class (`Outer$Inner`).
+  - A multipart MIME body without its closing boundary keeps its last part.
+  - `--redact` hashes quoted object keys in mismatch paths, groups and replay problems, so a key
+    like an email address no longer shows.
+  - Nested-payload case generation with a count of 0 makes no cases.
+  - The release job finishes on a re-run: when the GitHub release already exists it uploads the
+    assets again (`--clobber`) and updates the notes instead of failing on `gh release create`.
+  - The website deploy job builds the site before `void deploy`, and the head middleware no
+    longer adds a canonical link, hreflang alternates or JSON-LD to error pages.
+  - The GitHub Action gate loop no longer expands `*` in the `crates` input as a glob.
+  - The npm launcher says the Linux binaries need glibc on musl systems (Alpine) and points to
+    `cargo install`, instead of failing with a bare spawn error.
+  - `scripts/check-secrets.sh` and `scripts/rename.py` handle tracked file names with spaces,
+    `scripts/sponsors.mjs` works from a path with spaces, and `scripts/gifs.mjs` removes its
+    frame folder when rendering fails.
+  - `evals/score.py --results` rescores a run that was already scored with `--keep`, instead of
+    skipping it as having no kept working folder, and replaces only its own scoring copy.
+  - Integration tests: the cgo, N-API, PyO3, magnus, JNI, PHP, C# and Kotlin effects tests no
+    longer share the crate name `fx-rs`. A new test checks that a Go port rebuilt after another
+    crate gave up its name runs the new library. `fixed_port` skips ports a wildcard listener
+    answers on, and locks each port across test processes. CLI runs drop the shell's
+    `RUST_ANYTHING_*` settings. Scratch folders are removed when a test fails. The
+    interrupted-fuzz test signals the whole process group. macOS CI now requires PHP, .NET and
+    Kotlin.
+  - Go `diff` rebuilds its driver every time, so on macOS it no longer runs an older Rust library
+    than the one just built (a broken port could pass), and on Windows it no longer links another
+    crate's leftover static library (the go_cgo CI flakes).
+  - The MCP server stops every outside program a cancelled call started (builds, test runs,
+    record drivers, the Node diff driver, `app record`, `app replay` and `app drift` cases on
+    every worker thread), starts no new ones, and stops `fuzz` between rounds. An outside command
+    whose descendant keeps its pipes open after it exits is stopped half a second later, not at
+    its time limit.
+  - The MCP `record` tool puts back `float_tolerance`, `ignore_key_order` and `pin_clock` (and the
+    `pinned.rs` helper it wrote) when the recording fails, as the CLI does, both take the
+    recording lock before they change them, Android `diff` takes it too, and the MCP `enable` tool takes the recording lock like
+    the CLI.
+  - `go` holds the recording lock from recording to switch-on, and lets go of it while its agent
+    runs `diff` and `gate`.
+  - `fuzz --time --keep` keeps the cases earlier rounds kept when a later round fails, and says
+    so in the error.
+  - Ruby, PHP, C#, Swift, PowerShell, C-ABI and Android builds date the installed library from
+    when the build started too, and `bench` for Ruby and PHP no longer reads an earlier run's
+    timings.
+  - `--device` runs hold the per-crate driver lock until the dexed driver is packaged.
+  - The HTTP front door requires reqwest 0.12.4 or newer, the first with `read_timeout`.
+  - Generated Go and Java JSON dispatchers pass `cargo clippy -D warnings` again for exports that
+    print or change arguments, so `gate` no longer fails them on a needless borrow.
+  - A `--ready` request that answered a non-2xx status reports that status even when the last
+    probe timed out.
+  - Tests build ports under `target/tmp/rust-anything-ports` (`.cargo/config.toml`) instead of
+    the shared cache in your home folder.
 - Python (PyO3) end-to-end tests for `fuzz` (with `kwargs`, `--keep` and `gate`) and
   `record --pin-clock` (`time.time`, `datetime.now`, `date.today`, `random.random`,
   `random.randint`), a `fuzz` and `held-out` dedup fix so fresh `kwargs` cases sharing positional

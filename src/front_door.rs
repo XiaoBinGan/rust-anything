@@ -98,8 +98,41 @@ impl State {
 
     fn save(&self, repo: &Path) -> Result<()> {
         let path = repo.join(APP_DIR).join(STATE_FILE);
-        std::fs::write(&path, serde_json::to_string_pretty(self)? + "\n")
+        let tmp = path.with_file_name(format!("{STATE_FILE}.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, serde_json::to_string_pretty(self)? + "\n")
+            .and_then(|()| std::fs::rename(&tmp, &path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })
             .with_context(|| format!("writing {}", path.display()))
+    }
+}
+
+/// An exclusive lock on `rust/app` for one wire or lift at a time, released when dropped. It is
+/// kept outside the repository, where neither a build clean nor a missing `rust/app` touches it.
+pub(crate) struct WireLock(std::fs::File);
+
+impl WireLock {
+    pub(crate) fn take(repo: &Path) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(repo.as_os_str().as_encoded_bytes());
+        let hex: String = hash.iter().take(16).map(|b| format!("{b:02x}")).collect();
+        let path = std::env::temp_dir().join(format!("rust-anything-wire-{hex}.lock"));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        file.lock()
+            .with_context(|| format!("locking {}", path.display()))?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for WireLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
     }
 }
 
@@ -164,13 +197,20 @@ pub(crate) fn ident(name: &str) -> String {
 }
 
 /// The commands (first arguments of cases the original ran successfully) and the flags seen with
-/// each; the key `""` holds the flags of an app without commands.
+/// each; the key `""` holds the flags of an app without commands. A successful case whose first
+/// argument is neither a word nor a flag (`foo.bar[0]`, `./x.json`) shows that the first argument
+/// is the app's own free text, so the words there are values too and the app has no commands.
 fn infer_cli(
     cases: &[(Vec<String>, bool)],
 ) -> (Vec<String>, BTreeMap<String, BTreeMap<String, Flag>>) {
+    let free_first = cases.iter().any(|(args, ok)| {
+        *ok && args
+            .first()
+            .is_some_and(|a| !app::is_word(a) && !a.starts_with('-'))
+    });
     let commands: BTreeSet<String> = cases
         .iter()
-        .filter(|(args, ok)| *ok && args.first().is_some_and(|a| app::is_word(a)))
+        .filter(|(args, ok)| !free_first && *ok && args.first().is_some_and(|a| app::is_word(a)))
         .map(|(args, _)| args[0].clone())
         .collect();
     let mut flags: BTreeMap<String, BTreeMap<String, Flag>> = BTreeMap::new();
@@ -295,7 +335,9 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     original::report_fallbacks();
     let argv: Vec<OsString> = std::env::args_os().collect();
-    if let Ok(matches) = cli::command().try_get_matches_from(&argv) {
+    if std::env::var_os(\"RUST_ANYTHING_MODE\").is_none_or(|mode| mode != \"old\")
+        && let Ok(matches) = cli::command().try_get_matches_from(&argv)
+    {
         let (command, sub) = matches.subcommand().unwrap_or((cli::ROOT, &matches));
         if let Some(code) = units::dispatch(command, sub) {
             return code;
@@ -1106,6 +1148,10 @@ fn unit_dependency(path: &str, crate_dir: &Path) -> InlineTable {
 
 /// Wires the unit and appends the change to the repository's audit log.
 pub fn wire(opts: &WireOptions) -> Result<WireOutcome> {
+    let _lock = match opts.repo.canonical() {
+        Ok(repo) => Some(WireLock::take(&repo)?),
+        Err(_) => None,
+    };
     let outcome = wire_unit(opts)?;
     crate::audit::wired(opts.repo, &outcome, opts.skip_gate);
     Ok(outcome)
@@ -1146,6 +1192,16 @@ fn wire_unit(opts: &WireOptions) -> Result<WireOutcome> {
         .unwrap_or(&crate_name)
         .to_string();
     let switch = kill_switch(&crate_name);
+    if let Some(other) = state.units.iter().find(|u| {
+        u.crate_name != crate_name
+            && (u.name == name || ident(&u.name) == ident(&name) || u.switch == switch)
+    }) {
+        bail!(
+            "{crate_name} would be wired as `{}` with the switch {switch}, which {} already has: rename one of the two crates",
+            ident(&name),
+            other.crate_name
+        );
+    }
 
     let gate = if opts.skip_gate {
         None
@@ -1407,6 +1463,169 @@ mod tests {
         let (none, root) = infer_cli(&[case(&["-n", "5", "file.txt"], true)]);
         assert!(none.is_empty());
         assert!(root[""].contains_key("short-n"));
+    }
+
+    #[test]
+    fn a_free_text_first_argument_is_not_a_command() {
+        // `jp.py <expression>`: some expressions look like words, others do not.
+        let (commands, flags) = infer_cli(&[
+            case(&["foo"], true),
+            case(&["bar"], true),
+            case(&["foo.bar[0]"], true),
+            case(&["--ast", "foo"], true),
+            case(&["-f", "data.json", "a"], true),
+        ]);
+        assert!(commands.is_empty(), "{commands:?}");
+        assert!(flags[""].contains_key("ast"));
+        assert!(flags[""].contains_key("short-f"));
+    }
+
+    fn wire_repo(tag: &str, commands: &[&str], crates: &[&str]) -> PathBuf {
+        let repo = crate::app::temp_dir(tag).unwrap();
+        let app = repo.join(APP_DIR);
+        std::fs::create_dir_all(app.join("src/units")).unwrap();
+        let state = State {
+            schema: SCHEMA.to_string(),
+            name: "tcli".to_string(),
+            commands: commands.iter().map(|c| c.to_string()).collect(),
+            units: Vec::new(),
+            lifted: false,
+            kind: AppKind::Cli,
+            routes: Vec::new(),
+            api: Vec::new(),
+        };
+        state.save(&repo).unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"tcli\"\n\n[dependencies]\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("src/units/mod.rs"), "").unwrap();
+        for name in crates {
+            let dir = repo.join("rust").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\n"),
+            )
+            .unwrap();
+        }
+        repo
+    }
+
+    fn wire_one(repo: &Path, unit: &str, command: &str) -> Result<WireOutcome> {
+        wire(&WireOptions {
+            repo,
+            unit,
+            commands: &[command.to_string()],
+            routes: &[],
+            skip_gate: true,
+            check: false,
+        })
+    }
+
+    fn blocks_while_locked(repo: &Path, f: impl FnOnce() + Send + 'static) -> bool {
+        let lock = WireLock::take(&repo.canonical().unwrap()).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            f();
+            done_tx.send(()).unwrap();
+        });
+        let blocked = done_rx
+            .recv_timeout(std::time::Duration::from_millis(150))
+            .is_err();
+        drop(lock);
+        worker.join().unwrap();
+        blocked
+    }
+
+    #[test]
+    fn a_wire_before_the_front_door_exists_still_waits_for_the_lock() {
+        let repo = crate::app::temp_dir("wire-lock-early").unwrap();
+        let r = repo.clone();
+        let blocked = blocks_while_locked(&repo, move || {
+            let _ = wire(&WireOptions {
+                repo: &r,
+                unit: "u-rs",
+                commands: &[],
+                routes: &[],
+                skip_gate: true,
+                check: false,
+            });
+        });
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert!(blocked, "the wire did not wait");
+    }
+
+    #[test]
+    fn the_wire_lock_survives_a_cleaned_build_folder() {
+        let repo = crate::app::temp_dir("wire-lock-clean").unwrap();
+        std::fs::create_dir_all(repo.join(APP_DIR).join("target")).unwrap();
+        let r = repo.canonical().unwrap();
+        let blocked = blocks_while_locked(&repo, move || {
+            let _ = std::fs::remove_dir_all(r.join(APP_DIR).join("target"));
+            let _second = WireLock::take(&r).unwrap();
+        });
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert!(blocked, "a second wire took the lock");
+    }
+
+    #[test]
+    fn a_lift_waits_for_a_running_wire() {
+        let repo = crate::app::temp_dir("wire-lock-lift").unwrap();
+        let r = repo.clone();
+        let blocked = blocks_while_locked(&repo, move || {
+            let _ = crate::lift::lift(&crate::lift::LiftOptions { repo: &r });
+        });
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert!(blocked, "the lift did not wait");
+    }
+
+    #[test]
+    fn wires_running_at_once_all_land() {
+        let units = ["u0-rs", "u1-rs", "u2-rs", "u3-rs", "u4-rs", "u5-rs"];
+        let commands = ["c0", "c1", "c2", "c3", "c4", "c5"];
+        let repo = wire_repo("wire-race", &commands, &units);
+        std::thread::scope(|scope| {
+            for (unit, command) in units.iter().zip(commands) {
+                let repo = &repo;
+                scope.spawn(move || wire_one(repo, unit, command).unwrap());
+            }
+        });
+        let state = State::load(&repo).unwrap();
+        let cargo = std::fs::read_to_string(repo.join(APP_DIR).join("Cargo.toml")).unwrap();
+        let units_rs =
+            std::fs::read_to_string(repo.join(APP_DIR).join("src/units/mod.rs")).unwrap();
+        let _ = std::fs::remove_dir_all(&repo);
+        let mut wired: Vec<&str> = state.units.iter().map(|u| u.crate_name.as_str()).collect();
+        wired.sort();
+        assert_eq!(wired, units, "{state:?}");
+        for unit in units {
+            assert!(cargo.contains(unit), "{unit} missing from\n{cargo}");
+            let module = format!("mod {};", ident(unit.trim_end_matches("-rs")));
+            assert!(
+                units_rs.contains(&module),
+                "{module} missing from\n{units_rs}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_crates_that_would_share_a_unit_name_are_refused() {
+        for (first, second) in [("x", "x-rs"), ("foo-bar", "foo_bar")] {
+            let repo = wire_repo("wire-names", &["a", "b"], &[first, second]);
+            wire_one(&repo, first, "a").unwrap();
+            let err = wire_one(&repo, second, "b").err().map(|e| e.to_string());
+            let state = State::load(&repo).unwrap();
+            let _ = std::fs::remove_dir_all(&repo);
+            let err = err.unwrap_or_default();
+            assert!(
+                err.contains("rename one of the two crates"),
+                "{second}: {err}"
+            );
+            assert_eq!(state.units.len(), 1, "{state:?}");
+            assert_eq!(state.units[0].crate_name, first);
+        }
     }
 
     #[test]

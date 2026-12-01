@@ -115,27 +115,43 @@ pub fn built_file(crate_dir: &Path, m: &Manifest) -> Option<PathBuf> {
 }
 
 pub fn build(crate_dir: &Path, m: &Manifest) -> Result<PathBuf> {
+    let started = std::time::SystemTime::now();
     let lib = crate::harness_c::build(crate_dir, m)?;
     let name = lib.file_name().context("library has no file name")?;
     std::fs::create_dir_all(swift_dir(crate_dir))?;
     let target = swift_dir(crate_dir).join(name);
-    crate::harness::install(&lib, &target)?;
+    crate::harness::install_dated(&lib, &target, crate_dir, started)?;
     Ok(target)
 }
 
+struct Driver {
+    dir: PathBuf,
+    exe: PathBuf,
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// Compiles the driver, with the originals or with the wrapper over the Rust library.
-fn prepare(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<PathBuf> {
-    let dir = crate_dir
-        .join(WORK_DIR)
-        .join(if rust { "swift-rust" } else { "swift-original" });
-    std::fs::create_dir_all(&dir)?;
-    let main = dir.join("main.swift");
-    std::fs::write(&main, crate::codegen_swift::driver(m, rust))?;
+fn prepare(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<Driver> {
+    let dir = crate::app::temp_dir(if rust { "swift-rust" } else { "swift-original" })?;
     let exe = dir.join(if cfg!(windows) {
         "driver.exe"
     } else {
         "driver"
     });
+    let driver = Driver { dir, exe };
+    compile(crate_dir, m, rust, &driver)?;
+    Ok(driver)
+}
+
+fn compile(crate_dir: &Path, m: &Manifest, rust: bool, driver: &Driver) -> Result<()> {
+    let exe = &driver.exe;
+    let main = driver.dir.join("main.swift");
+    std::fs::write(&main, crate::codegen_swift::driver(m, rust))?;
     let mut cmd = Command::new(swiftc());
     cmd.args(["-O", "-module-name", crate::codegen_swift::DRIVER_MODULE]);
     if rust {
@@ -158,7 +174,7 @@ fn prepare(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<PathBuf> {
         }
         cmd.args(files);
     }
-    cmd.arg(&main).arg("-o").arg(&exe);
+    cmd.arg(&main).arg("-o").arg(exe);
     run(
         &mut cmd,
         if rust {
@@ -166,8 +182,7 @@ fn prepare(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<PathBuf> {
         } else {
             "swiftc (driver with the original)"
         },
-    )?;
-    Ok(exe)
+    )
 }
 
 /// What the driver made of one case.
@@ -198,32 +213,19 @@ fn trap_message(status: ExitStatus, stderr: &str) -> String {
 
 /// Runs the driver over `cases`, again from the next case each time one stops it or runs past
 /// the time limit.
-fn run_cases(
-    exe: &Path,
-    cases: &[Value],
-    work: &Path,
-    what: &str,
-    sandbox: Option<&Path>,
-) -> Result<Vec<Ran>> {
-    std::fs::create_dir_all(work)?;
+fn run_cases(exe: &Path, cases: &[Value], what: &str, sandbox: Option<&Path>) -> Result<Vec<Ran>> {
     let timeout = crate::harness::case_timeout();
     let mut results: Vec<Option<Ran>> = (0..cases.len()).map(|_| None).collect();
     let mut start = 0;
     let mut attempt: usize = 0;
     while start < cases.len() {
         attempt += 1;
-        let run_dir = if sandbox.is_some() {
-            let d = crate::app::temp_dir(&format!("swift-{attempt}"))?;
-            std::fs::create_dir_all(&d)?;
-            Some(d)
-        } else {
-            None
-        };
-        let io_dir = run_dir.as_deref().unwrap_or(work);
+        let run_dir = crate::app::temp_dir(&format!("swift-{attempt}"))?;
+        let io_dir = run_dir.as_path();
         let inputs = io_dir.join("swift-inputs.json");
         let part = io_dir.join("swift-part.jsonl");
         let progress = io_dir.join("swift-progress");
-        let stderr_path = work.join("swift-stderr");
+        let stderr_path = io_dir.join("swift-stderr");
         std::fs::write(&inputs, serde_json::to_string(&cases[start..])?)?;
         std::fs::write(&progress, "")?;
         let _ = std::fs::remove_file(&part);
@@ -272,9 +274,16 @@ fn run_cases(
             }
             let timed_out = match current {
                 Some((_, since)) => since.elapsed() > timeout,
-                None => spawned_at.elapsed() > timeout,
+                None => spawned_at.elapsed() > timeout.max(std::time::Duration::from_secs(30)),
             };
             if timed_out {
+                #[cfg(unix)]
+                {
+                    let _ = Command::new("/bin/kill")
+                        .args(["-KILL", "--", &format!("-{}", child.id())])
+                        .stderr(Stdio::null())
+                        .status();
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -283,9 +292,8 @@ fn run_cases(
         };
         let written = std::fs::read_to_string(&part).unwrap_or_default();
         let last_started = started();
-        if let Some(d) = &run_dir {
-            let _ = std::fs::remove_dir_all(d);
-        }
+        let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&run_dir);
         for line in written.lines() {
             let Ok(Value::Object(mut fields)) = crate::harness::parse_deep(line) else {
                 continue;
@@ -306,19 +314,14 @@ fn run_cases(
                 Ran::Fields(fields)
             });
         }
-        let at = match status {
-            Some(_) => last_started.and_then(|i| start.checked_add(i)),
-            None => current.and_then(|(i, _)| start.checked_add(i)),
-        };
+        let at = last_started.and_then(|i| start.checked_add(i));
         match (status, at) {
             (Some(status), _) if status.success() => break,
             (Some(status), Some(at)) if results.get(at).is_some_and(Option::is_none) => {
-                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
                 results[at] = Some(Ran::Trap(trap_message(status, &stderr)));
                 start = at + 1;
             }
             (Some(status), _) => {
-                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
                 let tail: Vec<&str> = stderr.lines().rev().take(25).collect();
                 bail!(
                     "{what} failed ({status}):\n{}",
@@ -326,8 +329,12 @@ fn run_cases(
                 );
             }
             (None, Some(at)) if at < results.len() => {
-                results[at] = Some(Ran::TimedOut);
-                start = at + 1;
+                let timer = current.and_then(|(i, _)| start.checked_add(i));
+                let (timed_out, next) = after_kill(results[at].is_some(), at, timer);
+                if timed_out {
+                    results[at] = Some(Ran::TimedOut);
+                }
+                start = next;
             }
             (None, _) => {
                 bail!("{what} timed out before starting a case");
@@ -338,6 +345,16 @@ fn run_cases(
         .into_iter()
         .map(|r| r.unwrap_or(Ran::Skipped))
         .collect())
+}
+
+fn after_kill(answered: bool, at: usize, timer: Option<usize>) -> (bool, usize) {
+    if answered {
+        (false, at + 1)
+    } else if timer != Some(at) {
+        (false, at)
+    } else {
+        (true, at + 1)
+    }
 }
 
 fn trap_fields(message: &str) -> Map<String, Value> {
@@ -353,9 +370,10 @@ pub fn record(
     cases: &[Value],
     sandbox: Option<&Path>,
 ) -> Result<PathBuf> {
-    let exe = prepare(crate_dir, m, false)?;
+    let driver = prepare(crate_dir, m, false)?;
     let work = crate_dir.join(WORK_DIR);
-    let ran = run_cases(&exe, cases, &work, "Swift driver (record)", sandbox)?;
+    std::fs::create_dir_all(&work)?;
+    let ran = run_cases(&driver.exe, cases, "Swift driver (record)", sandbox)?;
     let mut lines = String::new();
     let mut timed_out = Vec::new();
     let mut dropped = Vec::new();
@@ -450,14 +468,8 @@ pub fn diff(crate_dir: &Path, m: &Manifest) -> Result<DiffOutcome> {
         .map(crate::harness::parse_deep)
         .collect::<serde_json::Result<_>>()
         .with_context(|| format!("reading {}", path.display()))?;
-    let exe = prepare(crate_dir, m, true)?;
-    let ran = run_cases(
-        &exe,
-        &cases,
-        &crate_dir.join(WORK_DIR).join("swift-diff"),
-        "Swift driver (diff)",
-        None,
-    )?;
+    let driver = prepare(crate_dir, m, true)?;
+    let ran = run_cases(&driver.exe, &cases, "Swift driver (diff)", None)?;
     let mut outcome = DiffOutcome {
         total: cases.len(),
         ..Default::default()
@@ -525,5 +537,73 @@ mod tests {
         assert!(same(&ok, &fields(json!({"ok": 3}))));
         assert!(!same(&ok, &fields(json!({"ok": 4}))));
         assert!(!same(&ok, &trap));
+    }
+
+    #[test]
+    fn a_case_that_answered_before_the_kill_is_not_timed_out() {
+        assert_eq!(after_kill(true, 3, Some(3)), (false, 4));
+        assert_eq!(after_kill(false, 4, Some(3)), (false, 4));
+        assert_eq!(after_kill(false, 3, Some(3)), (true, 4));
+    }
+
+    #[test]
+    fn two_runs_of_one_driver_keep_their_own_answers() {
+        if !crate::setup::on_path(&swiftc()) {
+            return;
+        }
+        let root = crate::app::temp_dir("swift-two-runs").unwrap();
+        std::fs::create_dir_all(root.join("Sources/Geo")).unwrap();
+        std::fs::write(
+            root.join("Sources/Geo/Geo.swift"),
+            "import Foundation\npublic func slowDouble(_ x: Int) -> Int { usleep(20000); return x * 2 }\n",
+        )
+        .unwrap();
+        let m = Manifest {
+            schema: String::new(),
+            root: root.clone(),
+            root_written: None,
+            unit: "Sources/Geo/Geo.swift".into(),
+            language: crate::lang::Lang::Swift,
+            kind: crate::bridge::Kind::Ffi,
+            crate_name: "geo-rs".into(),
+            exports: vec![crate::ts::exports::ExportedFn {
+                name: "slowDouble".into(),
+                file: "Sources/Geo/Geo.swift".into(),
+                prototype: Some("public func slowDouble(_ x: Int) -> Int".into()),
+                ..Default::default()
+            }],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            end_state: None,
+        };
+        let crate_dir = root.join("rust/geo-rs");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        let driver = prepare(&crate_dir, &m, false).unwrap();
+        let cases = |args: &[i64]| -> Vec<Value> {
+            args.iter()
+                .map(|i| json!({"fn": "slowDouble", "args": [i]}))
+                .collect()
+        };
+        let a: Vec<i64> = (0..30).collect();
+        let b: Vec<i64> = (1000..1030).collect();
+        let (ran_a, ran_b) = std::thread::scope(|s| {
+            let ha = s.spawn(|| run_cases(&driver.exe, &cases(&a), "A", None));
+            let hb = s.spawn(|| run_cases(&driver.exe, &cases(&b), "B", None));
+            (ha.join().unwrap(), hb.join().unwrap())
+        });
+        drop(driver);
+        let _ = std::fs::remove_dir_all(&root);
+        for (ran, args) in [(ran_a.unwrap(), a), (ran_b.unwrap(), b)] {
+            for (r, x) in ran.iter().zip(&args) {
+                assert!(
+                    matches!(r, Ran::Fields(f) if f.get("ok") == Some(&json!(x * 2))),
+                    "case {x}"
+                );
+            }
+        }
     }
 }

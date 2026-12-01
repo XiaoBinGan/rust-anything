@@ -239,7 +239,7 @@ pub fn enable_only(
         }));
         if swap.is_empty() {
             if base != text {
-                edits.push((path.clone(), base));
+                edits.push((path.clone(), text, base));
                 out.files.push(path);
             }
             continue;
@@ -262,7 +262,7 @@ pub fn enable_only(
         };
         let edited = insert(&base, &block, manifest.language);
         if edited != text {
-            edits.push((path.clone(), edited));
+            edits.push((path.clone(), text, edited));
             out.files.push(path);
         }
         out.functions.extend(swap.iter().map(|n| n.to_string()));
@@ -278,10 +278,69 @@ pub fn enable_only(
     // not load would leave every caller on the original while this command said "On". Load it
     // the way the block will, before a file is edited.
     probe(&manifest, &crate_dir, &out.functions)?;
-    for (path, text) in edits {
-        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    commit(&crate_dir, "enable", out, &edits)
+}
+
+/// Writes the switch's files; when some of them could not be put back after a failure, the audit
+/// log gets what did change.
+fn commit(
+    crate_dir: &Path,
+    command: &str,
+    mut out: Switched,
+    edits: &[(PathBuf, String, String)],
+) -> Result<Switched> {
+    match write_files(edits) {
+        Ok(()) => Ok(out),
+        Err((e, left)) => {
+            if !left.is_empty() {
+                out.files = left;
+                let note = format!(
+                    "`{command}` failed part way: only these files changed, and could not be put back"
+                );
+                crate::audit::switched(crate_dir, command, &out, None, false, &[note]);
+            }
+            Err(e)
+        }
     }
-    Ok(out)
+}
+
+/// Writes each `(path, text read, new text)`, all or none: a file that changed since it was read
+/// (saved in an editor while the module was probed) is not overwritten, and a failed write puts
+/// back the files already written. On failure, also returns the files that keep the new text.
+fn write_files(edits: &[(PathBuf, String, String)]) -> Result<(), (anyhow::Error, Vec<PathBuf>)> {
+    for (done, (path, read, text)) in edits.iter().enumerate() {
+        let written = match std::fs::read_to_string(path) {
+            Ok(now) if now == *read => crate::setup::write(path, text),
+            Ok(_) => Err(anyhow::anyhow!(
+                "{} changed while this ran, so it was not overwritten: run it again",
+                path.display()
+            )),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        if let Err(e) = written {
+            let left: Vec<PathBuf> = edits[..done]
+                .iter()
+                .filter(|(path, read, text)| {
+                    !(std::fs::read_to_string(path).is_ok_and(|now| now == *text)
+                        && crate::setup::write(path, read).is_ok())
+                })
+                .map(|(path, _, _)| path.clone())
+                .collect();
+            let e = if left.is_empty() {
+                e.context("no file was changed")
+            } else {
+                e.context(format!(
+                    "these files keep the change: {}",
+                    left.iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            };
+            return Err((e, left));
+        }
+    }
+    Ok(())
 }
 
 /// Loads the built Rust module as the switched-on block does and checks it provides each of
@@ -477,6 +536,7 @@ pub fn disable(crate_dir: &Path) -> Result<Switched> {
         switch: crate::front_door::kill_switch(&manifest.crate_name),
         notes: Vec::new(),
     };
+    let mut edits = Vec::new();
     for file in files(&manifest) {
         let path = manifest.root.join(file);
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -488,12 +548,11 @@ pub fn disable(crate_dir: &Path) -> Result<Switched> {
                     out.functions.push(name);
                 }
             }
-            std::fs::write(&path, restored)
-                .with_context(|| format!("writing {}", path.display()))?;
+            edits.push((path.clone(), text, restored));
             out.files.push(path);
         }
     }
-    Ok(out)
+    commit(&crate_dir, "disable", out, &edits)
 }
 
 /// The functions the unit's block in `text` had switched on, in the order the manifest lists
@@ -787,12 +846,19 @@ fn find_block(text: &str, crate_name: &str) -> Option<(usize, usize, bool)> {
 
 pub(crate) fn remove(text: &str, crate_name: &str) -> Option<String> {
     let (start, end, added) = find_block(text, crate_name)?;
-    let start = if added && end == text.len() && start > 0 {
-        start - 1
-    } else {
-        start
-    };
-    Some(format!("{}{}", &text[..start], &text[end..]))
+    if added && end == text.len() && start > 0 {
+        return Some(text[..start - 1].to_string());
+    }
+    let rest = &text[end..];
+    let next = rest.split('\n').next().unwrap_or_default();
+    if added && next.contains(START) && !next.ends_with(EOF_NOTE) {
+        return Some(format!(
+            "{}{next}{EOF_NOTE}{}",
+            &text[..start],
+            &rest[next.len()..]
+        ));
+    }
+    Some(format!("{}{rest}", &text[..start]))
 }
 
 #[cfg(test)]
@@ -819,6 +885,66 @@ mod tests {
         let on = insert(text, BLOCK, Lang::Python);
         assert!(on.contains(EOF_NOTE), "{on}");
         assert_eq!(remove(&on, "fuzzy-rs").unwrap(), text);
+    }
+
+    #[test]
+    fn blocks_switched_off_in_the_order_they_went_on_give_the_file_back() {
+        let text = "def f(a):\n    return a\n\ndef g(a):\n    return a";
+        let other = BLOCK.replace("fuzzy-rs", "other-rs");
+        let both = insert(&insert(text, BLOCK, Lang::Python), &other, Lang::Python);
+        let one = remove(&both, "fuzzy-rs").unwrap();
+        assert_eq!(remove(&one, "other-rs").unwrap(), text);
+        let one = remove(&both, "other-rs").unwrap();
+        assert_eq!(remove(&one, "fuzzy-rs").unwrap(), text);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_write_puts_back_the_files_already_written() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::app::temp_dir("enable-rollback").unwrap();
+        let (a, b) = (dir.join("a.py"), dir.join("locked/b.py"));
+        std::fs::create_dir(dir.join("locked")).unwrap();
+        std::fs::write(&a, "a = 1\n").unwrap();
+        std::fs::write(&b, "b = 1\n").unwrap();
+        std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+        let edits = vec![
+            (a.clone(), "a = 1\n".to_string(), "a = 2\n".to_string()),
+            (b.clone(), "b = 1\n".to_string(), "b = 2\n".to_string()),
+        ];
+        let (err, left) = write_files(&edits).unwrap_err();
+        let a_now = std::fs::read_to_string(&a).unwrap();
+        let b_now = std::fs::read_to_string(&b).unwrap();
+        std::fs::set_permissions(dir.join("locked"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(a_now, "a = 1\n", "the file already written is put back");
+        assert_eq!(b_now, "b = 1\n", "the file that failed is left whole");
+        assert!(left.is_empty(), "{left:?}");
+        assert!(format!("{err:#}").contains("b.py"), "{err:#}");
+    }
+
+    #[test]
+    fn a_file_saved_while_the_switch_ran_is_not_overwritten() {
+        let dir = crate::app::temp_dir("enable-saved").unwrap();
+        let (a, b) = (dir.join("a.py"), dir.join("b.py"));
+        std::fs::write(&a, "a = 1\n").unwrap();
+        std::fs::write(&b, "b = 1  # saved by the user\n").unwrap();
+        let edits = vec![
+            (a.clone(), "a = 1\n".to_string(), "a = 2\n".to_string()),
+            (b.clone(), "b = 1\n".to_string(), "b = 2\n".to_string()),
+        ];
+        let (err, left) = write_files(&edits).unwrap_err();
+        let (a_now, b_now) = (
+            std::fs::read_to_string(&a).unwrap(),
+            std::fs::read_to_string(&b).unwrap(),
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(b_now, "b = 1  # saved by the user\n");
+        assert_eq!(a_now, "a = 1\n");
+        assert!(left.is_empty(), "{left:?}");
+        assert!(format!("{err:#}").contains("changed while"), "{err:#}");
     }
 
     #[test]

@@ -1,16 +1,13 @@
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod common;
+
+use std::path::Path;
 
 use rust_anything::spec::{self, Standing};
 
-const CLI: &str = env!("CARGO_BIN_EXE_rust-anything");
-
-fn temp(name: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("rust-anything-spec-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp(name: &str) -> common::Scratch {
+    common::Scratch::new(
+        std::env::temp_dir().join(format!("rust-anything-spec-{name}-{}", std::process::id())),
+    )
 }
 
 fn write(path: &Path, text: &str) {
@@ -35,7 +32,8 @@ fn standing(outcome: &spec::CheckOutcome, case: &str) -> (Standing, bool) {
 
 #[test]
 fn a_new_app_is_done_only_when_every_approved_case_passes_unchanged() {
-    let app = temp("flow").join("greet");
+    let root = temp("flow");
+    let app = root.join("greet");
     spec::new_app(&app, None).unwrap();
 
     let first = spec::check(&app, None).unwrap();
@@ -108,14 +106,14 @@ fn a_new_app_is_done_only_when_every_approved_case_passes_unchanged() {
 fn the_cli_starts_an_app_once_and_check_fails_until_done() {
     let root = temp("cli");
     let app = root.join("tool");
-    let made = Command::new(CLI).arg("new").arg(&app).output().unwrap();
+    let made = common::cli().arg("new").arg(&app).output().unwrap();
     assert!(made.status.success());
     assert!(app.join(spec::SPEC).is_file());
 
-    let again = Command::new(CLI).arg("new").arg(&app).output().unwrap();
+    let again = common::cli().arg("new").arg(&app).output().unwrap();
     assert!(!again.status.success(), "new never writes over files");
 
-    let check = Command::new(CLI)
+    let check = common::cli()
         .args(["spec", "check", "--json"])
         .arg(&app)
         .output()
@@ -125,7 +123,7 @@ fn the_cli_starts_an_app_once_and_check_fails_until_done() {
     assert_eq!(json["schema"], "rust-anything/spec-check@1");
     assert_eq!(json["done"], false);
 
-    let added = Command::new(CLI)
+    let added = common::cli()
         .args(["rules", "--add", "Names keep their case."])
         .arg(&app)
         .output()
@@ -138,7 +136,8 @@ fn the_cli_starts_an_app_once_and_check_fails_until_done() {
 
 #[test]
 fn a_name_cargo_would_refuse_is_refused_before_any_file_is_written() {
-    let dir = temp("name").join("2fast");
+    let root = temp("name");
+    let dir = root.join("2fast");
     assert!(spec::new_app(&dir, None).is_err());
     assert!(!dir.join("Cargo.toml").exists());
     assert!(spec::new_app(&dir, Some("fast")).is_ok());

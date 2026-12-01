@@ -75,7 +75,7 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     runs-on: macos-latest
     env:
-      RUST_ANYTHING_REQUIRE: node,python3,go,ruby,java,cc,cargo,pwsh,swiftc
+      RUST_ANYTHING_REQUIRE: node,python3,go,ruby,java,cc,cargo,pwsh,swiftc,php,dotnet,kotlinc
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -99,6 +99,11 @@ jobs:
           java-version: "21"
       - name: Install PowerShell 7 when the image lacks it
         run: command -v pwsh || brew install powershell
+      - name: Install PHP, the .NET SDK and Kotlin when the image lacks them
+        run: |
+          command -v php || brew install php
+          command -v dotnet || brew install --cask dotnet-sdk
+          command -v kotlinc || brew install kotlin
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
       - run: cargo install --path .
