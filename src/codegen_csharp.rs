@@ -399,28 +399,27 @@ const CODEC_CS: &str = r#"    __VISIBILITY__ static class __CODEC__
 
             public override T Read(ref global::System.Text.Json.Utf8JsonReader r, global::System.Type t, global::System.Text.Json.JsonSerializerOptions o)
             {
+                var types = t.GetGenericArguments();
                 if (r.TokenType != global::System.Text.Json.JsonTokenType.StartArray)
                 {
-                    r.Skip();
-                    return default!;
+                    throw new global::System.Text.Json.JsonException("expected an array of " + types.Length + " values for " + t);
                 }
-                var types = t.GetGenericArguments();
                 var values = new object?[types.Length];
                 var i = 0;
                 while (r.Read() && r.TokenType != global::System.Text.Json.JsonTokenType.EndArray)
                 {
-                    values[i] = i < types.Length
-                        ? global::System.Text.Json.JsonSerializer.Deserialize(ref r, types[i], o)
-                        : SkipOne(ref r);
+                    if (i == types.Length)
+                    {
+                        throw new global::System.Text.Json.JsonException("more than " + types.Length + " values for " + t);
+                    }
+                    values[i] = global::System.Text.Json.JsonSerializer.Deserialize(ref r, types[i], o);
                     i++;
                 }
+                if (i != types.Length)
+                {
+                    throw new global::System.Text.Json.JsonException(i + " of " + types.Length + " values for " + t);
+                }
                 return (T)global::System.Activator.CreateInstance(t, values)!;
-            }
-
-            private static object? SkipOne(ref global::System.Text.Json.Utf8JsonReader r)
-            {
-                r.Skip();
-                return null;
             }
 
             public override void Write(global::System.Text.Json.Utf8JsonWriter w, T v, global::System.Text.Json.JsonSerializerOptions o)

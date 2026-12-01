@@ -4184,6 +4184,9 @@ fn csharp_value_tuples_bridge_record_and_diff() {
         &inputs,
         "{\"fn\":\"Area\",\"args\":[[2.5, 4]]}\n\
          {\"fn\":\"Area\",\"args\":[[0, 0]]}\n\
+         {\"fn\":\"Area\",\"args\":[[3]]}\n\
+         {\"fn\":\"Area\",\"args\":[[1, 2, 3]]}\n\
+         {\"fn\":\"Area\",\"args\":[{\"W\":1,\"H\":2}]}\n\
          {\"fn\":\"Pair\",\"args\":[7]}\n\
          {\"fn\":\"Sizes\",\"args\":[\"hi\"]}\n",
     )
@@ -4207,6 +4210,13 @@ fn csharp_value_tuples_bridge_record_and_diff() {
             && l.contains("\"ok\":10")),
         "{cases}"
     );
+    // An array of the wrong length, or an object, is not a tuple: it is not padded or cut to fit.
+    for args in ["[[3]]", "[[1,2,3]]", "[{\"W\":1,\"H\":2}]"] {
+        assert!(
+            !cases.contains(&format!("\"args\":{args}")),
+            "{args}: {cases}"
+        );
+    }
     // A named and an unnamed tuple both record as arrays of their values.
     assert!(
         cases
