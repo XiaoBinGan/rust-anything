@@ -24,6 +24,52 @@ fn swiftc() -> String {
     std::env::var("SWIFTC").unwrap_or_else(|_| "swiftc".into())
 }
 
+/// Runs a command that must finish: a port that loops on a recorded case would otherwise hold `bench`
+/// open forever, since `Command::output` waits with no limit (review of #1052).
+fn run_with_timeout(cmd: &mut Command, what: &str, timeout: std::time::Duration) -> Result<()> {
+    let _scratch = crate::harness::scratch_cwd(cmd)?;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| crate::process::spawn_error(cmd, what, e))?;
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    use std::io::Read as _;
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                let tail: Vec<&str> = stderr
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .rev()
+                    .take(30)
+                    .collect();
+                bail!(
+                    "{what} failed ({status}):\n{}",
+                    tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+                );
+            }
+            Ok(None) => {}
+            Err(e) => bail!("{what} could not be waited for: {e}"),
+        }
+        if started.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "{what} did not finish within {:?}: the port may loop on a recorded case",
+                timeout
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 fn run(cmd: &mut Command, what: &str) -> Result<()> {
     let _scratch = crate::harness::scratch_cwd(cmd)?;
     let output = cmd
@@ -527,8 +573,10 @@ pub fn bench(crate_dir: &Path, m: &Manifest, min_ms: u64) -> Result<Vec<BenchRow
         });
         let mut cmd = Command::new(&exe);
         cmd.arg(&inputs).arg(&out).arg(min_ms.to_string());
-        cmd.stdin(Stdio::null()).stdout(Stdio::null());
-        run(&mut cmd, "Swift driver (bench)")?;
+        // One `min_ms` per function, plus room for the compile-free start and the JSON parse.
+        let timeout =
+            std::time::Duration::from_millis(min_ms.saturating_mul(8).max(5_000) + 30_000);
+        run_with_timeout(&mut cmd, "Swift driver (bench)", timeout)?;
         timings.push(serde_json::from_str::<serde_json::Value>(
             &std::fs::read_to_string(&out)?,
         )?);
