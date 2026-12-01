@@ -13,8 +13,6 @@ use rust_anything::walk::Canonical;
 use rust_anything::{audit, bridge, port_map};
 use serde_json::Value;
 
-const CLI: &str = env!("CARGO_BIN_EXE_rust-anything");
-
 fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for entry in std::fs::read_dir(from).unwrap().flatten() {
@@ -67,7 +65,7 @@ fn bridged(name: &str) -> (PathBuf, PathBuf) {
 }
 
 fn cli(args: &[&str], path: &Path) -> String {
-    let out = Command::new(CLI).args(args).arg(path).output().unwrap();
+    let out = common::cli().args(args).arg(path).output().unwrap();
     assert!(
         out.status.success(),
         "{args:?}: {}",
@@ -192,7 +190,7 @@ fn log_reads_an_empty_repository_without_writing_anything() {
     assert!(!repo.join("rust").exists(), "reading writes nothing");
 
     let missing = repo.join("missing");
-    let out = Command::new(CLI).arg("log").arg(&missing).output().unwrap();
+    let out = common::cli().arg("log").arg(&missing).output().unwrap();
     assert!(!out.status.success());
     std::fs::remove_dir_all(&repo).unwrap();
 }
@@ -250,7 +248,7 @@ fn the_log_tool_reads_the_same_entries() {
     }
     let (repo, crate_dir) = bridged("mcp");
     cli(&["enable", "--force"], &crate_dir);
-    let mut child = Command::new(CLI)
+    let mut child = common::cli()
         .arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

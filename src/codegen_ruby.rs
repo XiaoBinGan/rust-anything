@@ -104,17 +104,52 @@ end
 "#;
 
 /// Keeps what is printed and passes it on, for the shadow.
-const TEE_RB: &str = r#"
-class RustAnythingTee < StringIO
+const STDOUT_RB: &str = r#"
+unless defined?(RustAnythingStdout)
+class RustAnythingStdout < StringIO
+  LOCK = Mutex.new
+  @users = 0
+  @proxy = nil
+
+  def self.printed(buffer, passes)
+    LOCK.synchronize do
+      if @users.zero?
+        @proxy = new($stdout)
+        $stdout = @proxy
+      end
+      @users += 1
+    end
+    sinks = (Thread.current[:rust_anything_sinks] ||= [])
+    sinks.push([buffer, passes])
+    begin
+      yield
+    ensure
+      sinks.pop
+      LOCK.synchronize do
+        @users -= 1
+        if @users.zero?
+          $stdout = @proxy.real if $stdout.equal?(@proxy)
+          @proxy = nil
+        end
+      end
+    end
+  end
+
+  attr_reader :real
+
   def initialize(real)
     super()
     @real = real
   end
 
   def write(*parts)
+    (Thread.current[:rust_anything_sinks] || []).reverse_each do |buffer, passes|
+      buffer.write(*parts)
+      return parts.sum { |part| part.to_s.bytesize } unless passes
+    end
     @real.write(*parts)
-    super
   end
+end
 end
 "#;
 
@@ -236,7 +271,7 @@ pub fn shadow(m: &Manifest, native: &str) -> String {
          require \"json\"\nrequire \"stringio\"\nrequire_relative \"{native}\"\n{CODEC_RB}{effects}",
         unit = m.unit,
         effects = if m.exports.iter().any(|f| !f.mutates.is_empty() || f.prints) {
-            format!("{EFFECTS_RB}{TEE_RB}")
+            format!("{EFFECTS_RB}{STDOUT_RB}")
         } else {
             String::new()
         },
@@ -253,10 +288,20 @@ module RustAnythingShadow
 
     def compare(name, expected, actual)
       @calls += 1
-      return if JSON.generate(RustAnythingCodec.enc(expected)) == JSON.generate(RustAnythingCodec.enc(actual))
+      return if same?(expected, actual)
 
       @mismatches += 1
       warn "[rust-anything] mismatch in #{name}: expected #{expected.inspect}, got #{actual.inspect}" if @mismatches <= 10
+    end
+
+    def same?(expected, actual)
+      JSON.generate(RustAnythingCodec.enc(expected)) == JSON.generate(RustAnythingCodec.enc(actual))
+    rescue StandardError, SystemStackError
+      begin
+        expected == actual
+      rescue StandardError, SystemStackError
+        false
+      end
     end
   end
 end
@@ -288,13 +333,8 @@ end
                     )
                 })
                 .collect();
-            let wanted: Vec<String> = changed
-                .iter()
-                .map(|i| format!("RustAnythingCodec.enc({})", f.params[*i].name))
-                .collect();
-            let got: Vec<String> = (0..changed.len())
-                .map(|n| format!("RustAnythingCodec.enc(after[{n}])"))
-                .collect();
+            let wanted: Vec<String> = changed.iter().map(|i| f.params[*i].name.clone()).collect();
+            let got: Vec<String> = (0..changed.len()).map(|n| format!("after[{n}]")).collect();
             let _ = write!(
                 out,
                 "
@@ -311,17 +351,13 @@ end
     rescue StandardError
       nil
     end
-    tee = RustAnythingTee.new($stdout)
-    saved = $stdout
+    printed = StringIO.new
     raised = nil
     expected = nil
     begin
-      $stdout = tee
-      expected = super
+      expected = RustAnythingStdout.printed(printed, true) {{ super }}
     rescue StandardError => e
       raised = e
-    ensure
-      $stdout = saved
     end
     if copies && RustAnythingShadow::MODE != \"old\"
       ret, after, text, failure = begin
@@ -329,8 +365,8 @@ end
       rescue StandardError => e
         [nil, [], \"\", e.message]
       end
-      want = [raised ? {{ \"error\" => true }} : {{ \"ok\" => RustAnythingCodec.enc(expected) }}, [{wanted}], tee.string]
-      got = [failure ? {{ \"error\" => true }} : {{ \"ok\" => RustAnythingCodec.enc(ret) }}, [{got}], text]
+      want = [raised ? {{ \"error\" => true }} : {{ \"ok\" => expected }}, [{wanted}], printed.string]
+      got = [failure ? {{ \"error\" => true }} : {{ \"ok\" => ret }}, [{got}], text]
       RustAnythingShadow.compare(\"{recv}.{name}\", want, got)
     end
     raise raised if raised
@@ -940,8 +976,9 @@ fn value_to_rb(ruby: &Ruby, v: &Value) -> Result<magnus::Value, magnus::Error> {
         Value::Null => ruby.qnil().as_value(),
         Value::Bool(true) => ruby.qtrue().as_value(),
         Value::Bool(false) => ruby.qfalse().as_value(),
-        Value::Number(n) => match n.as_i64() {
-            Some(i) if !n.is_f64() => ruby.integer_from_i64(i).as_value(),
+        Value::Number(n) => match (n.as_i64(), n.as_u64()) {
+            (Some(i), _) => ruby.integer_from_i64(i).as_value(),
+            (None, Some(u)) => ruby.integer_from_u64(u).as_value(),
             _ => ruby.float_from_f64(n.as_f64().unwrap_or(f64::NAN)).as_value(),
         },
         Value::String(s) => ruby.str_new(s).as_value(),
@@ -995,6 +1032,30 @@ fn value_to_rb(ruby: &Ruby, v: &Value) -> Result<magnus::Value, magnus::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_shadow_loaded_during_a_call_keeps_the_shared_stdout() {
+        if std::process::Command::new("ruby")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = crate::app::temp_dir("ruby-stdout-once").unwrap();
+        let helper = dir.join("helper.rb");
+        std::fs::write(&helper, STDOUT_RB).unwrap();
+        let script = "require 'stringio'\nload ARGV[0]\nreal = $stdout\n\
+                      RustAnythingStdout.printed(StringIO.new, false) { load ARGV[0] }\n\
+                      exit($stdout.equal?(real) ? 0 : 1)\n";
+        let status = std::process::Command::new("ruby")
+            .args(["-W0", "-e", script])
+            .arg(&helper)
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.success(), "$stdout was left on the proxy");
+    }
 
     #[test]
     fn lib_rs_resolves_namespaced_ruby_exceptions() {
@@ -1071,6 +1132,137 @@ Tiny::Calc.singleton_class.prepend(Module.new do
   end
 end)";
         assert_eq!(block, expected);
+    }
+
+    fn run_shadow(name: &str, script: &str) -> serde_json::Value {
+        let param = |name: &str| crate::ts::exports::Param {
+            name: name.into(),
+            ..Default::default()
+        };
+        let m = Manifest {
+            schema: String::new(),
+            root: std::path::PathBuf::new(),
+            root_written: None,
+            unit: "tiny.rb".into(),
+            language: crate::lang::Lang::Ruby,
+            kind: crate::bridge::Kind::Ffi,
+            crate_name: "tiny-rs".into(),
+            exports: vec![
+                crate::ts::exports::ExportedFn {
+                    name: "digest".into(),
+                    prototype: Some("Tiny.digest(s)".into()),
+                    params: vec![param("s")],
+                    ..Default::default()
+                },
+                crate::ts::exports::ExportedFn {
+                    name: "log_line".into(),
+                    prototype: Some("Tiny.log_line(msg)".into()),
+                    params: vec![param("msg")],
+                    prints: true,
+                    ..Default::default()
+                },
+            ],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            end_state: None,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "rust-anything-ruby-shadow-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("tiny.rb"),
+            "module Tiny\n  GATES = {}\n\n  def self.digest(s)\n    s\n  end\n\n  def self.log_line(msg)\n    puts msg\n    \
+             if (gate = GATES[msg])\n      gate[0].push(true)\n      gate[1].pop\n    end\n    msg.size\n  end\nend\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tiny_native.rb"),
+            "module RustAnythingNativeTinyRs\n  def self.digest(s)\n    s\n  end\n\n  \
+             def self.log_line(msg)\n    [msg.size, [], \"#{msg}\\n\", nil]\n  end\nend\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("tiny_shadow.rb"), shadow(&m, "tiny_native")).unwrap();
+        let out = std::process::Command::new("ruby")
+            .args(["-e", script])
+            .arg(dir.join("tiny.rb"))
+            .arg(dir.join("tiny_shadow.rb"))
+            .env_remove("RUST_ANYTHING_MODE")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        serde_json::from_str(stdout.lines().last().unwrap_or_default()).unwrap()
+    }
+
+    fn have_ruby() -> bool {
+        std::process::Command::new("ruby")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
+    #[test]
+    fn the_shadow_hands_back_a_binary_result() {
+        if !have_ruby() {
+            return;
+        }
+        let out = run_shadow(
+            "binary",
+            "require \"json\"\nrequire ARGV[0]\nrequire ARGV[1]\n\
+             value = \"\\xff\\x00\\x10\".b\n\
+             got = begin\n  Tiny.digest(value) == value\nrescue Exception => e\n  e.class.name\nend\n\
+             puts JSON.generate(\"got\" => got, \"calls\" => RustAnythingShadow.calls)\n",
+        );
+        assert_eq!(out, serde_json::json!({ "got": true, "calls": 1 }));
+    }
+
+    #[test]
+    fn shadow_calls_on_two_threads_leave_stdout_to_the_app() {
+        if !have_ruby() {
+            return;
+        }
+        let out = run_shadow(
+            "threads",
+            "require \"json\"\nrequire \"stringio\"\n\
+             real = StringIO.new\n$stdout = real\n\
+             require ARGV[0]\nrequire ARGV[1]\n\
+             gates = { \"a\" => [Queue.new, Queue.new], \"b\" => [Queue.new, Queue.new] }\n\
+             Tiny::GATES.update(gates)\n\
+             a = Thread.new { Tiny.log_line(\"a\") }\ngates[\"a\"][0].pop\n\
+             b = Thread.new { Tiny.log_line(\"b\") }\ngates[\"b\"][0].pop\n\
+             puts \"app\"\n\
+             gates[\"a\"][1].push(true)\na.join\n\
+             gates[\"b\"][1].push(true)\nb.join\n\
+             restored = $stdout.equal?(real)\nputs \"after\"\n$stdout = STDOUT\n\
+             puts JSON.generate(\"restored\" => restored, \"text\" => real.string, \
+             \"calls\" => RustAnythingShadow.calls, \"mismatches\" => RustAnythingShadow.mismatches)\n",
+        );
+        assert_eq!(
+            out,
+            serde_json::json!({ "restored": true, "text": "a\nb\napp\nafter\n", "calls": 2, "mismatches": 0 })
+        );
+    }
+
+    #[test]
+    fn rbconv_keeps_unsigned_results_above_i64_max_integers() {
+        let start = RBCONV_RS.find("fn value_to_rb(").unwrap();
+        let body = &RBCONV_RS[start..];
+        let unsigned = body.find("as_u64()").expect("a u64 branch");
+        let float = body.find("float_from_f64(n.as_f64()").unwrap();
+        assert!(unsigned < float, "{body}");
+        assert!(body.contains("integer_from_u64"), "{body}");
     }
 
     #[test]

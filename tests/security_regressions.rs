@@ -277,9 +277,17 @@ fn generated_go_java_python_templates_include_safety_guards() {
         c_lib.contains("len > isize::MAX as usize"),
         "C FFI lib_rs must reject len > isize::MAX before slice::from_raw_parts:\n{c_lib}"
     );
-    let c_shadow = rust_anything::codegen_c::shadow_c(&m_c);
+    let mut m_buffer = m_c.clone();
+    m_buffer.exports[0].params[0].ts_type = "buffer".into();
+    m_buffer.exports[0].params[0].native_type = Some("uint8_t *".into());
+    let c_shadow = rust_anything::codegen_c::shadow_c(&m_buffer);
+    let copies: Vec<&str> = c_shadow.lines().filter(|l| l.contains("memcpy(")).collect();
     assert!(
-        !c_shadow.contains("memcpy(") || c_shadow.contains("&&"),
+        c_shadow.contains("unsigned char *copy_buf = (buf && len_buf) ? malloc(len_buf) : NULL;")
+            && !copies.is_empty()
+            && copies.iter().all(|l| l
+                .trim_start()
+                .starts_with("if (copy_buf) memcpy(copy_buf, buf, len_buf);")),
         "C shadow must guard NULL pointers before memcpy:\n{c_shadow}"
     );
 

@@ -54,13 +54,15 @@ const LANGS = [
 const CODERABBIT = 'https://coderabbit.link/er-kam'
 const ATAK_DOMAIN = 'https://www.atakdomain.com/'
 
-const SPONSORS = [
+const SPONSORS: { login: string; name: string; href?: string }[] = [
   { login: 'santoshyadavdev', name: 'Santosh Yadav' },
   { login: 'hakansoyturk', name: 'Hakan Soytürk' },
   { login: 'aliyilmazco', name: 'Ali Yilmaz' },
   { login: 'ashley-hunter', name: 'Ashley Hunter' },
   { login: 'fatihuzuntas', name: 'Fatih Uzuntaş' },
   { login: 'bugrcvi', name: 'bugrcvi' },
+  { login: 'trycortexai', name: 'starwish.ing', href: 'https://starwish.ing' },
+  { login: 'omerrgoren', name: 'omerrgoren' },
 ]
 
 const BENCH = [
@@ -425,7 +427,7 @@ export default function Home({ hero, install, locale = 'en' }: { hero: React.Rea
             <ul className="sponsor-people">
               {SPONSORS.map((p) => (
                 <li key={p.login}>
-                  <a href={`https://github.com/${p.login}`}>
+                  <a href={p.href ?? `https://github.com/${p.login}`}>
                     <img src={`https://github.com/${p.login}.png?size=64`} width={28} height={28} alt="" loading="lazy" decoding="async" />
                     {p.name}
                   </a>

@@ -1,9 +1,10 @@
 //! One cargo target folder for every port and bridge, so dependencies compile once.
 //!
 //! The folder is `CARGO_TARGET_DIR` when set, else `rust-anything/target` in the user's cache
-//! folder. Cargo names a crate's library after its package name alone, so two crates with one
-//! name would overwrite each other's artifact there. Each package name therefore belongs to one
-//! crate folder (`owners.json`, written under a file lock); another crate with that name builds
+//! folder. Cargo files a crate's build under its package name and its library under the library
+//! name alone, so two crates with one of those names would overwrite each other's artifact there.
+//! Each name therefore belongs to one crate folder (`owners.json`, written under a file lock);
+//! another crate with that name, or a crate with a path dependency inside its own folder, builds
 //! into its own `target/` as before. Built libraries are copied to the crate's own
 //! `target/release`, where every loader reads them. Front doors keep their own `target/`.
 
@@ -60,19 +61,13 @@ pub fn target_in(shared: &Path, crate_dir: &Path) -> Result<Target> {
         dir: crate_dir.join("target"),
         shared: false,
     };
-    let Some(name) = package_name(crate_dir) else {
-        return Ok(own);
-    };
     let me = std::path::absolute(crate_dir)?;
     let me = me.canonicalize().unwrap_or(me);
+    let Some(keys) = names(&me).filter(|n| !n.is_empty()) else {
+        return Ok(own);
+    };
     std::fs::create_dir_all(shared).with_context(|| format!("creating {}", shared.display()))?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(shared.join(LOCK))
-        .with_context(|| format!("opening {}", shared.join(LOCK).display()))?;
-    lock.lock()?;
+    let lock = lock(shared)?;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -82,19 +77,28 @@ pub fn target_in(shared: &Path, crate_dir: &Path) -> Result<Target> {
     let mut text = String::new();
     file.read_to_string(&mut text)?;
     let mut owners: BTreeMap<String, PathBuf> = serde_json::from_str(&text).unwrap_or_default();
-    owners.retain(|n, dir| package_name(dir).as_deref() == Some(n.as_str()));
-    let claimed = !owners.contains_key(&name);
-    if claimed {
-        forget_builds(shared, &name);
+    owners.retain(|n, dir| {
+        names(dir).map_or_else(
+            || dir.join("Cargo.toml").is_file(),
+            |names| names.contains(n),
+        )
+    });
+    let mine = keys.iter().all(|n| owners.get(n).is_none_or(|o| *o == me));
+    if mine {
+        if !owners.contains_key(&keys[0]) {
+            forget_builds(shared, &keys[0]);
+        }
+        for n in keys {
+            owners.insert(n, me.clone());
+        }
     }
-    let owner = owners.entry(name).or_insert_with(|| me.clone()).clone();
     let text = serde_json::to_string_pretty(&owners)? + "\n";
     file.set_len(0)?;
     file.rewind()?;
     file.write_all(text.as_bytes())?;
     drop(file);
     lock.unlock()?;
-    Ok(if owner == me {
+    Ok(if mine {
         Target {
             dir: shared.to_path_buf(),
             shared: true,
@@ -102,6 +106,17 @@ pub fn target_in(shared: &Path, crate_dir: &Path) -> Result<Target> {
     } else {
         own
     })
+}
+
+fn lock(shared: &Path) -> Result<std::fs::File> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(shared.join(LOCK))
+        .with_context(|| format!("opening {}", shared.join(LOCK).display()))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 fn forget_builds(shared: &Path, name: &str) {
@@ -134,38 +149,108 @@ fn forget_builds(shared: &Path, name: &str) {
     }
 }
 
-fn package_name(crate_dir: &Path) -> Option<String> {
+/// The names this crate's build is filed under in the folder: the package name (fingerprints) and
+/// the library name (`release/lib<lib>.*`). `None` when the manifest cannot be read or names no
+/// package right now; no names when a path dependency inside the crate would share another
+/// crate's build (cargo files it by its relative path).
+fn names(crate_dir: &Path) -> Option<Vec<String>> {
     let text = std::fs::read_to_string(crate_dir.join("Cargo.toml")).ok()?;
     let doc: toml_edit::DocumentMut = text.parse().ok()?;
-    doc.get("package")?
-        .get("name")?
-        .as_str()
-        .map(str::to_string)
+    let package = doc.get("package")?.get("name")?.as_str()?.to_string();
+    if has_inner_path_dependency(&doc, crate_dir) {
+        return Some(Vec::new());
+    }
+    let lib = doc
+        .get("lib")
+        .and_then(|l| l.get("name"))
+        .and_then(|n| n.as_str())
+        .map_or_else(|| package.replace('-', "_"), str::to_string);
+    let mut names = vec![package];
+    if lib != names[0] {
+        names.push(lib);
+    }
+    Some(names)
+}
+
+fn has_inner_path_dependency(doc: &toml_edit::DocumentMut, crate_dir: &Path) -> bool {
+    const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+    let targets = doc
+        .get("target")
+        .and_then(|t| t.as_table_like())
+        .into_iter()
+        .flat_map(|t| t.iter().map(|(_, cfg)| cfg));
+    std::iter::once(doc.as_item())
+        .chain(targets)
+        .flat_map(|item| {
+            KINDS
+                .iter()
+                .filter_map(|kind| item.get(kind)?.as_table_like())
+        })
+        .flat_map(|deps| deps.iter().map(|(_, dep)| dep))
+        .filter_map(|dep| dep.get("path")?.as_str())
+        .any(|path| {
+            let dep = crate_dir.join(path);
+            dep.canonicalize().unwrap_or(dep).starts_with(crate_dir)
+        })
 }
 
 /// Copies the crate's built libraries (`lib<name>.so`, `.dylib`, `.a`, `<name>.dll`, ...) from
-/// `release` into the crate's own `target/release`, the path every loader reads. Returns that
+/// `release` into the crate's own `target/release`, the path every loader reads. Only the kinds
+/// its `crate-type` builds are copied: another kind there is a former owner's. Returns that
 /// folder.
-pub fn publish(target: &Target, crate_dir: &Path, lib: &str, release: &Path) -> Result<PathBuf> {
+pub fn publish(
+    target: &Target,
+    crate_dir: &Path,
+    lib: &str,
+    release: &Path,
+    started: std::time::SystemTime,
+) -> Result<PathBuf> {
     let own = crate_dir.join("target").join("release");
     if !target.shared {
         return Ok(own);
     }
     std::fs::create_dir_all(&own)?;
-    for name in [
-        format!("lib{lib}.so"),
-        format!("lib{lib}.dylib"),
-        format!("lib{lib}.a"),
-        format!("{lib}.dll"),
-        format!("{lib}.dll.lib"),
-        format!("{lib}.lib"),
-    ] {
+    let types = crate_types(crate_dir);
+    let builds = |kinds: &[&str]| {
+        types
+            .as_ref()
+            .is_none_or(|types| types.iter().any(|t| kinds.contains(&t.as_str())))
+    };
+    let mut names = Vec::new();
+    if builds(&["cdylib", "dylib"]) {
+        names.extend([
+            format!("lib{lib}.so"),
+            format!("lib{lib}.dylib"),
+            format!("{lib}.dll"),
+            format!("{lib}.dll.lib"),
+        ]);
+    }
+    if builds(&["staticlib"]) {
+        names.extend([format!("lib{lib}.a"), format!("{lib}.lib")]);
+    }
+    for name in names {
         let from = release.join(&name);
         if from.is_file() {
-            crate::harness::install(&from, &own.join(&name))?;
+            crate::harness::install_dated(&from, &own.join(&name), crate_dir, started)?;
         }
     }
     Ok(own)
+}
+
+/// The crate's `[lib] crate-type`, `["lib"]` when unset; `None` when Cargo.toml cannot be read.
+fn crate_types(crate_dir: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(crate_dir.join("Cargo.toml")).ok()?;
+    let doc: toml_edit::DocumentMut = text.parse().ok()?;
+    let Some(types) = doc.get("lib").and_then(|l| l.get("crate-type")) else {
+        return Some(vec!["lib".into()]);
+    };
+    Some(
+        types
+            .as_array()?
+            .iter()
+            .filter_map(|t| t.as_str().map(str::to_string))
+            .collect(),
+    )
 }
 
 #[derive(Debug, Serialize)]
@@ -178,8 +263,9 @@ pub struct Cleaned {
     pub exists: bool,
 }
 
-/// Removes the shared target folder (or only measures it with `dry_run`). A folder named by
-/// `CARGO_TARGET_DIR` is removed only with `force`, since other projects may use it.
+/// Empties the shared target folder (or only measures it with `dry_run`), under the owners lock
+/// and keeping the owners, so a build in progress keeps its name. A folder named by
+/// `CARGO_TARGET_DIR` is emptied only with `force`, since other projects may use it.
 pub fn clean(dry_run: bool, force: bool) -> Result<Cleaned> {
     let from_env = std::env::var_os("CARGO_TARGET_DIR").is_some_and(|d| !d.is_empty());
     clean_in(shared_dir(), from_env, dry_run, force)
@@ -195,7 +281,24 @@ pub(crate) fn clean_in(
     let exists = dir.exists();
     let removed = !dry_run && (!from_env || force) && exists;
     if removed {
-        std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
+        let lock = lock(&dir)?;
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if [LOCK, OWNERS]
+                .map(std::ffi::OsStr::new)
+                .contains(&entry.file_name().as_os_str())
+            {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            }
+            .with_context(|| format!("removing {}", path.display()))?;
+        }
+        lock.unlock()?;
     }
     Ok(Cleaned {
         dir,
@@ -333,6 +436,110 @@ mod tests {
     }
 
     #[test]
+    fn crates_with_one_library_name_never_share_the_folder() {
+        let root = scratch("lib-names");
+        let shared = root.join("shared");
+        let (a, b, c) = (root.join("a"), root.join("b"), root.join("c"));
+        krate(&a, "foo-rs");
+        krate(&b, "foo_rs");
+        std::fs::create_dir_all(&c).unwrap();
+        std::fs::write(
+            c.join("Cargo.toml"),
+            "[package]\nname = \"bar-rs\"\n\n[lib]\nname = \"foo_rs\"\n",
+        )
+        .unwrap();
+
+        assert!(target_in(&shared, &a).unwrap().shared);
+        assert!(!target_in(&shared, &b).unwrap().shared);
+        assert!(!target_in(&shared, &c).unwrap().shared);
+        assert!(target_in(&shared, &a).unwrap().shared);
+
+        std::fs::remove_dir_all(&a).unwrap();
+        assert!(
+            target_in(&shared, &b).unwrap().shared,
+            "foo_rs is free again"
+        );
+        assert!(!target_in(&shared, &c).unwrap().shared);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_path_dependency_inside_the_crate_keeps_it_out_of_the_shared_folder() {
+        let root = scratch("inner-deps");
+        let shared = root.join("shared");
+        let write = |name: &str, deps: &str| {
+            let dir = root.join(name);
+            krate(&dir.join("helper"), "helper");
+            krate(&root.join("helper"), "helper");
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\n\n{deps}"),
+            )
+            .unwrap();
+            dir
+        };
+        let inner = write("a-rs", "[dependencies]\nhelper = { path = \"helper\" }\n");
+        let inner_dev = write(
+            "b-rs",
+            "[target.'cfg(unix)'.dev-dependencies.helper]\npath = \"./helper\"\n",
+        );
+        let outer = write(
+            "c-rs",
+            "[dependencies]\nhelper = { path = \"../helper\" }\n",
+        );
+
+        let t = target_in(&shared, &inner).unwrap();
+        assert_eq!((t.dir, t.shared), (inner.join("target"), false));
+        assert!(!target_in(&shared, &inner_dev).unwrap().shared);
+        assert!(target_in(&shared, &outer).unwrap().shared);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_owner_whose_manifest_is_being_rewritten_keeps_its_name() {
+        let root = scratch("glitch");
+        let shared = root.join("shared");
+        let (a, b) = (root.join("a"), root.join("b"));
+        krate(&a, "fuzzy-rs");
+        krate(&b, "fuzzy-rs");
+        assert!(target_in(&shared, &a).unwrap().shared);
+
+        let manifest = std::fs::read_to_string(a.join("Cargo.toml")).unwrap();
+        std::fs::write(a.join("Cargo.toml"), "").unwrap();
+        assert!(!target_in(&shared, &b).unwrap().shared);
+        std::fs::write(a.join("Cargo.toml"), manifest).unwrap();
+        assert!(target_in(&shared, &a).unwrap().shared);
+
+        std::fs::remove_file(a.join("Cargo.toml")).unwrap();
+        assert!(target_in(&shared, &b).unwrap().shared, "a is no crate now");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clean_keeps_the_owners_so_a_build_in_progress_keeps_its_name() {
+        let root = scratch("clean-owners");
+        let shared = root.join("shared");
+        let (a, b) = (root.join("a"), root.join("b"));
+        krate(&a, "fuzzy-rs");
+        krate(&b, "fuzzy-rs");
+        assert!(target_in(&shared, &a).unwrap().shared);
+        std::fs::create_dir_all(shared.join("release/.fingerprint/fuzzy-rs-0123abcd")).unwrap();
+        std::fs::write(shared.join("CACHEDIR.TAG"), "x").unwrap();
+
+        let c = clean_in(shared.clone(), false, false, false).unwrap();
+        assert!(c.removed);
+        let mut left: Vec<String> = std::fs::read_dir(&shared)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, [OWNERS, LOCK]);
+        assert!(!target_in(&shared, &b).unwrap().shared);
+        assert!(target_in(&shared, &a).unwrap().shared);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_crate_without_a_manifest_keeps_its_own_target() {
         let root = scratch("no-manifest");
         let t = target_in(&root.join("shared"), &root.join("x")).unwrap();
@@ -353,7 +560,14 @@ mod tests {
             dir: root.join("shared"),
             shared: true,
         };
-        let own = publish(&target, &crate_dir, "fuzzy_rs", &release).unwrap();
+        let own = publish(
+            &target,
+            &crate_dir,
+            "fuzzy_rs",
+            &release,
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
         assert_eq!(own, crate_dir.join("target/release"));
         assert_eq!(
             std::fs::read_to_string(own.join("libfuzzy_rs.dylib")).unwrap(),
@@ -361,6 +575,83 @@ mod tests {
         );
         assert!(own.join("libfuzzy_rs.a").is_file());
         assert!(!own.join("libother.dylib").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_published_library_is_dated_when_its_build_started() {
+        let root = scratch("publish-dated");
+        let release = root.join("shared/release");
+        std::fs::create_dir_all(&release).unwrap();
+        std::fs::write(release.join("libdated_rs.so"), "so").unwrap();
+        let crate_dir = root.join("crate");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        let target = Target {
+            dir: root.join("shared"),
+            shared: true,
+        };
+        let started = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let own = publish(&target, &crate_dir, "dated_rs", &release, started).unwrap();
+        let modified = std::fs::metadata(own.join("libdated_rs.so"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            modified < started + std::time::Duration::from_secs(60),
+            "{modified:?} is not when the build started ({started:?})"
+        );
+    }
+
+    #[test]
+    fn publish_leaves_a_former_owners_library_kinds_behind() {
+        let root = scratch("publish-kinds");
+        let release = root.join("shared/release");
+        std::fs::create_dir_all(&release).unwrap();
+        for name in [
+            "libfx_rs.a",
+            "fx_rs.lib",
+            "libfx_rs.dylib",
+            "libfx_rs.so",
+            "fx_rs.dll",
+        ] {
+            std::fs::write(release.join(name), name).unwrap();
+        }
+        let target = Target {
+            dir: root.join("shared"),
+            shared: true,
+        };
+        let published = |name: &str, types: &str| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = \"fx-rs\"\n\n[lib]\ncrate-type = {types}\n"),
+            )
+            .unwrap();
+            let own = publish(
+                &target,
+                &dir,
+                "fx_rs",
+                &release,
+                std::time::SystemTime::now(),
+            )
+            .unwrap();
+            let mut got: Vec<String> = std::fs::read_dir(own)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            got.sort();
+            got
+        };
+        assert_eq!(
+            published("dylib", "[\"cdylib\"]"),
+            ["fx_rs.dll", "libfx_rs.dylib", "libfx_rs.so"]
+        );
+        assert_eq!(
+            published("static", "[\"staticlib\", \"rlib\"]"),
+            ["fx_rs.lib", "libfx_rs.a"]
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -429,7 +720,7 @@ mod tests {
         let c = clean_in(target.clone(), false, false, false).unwrap();
         assert!(c.exists);
         assert!(c.removed);
-        assert!(!target.exists());
+        assert!(!target.join("file.txt").exists());
 
         std::fs::remove_dir_all(root).unwrap();
     }

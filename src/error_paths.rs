@@ -53,6 +53,50 @@ fn is_comment(lang: Lang, line: &str) -> bool {
         ) && t.starts_with('#'))
 }
 
+/// How many more brackets a Python line opens than it closes, outside strings and comments.
+/// `open` is the triple-quoted string the line starts in, and the one it leaves open.
+fn brackets(line: &str, open: &mut Option<&'static str>) -> i32 {
+    let chars: Vec<char> = line.chars().collect();
+    let at = |k: usize, quote: &str| {
+        quote
+            .chars()
+            .enumerate()
+            .all(|(j, q)| chars.get(k + j) == Some(&q))
+    };
+    let mut depth = 0;
+    let mut escaped = false;
+    let mut k = 0;
+    while k < chars.len() {
+        let c = chars[k];
+        match *open {
+            Some(_) if escaped => escaped = false,
+            Some(_) if c == '\\' => escaped = true,
+            Some(q) if at(k, q) => {
+                *open = None;
+                k += q.len();
+                continue;
+            }
+            Some(_) => {}
+            None if at(k, "\"\"\"") || at(k, "'''") => {
+                *open = Some(if c == '"' { "\"\"\"" } else { "'''" });
+                k += 3;
+                continue;
+            }
+            None if c == '"' => *open = Some("\""),
+            None if c == '\'' => *open = Some("'"),
+            None if c == '#' => break,
+            None if matches!(c, '(' | '[' | '{') => depth += 1,
+            None if matches!(c, ')' | ']' | '}') => depth -= 1,
+            None => {}
+        }
+        k += 1;
+    }
+    if matches!(*open, Some("\"" | "'")) {
+        *open = None;
+    }
+    depth
+}
+
 /// The lines of the definition that starts at `start`.
 fn body(lang: Lang, lines: &[&str], start: usize) -> Range<usize> {
     let Some(first) = lines.get(start) else {
@@ -62,6 +106,12 @@ fn body(lang: Lang, lines: &[&str], start: usize) -> Range<usize> {
         Lang::Python => {
             let base = indent(first);
             let mut end = start + 1;
+            let mut open = None;
+            let mut depth = brackets(first, &mut open);
+            while end < lines.len() && (depth > 0 || open.is_some()) {
+                depth += brackets(lines[end], &mut open);
+                end += 1;
+            }
             while end < lines.len() && (lines[end].trim().is_empty() || indent(lines[end]) > base) {
                 end += 1;
             }
@@ -77,25 +127,19 @@ fn body(lang: Lang, lines: &[&str], start: usize) -> Range<usize> {
         _ => {
             let mut depth = 0i32;
             let mut opened = false;
+            let mut scan = Scanner::default();
             for (i, line) in lines.iter().enumerate().skip(start) {
-                if is_comment(lang, line) {
+                if !scan.inside() && is_comment(lang, line) && !line.trim_start().starts_with("/*")
+                {
                     continue;
                 }
-                let mut in_string: Option<char> = None;
-                let mut prev = ' ';
-                for c in line.chars() {
-                    match in_string {
-                        Some(q) if c == q && prev != '\\' => in_string = None,
-                        Some(_) => {}
-                        None if c == '"' || c == '`' => in_string = Some(c),
-                        None if c == '{' => {
-                            depth += 1;
-                            opened = true;
-                        }
-                        None if c == '}' => depth -= 1,
-                        None => {}
+                for c in scan.line(line, true).chars() {
+                    if c == '{' {
+                        depth += 1;
+                        opened = true;
+                    } else if c == '}' {
+                        depth -= 1;
                     }
-                    prev = c;
                 }
                 if opened && depth <= 0 {
                     return start..i + 1;
@@ -109,13 +153,75 @@ fn body(lang: Lang, lines: &[&str], start: usize) -> Range<usize> {
     }
 }
 
+#[derive(Default)]
+struct Scanner {
+    in_comment: bool,
+    in_string: Option<char>,
+}
+
+impl Scanner {
+    fn inside(&self) -> bool {
+        self.in_comment || self.in_string.is_some()
+    }
+
+    fn line(&mut self, line: &str, blank_strings: bool) -> String {
+        let chars: Vec<char> = line.chars().collect();
+        let mut out = String::new();
+        let mut escaped = false;
+        let mut k = 0;
+        while k < chars.len() {
+            let (c, next) = (chars[k], chars.get(k + 1).copied());
+            k += 1;
+            if self.in_comment {
+                if c == '*' && next == Some('/') {
+                    self.in_comment = false;
+                    k += 1;
+                    out.push(' ');
+                }
+                continue;
+            }
+            let was_in_string = self.in_string.is_some();
+            match self.in_string {
+                Some(_) if escaped => escaped = false,
+                Some(_) if c == '\\' => escaped = true,
+                Some(q) if c == q => self.in_string = None,
+                Some(_) => {}
+                None if c == '/' && next == Some('/') => break,
+                None if c == '/' && next == Some('*') => {
+                    self.in_comment = true;
+                    k += 1;
+                    continue;
+                }
+                None if matches!(c, '"' | '\'' | '`') => self.in_string = Some(c),
+                None => {}
+            }
+            let hidden = blank_strings && was_in_string && self.in_string.is_some();
+            out.push(if hidden { ' ' } else { c });
+        }
+        if self.in_string != Some('`') {
+            self.in_string = None;
+        }
+        out
+    }
+}
+
+/// `lines` without their comments (strings kept), for the languages that have `/* */`.
+fn outside_block_comments(lang: Lang, lines: &[&str]) -> Vec<String> {
+    if matches!(lang, Lang::Python | Lang::Ruby) {
+        return lines.iter().map(|l| (*l).to_string()).collect();
+    }
+    let mut scan = Scanner::default();
+    lines.iter().map(|line| scan.line(line, false)).collect()
+}
+
 /// The line, inside `range`, where the function fails on purpose.
 fn raise_line(lang: Lang, lines: &[&str], range: Range<usize>) -> Option<usize> {
     let word = |w: &str| Regex::new(&format!(r"\b{w}\b")).expect("valid regex");
+    let code = outside_block_comments(lang, lines);
     let find = |re: &Regex| {
         range
             .clone()
-            .find(|&i| !is_comment(lang, lines[i]) && re.is_match(lines[i]))
+            .find(|&i| !is_comment(lang, &code[i]) && re.is_match(&code[i]))
     };
     match lang {
         Lang::Ts
@@ -383,6 +489,146 @@ mod tests {
                 "a.c",
                 "int parse(const char *s) { return s ? 1 : -1; }\n",
                 &[("parse", 1)]
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_brace_in_a_single_quoted_string_or_char_does_not_end_the_body() {
+        assert_eq!(
+            check(
+                Lang::Ts,
+                "quote.ts",
+                "export function f(s: string): number {\n  if (s === '}') return 0\n  if (!s) throw new Error('empty')\n  return 1\n}\n",
+                &[("f", 1)]
+            ),
+            ["f quote.ts:3"]
+        );
+        assert_eq!(
+            check(
+                Lang::Java,
+                "Quote.java",
+                "class A {\n  static int f(char c) {\n    if (c == '}' || c == '\\\\') return 0;\n    if (c == 'x') throw new IllegalArgumentException(\"x\");\n    return 1;\n  }\n}\n",
+                &[("f", 2)]
+            ),
+            ["f Quote.java:4"]
+        );
+    }
+
+    #[test]
+    fn a_quote_in_an_inline_comment_does_not_hide_a_brace() {
+        assert_eq!(
+            check(
+                Lang::Ts,
+                "comment.ts",
+                "export function f(s: string): number {\n  if (s) { /* don't retry */ return 1 }\n  if (s === '') { return 2 } // isn't it\n  throw new Error('empty')\n}\n",
+                &[("f", 1)]
+            ),
+            ["f comment.ts:4"]
+        );
+    }
+
+    #[test]
+    fn a_block_comment_on_its_own_line_hides_its_brace() {
+        assert!(
+            check(
+                Lang::Ts,
+                "block.ts",
+                "class A {\n  f(s: string) {\n    /*\n    { not code\n    */\n    return s\n  }\n  g() {\n    throw new Error('g')\n  }\n}\n",
+                &[("f", 2)]
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_throw_inside_a_block_comment_is_not_a_failure() {
+        assert!(
+            check(
+                Lang::Ts,
+                "doc.ts",
+                "export function f(s: string) {\n  /*\n  }\n  throw new Error(\"documentation only\")\n  */\n  return s\n}\n",
+                &[("f", 1)]
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            check(
+                Lang::Ts,
+                "after.ts",
+                "export function f(s: string) {\n  /* note */ throw new Error(\"real\")\n}\n",
+                &[("f", 1)]
+            ),
+            ["f after.ts:2"]
+        );
+    }
+
+    #[test]
+    fn a_block_comment_opener_inside_a_line_comment_hides_nothing() {
+        assert_eq!(
+            check(
+                Lang::Ts,
+                "line.ts",
+                "// /* example\nexport function f(s: string) {\n  throw new Error(\"real\")\n}\n",
+                &[("f", 2)]
+            ),
+            ["f line.ts:3"]
+        );
+    }
+
+    #[test]
+    fn comment_markers_inside_a_multiline_template_string_hide_nothing() {
+        assert_eq!(
+            check(
+                Lang::Ts,
+                "template.ts",
+                "const example = `\n/*\n`;\nexport function f() {\n  throw new Error(\"real\")\n}\n",
+                &[("f", 4)]
+            ),
+            ["f template.ts:5"]
+        );
+        assert!(
+            check(
+                Lang::Ts,
+                "brace.ts",
+                "export function f(s: string) {\n  const t = `\n  }\n  `\n  return s\n}\nexport function g() {\n  throw new Error(\"g\")\n}\n",
+                &[("f", 1)]
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_bracket_in_a_triple_quoted_default_stays_in_the_string() {
+        assert!(
+            check(
+                Lang::Python,
+                "triple.py",
+                "def f(s=\"\"\"\n(\n\"\"\"):\n    return 1\ndef g():\n    raise ValueError(\"bad\")\n",
+                &[("f", 1)]
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_signature_over_several_lines_does_not_end_the_python_body() {
+        assert_eq!(
+            check(
+                Lang::Python,
+                "sig.py",
+                "def f(\n    s: str,\n    sep: str = \")\",\n) -> int:\n    if not s:\n        raise ValueError(\"empty\")\n    return 1\n\n\ndef g(s):\n    raise ValueError(s)\n",
+                &[("f", 1)]
+            ),
+            ["f sig.py:6"]
+        );
+        assert!(
+            check(
+                Lang::Python,
+                "sig2.py",
+                "def f(\n    s: str,\n) -> int:\n    return 1\n\n\ndef g(s):\n    raise ValueError(s)\n",
+                &[("f", 1)]
             )
             .is_empty()
         );

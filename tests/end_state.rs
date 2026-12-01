@@ -1,5 +1,6 @@
+mod common;
+
 use std::path::Path;
-use std::process::Command;
 
 fn project(name: &str) -> std::path::PathBuf {
     let root = std::env::temp_dir().join(format!("rust-anything-{name}-{}", std::process::id()));
@@ -19,7 +20,7 @@ fn project(name: &str) -> std::path::PathBuf {
 }
 
 fn bridge(root: &Path, extra: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    common::cli()
         .args(["bridge", ".", "slug.py"])
         .args(extra)
         .current_dir(root)

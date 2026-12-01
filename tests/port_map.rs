@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::Path;
 
 use rust_anything::bridge::{self, Manifest};
@@ -357,13 +359,12 @@ fn unrecorded_port_is_marked_not_recorded() {
 
 #[test]
 fn map_footer_includes_passed_root_and_omits_commit_hint_on_stdout() {
-    let cli = env!("CARGO_BIN_EXE_rust-anything");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mini");
     let repo = std::env::temp_dir().join(format!("rust-anything-map-hint-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&repo);
     copy_dir(&fixture, &repo);
 
-    let stdout_run = std::process::Command::new(cli)
+    let stdout_run = common::cli()
         .args(["map", "tests/fixtures/mini"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
@@ -376,7 +377,7 @@ fn map_footer_includes_passed_root_and_omits_commit_hint_on_stdout() {
     );
     assert!(!out.contains("Commit this file"), "{out}");
 
-    let write_run = std::process::Command::new(cli)
+    let write_run = common::cli()
         .args(["map", "--write"])
         .arg(&repo)
         .output()
@@ -387,7 +388,7 @@ fn map_footer_includes_passed_root_and_omits_commit_hint_on_stdout() {
     assert!(written.contains(&expected), "{written}");
     assert!(written.contains("Commit this file:"), "{written}");
 
-    let dot_write = std::process::Command::new(cli)
+    let dot_write = common::cli()
         .args(["map", ".", "--write"])
         .current_dir(&repo)
         .output()
@@ -445,7 +446,7 @@ fn map_check_fails_for_a_recording_whose_fingerprint_file_is_gone() {
         md.contains("**cannot be trusted**: `rust-anything record rust/util-rs`"),
         "{md}"
     );
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let out = common::cli()
         .args(["map", "--check"])
         .arg(&repo)
         .output()

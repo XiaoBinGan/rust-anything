@@ -173,7 +173,7 @@ fn bridged(repo: &Path) -> PathBuf {
 
 #[test]
 fn pointer_arguments_cross_the_c_bridge() {
-    if !common::have("cc") || common::python().is_none() || !common::have("cargo") {
+    if !common::have("cc") || !common::have("python3") || !common::have("cargo") {
         return;
     }
     let repo = project();
@@ -252,7 +252,7 @@ fn pointer_arguments_cross_the_c_bridge() {
         "{cases}"
     );
 
-    let built = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let built = common::cli()
         .args(["build", "."])
         .current_dir(&dir)
         .output()

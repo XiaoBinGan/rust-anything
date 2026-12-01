@@ -1,15 +1,17 @@
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const OUT = join(dirname(new URL(import.meta.url).pathname), '..', 'docs', 'assets', 'sponsors')
+const OUT = join(dirname(fileURLToPath(import.meta.url)), '..', 'docs', 'assets', 'sponsors')
 const MAINTAINER = 'erkamyaman'
 
 const COMPANIES = [{ login: 'coderabbitai', name: 'CodeRabbit', url: 'coderabbit.ai' }]
 
 const DOMAIN = { name: 'Atak Domain', logo: join(OUT, 'atak-domain.svg'), dark: { '#352e76': '#ffffff', '#404040': '#e6e6e6' } }
 
-const KNOWN_ORDER = ['santoshyadavdev', 'hakansoyturk', 'aliyilmazco', 'ashley-hunter', 'fatihuzuntas', 'bugrcvi']
+const KNOWN_ORDER = ['santoshyadavdev', 'hakansoyturk', 'aliyilmazco', 'ashley-hunter', 'fatihuzuntas', 'bugrcvi', 'trycortexai', 'omerrgoren']
+const DISPLAY = { trycortexai: 'starwish.ing', omerrgoren: 'omerrgoren' }
 const rank = (login) => {
   const i = KNOWN_ORDER.indexOf(login)
   return i === -1 ? KNOWN_ORDER.length : i
@@ -22,7 +24,7 @@ function individuals() {
     const companies = new Set(COMPANIES.map((c) => c.login))
     return JSON.parse(out)
       .data.user.sponsors.nodes.filter((n) => n.login && !companies.has(n.login))
-      .map((n) => ({ login: n.login, name: n.name || n.login }))
+      .map((n) => ({ login: n.login, name: DISPLAY[n.login] || n.name || n.login }))
       .sort((a, b) => rank(a.login) - rank(b.login))
   } catch (e) {
     console.error(`gh api failed (${e.message.split('\n')[0]}), keeping the list in this script`)
@@ -33,6 +35,8 @@ function individuals() {
       { login: 'ashley-hunter', name: 'Ashley Hunter' },
       { login: 'fatihuzuntas', name: 'Fatih Uzuntaş' },
       { login: 'bugrcvi', name: 'bugrcvi' },
+      { login: 'trycortexai', name: 'starwish.ing' },
+      { login: 'omerrgoren', name: 'omerrgoren' },
     ]
   }
 }

@@ -310,7 +310,7 @@ pub fn targets(m: &Manifest) -> serde_json::Value {
 }
 
 pub fn driver() -> String {
-    format!("{DRIVER_HEAD}\n{CODEC_PS1}\n{DRIVER_PS1}")
+    format!("{DRIVER_HEAD}\n{CODEC_PS1}\n{DRIVER_LOAD}& {{\n{DRIVER_PS1}}} @RustAnythingRun\n")
 }
 
 const DRIVER_HEAD: &str = r#"param(
@@ -323,9 +323,7 @@ const DRIVER_HEAD: &str = r#"param(
 )
 "#;
 
-const DRIVER_PS1: &str = r#"$codec = $script:RustAnythingCodec
-$utf8 = [System.Text.UTF8Encoding]::new($false)
-$targets = & $codec.Parse ([System.IO.File]::ReadAllText($TargetsPath))
+const DRIVER_LOAD: &str = r#"$RustAnythingRun = @{ Mode = $Mode; TargetsPath = $TargetsPath; CasesPath = $CasesPath; OutPath = $OutPath; MinMs = $MinMs }
 foreach ($file in $Files) {
     if ($file.EndsWith('.psm1', [StringComparison]::OrdinalIgnoreCase)) {
         Import-Module -Name $file -Force -Global -DisableNameChecking -ErrorAction Stop
@@ -333,6 +331,12 @@ foreach ($file in $Files) {
         . $file
     }
 }
+"#;
+
+const DRIVER_PS1: &str = r#"param([string]$Mode, [string]$TargetsPath, [string]$CasesPath, [string]$OutPath, [int]$MinMs)
+$codec = $script:RustAnythingCodec
+$utf8 = [System.Text.UTF8Encoding]::new($false)
+$targets = & $codec.Parse ([System.IO.File]::ReadAllText($TargetsPath))
 $commands = @{}
 foreach ($name in $targets.Keys) {
     $commands[$name] = Get-Command -Name $name -CommandType Function -ErrorAction Stop | Select-Object -First 1

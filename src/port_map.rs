@@ -314,11 +314,18 @@ fn port(root: &Path, dir: &Path, m: &Manifest, log: &[crate::audit::Entry]) -> P
         last_diff_at: crate::state::load(dir, crate::state::LAST_DIFF),
         last_gate: crate::state::load(dir, crate::state::LAST_GATE),
         changed_upstream: recording::stale(dir, m),
-        recording_problems: recording::verify(dir, m, recording::VerifyOptions::default())
-            .problems
-            .into_iter()
-            .filter(|p| !p.contains("changed since it was recorded"))
-            .collect(),
+        recording_problems: recording::verify(
+            dir,
+            m,
+            recording::VerifyOptions {
+                per_export: false,
+                accept_dropped: crate::gate::tests_baseline(dir).and_then(|b| b.dropped_accepted),
+            },
+        )
+        .problems
+        .into_iter()
+        .filter(|p| !p.contains("changed since it was recorded"))
+        .collect(),
     }
 }
 fn manifests(dir: &Path) -> Vec<PathBuf> {
@@ -671,6 +678,49 @@ mod tests {
             text.contains("- `src/view/`: keep, UI code: keep in the original language\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn dropped_cases_a_passing_gate_accepted_do_not_make_the_recording_a_problem() {
+        let dir = crate::app::temp_dir("map-accepted-dropped").unwrap();
+        std::fs::write(
+            dir.join("lib.ts"),
+            "export function f(x: number) { return x }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join(CASES), "{\"fn\":\"f\",\"args\":[1],\"ok\":1}\n").unwrap();
+        let m: Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": dir,
+            "unit": "lib.ts",
+            "crate_name": "demo",
+            "kind": "napi",
+            "exports": [{"name": "f", "file": "lib.ts", "line": 1, "params": [], "returns": "number", "is_async": false}],
+        }))
+        .unwrap();
+        let fingerprint = recording::fingerprint(&m).unwrap();
+        recording::save_recorded_from(
+            &dir,
+            &m,
+            &fingerprint,
+            None,
+            serde_json::json!({"generated": 3, "dropped": 2}),
+        )
+        .unwrap();
+        let before = port(&dir, &dir, &m, &[]).recording_problems;
+        std::fs::create_dir_all(dir.join(".rust-anything")).unwrap();
+        std::fs::write(
+            dir.join(".rust-anything/tests.json"),
+            "{\"tests\":0,\"asserts\":0,\"ignored\":0,\"should_panic\":0,\"dropped_accepted\":2}\n",
+        )
+        .unwrap();
+        let after = port(&dir, &dir, &m, &[]).recording_problems;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            before.iter().any(|p| p.contains("could not record 2")),
+            "{before:?}"
+        );
+        assert!(after.is_empty(), "{after:?}");
     }
 
     #[test]

@@ -113,6 +113,8 @@ pub fn report(opts: &Options) -> Result<Card> {
         )
     })?;
     let manifest = Manifest::load(&crate_dir)?;
+    let port = crate::state::port_version(&crate_dir);
+    let _lock = crate::fuzz::RecordingLock::take_recovered(&crate_dir)?;
     // A card says what the recorded cases showed, so the recording has to be the one `record`
     // wrote from this original: a card for a stale or edited recording would be a green number
     // for a port nobody checked against it.
@@ -168,7 +170,7 @@ pub fn report(opts: &Options) -> Result<Card> {
     let card = Card {
         schema: SCHEMA,
         at: crate::state::now(),
-        port: crate::state::port_version(&crate_dir),
+        port,
         crate_name: manifest.crate_name.clone(),
         unit: manifest.unit.clone(),
         language: manifest.language.name().to_string(),

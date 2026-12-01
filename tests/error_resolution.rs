@@ -164,7 +164,11 @@ fn php_error_resolution_matches_namespaced_throwables_and_falls_back() {
         ignore_key_order: false,
         end_state: None,
     };
-    std::fs::write(root.join("wrapper.php"), codegen_php::wrapper(&manifest)).unwrap();
+    std::fs::write(
+        root.join("wrapper.php"),
+        codegen_php::wrapper(&manifest, &Default::default()),
+    )
+    .unwrap();
     std::fs::write(
         root.join("check_errors.php"),
         r#"<?php

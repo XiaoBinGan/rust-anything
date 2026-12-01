@@ -211,8 +211,9 @@ pub fn shadow(opts: &ShadowOptions) -> Result<ShadowOutcome> {
         }
     };
     let (_original_server, upstream) = original;
-    let scratch = app::temp_dir("shadow")?;
-    let files = http::snapshot_to(&repo, &http_config.fresh, &scratch.join("files"))?;
+    app::sweep_temp_dirs("shadow");
+    let scratch = Scratch(app::temp_dir("shadow")?);
+    let files = http::snapshot_to(&repo, &http_config.fresh, &scratch.0.join("files"))?;
     let sinks = sinks_for(config.effects.as_ref());
     let launch = Launch {
         args: &http_config.args,
@@ -258,6 +259,12 @@ pub fn shadow(opts: &ShadowOptions) -> Result<ShadowOutcome> {
                 let _ = client.write_all(
                     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 );
+                let failure = mismatch(&req, vec![unsent()]);
+                record(&outcome, &failure, &req)?;
+                if let Some(progress) = opts.progress {
+                    progress(Event::Mismatch(&failure));
+                }
+                outcome.mismatches.push(failure);
             }
             Ok((answer, raw)) => {
                 let _ = client.write_all(&raw);
@@ -284,9 +291,27 @@ pub fn shadow(opts: &ShadowOptions) -> Result<ShadowOutcome> {
         }
     }
     drop(build);
-    let _ = std::fs::remove_dir_all(&scratch);
+    drop(scratch);
     outcome.groups = crate::mismatch::replay_groups(&outcome.mismatches);
     Ok(outcome)
+}
+
+/// The shadow's own folder, removed when the shadow ends.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A request the original did not answer, so the build was not sent it either.
+fn unsent() -> Problem {
+    let mut problem = shape("original", At::new("no response"));
+    problem.detail =
+        "original (no response): the build was not sent this request, so its later answers can start from another state\n"
+            .to_string();
+    problem
 }
 
 fn mismatch(req: &Req, problems: Vec<Problem>) -> Failure {
@@ -458,6 +483,52 @@ mod tests {
         }
         assert!(written.contains("application/json"), "{written}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_build_that_does_not_start_leaves_no_scratch_folder() {
+        let repo = crate::app::temp_dir("shadow-start").unwrap();
+        let dir = crate::app::cases_dir(&repo);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(crate::app::CONFIG_FILE),
+            serde_json::json!({
+                "schema": "rust-anything/app-cases@1",
+                "name": "server",
+                "run": ["node", "server.js"],
+                "http": {},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let scratch = |pid: u32| {
+            let prefix = format!("rust-anything-app-shadow-{pid}-");
+            std::fs::read_dir(std::env::temp_dir())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                .count()
+        };
+        let err = shadow(&ShadowOptions {
+            repo: &repo,
+            build: "sh -c 'exit 3'",
+            listen: None,
+            upstream: Some("127.0.0.1:1"),
+            requests: Some(1),
+            timeout_secs: Some(1),
+            keep: false,
+            progress: None,
+        })
+        .err()
+        .map(|e| format!("{e:#}"));
+        let left = scratch(std::process::id());
+        let _ = std::fs::remove_dir_all(&repo);
+        assert!(
+            err.as_deref()
+                .is_some_and(|e| e.contains("starting the build")),
+            "{err:?}"
+        );
+        assert_eq!(left, 0, "the shadow's scratch folder was left behind");
     }
 
     #[test]

@@ -206,7 +206,7 @@ fn a_port_that_loops_on_an_unseen_input_fails_the_check_instead_of_hanging_gate(
                    Ok(a + b + c)\n}\n";
     let (repo, dir) = recorded("held-out-loop", looping);
     // The limit on the port's run is twelve case timeouts: two minutes by default, 12 s here.
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let out = common::cli()
         .args(["gate", "--json", "--held-out-seed", &SEED.to_string()])
         .arg(&dir)
         .env("RUST_ANYTHING_CASE_TIMEOUT", "1")
@@ -291,7 +291,7 @@ fn inputs_that_cannot_be_recorded_fail_instead_of_reading_as_a_pass() {
     };
 
     let before = std::fs::read(dir.join(harness::CASES)).unwrap();
-    let mut fuzz = std::process::Command::new(env!("CARGO_BIN_EXE_rust-anything"));
+    let mut fuzz = common::cli();
     fuzz.args(["fuzz", "--seed", "3", "--cases", "3"]).arg(&dir);
     case_timeout(&mut fuzz);
     let out = fuzz.output().unwrap();

@@ -33,6 +33,7 @@ runs:
           exit 1
         fi
         status=0
+        set -f
         for crate in $CRATES; do
           echo "::group::rust-anything gate $crate"
           rust-anything gate "$crate" || status=1

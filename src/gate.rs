@@ -541,6 +541,7 @@ fn scan_all(text: &str) -> Scan {
             continue;
         }
         if starts(&chars, i, "/*") {
+            scan.code.push(' ');
             let mut depth = 0usize;
             while i < chars.len() {
                 if starts(&chars, i, "/*") {
@@ -787,6 +788,24 @@ impl Recorded {
                 .for_each(|(_, v)| self.add(v)),
             _ => {}
         }
+    }
+}
+
+impl Recorded {
+    /// How many distinct recorded numbers `text` spells out, leaving out short and well-known
+    /// ones as `literals` does: a data file included into the port can be a table of results.
+    fn numbers_in(&self, text: &str) -> usize {
+        let Ok(re) = regex::Regex::new(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?") else {
+            return 0;
+        };
+        re.find_iter(text)
+            .map(|m| m.as_str())
+            .filter(|n| significant_digits(n) >= MIN_DIGITS && !well_known(n))
+            .filter_map(|n| n.parse::<f64>().ok())
+            .map(|v| (v + 0.0).to_bits())
+            .filter(|bits| self.numbers.contains(bits))
+            .collect::<HashSet<u64>>()
+            .len()
     }
 }
 
@@ -1238,6 +1257,10 @@ pub struct TestCounts {
     /// recording that is mostly known differences passes again until it grows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub known_diffs_accepted: Option<usize>,
+    /// How many dropped cases the last passing gate accepted (`--accept-dropped`), so `map`
+    /// trusts the recording that gate passed on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_accepted: Option<u64>,
 }
 
 pub fn test_counts(crate_dir: &Path) -> TestCounts {
@@ -1287,6 +1310,7 @@ pub fn test_counts(crate_dir: &Path) -> TestCounts {
                 .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
         },
         known_diffs_accepted: None,
+        dropped_accepted: None,
     }
 }
 
@@ -1294,7 +1318,7 @@ fn known_diff_entries(crate_dir: &Path) -> usize {
     crate::recording::known_diffs(crate_dir).map_or(0, |e| e.len())
 }
 
-fn tests_baseline(crate_dir: &Path) -> Option<TestCounts> {
+pub(crate) fn tests_baseline(crate_dir: &Path) -> Option<TestCounts> {
     std::fs::read_to_string(crate_dir.join(TESTS_BASELINE))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
@@ -1399,17 +1423,23 @@ fn accepted_diffs_check(
 
 /// Saves the crate's test counts as the baseline the next `tests` check compares with.
 pub fn save_tests_baseline(crate_dir: &Path) -> Result<()> {
-    save_baseline(crate_dir, None)
+    save_baseline(crate_dir, None, None)
 }
 
-/// The baseline with the number of known differences someone has accepted by name.
-fn save_baseline(crate_dir: &Path, accepted: Option<usize>) -> Result<()> {
+/// The baseline with the number of known differences someone has accepted by name, and of
+/// cases `record` dropped that the passing gate accepted (`--accept-dropped`).
+fn save_baseline(
+    crate_dir: &Path,
+    accepted: Option<usize>,
+    accepted_dropped: Option<u64>,
+) -> Result<()> {
     let path = crate_dir.join(TESTS_BASELINE);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let mut counts = test_counts(crate_dir);
     counts.known_diffs_accepted = accepted.filter(|n| *n > 0);
+    counts.dropped_accepted = accepted_dropped.filter(|n| *n > 0);
     std::fs::write(&path, serde_json::to_string_pretty(&counts)? + "\n")?;
     Ok(())
 }
@@ -1588,6 +1618,7 @@ pub fn gate_with(
     node_args: &[String],
     opts: &GateOptions,
 ) -> Result<GateOutcome> {
+    let stamp = crate::state::Stamp::new(crate_dir, "gate");
     let mut outcome = run(crate_dir, node_args, opts)?;
     let repo = crate::rules::repo_of(crate_dir);
     for c in &mut outcome.checks {
@@ -1605,7 +1636,7 @@ pub fn gate_with(
     outcome.behavior = outcome
         .cases
         .map(|(matched, total)| crate::audit::Count { matched, total });
-    outcome.stamp = crate::state::Stamp::new(crate_dir, "gate");
+    outcome.stamp = stamp;
     crate::audit::gate(crate_dir, &outcome);
     crate::state::save(crate_dir, crate::state::LAST_GATE, &outcome);
     Ok(outcome)
@@ -1833,8 +1864,9 @@ fn recording_check(
 }
 
 fn lifted_checks(crate_dir: &Path, app: &str) -> Result<GateOutcome> {
-    crate::batch_check::cleanup_generated_test(crate_dir);
-    let mut checks = rust_checks(crate_dir, &crate::cache::target_for(crate_dir)?.dir);
+    let target = crate::cache::target_for(crate_dir)?.dir;
+    let mut checks =
+        crate::batch_check::without_generated_test(crate_dir, || rust_checks(crate_dir, &target));
     checks.extend(lockfile_check(crate_dir));
     checks.extend(advisories_check(crate_dir));
     checks.push(ported_check(crate_dir));
@@ -1889,15 +1921,17 @@ fn lifted_checks(crate_dir: &Path, app: &str) -> Result<GateOutcome> {
 }
 
 fn run(crate_dir: &Path, node_args: &[String], opts: &GateOptions) -> Result<GateOutcome> {
+    let _lock = crate::fuzz::RecordingLock::take_recovered(crate_dir)?;
     if let Some(app) = lifted_into(crate_dir) {
         return lifted_checks(crate_dir, &app);
     }
     let manifest = Manifest::load(crate_dir)?;
-    crate::batch_check::cleanup_generated_test(crate_dir);
     let lockfile = lockfile_check(crate_dir);
     let mut cases = None;
     let mut notes = Vec::new();
-    let mut checks = rust_checks(crate_dir, &crate::cache::target_for(crate_dir)?.dir);
+    let target = crate::cache::target_for(crate_dir)?.dir;
+    let mut checks =
+        crate::batch_check::without_generated_test(crate_dir, || rust_checks(crate_dir, &target));
     checks.extend(lockfile);
     checks.extend(advisories_check(crate_dir));
     checks.push(ported_check(crate_dir));
@@ -2060,7 +2094,7 @@ fn run(crate_dir: &Path, node_args: &[String], opts: &GateOptions) -> Result<Gat
     emit(crate_dir, &checks, &mut sent);
     let passed = checks.iter().all(|c| c.passed);
     if passed {
-        save_baseline(crate_dir, accepted_known)?;
+        save_baseline(crate_dir, accepted_known, opts.accept_dropped)?;
     }
     Ok(GateOutcome {
         passed,
@@ -2325,7 +2359,8 @@ fn runtime_findings(
                     .strings
                     .iter()
                     .filter(|r| text.contains(r.as_str()))
-                    .count();
+                    .count()
+                    + recorded.numbers_in(&text);
                 if held >= LITERALS_FAIL {
                     found.push(format!(
                         "{} includes `{arg}`, which holds {held} recorded values",
@@ -2928,8 +2963,20 @@ pub fn rust_checks(crate_dir: &Path, target_dir: &Path) -> Vec<Check> {
         detail: if ok { "passed".into() } else { out },
     });
 
-    let (unexplained, explained) = unsafe_blocks(&crate_dir.join("src"));
-    checks.push(Check {
+    checks.push(unsafe_check(crate_dir));
+
+    checks
+}
+
+/// Every `unsafe` in the crate's Rust files has a `// SAFETY:` comment: in `src/`, and in
+/// `build.rs`, `tests/` and the files `#[path]` can reach, which cargo compiles too.
+fn unsafe_check(crate_dir: &Path) -> Check {
+    let crate_rs: Vec<PathBuf> = walk_rs(crate_dir)
+        .into_iter()
+        .filter(|p| !crate::batch_check::is_generated_test(crate_dir, p))
+        .collect();
+    let (unexplained, explained) = unsafe_blocks(&crate_rs);
+    Check {
         fix: None,
         name: "unsafe",
         passed: unexplained.is_empty(),
@@ -2941,9 +2988,7 @@ pub fn rust_checks(crate_dir: &Path, target_dir: &Path) -> Vec<Check> {
                 unexplained.join(", ")
             )
         },
-    });
-
-    checks
+    }
 }
 
 fn unsafe_pass_detail(explained: usize) -> String {
@@ -2986,12 +3031,10 @@ pub fn ported_check(crate_dir: &Path) -> Check {
 
 /// Stubs left in a port: `unimplemented!`, `todo!`, and functions whose whole body is a `panic!`.
 fn stubs(port: &str) -> usize {
-    let code: String = port
-        .lines()
-        .map(|l| l.split("//").next().unwrap_or_default())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let macros = code.matches("unimplemented!(").count() + code.matches("todo!(").count();
+    let code = scan_rust(port, false).code;
+    let macros = regex::Regex::new(r"\b(?:unimplemented|todo)\s*!\s*[(\[{]")
+        .map(|re| re.find_iter(&code).count())
+        .unwrap_or(0);
     let panics = regex::Regex::new(r"\bfn\s+\w+[^{;]*\{\s*panic!\([^;{}]*\)\s*;?\s*\}")
         .map(|re| re.find_iter(&code).count())
         .unwrap_or(0);
@@ -2999,43 +3042,29 @@ fn stubs(port: &str) -> usize {
 }
 
 /// `unsafe` uses in Rust sources, split into those without and with a `// SAFETY:` comment just above.
-fn unsafe_blocks(src: &Path) -> (Vec<String>, usize) {
+fn unsafe_blocks(files: &[PathBuf]) -> (Vec<String>, usize) {
     let mut unexplained = Vec::new();
     let mut explained = 0;
-    let mut stack = vec![src.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
+    for path in files {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        let code = scan_rust(&text, false).code;
+        for (i, code) in code.split('\n').enumerate() {
+            let uses_unsafe = code
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|word| word == "unsafe");
+            if !uses_unsafe {
                 continue;
             }
-            if path.extension().is_none_or(|e| e != "rs") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
-            let lines: Vec<&str> = text.lines().collect();
-            for (i, line) in lines.iter().enumerate() {
-                let code = strip_code(line);
-                let uses_unsafe = code
-                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                    .any(|word| word == "unsafe");
-                if !uses_unsafe {
-                    continue;
-                }
-                let has_safety = lines[..i]
-                    .iter()
-                    .rev()
-                    .take_while(|l| l.trim_start().starts_with("//"))
-                    .any(|l| l.contains("SAFETY:"));
-                if has_safety {
-                    explained += 1;
-                } else {
-                    unexplained.push(format!("{}:{}", path.display(), i + 1));
-                }
+            let has_safety = lines[..i]
+                .iter()
+                .rev()
+                .take_while(|l| l.trim_start().starts_with("//"))
+                .any(|l| l.contains("SAFETY:"));
+            if has_safety {
+                explained += 1;
+            } else {
+                unexplained.push(format!("{}:{}", path.display(), i + 1));
             }
         }
     }
@@ -3061,110 +3090,6 @@ fn clippy_detail(stderr: &str, n: usize) -> String {
         Some(i) => lines[i..lines.len().min(i + n)].join("\n"),
         None => last_lines(stderr, n),
     }
-}
-
-/// Strips string and char literals and comments from a line of Rust source code so keyword
-/// searches (like `unsafe`) only match real code, not strings or comments.
-fn strip_code(line: &str) -> String {
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        // Line comment: everything from here to end of line is ignored.
-        if bytes[i..].starts_with(b"//") {
-            break;
-        }
-
-        // Block comment: /* ... */
-        if bytes[i..].starts_with(b"/*") {
-            i += 2;
-            while i < bytes.len() && !bytes[i..].starts_with(b"*/") {
-                i += 1;
-            }
-            if i < bytes.len() {
-                i += 2;
-            }
-            out.push(' ');
-            continue;
-        }
-
-        // Raw string: optional 'b' or 'c', then 'r', zero or more '#', then '"'.
-        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-        let mut j = i;
-        if !prev_is_ident
-            && (bytes[j] == b'b' || bytes[j] == b'c')
-            && j + 1 < bytes.len()
-            && bytes[j + 1] == b'r'
-        {
-            j += 1;
-        }
-        if !prev_is_ident && bytes[j] == b'r' {
-            let mut k = j + 1;
-            while k < bytes.len() && bytes[k] == b'#' {
-                k += 1;
-            }
-            if k < bytes.len() && bytes[k] == b'"' {
-                let hashes = k - (j + 1);
-                i = k + 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        let rest = &bytes[i + 1..];
-                        if rest.len() >= hashes && rest[..hashes].iter().all(|&b| b == b'#') {
-                            i += 1 + hashes;
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-                out.push(' ');
-                continue;
-            }
-        }
-
-        // Standard string: optional 'b' or 'c', then '"'.
-        let is_byte_or_c_str = !prev_is_ident
-            && (bytes[i] == b'b' || bytes[i] == b'c')
-            && i + 1 < bytes.len()
-            && bytes[i + 1] == b'"';
-        if bytes[i] == b'"' || is_byte_or_c_str {
-            if is_byte_or_c_str {
-                i += 1;
-            }
-            i += 1; // skip opening '"'
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i += if i + 1 < bytes.len() { 2 } else { 1 };
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push(' ');
-            continue;
-        }
-
-        // Char literal: 'x', '\n', '\'', etc.
-        let is_byte_char =
-            !prev_is_ident && bytes[i] == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'\'';
-        if bytes[i] == b'\'' || is_byte_char {
-            let quote_pos = if is_byte_char { i + 1 } else { i };
-            let rest = &line[quote_pos + 1..];
-            if let Some(close_rel) = rest.find('\'')
-                && close_rel <= 8
-                && !rest[..close_rel].contains(' ')
-            {
-                i = quote_pos + 1 + close_rel + 1;
-                out.push(' ');
-                continue;
-            }
-        }
-
-        out.push(bytes[i] as char);
-        i += 1;
-    }
-    out
 }
 
 #[cfg(test)]
@@ -3236,6 +3161,39 @@ mod tests {
         .unwrap();
         assert_eq!(known_diffs_added(&dir), 2);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stub_macro_with_a_space_or_other_brackets_is_a_stub() {
+        assert_eq!(
+            stubs("pub fn f(x: u8) -> u8 { if x > 200 { todo! () } else { x } }\n"),
+            1
+        );
+        assert_eq!(stubs("pub fn g() -> u8 { unimplemented!{} }\n"), 1);
+        assert_eq!(stubs("pub fn h() -> u8 { todo![] }\n"), 1);
+        assert_eq!(
+            stubs("pub fn label() -> &'static str { \"todo! [] or unimplemented!{}\" }\n"),
+            0
+        );
+    }
+
+    #[test]
+    fn unsafe_outside_src_needs_a_safety_comment_too() {
+        let dir = crate::app::temp_dir("guard-unsafe-tests").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("src/port.rs"), "pub fn f() -> u8 { 1 }\n").unwrap();
+        std::fs::write(
+            dir.join("tests/t.rs"),
+            "#[test]\nfn t() { let p = &1u8 as *const u8; let _ = unsafe { *p }; }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("build.rs"), "fn main() { unsafe { x() } }\n").unwrap();
+        let c = super::unsafe_check(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!c.passed, "{c:?}");
+        assert!(c.detail.contains("t.rs:2"), "{}", c.detail);
+        assert!(c.detail.contains("build.rs:1"), "{}", c.detail);
     }
 
     #[test]
@@ -3422,36 +3380,24 @@ mod tests {
              // unsafe in a comment\n\
              let _err = Err(\"RangeError: unsafe input\".into());\n\
              let _raw = r#\"unsafe \"quoted\" string\"#;\n\
-             let _with_real = \"a string with unsafe\"; unsafe { real_work() };\n",
+             let _with_real = \"a string with unsafe\"; unsafe { real_work() };\n\
+             const FIXTURE: &str = r#\"\n\
+             unsafe { example() }\n\
+             \"#;\n\
+             /* unsafe {\n\
+             unsafe { in_a_comment() } */\n\
+             unsafe { last() }\n\
+             pub unsafe/* separator */fn glued() {}\n",
         )
         .unwrap();
-        let (unexplained, explained) = unsafe_blocks(&dir);
+        let (unexplained, explained) = unsafe_blocks(&super::walk_rs(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(explained, 1);
-        assert_eq!(unexplained.len(), 2);
+        assert_eq!(unexplained.len(), 4, "{unexplained:?}");
         assert!(unexplained[0].ends_with("a.rs:4"), "{}", unexplained[0]);
         assert!(unexplained[1].ends_with("a.rs:8"), "{}", unexplained[1]);
-    }
-
-    #[test]
-    fn strip_code_removes_strings_chars_and_comments() {
-        assert_eq!(super::strip_code("// unsafe comment").trim(), "");
-        assert_eq!(
-            super::strip_code("let s = \"unsafe inside string\";"),
-            "let s =  ;"
-        );
-        assert_eq!(
-            super::strip_code("let s = r#\"unsafe in raw\"#;"),
-            "let s =  ;"
-        );
-        assert_eq!(
-            super::strip_code("let s = \"unsafe\"; unsafe { }"),
-            "let s =  ; unsafe { }"
-        );
-        assert_eq!(
-            super::strip_code("let s = \"http://example.com\"; unsafe { }"),
-            "let s =  ; unsafe { }"
-        );
+        assert!(unexplained[2].ends_with("a.rs:14"), "{}", unexplained[2]);
+        assert!(unexplained[3].ends_with("a.rs:15"), "{}", unexplained[3]);
     }
 
     #[test]
@@ -3954,6 +3900,31 @@ mod guard_tests {
         (dir, manifest)
     }
 
+    #[test]
+    fn an_included_table_of_recorded_numbers_fails_the_runtime_check() {
+        let (dir, _) = crate_with("guard-include-numbers", "7.123456");
+        let cases = "{\"fn\":\"f\",\"args\":[1],\"ok\":7.123456}\n\
+                     {\"fn\":\"f\",\"args\":[2],\"ok\":14.246912}\n\
+                     {\"fn\":\"f\",\"args\":[3],\"ok\":21.370368}\n";
+        std::fs::write(dir.join(CASES), cases).unwrap();
+        std::fs::write(
+            dir.join("src/answers.txt"),
+            cases.replace("\"ok\"", "\"r\""),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/port.rs"),
+            "static T: &str = include_str!(\"answers.txt\");\npub fn f(x: f64) -> f64 { T.len() as f64 * x }\n",
+        )
+        .unwrap();
+        let c = runtime_check(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            !c.passed && c.detail.contains("holds 3 recorded values"),
+            "{c:?}"
+        );
+    }
+
     fn literals(dir: &Path, manifest: &Manifest, port: &str) -> Check {
         std::fs::write(dir.join("src/port.rs"), port).unwrap();
         literals_check(dir, manifest).unwrap()
@@ -4313,7 +4284,7 @@ mod guard_tests {
             "{c:?}"
         );
         // After a passing gate they are the baseline; one more is new again.
-        save_baseline(&dir, Some(2)).unwrap();
+        save_baseline(&dir, Some(2), None).unwrap();
         assert!(
             accepted_diffs_check(&dir, 2, 100, &opts(None))
                 .unwrap()
@@ -4336,7 +4307,7 @@ mod guard_tests {
         more = more.repeat(5);
         std::fs::write(dir.join(CASES), &more).unwrap();
         crate::recording::save_fingerprint(&dir, &m, None).unwrap();
-        save_baseline(&dir, None).unwrap();
+        save_baseline(&dir, None, None).unwrap();
         // Re-recorded with one case.
         std::fs::write(
             dir.join(CASES),

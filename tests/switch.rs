@@ -178,10 +178,9 @@ fn enabling_a_unit_that_is_already_on_says_so_and_the_log_does_not_show_a_second
         "def dedupe(names, limit):\n    return []\n",
     )
     .unwrap();
-    let bin = env!("CARGO_BIN_EXE_rust-anything");
     // `--force` skips the build and the diff: only the switch itself is under test.
     let enable_it = || {
-        let mut cmd = Command::new(bin);
+        let mut cmd = common::cli();
         cmd.args(["enable", "--force"]).arg(&crate_dir);
         run(&mut cmd)
     };
@@ -197,12 +196,47 @@ fn enabling_a_unit_that_is_already_on_says_so_and_the_log_does_not_show_a_second
     assert!(!second.contains("On: "), "{second}");
     assert_eq!(std::fs::read(root.join("fuzzy.py")).unwrap(), written);
 
-    let mut cmd = Command::new(bin);
+    let mut cmd = common::cli();
     cmd.args(["log"]).arg(&root);
     let log = run(&mut cmd);
     assert!(log.contains("switched on, FORCED"), "{log}");
     assert!(log.contains("switched on (it was already on)"), "{log}");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_mcp_enable_tool_waits_for_the_recording_lock() {
+    if common::python().is_none() {
+        return;
+    }
+    let root = scratch("mcp-enable-lock", "go-fuzzy");
+    let crate_dir = bridged(&root, "fuzzy.py", "dedupe-rs", &["levenshtein"]);
+    stand_in_python(&crate_dir, "dedupe_rs", &["dedupe"]);
+    let lock = rust_anything::fuzz::RecordingLock::take(&crate_dir).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dir = crate_dir.clone();
+    let call = std::thread::spawn(move || {
+        let response = rust_anything::mcp::handle(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "enable", "arguments": { "crate": dir, "force": true } },
+        }));
+        tx.send(response).unwrap();
+    });
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(500))
+            .is_err(),
+        "enable ran while another run held the recording"
+    );
+    drop(lock);
+    let response = rx
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .unwrap()
+        .unwrap();
+    call.join().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(response["result"]["isError"], false, "{response}");
 }
 
 #[test]
@@ -331,7 +365,14 @@ fn two_crates_with_one_name_keep_their_own_library() {
             .status()
             .unwrap();
         assert!(status.success());
-        let own = cache::publish(&target, dir, "same_rs", &target.dir.join("release")).unwrap();
+        let own = cache::publish(
+            &target,
+            dir,
+            "same_rs",
+            &target.dir.join("release"),
+            std::time::SystemTime::now(),
+        )
+        .unwrap();
         let lib = ["libsame_rs.so", "libsame_rs.dylib", "same_rs.dll"]
             .iter()
             .map(|n| own.join(n))
@@ -356,11 +397,13 @@ fn two_crates_with_one_name_keep_their_own_library() {
 
 #[test]
 fn go_takes_the_root_as_profile_does() {
-    let bin = env!("CARGO_BIN_EXE_rust-anything");
+    let cwd = common::Scratch::new(
+        std::env::temp_dir().join(format!("rust-anything-go-args-{}", std::process::id())),
+    );
     let parse = |args: &[&str]| {
-        let out = Command::new(bin)
+        let out = common::cli()
             .args(args)
-            .current_dir(std::env::temp_dir())
+            .current_dir(&*cwd)
             .output()
             .unwrap();
         String::from_utf8_lossy(&out.stderr).into_owned()
@@ -451,12 +494,11 @@ fn disable_after_enable_only_reports_only_what_was_on() {
     stand_in_node(&crate_dir, &["count", "words", "rangeOf"]);
     let file = root.join("packages/a/src/util.ts");
     let before = std::fs::read(&file).unwrap();
-    let bin = env!("CARGO_BIN_EXE_rust-anything");
 
     let on = enable::enable_only(&crate_dir, Some(&["count".into()]), &[]).unwrap();
     assert_eq!(on.functions, ["count"]);
 
-    let mut cmd = Command::new(bin);
+    let mut cmd = common::cli();
     cmd.args(["disable"]).arg(&crate_dir);
     let printed = run(&mut cmd);
     assert!(
@@ -468,7 +510,7 @@ fn disable_after_enable_only_reports_only_what_was_on() {
 
     // The JSON form reports the same list.
     enable::enable_only(&crate_dir, Some(&["count".into()]), &[]).unwrap();
-    let mut cmd = Command::new(bin);
+    let mut cmd = common::cli();
     cmd.args(["disable", "--json"]).arg(&crate_dir);
     let printed = run(&mut cmd);
     let json: serde_json::Value = serde_json::from_str(&printed).unwrap();
@@ -657,14 +699,13 @@ fn enable_on_a_go_crate_says_use_the_shadow_module_before_any_build() {
         rust_anything::lang::Lang::Go
     );
 
-    let bin = env!("CARGO_BIN_EXE_rust-anything");
     for extra in [
         Vec::new(),
         vec!["--force"],
         vec!["--only", "Slugify"],
         vec!["--partial"],
     ] {
-        let out = Command::new(bin)
+        let out = common::cli()
             .args(["enable"])
             .arg(&dir)
             .args(&extra)
@@ -955,7 +996,7 @@ fn recorded_unit(name: &str) -> (PathBuf, PathBuf) {
 }
 
 fn enable_cli(crate_dir: &Path, extra: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    common::cli()
         .arg("enable")
         .arg(crate_dir)
         .args(extra)
@@ -993,11 +1034,7 @@ fn enable_checks_the_recording_before_it_edits_a_source_file() {
     );
     assert!(stdout.contains("FORCED past a failing check"), "{stdout}");
     assert!(stdout.contains("comparison: exact"), "{stdout}");
-    let log = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
-        .arg("log")
-        .arg(&root)
-        .output()
-        .unwrap();
+    let log = common::cli().arg("log").arg(&root).output().unwrap();
     let log = String::from_utf8_lossy(&log.stdout).into_owned();
     assert!(log.contains("note: FORCED past a failing check"), "{log}");
     std::fs::remove_dir_all(root).unwrap();

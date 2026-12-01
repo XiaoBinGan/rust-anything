@@ -155,19 +155,20 @@ export default defineMiddleware(async (c, next) => {
     'Rust Anything'
   const descMatch = head.match(/<meta[^>]*name="description"[^>]*content="([^"]*)"/i)
   const description = descMatch ? decode(descMatch[1]) : DESCRIPTION
+  const found = res.status < 400
   const tags = [
     descMatch ? '' : `<meta name="description" content="${escapeAttr(description)}">`,
     `<meta property="og:title" content="${escapeAttr(title)}">`,
     `<meta property="og:description" content="${escapeAttr(description)}">`,
     `<meta name="twitter:title" content="${escapeAttr(title)}">`,
     `<meta name="twitter:description" content="${escapeAttr(description)}">`,
-    `<meta property="og:url" content="${SITE_ORIGIN}${path}">`,
-    `<link rel="canonical" href="${SITE_ORIGIN}${path}">`,
+    found ? `<meta property="og:url" content="${SITE_ORIGIN}${path}">` : '',
+    found ? `<link rel="canonical" href="${SITE_ORIGIN}${path}">` : '',
     `<link rel="alternate" type="text/plain" title="llms.txt" href="${SITE_ORIGIN}/llms.txt">`,
-    structuredData(path, title, description),
+    found ? structuredData(path, title, description) : '',
   ].join('')
   const info = localeInfo(localeOf(path))
   const htmlOpen = `<html lang="${info.lang}"${'rtl' in info && info.rtl ? ' dir="rtl"' : ''}`
-  const alternates = stripLocale(path) === '/about' ? '' : LOCALE_LINKS(stripLocale(path))
+  const alternates = !found || stripLocale(path) === '/about' ? '' : LOCALE_LINKS(stripLocale(path))
   rebuild((html.slice(0, headEnd) + tags + alternates + html.slice(headEnd)).replace(/<html lang="en"/, htmlOpen))
 })

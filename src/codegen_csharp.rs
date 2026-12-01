@@ -101,7 +101,7 @@ fn codec(class: &str, visibility: &str) -> String {
         .replace("__VISIBILITY__", visibility)
 }
 
-pub fn wrapper(m: &Manifest) -> String {
+pub fn wrapper(m: &Manifest, api: &crate::codegen::PortApi) -> String {
     let native = native_class(m);
     let codec_name = codec_class(m);
     let mut out = format!(
@@ -190,14 +190,12 @@ pub fn wrapper(m: &Manifest) -> String {
                 "var fx = {n}.Effects(\"{}\", {array});\n    var after = fx.GetProperty(\"after\");\n",
                 f.name
             );
-            for (i, name) in f.mutates.iter().enumerate() {
-                let Some(p) = f.params.iter().find(|p| &p.name == name) else {
-                    continue;
-                };
+            for (i, p) in crate::codegen::changed_params(f, api) {
                 let ty = p.native_type.as_deref().unwrap_or("object");
                 let _ = writeln!(
                     body,
-                    "    {n}.WriteBack({name}, {n}.Convert<{ty}>(after[{i}]));"
+                    "    {n}.WriteBack({name}, {n}.Convert<{ty}>(after[{i}]));",
+                    name = p.name
                 );
             }
             body.push_str(&format!(
@@ -1055,6 +1053,71 @@ mod tests {
                 r#"<PackageReference Include="Newtonsoft.Json" Version="13.0.3" />"#,
                 r#"<PackageReference Include="Serilog"><Version>4.0.0</Version></PackageReference>"#,
             ]
+        );
+    }
+
+    #[test]
+    fn effects_read_each_changed_argument_at_its_place_among_the_ports_mut_parameters() {
+        let param = |name: &str| crate::ts::exports::Param {
+            name: name.into(),
+            native_type: Some("int[]".into()),
+            ..Default::default()
+        };
+        let m = Manifest {
+            schema: String::new(),
+            root: std::path::PathBuf::new(),
+            root_written: None,
+            unit: "Fill.cs".into(),
+            language: crate::lang::Lang::Csharp,
+            kind: crate::bridge::Kind::Ffi,
+            crate_name: "fill-rs".into(),
+            exports: vec![ExportedFn {
+                name: "Fill".into(),
+                prototype: Some("Arrays.Fill(int[] a, int[] b)".into()),
+                params: vec![param("a"), param("b")],
+                mutates: vec!["b".into(), "gone".into(), "a".into()],
+                ..Default::default()
+            }],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            end_state: None,
+        };
+        let cs = wrapper(&m, &Default::default());
+        let a = cs.find("WriteBack(a,").unwrap();
+        let b = cs.find("WriteBack(b,").unwrap();
+        assert!(
+            cs[a..].lines().next().unwrap().ends_with("(after[0]));"),
+            "{cs}"
+        );
+        assert!(
+            cs[b..].lines().next().unwrap().ends_with("(after[1]));"),
+            "{cs}"
+        );
+
+        let api = crate::codegen::PortApi {
+            functions: vec![crate::codegen::PortFn {
+                js_name: "Fill".into(),
+                rust_name: "fill".into(),
+                params: vec![
+                    ("a".into(), "Vec<i64>".into()),
+                    ("b".into(), "&mut Vec<i64>".into()),
+                ],
+                ret: "()".into(),
+                fallible: false,
+                is_async: false,
+            }],
+            ..Default::default()
+        };
+        let cs = wrapper(&m, &api);
+        assert!(!cs.contains("WriteBack(a,"), "{cs}");
+        let b = cs.find("WriteBack(b,").unwrap();
+        assert!(
+            cs[b..].lines().next().unwrap().ends_with("(after[0]));"),
+            "{cs}"
         );
     }
 }

@@ -173,12 +173,6 @@ fn copy_tree_depth(from: &Path, to: &Path, depth: usize) -> Result<()> {
     Ok(())
 }
 
-/// Copies the `fresh` paths from the repository into `http/files/`, replacing the last snapshot.
-fn snapshot(repo: &Path, fresh: &[String]) -> Result<Option<PathBuf>> {
-    let dir = app::cases_dir(repo).join(HTTP_DIR).join(FILES_DIR);
-    snapshot_to(repo, fresh, &dir)
-}
-
 /// Copies the `fresh` paths from the repository into `dir`, replacing the last snapshot.
 pub(crate) fn snapshot_to(repo: &Path, fresh: &[String], dir: &Path) -> Result<Option<PathBuf>> {
     if fresh.is_empty() {
@@ -614,7 +608,8 @@ fn wait_ready(addr: SocketAddr, request: &str, deadline: Option<Instant>) -> Res
         match send(addr, &probe, timeout, deadline) {
             Ok(resp) if resp.status < 300 => return Ok(()),
             Ok(resp) => last = format!("status {}", resp.status),
-            Err(e) => last = format!("{e:#}"),
+            Err(e) if !last.starts_with("status ") => last = format!("{e:#}"),
+            Err(_) => {}
         }
         if deadline.is_some_and(|d| Instant::now() > d) {
             bail!("`{request}` did not answer 2xx within the wait ({last})");
@@ -626,6 +621,11 @@ fn wait_ready(addr: SocketAddr, request: &str, deadline: Option<Instant>) -> Res
 fn send(addr: SocketAddr, req: &Req, timeout: Duration, deadline: Option<Instant>) -> Result<Resp> {
     let mut stream = connect(addr, req, &addr.to_string(), timeout)?;
     read_response(&mut stream, req.method == "HEAD", deadline)
+}
+
+/// `send`, with `timeout` for the whole exchange as well as for each read.
+fn send_within(addr: SocketAddr, req: &Req, timeout: Duration) -> Result<Resp> {
+    send(addr, req, timeout, Instant::now().checked_add(timeout))
 }
 
 /// Reads through to `inner` and keeps every byte read.
@@ -660,12 +660,13 @@ pub(crate) fn exchange(addr: SocketAddr, req: &Req, timeout: Duration) -> Result
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("host"))
         .map_or_else(|| addr.to_string(), |(_, v)| v.clone());
+    let deadline = Instant::now().checked_add(timeout);
     let stream = connect(addr, req, &host, timeout)?;
     let mut tee = Tee {
         inner: stream,
         seen: Vec::new(),
     };
-    let resp = read_response(&mut tee, req.method == "HEAD", None)?;
+    let resp = read_response(&mut tee, req.method == "HEAD", deadline)?;
     Ok((resp, tee.seen))
 }
 
@@ -839,11 +840,16 @@ impl Server {
         // than panicking after the child is already running.
         let deadline = Instant::now().checked_add(launch.ready);
         let addr = loop {
-            let failure = if let Some(status) = child.try_wait()? {
-                Some(format!("exited ({status}) before listening"))
+            let exited = |child: &mut Child| match child.try_wait() {
+                Ok(Some(status)) => Some(format!("exited ({status}) before listening")),
+                Ok(None) => None,
+                Err(e) => Some(format!("could not be waited for ({e})")),
+            };
+            let failure = if let Some(failure) = exited(&mut child) {
+                Some(failure)
             } else if let Some(addr) = listening(port, Duration::from_millis(200)) {
-                if let Some(status) = child.try_wait()? {
-                    Some(format!("exited ({status}) before listening"))
+                if let Some(failure) = exited(&mut child) {
+                    Some(failure)
                 } else {
                     break addr;
                 }
@@ -853,8 +859,7 @@ impl Server {
                 None
             };
             if let Some(failure) = failure {
-                let _ = child.kill();
-                let _ = child.wait();
+                end(&mut child);
                 let stderr = std::fs::read_to_string(dir.join("stderr")).unwrap_or_default();
                 let tail: Vec<&str> = stderr.lines().rev().take(15).collect();
                 let tail: Vec<&str> = tail.into_iter().rev().collect();
@@ -882,23 +887,7 @@ impl Server {
                     }
                 }
                 Err(e) => {
-                    // The whole tree, as `stop` does: a shell or launcher may hold the server.
-                    #[cfg(unix)]
-                    end_tree(
-                        child.id(),
-                        Duration::from_secs(5),
-                        processes,
-                        |signal, pids| {
-                            let _ = Command::new("kill")
-                                .arg(signal)
-                                .arg("--")
-                                .args(pids.iter().map(u32::to_string))
-                                .stderr(Stdio::null())
-                                .status();
-                        },
-                    );
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    end(&mut child);
                     let _ = std::fs::remove_dir_all(&dir);
                     return Err(e);
                 }
@@ -933,38 +922,46 @@ impl Server {
             return;
         }
         self.stopped = true;
-        // The whole process tree: the real server can be a grandchild (`npm start`, `sh -c`).
-        // The server stays in our process group, so a Ctrl-C in the terminal still reaches it.
-        #[cfg(unix)]
-        {
-            // The one we started is reaped only below, so its pid cannot go to another process
-            // while `end_tree` may still signal it.
-            end_tree(
-                self.child.id(),
-                Duration::from_secs(5),
-                processes,
-                |signal, pids| {
-                    let _ = Command::new("kill")
-                        .arg(signal)
-                        .arg("--")
-                        .args(pids.iter().map(u32::to_string))
-                        .stderr(Stdio::null())
-                        .status();
-                },
-            );
-        }
-        #[cfg(windows)]
-        {
-            let _ = Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &self.child.id().to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        end(&mut self.child);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Ends `child` and the processes below it, then reaps it. The whole process tree: the real
+/// server can be a grandchild (`npm start`, `sh -c`). The server stays in our process group, so a
+/// Ctrl-C in the terminal still reaches it.
+fn end(child: &mut Child) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        // The one we started is reaped only below, so its pid cannot go to another process
+        // while `end_tree` may still signal it.
+        end_tree(
+            child.id(),
+            Duration::from_secs(5),
+            processes,
+            |signal, pids| {
+                let _ = Command::new("kill")
+                    .arg(signal)
+                    .arg("--")
+                    .args(pids.iter().map(u32::to_string))
+                    .stderr(Stdio::null())
+                    .status();
+            },
+        );
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl Drop for Server {
@@ -1182,7 +1179,7 @@ fn run_all(
     let mut out = Vec::new();
     for req in reqs {
         let before = server.fallbacks().unwrap_or(0);
-        let resp = send(server.addr, req, timeout, None).map_err(|e| format!("{e:#}"));
+        let resp = send_within(server.addr, req, timeout).map_err(|e| format!("{e:#}"));
         if let Some(pace) = launch.pace {
             std::thread::sleep(pace);
         }
@@ -1935,6 +1932,7 @@ pub(crate) fn record(
     config: &Config,
     norm: &Normalizers,
     opts: &RecordOptions,
+    files: Option<&Path>,
 ) -> Result<RecordOutcome> {
     let skipped_lines = std::cell::RefCell::new(Vec::new());
     let examples = app::scan_examples(repo, |line, doc_dir| {
@@ -2020,10 +2018,9 @@ pub(crate) fn record(
     let fixed = config.http.as_ref().and_then(|h| h.port);
     let reqs: Vec<&Req> = planned.iter().map(|(_, r)| r).collect();
     let http = config.http.clone().unwrap_or_default();
-    let files = snapshot(repo, &http.fresh)?;
     let launch = Launch {
         args: &http.args,
-        files: files.as_deref(),
+        files,
         pace: http.pace_ms.map(Duration::from_millis),
         effects: config.effects.as_ref(),
         ready: ready_timeout(&http),
@@ -2034,7 +2031,6 @@ pub(crate) fn record(
     let two = run_all(&config.run, &launch, repo, fixed, &reqs, timeout)?;
 
     let dir = app::cases_dir(repo).join(HTTP_DIR);
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut outcome = RecordOutcome {
         dir: dir.clone(),
         run: config.run.clone(),
@@ -2047,12 +2043,30 @@ pub(crate) fn record(
         noisy: Vec::new(),
         noise: Vec::new(),
         unstable: Vec::new(),
+        same_failure: None,
         timed_out: Vec::new(),
         recorded: Vec::new(),
         skipped_examples: skipped_lines,
         stale: Vec::new(),
         kept: Vec::new(),
     };
+    struct Settled<'a> {
+        name: &'a String,
+        req: &'a Req,
+        status: u16,
+        unstable: bool,
+        body: Vec<u8>,
+        body_noise: Option<app::NoiseKind>,
+        binary: bool,
+        headers: BTreeMap<String, String>,
+        header_noisy: bool,
+        optional: Vec<String>,
+        fx: Option<Vec<u8>>,
+        fx_noise: Option<app::NoiseKind>,
+    }
+    let mut settled = Vec::new();
+    let mut literal = Vec::new();
+    let mut leaked = Vec::new();
     for (((name, req), (a, _, fx_a)), (b, _, fx_b)) in planned.iter().zip(one).zip(two) {
         let (Ok(a), Ok(b)) = (a, b) else {
             outcome.timed_out.push(name.clone());
@@ -2070,16 +2084,96 @@ pub(crate) fn record(
         }
         let (body, body_noise, binary) = app::settle_text(norm, &a.body, &b.body);
         let (headers, header_noisy, optional) = settle_headers(norm, &a.headers, &b.headers);
-        write_case(
-            &dir, name, req, a.status, &headers, &optional, &body, binary,
-        )?;
-        let effects_file = dir.join(format!("{name}.{}", crate::effects::EXT));
-        let _ = std::fs::remove_file(&effects_file);
+        let mut fx = None;
         let mut fx_noise = None;
         if let (Some(fa), Some(fb)) = (&fx_a, &fx_b) {
-            let (fx, noise, _) = app::settle_text(norm, fa, fb);
-            std::fs::write(&effects_file, fx)?;
+            let (settled_fx, noise, _) = app::settle_text(norm, fa, fb);
+            fx = Some(settled_fx);
             fx_noise = noise;
+        }
+        let wild = |bytes: &[u8]| app::has_wildcard_text(&String::from_utf8_lossy(bytes));
+        let varied =
+            |noise: Option<app::NoiseKind>| noise.is_some_and(|k| k != app::NoiseKind::Order);
+        if varied(body_noise) && (wild(&a.body) || wild(&b.body)) {
+            literal.push(format!("{name} (body)"));
+        }
+        let wild_header = a.headers.iter().any(|(k, va)| {
+            !never_compared(k)
+                && !PRESENCE_HEADERS.contains(&k.as_str())
+                && b.headers.get(k).is_some_and(|vb| {
+                    let (va, vb) = (norm.apply(va), norm.apply(vb));
+                    va != vb && (app::has_wildcard_text(&va) || app::has_wildcard_text(&vb))
+                })
+        });
+        if wild_header {
+            literal.push(format!("{name} (headers)"));
+        }
+        if varied(fx_noise)
+            && [&fx_a, &fx_b]
+                .iter()
+                .any(|f| f.as_deref().is_some_and(wild))
+        {
+            literal.push(format!("{name} ({})", crate::effects::EXT));
+        }
+        let mut texts = vec![
+            body.clone(),
+            req.path.clone().into_bytes(),
+            req.body_bytes().ok().flatten().unwrap_or_default(),
+        ];
+        texts.extend(headers.values().map(|v| v.clone().into_bytes()));
+        texts.extend(req.headers.values().map(|v| v.clone().into_bytes()));
+        texts.extend(fx.clone());
+        leaked.extend(
+            app::leaked_values(&texts, std::iter::empty())
+                .into_iter()
+                .map(|var| format!("{name} (${var})")),
+        );
+        settled.push(Settled {
+            name,
+            req,
+            status: a.status,
+            unstable: a.status != b.status || (binary && body_noise.is_some()),
+            body,
+            body_noise,
+            binary,
+            headers,
+            header_noisy,
+            optional,
+            fx,
+            fx_noise,
+        });
+    }
+    ensure!(
+        literal.is_empty(),
+        "the original prints `[..]` or a `...` line itself in {}, and its two runs also differ there: the recording would read that text as a wildcard. Make the runs agree (`--normalize name=regex` for the part that changes) and record again",
+        literal.join(", ")
+    );
+    ensure!(
+        leaked.is_empty(),
+        "the recording holds the value of an environment variable whose name says it is a secret, in {}: it would be committed with the cases. Record with `env -u NAME` for each variable named, or change the inputs. Nothing was written",
+        leaked.join(", ")
+    );
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    for Settled {
+        name,
+        req,
+        status,
+        unstable,
+        body,
+        body_noise,
+        binary,
+        headers,
+        header_noisy,
+        optional,
+        fx,
+        fx_noise,
+    } in settled
+    {
+        write_case(&dir, name, req, status, &headers, &optional, &body, binary)?;
+        let effects_file = dir.join(format!("{name}.{}", crate::effects::EXT));
+        let _ = std::fs::remove_file(&effects_file);
+        if let Some(fx) = &fx {
+            std::fs::write(&effects_file, fx)?;
         }
         outcome.cases += 1;
         outcome.recorded.push(name.clone());
@@ -2099,7 +2193,7 @@ pub(crate) fn record(
                 });
             }
         }
-        if a.status != b.status || (binary && body_noise.is_some()) {
+        if unstable {
             outcome.unstable.push(name.clone());
         }
     }
@@ -3761,6 +3855,94 @@ mod tests {
         assert!(err.downcast_ref::<PortInUse>().is_none(), "{err:#}");
         assert!(format!("{err:#}").contains("empty command"), "{err:#}");
         assert_eq!(picks, 2, "the busy port, then one retry");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_does_not_listen_in_time_is_stopped_with_its_children() {
+        let dir = app::temp_dir("late-server").unwrap();
+        let pid_file = dir.join("pid");
+        let launch = Launch {
+            args: &[],
+            files: None,
+            pace: None,
+            effects: None,
+            ready: Duration::from_secs(1),
+            ready_request: None,
+            sandbox: false,
+        };
+        let command = [
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("sleep 30 & echo $! > '{}'; wait", pid_file.display()),
+        ];
+        let err = Server::start(&command, &launch, &dir, 0)
+            .err()
+            .expect("nothing listens on port 0");
+        let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        let pid = pid.trim();
+        let stat = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap();
+        if !stat.is_empty() {
+            let _ = Command::new("kill").args(["-9", pid]).status();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(format!("{err:#}").contains("did not listen"), "{err:#}");
+        assert!(!pid.is_empty(), "the server's child never started");
+        assert!(
+            stat.is_empty() || stat.starts_with('Z'),
+            "the server's child {pid} outlived the failed start ({stat})"
+        );
+    }
+
+    fn endless_events() -> (SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let Ok((mut client, _)) = listener.accept() else {
+                return;
+            };
+            let mut head = [0u8; 1024];
+            let _ = client.read(&mut head);
+            let _ = client.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+            );
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(20)
+                && client.write_all(b"6\r\nping\n\n\r\n").is_ok()
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        (addr, server)
+    }
+
+    #[test]
+    fn a_streaming_answer_ends_at_the_timeout_for_the_whole_exchange() {
+        let req = Req {
+            method: "GET".to_string(),
+            path: "/events".to_string(),
+            headers: BTreeMap::new(),
+            body: None,
+            body_base64: None,
+            body_file: None,
+        };
+        for exchange_it in [true, false] {
+            let (addr, server) = endless_events();
+            let start = Instant::now();
+            let failed = if exchange_it {
+                exchange(addr, &req, Duration::from_millis(500)).is_err()
+            } else {
+                send_within(addr, &req, Duration::from_millis(500)).is_err()
+            };
+            let took = start.elapsed();
+            drop(server);
+            assert!(failed, "an endless answer is no answer");
+            assert!(took < Duration::from_secs(5), "took {took:?}");
+        }
     }
 
     #[test]

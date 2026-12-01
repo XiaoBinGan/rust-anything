@@ -472,9 +472,7 @@ fn own_header(root: &Path, unit: &str) -> Option<(String, String)> {
 /// change: it is marked `caution` and left out of `start_here`.
 fn check_bridgeable(root: &Path, report: &mut Report, lang: Lang) {
     use crate::ts::exports::exported_classes;
-    if lang == Lang::C {
-        crate::lang::c::use_typedefs(root);
-    }
+    crate::profile::use_project_types(root, lang);
     // Every file of every unit reaches the same barrels and workspace packages: parse each once.
     let mut type_cache = crate::bridge::TypeCache::default();
     let mut outside_index = None;
@@ -1777,5 +1775,29 @@ mod tests {
             let notes = &report.units.iter().find(|u| u.id == id).unwrap().notes;
             assert!(notes.iter().any(|n| n == expected), "{id}: {notes:?}");
         }
+    }
+
+    #[test]
+    fn a_csharp_record_parameter_counts_as_bridgeable_as_bridge_sees_it() {
+        let root = crate::app::temp_dir("analyze-csharp-shapes").unwrap();
+        std::fs::create_dir_all(root.join("Geo")).unwrap();
+        std::fs::write(
+            root.join("Geo/Geo.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>\n</Project>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Geo/Shapes.cs"),
+            "namespace Geo;\n\npublic record Point(double X, double Y);\n\npublic static class Shapes\n{\n    public static double Norm(Point p) => System.Math.Sqrt(p.X * p.X + p.Y * p.Y);\n}\n",
+        )
+        .unwrap();
+        let report = analyze(&root).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let geo = report
+            .units
+            .iter()
+            .find(|u| u.files.iter().any(|f| f.ends_with("Shapes.cs")))
+            .unwrap();
+        assert_eq!((geo.exports, geo.bridgeable), (1, 1), "{geo:?}");
     }
 }

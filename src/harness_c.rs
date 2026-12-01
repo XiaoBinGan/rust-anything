@@ -187,6 +187,7 @@ pub fn record(
 /// The Rust library: `lib<name>.so`, `.dylib` or `.dll`.
 pub fn build(crate_dir: &Path, manifest: &Manifest) -> Result<PathBuf> {
     let target = crate::cache::target_for(crate_dir)?;
+    let started = std::time::SystemTime::now();
     run(
         Command::new("cargo")
             .args(["build", "--release", "--manifest-path"])
@@ -195,7 +196,13 @@ pub fn build(crate_dir: &Path, manifest: &Manifest) -> Result<PathBuf> {
         "cargo build",
     )?;
     let lib = manifest.lib_name();
-    let release = crate::cache::publish(&target, crate_dir, &lib, &target.dir.join("release"))?;
+    let release = crate::cache::publish(
+        &target,
+        crate_dir,
+        &lib,
+        &target.dir.join("release"),
+        started,
+    )?;
     [
         format!("lib{lib}.so"),
         format!("lib{lib}.dylib"),
@@ -311,6 +318,32 @@ pub fn bench(crate_dir: &Path, manifest: &Manifest, min_ms: u64) -> Result<Vec<B
             })
         })
         .collect())
+}
+
+pub(crate) fn driver_lock(crate_dir: &Path) -> Result<std::fs::File> {
+    let work = crate_dir.join(WORK_DIR);
+    std::fs::create_dir_all(&work)?;
+    let path = work.join("driver.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("locking {}", path.display()))?;
+    Ok(file)
+}
+
+pub(crate) fn timings(
+    out: &Path,
+    run: impl FnOnce() -> Result<()>,
+) -> Result<serde_json::Map<String, Value>> {
+    let _ = std::fs::remove_file(out);
+    run()?;
+    let text = std::fs::read_to_string(out)
+        .with_context(|| format!("the bench driver wrote no timings to {}", out.display()))?;
+    serde_json::from_str(&text).with_context(|| format!("reading {}", out.display()))
 }
 
 /// The project's C sources without `main`, and the folders with headers.
@@ -950,5 +983,34 @@ mod tests {
         assert_eq!(c_literal("é"), r#""\303\251""#);
         assert_eq!(c_literal("\t\u{7f}"), r#""\011\177""#);
         assert_eq!(c_literal(""), r#""""#);
+    }
+
+    #[test]
+    fn a_second_driver_run_in_the_crate_waits_for_the_first() {
+        let dir = crate::app::temp_dir("driver-lock").unwrap();
+        let held = driver_lock(&dir).unwrap();
+        let other = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(WORK_DIR).join("driver.lock"))
+            .unwrap();
+        assert!(other.try_lock().is_err());
+        drop(held);
+        assert!(other.try_lock().is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timings_from_an_earlier_run_are_not_read_as_this_ones() {
+        let dir = crate::app::temp_dir("bench-stale").unwrap();
+        let out = dir.join("bench-rust.json");
+        std::fs::write(&out, r#"{"f": {"cases": 1, "ns": 5.0}}"#).unwrap();
+        assert!(timings(&out, || Ok(())).is_err());
+        let fresh = timings(&out, || {
+            std::fs::write(&out, r#"{"g": {"cases": 2, "ns": 7.0}}"#)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(fresh.contains_key("g"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

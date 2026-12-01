@@ -125,6 +125,48 @@ fn cli_cases_start_from_the_fresh_snapshot() {
 }
 
 #[test]
+fn a_failed_record_keeps_the_last_snapshot() {
+    let repo = repo();
+    record(&repo);
+    std::fs::write(repo.join("fixtures/project/config.txt"), "name = changed\n").unwrap();
+    std::fs::write(repo.join("wild.sh"), "cat config.txt\necho \"[..] $$\"\n").unwrap();
+    let err = app::record(&RecordOptions {
+        repo: &repo,
+        run: &["sh".to_string(), "wild.sh".to_string()],
+        inputs: None,
+        normalize: &[],
+        name: Some("tool"),
+        traps: false,
+        timeout_secs: None,
+        http: None,
+        server_args: None,
+        fresh: Some(&["fixtures/project/".to_string()]),
+        pace_ms: None,
+        port: None,
+        float_tolerance: None,
+        float_files: &[],
+        effects: None,
+        ready_secs: None,
+        ready_request: None,
+        sandbox: false,
+    })
+    .unwrap_err();
+    let dir = app::cases_dir(&repo);
+    let snapshot = std::fs::read_to_string(dir.join("files/config.txt")).unwrap_or_default();
+    let pending = dir.join("files.pending").exists();
+    std::fs::write(repo.join("fixtures/project/config.txt"), "name = demo\n").unwrap();
+    let good = replay(&repo, "sh tool.sh");
+    let _ = std::fs::remove_dir_all(&repo);
+    assert!(format!("{err:#}").contains("prints `[..]`"), "{err:#}");
+    assert_eq!(
+        snapshot, "name = demo\n",
+        "the failed record replaced the snapshot"
+    );
+    assert!(!pending, "the failed record left its snapshot behind");
+    assert_eq!((good.passed, good.total), (2, 2), "{good:?}");
+}
+
+#[test]
 fn replay_needs_the_snapshot() {
     let repo = repo();
     record(&repo);

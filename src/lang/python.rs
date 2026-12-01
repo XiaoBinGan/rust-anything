@@ -184,6 +184,25 @@ fn read_package(root: &Path, dir: &str) -> Package {
     }
 }
 
+/// A string literal, implicitly joined literals or either in parentheses: the left side of `%`
+/// formatting.
+fn is_string_literal(node: Node) -> bool {
+    match node.kind() {
+        "string" | "concatenated_string" => true,
+        "parenthesized_expression" => {
+            // Comments and `\` line continuations are extras in tree-sitter's Python grammar:
+            // `("%s"  # note\n) % x`.
+            let mut cursor = node.walk();
+            let inner: Vec<Node> = node
+                .named_children(&mut cursor)
+                .filter(|c| !c.is_extra())
+                .collect();
+            matches!(inner.as_slice(), [only] if is_string_literal(*only))
+        }
+        _ => false,
+    }
+}
+
 /// `requests>=2.0; python_version>"3"` -> `requests`.
 /// `None` when the line points at a VCS checkout, an archive URL or a local file. Those are not
 /// packages a registry serves: reading the first run of letters names `git+https://...` as `git`
@@ -541,6 +560,10 @@ pub fn scan(source: &str) -> FileFacts {
                 .child_by_field_name("operator")
                 .map_or("", |o| text(o, source));
             match op {
+                // `"..." % args` formats a string; only a number's `%` is modulo.
+                "%" if node
+                    .child_by_field_name("left")
+                    .is_some_and(is_string_literal) => {}
                 "//" | "%" | "//=" | "%=" => add(&mut facts, Risk::DivisionSemantics, node),
                 "**" | "**=" | "<<" | "<<=" => add(&mut facts, Risk::IntegerSemantics, node),
                 "&" | "|" | "^" | ">>" | "&=" | "|=" | "^=" | ">>=" => {
@@ -1418,7 +1441,8 @@ pub fn infer_numbers(params: &mut [Param], body: Node, source: &str) {
                     "-" | "/" | "//" | "**" => vec![l, r],
                     // `s * n` repeats a string: only a float literal says the other side is a number.
                     "*" if l.kind() == "float" || r.kind() == "float" => vec![l, r],
-                    "+" | "%" if is_number(l) || is_number(r) => vec![l, r],
+                    "+" if is_number(l) || is_number(r) => vec![l, r],
+                    "%" if is_number(l) => vec![l, r],
                     _ => return,
                 }
             }
@@ -2234,6 +2258,18 @@ mod tests {
     }
 
     #[test]
+    fn percent_formatting_of_a_string_literal_is_not_modulo() {
+        let facts = scan(
+            "a = 'x=%s' % x\nb = ('x=%s, '\n     'y=%s' % (x, y))\nc = (\"%d\" \"%d\") % (1, 2)\n\
+             d = b'%d' % 3\ne = 7 % n\nf = name % n\nt %= 4\ng = ('%s'  # note\n     ) % x\nh = ('%s' \\\n     ) % x\n",
+        );
+        assert_eq!(
+            facts.risks.get(&Risk::DivisionSemantics).map(Vec::as_slice),
+            Some(&[6, 7, 8][..])
+        );
+    }
+
+    #[test]
     fn infers_numbers_from_arithmetic() {
         let src = "def rgb_to_hsv(r, g, b):\n    maxc = max(r, g, b)\n    return maxc - r\n\n\
                    def greet(name):\n    return 'hi ' + name\n";
@@ -2313,6 +2349,15 @@ mod tests {
             "{:?}",
             facts.risks
         );
+    }
+
+    #[test]
+    fn a_format_string_is_not_typed_as_a_number() {
+        let src = "def show(fmt):\n    return fmt % 3\n\n\
+                   def rem(n):\n    return 10 % n\n";
+        let (fns, _) = exports("m.py", src);
+        assert_eq!(fns[0].params[0].ts_type, "unknown");
+        assert_eq!(fns[1].params[0].ts_type, "number");
     }
 
     #[test]

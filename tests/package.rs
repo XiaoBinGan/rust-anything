@@ -320,7 +320,7 @@ fn package_dry_run_names_what_it_counts() {
         ],
     );
     let dir = bridged(&root, "src/add.ts", Kind::Napi);
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let out = common::cli()
         .args(["package", "--dry-run"])
         .arg(&dir)
         .output()

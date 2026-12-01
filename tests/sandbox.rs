@@ -6,9 +6,7 @@ mod common;
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-
-const CLI: &str = env!("CARGO_BIN_EXE_rust-anything");
+use std::process::Output;
 
 fn sandbox_runs() -> bool {
     match rust_anything::process::sandbox_ready() {
@@ -35,7 +33,7 @@ fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
 }
 
 fn cli(args: &[&std::ffi::OsStr]) -> Output {
-    Command::new(CLI).args(args).output().unwrap()
+    common::cli().args(args).output().unwrap()
 }
 
 fn ok(out: Output) -> String {

@@ -196,21 +196,25 @@ fn js_dec(target: &str, t: &Ty, d: usize) -> String {
             js_dec(&format!("v{d}"), item, d + 1)
         ),
         Ty::Map16(value) => format!(
-            "if (rU8() === 0) {target} = null\nelse {{\nconst n{d} = rU32()\nconst o{d} = {{}}\nfor (let i{d} = 0; i{d} < n{d}; i{d}++) {{\nconst k{d} = rStr()\nlet v{d}\n{}o{d}[k{d}] = v{d}\n}}\n{target} = o{d}\n}}\n",
+            "if (rU8() === 0) {target} = null\nelse {{\nconst n{d} = rU32()\nconst o{d} = {{}}\nfor (let i{d} = 0; i{d} < n{d}; i{d}++) {{\nconst k{d} = rStr()\nlet v{d}\n{}put(o{d}, k{d}, v{d})\n}}\n{target} = o{d}\n}}\n",
             js_dec(&format!("v{d}"), value, d + 1)
         ),
         Ty::Obj(fields) => {
             let mut cases = String::new();
             for (i, (key, ft)) in fields.iter().enumerate() {
+                let set = if key == "__proto__" {
+                    format!("put(o{d}, {}, v{d})", js_key(key))
+                } else {
+                    format!("o{d}[{}] = v{d}", js_key(key))
+                };
                 let _ = write!(
                     cases,
-                    "case {i}: {{\nlet v{d}\n{}o{d}[{}] = v{d}\nbreak\n}}\n",
+                    "case {i}: {{\nlet v{d}\n{}{set}\nbreak\n}}\n",
                     js_dec(&format!("v{d}"), ft, d + 1),
-                    js_key(key)
                 );
             }
             format!(
-                "{{\nconst o{d} = {{}}\nconst n{d} = rU8()\nfor (let j{d} = 0; j{d} < n{d}; j{d}++) {{\nswitch (rU8()) {{\n{cases}default: {{\nconst k{d} = rStr()\no{d}[k{d}] = rDyn()\n}}\n}}\n}}\n{target} = o{d}\n}}\n"
+                "{{\nconst o{d} = {{}}\nconst n{d} = rU8()\nfor (let j{d} = 0; j{d} < n{d}; j{d}++) {{\nswitch (rU8()) {{\n{cases}default: {{\nconst k{d} = rStr()\nput(o{d}, k{d}, rDyn())\n}}\n}}\n}}\n{target} = o{d}\n}}\n"
             )
         }
         _ => format!("{target} = undefined\n"),
@@ -224,12 +228,13 @@ const WIRE_NAPI_CJS: &str = r#"
 let wIn = new Uint8Array(1 << 16), wOut = new Uint8Array(1 << 16)
 // Its own ArrayBuffer: Bun (JavaScriptCore) may relocate a small typed array whose `.buffer`
 // nobody read, and Rust then reads a length of 0 and reports `wire data ended early`.
-const wLen = new Uint32Array(new ArrayBuffer(4))
+const wLen = new Uint32Array(new ArrayBuffer(8))
 let iv = new DataView(wIn.buffer), ov = new DataView(wOut.buffer), at = 0, p = 0
 native.rustAnythingWireInit(wIn, wOut, wLen)
 const regrow = () => native.rustAnythingWireInit(wIn, wOut, wLen)
 // Runs a wire function; a result larger than `wOut` is fetched once `wOut` has grown.
 const wireCall = fn => {
+  if (wLen[1] !== 1) regrow()
   wLen[0] = at
   const n = fn()
   if (Number.isNaN(n)) return false
@@ -274,6 +279,7 @@ const wireCall = fn => {
 "#;
 
 const WIRE_CJS: &str = r#"
+let busy = false
 const need = n => {
   if (at + n <= wIn.length) return
   const grown = new Uint8Array(Math.max(wIn.length * 2, at + n))
@@ -342,8 +348,12 @@ const rDyn = () => {
     case 4: return rF64()
     case 5: return rUnits(false)
     case 6: { const n = rU32(); const a = new Array(n); for (let i = 0; i < n; i++) a[i] = rDyn(); return a }
-    case 7: { const n = rU32(); const o = {}; for (let i = 0; i < n; i++) { const k = rUnits(false); o[k] = rDyn() } return o }
+    case 7: { const n = rU32(); const o = {}; for (let i = 0; i < n; i++) { const k = rUnits(false); put(o, k, rDyn()) } return o }
   }
+}
+const put = (o, k, v) => {
+  if (k === '__proto__') Object.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true })
+  else o[k] = v
 }
 "#;
 
@@ -368,9 +378,23 @@ thread_local! {
 pub fn rust_anything_wire_init(
     input: napi::bindgen_prelude::Uint8Array,
     output: napi::bindgen_prelude::Uint8Array,
-    len: napi::bindgen_prelude::Uint32Array,
+    mut len: napi::bindgen_prelude::Uint32Array,
 ) {
-    WIRE.with(|w| *w.borrow_mut() = Some((input, output, len)));
+    WIRE.with(|w| {
+        let mut w = w.borrow_mut();
+        if let Some((_, _, old)) = w.as_mut() {
+            // SAFETY: the call is synchronous; JS does not touch `wLen` until it returns.
+            let old = unsafe { old.as_mut() };
+            if let Some(owner) = old.get_mut(1) {
+                *owner = 0;
+            }
+        }
+        // SAFETY: the call is synchronous; JS does not touch `wLen` until it returns.
+        if let Some(owner) = unsafe { len.as_mut() }.get_mut(1) {
+            *owner = 1;
+        }
+        *w = Some((input, output, len));
+    });
 }
 
 /// Copies a result that did not fit into the (now larger) result buffer.
@@ -714,7 +738,9 @@ pub fn index_cjs(m: &Manifest, api: &PortApi) -> String {
              const encode = ({args}) => {{\nat = 0\n{enc}return true\n}}\n\
              const decode = () => {{\nlet t\n{dec}return t\n}}\n\
              module.exports.{js} = function {js} ({args}) {{\n{checks}  try {{\n    \
-             if (arguments.length <= {n} && encode({args}) && wireCall(call)) return decode()\n    \
+             if (arguments.length <= {n} && !busy) {{\n      busy = true\n      try {{\n        \
+             if (encode({args}) && wireCall(call)) return decode()\n      }} finally {{\n        \
+             busy = false\n      }}\n    }}\n    \
              return json(...arguments)\n  }} catch (e) {{\n    throw jsError(e)\n  }}\n}}\n}}\n",
             args = names.join(", "),
         );
@@ -733,7 +759,7 @@ mod tests {
         // `wLen` never was, and Bun (JavaScriptCore) may then move the small typed array, so Rust
         // read a length of 0 and every call failed with `wire data ended early`.
         assert!(
-            WIRE_NAPI_CJS.contains("const wLen = new Uint32Array(new ArrayBuffer(4))"),
+            WIRE_NAPI_CJS.contains("const wLen = new Uint32Array(new ArrayBuffer(8))"),
             "the loader must give `wLen` its own ArrayBuffer"
         );
         assert!(

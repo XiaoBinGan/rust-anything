@@ -382,7 +382,7 @@ http.createServer((req, res) => {
   if (req.method === "POST" && req.url === "/add") n += 1;
   res.writeHead(200, { "content-type": "text/plain" });
   res.end(String(n));
-}).listen(Number(process.env.PORT));
+}).listen(Number(process.env.PORT), "127.0.0.1");
 "#;
 
 #[test]
@@ -1801,6 +1801,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever(
 struct Interrupted {
     cli: std::process::Child,
     repo: std::path::PathBuf,
+    marker: String,
 }
 
 #[cfg(unix)]
@@ -1814,7 +1815,13 @@ impl Drop for Interrupted {
         };
         kill(&format!("-{}", self.cli.id()));
         if let Ok(pid) = std::fs::read_to_string(self.repo.join("server.pid")) {
-            kill(pid.trim());
+            let ours = std::process::Command::new("ps")
+                .args(["-o", "args=", "-p", pid.trim()])
+                .output()
+                .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&self.marker));
+            if ours {
+                kill(pid.trim());
+            }
         }
         let _ = self.cli.kill();
         let _ = self.cli.wait();
@@ -1839,9 +1846,10 @@ fn an_interrupted_record_leaves_no_server_listening() {
     let _ = std::fs::remove_dir_all(&repo);
     std::fs::create_dir_all(&repo).unwrap();
     std::fs::write(repo.join("server.py"), SLOW_SERVER).unwrap();
+    let marker = format!("interrupted-record-{}", std::process::id());
     std::fs::write(
         repo.join("wrapper.sh"),
-        format!("{python} server.py\necho done\n"),
+        format!("{python} server.py {marker}\necho done\n"),
     )
     .unwrap();
     std::fs::write(
@@ -1853,7 +1861,7 @@ fn an_interrupted_record_leaves_no_server_listening() {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let listening =
         || std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok();
-    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let cli = common::cli()
         .args(["app", "record"])
         .arg(&repo)
         .args(["--http", "--port", &port.to_string()])
@@ -1869,6 +1877,7 @@ fn an_interrupted_record_leaves_no_server_listening() {
     let mut run = Interrupted {
         cli,
         repo: repo.clone(),
+        marker,
     };
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut came_up = true;
@@ -2098,7 +2107,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever(
     assert_eq!(http1.fresh, ["data"]);
 
     // 2. Clear saved --arg, --fresh, and fixed --port on the server via CLI flags.
-    let status = std::process::Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let status = common::cli()
         .args(["app", "record"])
         .arg(&repo)
         .args([
@@ -2130,7 +2139,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever(
     );
 
     // 3. Switch the same repo back to a CLI with --no-http and a CLI --fresh, then clear --fresh.
-    let back = std::process::Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let back = common::cli()
         .args(["app", "record"])
         .arg(&repo)
         .args(["--no-http", "--no-traps", "--fresh", "data", "--inputs"])
@@ -2185,7 +2194,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever(
     assert_eq!((rep3b.passed, rep3b.total), (1, 1), "{:?}", rep3b.failures);
 
     // 4. Clear the CLI --fresh list and verify the snapshot folder is removed.
-    let clear_cli_fresh = std::process::Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let clear_cli_fresh = common::cli()
         .args(["app", "record"])
         .arg(&repo)
         .args(["--no-traps", "--no-fresh", "--inputs"])
@@ -2228,7 +2237,7 @@ http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever(
     .unwrap();
     std::fs::copy(dir.join("greet.stdout"), dir.join("hand.stdout")).unwrap();
     std::fs::copy(dir.join("greet.stderr"), dir.join("hand.stderr")).unwrap();
-    let keep_hand = std::process::Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+    let keep_hand = common::cli()
         .args(["app", "record"])
         .arg(&repo)
         .args(["--no-traps", "--no-fresh", "--inputs"])
@@ -2419,4 +2428,185 @@ fn shadow_answers_with_the_original_and_logs_the_build_mismatch_as_a_shape() {
         bug.failures
     );
     std::fs::remove_dir_all(&repo).unwrap();
+}
+
+/// Answers `<path> <data.txt> <MY_RA_TEST_TOKEN>`; with `break` in data.txt, `/b` leaves a
+/// `stop` file that makes the `--db-dump` below fail.
+const DATA_SERVER: &str = r#"import os, http.server
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        data = open("data.txt").read().strip()
+        if self.path == "/b" and "break" in data:
+            open("stop", "w").close()
+        body = f"{self.path} {data} {os.environ.get('MY_RA_TEST_TOKEN', '')}\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+http.server.HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
+"#;
+
+fn data_server_repo(tag: &str) -> Option<(PathBuf, &'static str)> {
+    let python = common::python()?;
+    let repo = std::env::temp_dir().join(format!(
+        "rust-anything-http-data-{tag}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("server.py"), DATA_SERVER).unwrap();
+    std::fs::write(repo.join("data.txt"), "v1\n").unwrap();
+    std::fs::write(
+        repo.join("inputs.jsonl"),
+        "{\"name\":\"a\",\"path\":\"/a\"}\n{\"name\":\"b\",\"path\":\"/b\"}\n",
+    )
+    .unwrap();
+    Some((repo, python))
+}
+
+fn ra(repo: &Path, token: Option<&str>, args: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rust-anything"));
+    cmd.args(["app", "record"])
+        .arg(repo)
+        .args(args)
+        .current_dir(repo);
+    match token {
+        Some(token) => cmd.env("MY_RA_TEST_TOKEN", token),
+        None => cmd.env_remove("MY_RA_TEST_TOKEN"),
+    };
+    cmd.output().unwrap()
+}
+
+#[test]
+fn a_record_that_fails_on_a_later_case_keeps_the_last_recording_and_snapshot() {
+    let Some((repo, python)) = data_server_repo("db-dump") else {
+        return;
+    };
+    let first = ra(
+        &repo,
+        None,
+        &[
+            "--http",
+            "--no-traps",
+            "--fresh",
+            "data.txt",
+            "--inputs",
+            "inputs.jsonl",
+            "--db-reset",
+            "rm -f stop",
+            "--db-dump",
+            "test ! -e stop && echo ok",
+            "--",
+            python,
+            "server.py",
+        ],
+    );
+    std::fs::write(repo.join("data.txt"), "v2 break\n").unwrap();
+    let second = ra(&repo, None, &["--inputs", "inputs.jsonl"]);
+    let cases = repo.join("rust/app-cases/http");
+    let body = std::fs::read_to_string(cases.join("a.body")).unwrap_or_default();
+    let snapshot = std::fs::read_to_string(cases.join("files/data.txt")).unwrap_or_default();
+    let pending = cases.join("files.pending").exists();
+    let _ = std::fs::remove_dir_all(&repo);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        !second.status.success() && stderr.contains("--db-dump failed"),
+        "{stderr}"
+    );
+    assert_eq!(
+        body, "/a v1 \n",
+        "case a was rewritten by the failed record"
+    );
+    assert_eq!(
+        snapshot, "v1\n",
+        "the --fresh snapshot was replaced by the failed record"
+    );
+    assert!(!pending, "the failed record left its snapshot behind");
+}
+
+#[test]
+fn an_http_recording_that_would_hold_a_secret_is_refused() {
+    let Some((repo, python)) = data_server_repo("secret") else {
+        return;
+    };
+    let out = ra(
+        &repo,
+        Some("supersecret123"),
+        &["--http", "--no-traps", "--", python, "server.py"],
+    );
+    let mut leaked = Vec::new();
+    let mut stack = vec![repo.join("rust")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if std::fs::read_to_string(&path).is_ok_and(|t| t.contains("supersecret123")) {
+                leaked.push(path);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&repo);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("MY_RA_TEST_TOKEN"), "{stderr}");
+    assert!(!stderr.contains("supersecret123"), "{stderr}");
+    assert!(leaked.is_empty(), "the secret was written to {leaked:?}");
+}
+
+#[test]
+fn shadow_names_a_request_the_original_did_not_answer() {
+    let Some((repo, python)) = data_server_repo("shadow-down") else {
+        return;
+    };
+    let recorded = ra(
+        &repo,
+        None,
+        &["--http", "--no-traps", "--", python, "server.py"],
+    );
+    assert!(
+        recorded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recorded.stderr)
+    );
+    let down = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream = down.local_addr().unwrap().to_string();
+    drop(down);
+    let port = common::fixed_port();
+    let build = format!("{python} server.py");
+    let shadow = {
+        let repo = repo.clone();
+        std::thread::spawn(move || {
+            rust_anything::app_shadow::shadow(&rust_anything::app_shadow::ShadowOptions {
+                repo: &repo,
+                build: &build,
+                listen: Some(port),
+                upstream: Some(&upstream),
+                requests: Some(1),
+                timeout_secs: Some(5),
+                keep: false,
+                progress: None,
+            })
+        })
+    };
+    let answer = ask(
+        port,
+        "GET /a HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    );
+    let outcome = shadow.join().unwrap();
+    let _ = std::fs::remove_dir_all(&repo);
+    let outcome = outcome.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    assert_eq!((outcome.requests, outcome.matched), (1, 0), "{outcome:?}");
+    assert_eq!(outcome.mismatches.len(), 1, "{outcome:?}");
+    let problem = &outcome.mismatches[0].problems[0];
+    assert_eq!(problem.field, "original", "{outcome:?}");
+    assert!(problem.detail.contains("not sent"), "{}", problem.detail);
 }

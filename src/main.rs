@@ -1049,6 +1049,7 @@ const STACK_SIZE: usize = 8 << 20;
 fn wants_json() -> bool {
     std::env::args()
         .skip(1)
+        .take_while(|a| a != "--")
         .any(|a| a == "--json" || a == "--json-events")
 }
 
@@ -1215,9 +1216,6 @@ fn run() -> Result<ExitCode> {
             sandbox,
             allow_dropped,
         } => {
-            if let Some(n) = allow_dropped {
-                harness::set_allow_dropped(n);
-            }
             anyhow::ensure!(
                 profile != Profile::Host || device.is_none(),
                 "`--device` needs `--profile android`"
@@ -1265,37 +1263,49 @@ fn run() -> Result<ExitCode> {
             } else {
                 inputs
             };
-            if let Some(t) = float_tolerance {
-                let mut manifest = bridge::Manifest::load(&crate_dir)?;
-                manifest.float_tolerance = (t > 0.0).then_some(t);
-                manifest.save(&crate_dir)?;
-            }
-            if ignore_key_order || no_ignore_key_order {
-                let mut manifest = bridge::Manifest::load(&crate_dir)?;
-                manifest.ignore_key_order = ignore_key_order;
-                manifest.save(&crate_dir)?;
-            }
-            if (pin_clock || no_pin_clock)
-                && let Some(helper) = rust_anything::pin::set(&crate_dir, pin_clock)?
-            {
-                say!(
-                    "Wrote {}: add `mod pinned;` to port.rs and call `pinned::now_ms()` and \
-                     `pinned::random()` where the original reads the clock or draws a number",
-                    helper.display()
-                );
-            }
-            let opts = harness::RecordOptions {
-                crate_dir: &crate_dir,
-                count,
-                inputs: inputs.as_deref(),
-                module: module.as_deref(),
-                resolve_from: resolve_from.as_deref(),
-                node_args: &node_args,
-                sandbox,
-            };
-            let outcome = match profile {
-                Profile::Host => harness::record(&opts)?,
-                Profile::Android => harness::record_android(&opts, device.as_deref())?,
+            let _lock = rust_anything::fuzz::RecordingLock::take_recovered(&crate_dir)?;
+            let settings = rust_anything::recording::Settings::save(&crate_dir)?;
+            let recorded = (|| {
+                if let Some(t) = float_tolerance {
+                    let mut manifest = bridge::Manifest::load(&crate_dir)?;
+                    manifest.float_tolerance = (t > 0.0).then_some(t);
+                    manifest.save(&crate_dir)?;
+                }
+                if ignore_key_order || no_ignore_key_order {
+                    let mut manifest = bridge::Manifest::load(&crate_dir)?;
+                    manifest.ignore_key_order = ignore_key_order;
+                    manifest.save(&crate_dir)?;
+                }
+                if (pin_clock || no_pin_clock)
+                    && let Some(helper) = rust_anything::pin::set(&crate_dir, pin_clock)?
+                {
+                    say!(
+                        "Wrote {}: add `mod pinned;` to port.rs and call `pinned::now_ms()` and \
+                         `pinned::random()` where the original reads the clock or draws a number",
+                        helper.display()
+                    );
+                }
+                let opts = harness::RecordOptions {
+                    crate_dir: &crate_dir,
+                    count,
+                    inputs: inputs.as_deref(),
+                    module: module.as_deref(),
+                    resolve_from: resolve_from.as_deref(),
+                    node_args: &node_args,
+                    sandbox,
+                };
+                match profile {
+                    Profile::Host => {
+                        harness::record_allowing_dropped(&opts, allow_dropped.unwrap_or(0))
+                    }
+                    Profile::Android => harness::record_android(&opts, device.as_deref()),
+                }
+            })();
+            let outcome = match recorded {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    return Err(settings.put_back_after(error));
+                }
             };
             say!(
                 "Recorded {} ({} threw) in {}",
@@ -1787,6 +1797,8 @@ fn run() -> Result<ExitCode> {
             // An unsupported crate gets the shadow-module error before any build or diff.
             let manifest = bridge::Manifest::load(&crate_dir)?;
             rust_anything::enable::supported(&manifest)?;
+            let _lock = rust_anything::fuzz::RecordingLock::take_recovered(&crate_dir)?;
+            let manifest = bridge::Manifest::load(&crate_dir)?;
             // The recording and the cheat guard first, as `gate` reads them: a switch-on must not
             // be easier to get than a passing gate.
             let mut notes = rust_anything::enable::guard(
@@ -2335,6 +2347,11 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                     (outcome.traps_dropped > 0).then_some(outcome.traps_dropped)
                 )
             );
+            if let Some(last) = &outcome.same_failure {
+                say!(
+                    "Warning: every case failed with the same exit code and the same error, which ends `{last}`: the original may never have run. Check the command (a missing module, a wrong path) before porting against this recording."
+                );
+            }
             for (kind, what) in [
                 (
                     app::NoiseKind::Lines,

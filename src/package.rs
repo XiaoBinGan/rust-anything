@@ -337,16 +337,21 @@ fn write(
     files: Vec<(String, Content)>,
 ) -> Result<()> {
     let stamp_path = out.join(STAMP);
+    if let Some((path, _)) = files.iter().find(|(path, _)| !safe_relative(path)) {
+        bail!("refusing to write outside package output folder: `{path}`");
+    }
+    let mut listed = Vec::new();
     if stamp_path.exists() {
         let text = std::fs::read_to_string(&stamp_path)?;
         let old: Stamp = serde_json::from_str(&text)
             .with_context(|| format!("parsing {}", stamp_path.display()))?;
-        for file in old.files {
-            let path = out.join(&file);
-            if safe_relative(&file) && path.is_file() {
+        for file in &old.files {
+            let path = out.join(file);
+            if safe_relative(file) && path.is_file() {
                 std::fs::remove_file(&path)?;
             }
         }
+        listed = old.files;
     } else if out.exists() && std::fs::read_dir(out)?.next().is_some() {
         bail!(
             "{} is not empty and was not written by `rust-anything package`; pass --out with an \
@@ -354,10 +359,26 @@ fn write(
             out.display()
         );
     }
-    for (path, content) in &files {
-        if !safe_relative(path) {
-            bail!("refusing to write outside package output folder: `{path}`");
+    let written: Vec<String> = files.iter().map(|(p, _)| p.clone()).collect();
+    for path in &written {
+        if !listed.contains(path) {
+            listed.push(path.clone());
         }
+    }
+    let stamp = |files: Vec<String>| -> Result<()> {
+        let stamp = Stamp {
+            schema: STAMP_SCHEMA.into(),
+            kind,
+            name: name.into(),
+            version: version.into(),
+            files,
+        };
+        std::fs::create_dir_all(out)?;
+        std::fs::write(&stamp_path, serde_json::to_string_pretty(&stamp)? + "\n")?;
+        Ok(())
+    };
+    stamp(listed)?;
+    for (path, content) in &files {
         let target = out.join(path);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
@@ -368,15 +389,7 @@ fn write(
         }
         .with_context(|| format!("writing {}", target.display()))?;
     }
-    let stamp = Stamp {
-        schema: STAMP_SCHEMA.into(),
-        kind,
-        name: name.into(),
-        version: version.into(),
-        files: files.into_iter().map(|(p, _)| p).collect(),
-    };
-    std::fs::write(&stamp_path, serde_json::to_string_pretty(&stamp)? + "\n")?;
-    Ok(())
+    stamp(written)
 }
 
 fn safe_relative(path: &str) -> bool {
@@ -1231,6 +1244,41 @@ fn slash(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_that_stops_halfway_leaves_a_folder_the_next_run_takes_over() {
+        let out = crate::app::temp_dir("package-halfway").unwrap().join("pkg");
+        let files = |copy: &str| {
+            vec![
+                (
+                    "Cargo.toml".to_string(),
+                    Content::Text("[package]\n".into()),
+                ),
+                (
+                    "src/lib.rs".to_string(),
+                    Content::Copy(out.with_file_name(copy)),
+                ),
+                ("README.md".to_string(), Content::Text("x\n".into())),
+            ]
+        };
+        std::fs::write(out.with_file_name("lib.rs"), "fn f() {}\n").unwrap();
+        assert!(write(&out, Layout::Napi, "x", "1.0.0", files("missing.rs")).is_err());
+        assert!(out.join("Cargo.toml").is_file());
+
+        write(&out, Layout::Napi, "x", "1.0.0", files("lib.rs")).unwrap();
+        let stamp: Stamp =
+            serde_json::from_str(&std::fs::read_to_string(out.join(STAMP)).unwrap()).unwrap();
+        assert_eq!(stamp.files, ["Cargo.toml", "src/lib.rs", "README.md"]);
+        assert_eq!(
+            std::fs::read_to_string(out.join("src/lib.rs")).unwrap(),
+            "fn f() {}\n"
+        );
+
+        std::fs::write(out.join("mine.txt"), "user\n").unwrap();
+        write(&out, Layout::Napi, "x", "1.0.0", files("lib.rs")).unwrap();
+        assert!(out.join("mine.txt").is_file());
+        std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+    }
 
     #[test]
     fn relative_paths() {

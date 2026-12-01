@@ -3,7 +3,7 @@
 //! package keeps its callers and reaches Rust through each unit's bindings and shadow drop-in,
 //! which honors the unit's kill switch.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -52,7 +52,7 @@ fn exports_of(root: &Path, lang: Lang, files: &[String]) -> Vec<String> {
 
 /// The public API: every unit that moves to Rust, with its exports.
 pub(crate) fn public_api(root: &Path, report: &crate::analyze::Report) -> Vec<ApiUnit> {
-    let mut taken = BTreeMap::new();
+    let mut taken = BTreeSet::new();
     let mut out = Vec::new();
     for unit in report
         .units
@@ -70,19 +70,26 @@ pub(crate) fn public_api(root: &Path, report: &crate::analyze::Report) -> Vec<Ap
             .next()
             .unwrap_or(&unit.id);
         let stem = stem.split('.').next().unwrap_or(stem);
-        let mut module = ident(stem);
-        let n = taken.entry(module.clone()).or_insert(0);
-        *n += 1;
-        if *n > 1 {
-            module = format!("{module}_{n}");
-        }
         out.push(ApiUnit {
             unit: unit.id.clone(),
-            module,
+            module: module_name(&mut taken, stem),
             exports,
         });
     }
     out
+}
+
+/// `stem` as a module name no earlier unit took: `util`, then `util_2`, `util_3`.
+fn module_name(taken: &mut BTreeSet<String>, stem: &str) -> String {
+    let base = ident(stem);
+    let mut module = base.clone();
+    let mut n = 1;
+    while taken.contains(&module) {
+        n += 1;
+        module = format!("{base}_{n}");
+    }
+    taken.insert(module.clone());
+    module
 }
 
 pub(crate) fn cargo_toml(package: &str, name: &str) -> String {
@@ -414,6 +421,16 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn module_names_stay_unique_when_a_unit_is_named_like_a_suffixed_one() {
+        let mut taken = std::collections::BTreeSet::new();
+        let names: Vec<String> = ["util", "util_2", "util", "util"]
+            .iter()
+            .map(|stem| super::module_name(&mut taken, stem))
+            .collect();
+        assert_eq!(names, ["util", "util_2", "util_3", "util_4"]);
     }
 
     #[test]

@@ -15,7 +15,7 @@ def main() -> None:
     if len(sys.argv) != 2 or not re.fullmatch(r"[a-z][a-z0-9-]*", sys.argv[1]):
         sys.exit("usage: rename.py <new-name>  (lowercase letters, digits, dashes)")
     new = sys.argv[1]
-    files = subprocess.check_output(["git", "ls-files"], text=True).split()
+    files = [os.fsdecode(p) for p in subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0") if p]
     for path in files:
         try:
             with open(path, encoding="utf-8") as f:

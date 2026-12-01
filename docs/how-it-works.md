@@ -180,12 +180,16 @@ for every crate instead of once per crate. `rust-anything clean` removes the fol
 projects may build there).
 
 Cargo names a crate's library after its package name alone, so two crates with one name would
-replace each other's library in a shared folder (see `docs/pitfalls.md`). Each package name
-belongs to one crate folder there (`owners.json`, written under a lock); another crate with the
-same name builds in its own `target/` as before, and gets the name back once the first folder is
-gone. Each crate's libraries are copied to its own `target/release`, where every loader reads
-them. Front doors (`rust/app`) keep their own `target/`, since every app's binary would have the
-same name.
+replace each other's library in a shared folder (see `docs/pitfalls.md`). Each package name, and
+each library name (`foo-rs` and `foo_rs` both build `libfoo_rs`), belongs to one crate folder
+there (`owners.json`, written under `owners.lock`); another crate with the same package or library
+name builds in its own `target/` as before, and gets the name back once the first folder is gone.
+A crate with a path dependency inside its own folder also builds in its own `target/`, since
+cargo would share that dependency's build between crates laid out alike. Each crate's libraries
+are copied to its own `target/release`, where every loader reads them, and only the kinds its
+`crate-type` builds. Front doors (`rust/app`) keep their own `target/`, since every app's binary
+would have the same name. `rust-anything clean` empties the shared folder under the owners lock
+and keeps `owners.json` and `owners.lock`, so a build running at the time keeps its name.
 
 ## What `bridge` decides
 
@@ -263,7 +267,7 @@ bad it usually is and gives one example. The severities are the ones `analyze` s
 | Number semantics | low | TS/JS `number`, bitwise operators, `Math.round`, `Math.sin`/`pow`/`exp`/`log` and the other transcendental functions (last digit differs from libm), `toFixed`, `toPrecision`, `toString(radix)`, `parseInt`/`parseFloat` (and `Number.parseInt`/`Number.parseFloat`); Python bitwise operators; PHP `/`; C# `decimal` |
 | JSON round-trips | low | TS/JS `JSON`, Ruby, PHP, Go `encoding/json`, PowerShell `ConvertTo-Json`: key order, `undefined`, `NaN` |
 | Integer width and overflow | medium | Python, Ruby and PHP `**` and `<<`; Java, Kotlin, C# shifts, `*` and hash codes; Go and C shifts and conversions: wrap vs panic |
-| Division and modulo | medium | Python, Ruby, PHP, Java, Kotlin, C#, Go, C: `/` and `%` on negatives, Python `//` (floor division: `div_euclid` is not it for a negative divisor) |
+| Division and modulo | medium | Python, Ruby, PHP, Java, Kotlin, C#, Go, C: `/` and `%` on negatives, Python `//` (floor division: `div_euclid` is not it for a negative divisor); Python `"..." % args` is string formatting and not counted |
 | Hash iteration order | high | Python `set`; Java and Kotlin `HashMap`/`HashSet` (also through `import java.util.*`); C# `Dictionary`/`HashSet`; Go `map` range (also over a variable declared as a map); PowerShell `@{}` hashtables |
 | Pointers and manual memory | high | C pointers, `malloc`, `memcpy`; Go `unsafe` and pointer types; C# `unsafe` |
 | Concurrency | medium | Go goroutines and `sync`, Java and Kotlin threads and `synchronized`, C# `lock` and `System.Threading`, Python, Ruby, PHP and C threads, PowerShell `Start-ThreadJob` |
