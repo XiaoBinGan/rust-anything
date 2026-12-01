@@ -163,10 +163,13 @@ pub fn capture(crate_dir: &Path, command: &[String]) -> Result<Capture> {
     let mut seen: HashSet<u64> = HashSet::new();
     let mut reservoirs: BTreeMap<String, Reservoir> = BTreeMap::new();
     for line in std::io::BufRead::lines(reader) {
-        // A read error ends the capture: `Lines` would keep returning the same failure, and a
-        // half-read file is not a sample (review of #1104).
-        let Ok(line) = line else {
-            break;
+        // A line that is not UTF-8 is skipped: `read_line` has already consumed it. Any other read
+        // error ends the capture: `Lines` would keep returning the same failure, and a half-read
+        // file is not a sample (review of #1104).
+        let line = match line {
+            Ok(line) => line,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(_) => break,
         };
         let line = line.as_str();
         let Ok(call) = serde_json::from_str::<Value>(line) else {

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `record --from-tests` keeps a reservoir sample of up to 1,000 distinct calls per function over
+  the whole test run instead of the first 1,000: a workload that walks one data source after another
+  recorded calls from the first source only and caught 0 of 12 planted bugs. The sample is
+  reproducible (seeded by the function name), the capture is read line by line with a hashed
+  de-duplication set, and a line that is not UTF-8 is skipped (#1071).
 - `app record` warns when every case (two or more) failed with the same exit code and the same
   error output, quoting its last line (`same_failure` in `--json`): a command that never reached
   the app, such as `python3 bin/jp.py` without its package on the path, recorded a
