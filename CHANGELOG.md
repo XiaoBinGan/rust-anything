@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `analyze --lang` for a language the folder lacks says so once and ends with the fix, such as
+  `drop --lang, or pass --lang ts`, with the `--lang` value of the language it found. Before, it
+  repeated the mixed-folder warning, whose advice was to pass `--lang` (#1206, #1229 by
+  @XiaoBinGan).
+
 ## 5.1.1 (2026-12-02)
 
 - `fuzz --generator` fails, naming the command and the seed, when the generator prints no input

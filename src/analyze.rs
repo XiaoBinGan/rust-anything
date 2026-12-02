@@ -429,7 +429,8 @@ pub fn analyze_opts(root: &Path, requested_lang: Option<Lang>) -> Result<Report>
             "no {} source files found; the code here looks like {}: drop --lang, or pass --lang {}{reasons}",
             lang.name(),
             detected.name(),
-            detected.extensions()[0]
+            clap::ValueEnum::to_possible_value(&detected)
+                .map_or_else(String::new, |v| v.get_name().to_string())
         );
     }
     check_bridgeable(root, &mut report, lang);
