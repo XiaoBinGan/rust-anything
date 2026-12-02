@@ -15,6 +15,10 @@ fn cli_only(tool: &str, option: &str) -> bool {
     matches!(option, "json" | "json_events")
         || (tool == "analyze" && option == "out")
         || (tool == "map" && matches!(option, "write" | "check"))
+        // The MCP server only reads: writing the registry is the person's decision.
+        || (tool == "obligations" && matches!(option, "write" | "check"))
+        || (tool == "obligations_check"
+            && matches!(option, "write" | "check" | "lang" | "evidence"))
 }
 
 fn tools() -> Vec<Value> {
@@ -46,6 +50,12 @@ fn tools() -> Vec<Value> {
 fn subcommand(tool: &str) -> Vec<String> {
     if let Some(rest) = tool.strip_prefix("spec_") {
         return vec!["spec".into(), rest.replace('_', "-")];
+    }
+    // `obligations_check` is `obligations --check`; `obligations_fallbacks` is a subcommand of it.
+    match tool {
+        "obligations_check" => return vec!["obligations".into()],
+        "obligations_fallbacks" => return vec!["obligations".into(), "fallbacks".into()],
+        _ => {}
     }
     match tool.strip_prefix("app_") {
         Some(rest) => vec!["app".into(), rest.replace('_', "-")],

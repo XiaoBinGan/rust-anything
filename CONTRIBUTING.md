@@ -93,6 +93,8 @@ paths in what you commit. CI runs it on every file.
     fallback).
   - `tests/tools.rs`: the MCP tools and the CLI expose the same options, and `docs/tools.md`
     matches the tool list.
+  - `tests/cli_help.rs`: `website/content/cli-help.json` (the site's CLI reference) matches every
+    command's `--help`. `UPDATE_CLI_HELP=1 cargo test --test cli_help` rewrites it.
   - `tests/types_doc.rs`: every row of `docs/types.md` matches what the type mappings give. Update
     the table there when a mapping changes.
   - `tests/plugin.rs`: the plugin ships the same skill and MCP server, at the crate version.

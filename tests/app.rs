@@ -230,6 +230,7 @@ fn front_door_then_wire(repo: &Path) {
         repo,
         library: false,
         check: true,
+        commands: &[],
     })
     .unwrap();
     assert_eq!(
@@ -684,6 +685,7 @@ fn lift_end_to_end(repo: &Path, run: &str, semantics: &Semantics, original: &str
         repo,
         library: false,
         check: true,
+        commands: &[],
     })
     .unwrap();
     let replay = door.replay.unwrap();
@@ -760,6 +762,34 @@ fn lift_end_to_end(repo: &Path, run: &str, semantics: &Semantics, original: &str
     for dir in ["rust/app", "rust/wordcount-rs", "rust/textops-rs"] {
         sh(&repo.join(dir), "cargo", &["fmt"]);
     }
+
+    // Everything is wired and replays, but what the original offers is still undecided: the lift
+    // is refused for that alone, and each line says which command unblocks it.
+    let undecided = lift::lift(&LiftOptions { repo }).unwrap();
+    assert!(!undecided.lifted);
+    assert!(
+        !undecided.blockers.is_empty()
+            && undecided
+                .blockers
+                .iter()
+                .all(|b| b.contains("rust-anything obligations")),
+        "{:?}",
+        undecided.blockers
+    );
+    // A decisions file that cannot be read is a blocker too, never a silent "nothing blocks".
+    let decisions = repo.join("rust/obligations-decisions.toml");
+    std::fs::write(&decisions, "this is [not toml\n").unwrap();
+    let unreadable = lift::lift(&LiftOptions { repo }).unwrap();
+    assert!(!unreadable.lifted);
+    assert!(
+        unreadable.blockers.iter().any(|b| b.contains(
+            "the obligations could not be checked: invalid rust/obligations-decisions.toml"
+        )),
+        "{:?}",
+        unreadable.blockers
+    );
+    std::fs::remove_file(&decisions).unwrap();
+    common::decide_obligations(repo);
 
     let lifted = lift::lift(&LiftOptions { repo }).unwrap();
     assert!(lifted.lifted, "{:?}", lifted.blockers);
@@ -986,6 +1016,7 @@ fn wired_with_glue(glue: &str, body: Option<&str>) -> PathBuf {
         repo: &repo,
         library: false,
         check: false,
+        commands: &[],
     })
     .unwrap();
     write_unit(&repo, "cheat-rs", WORDCOUNT_PORT);
@@ -1005,6 +1036,10 @@ fn wired_with_glue(glue: &str, body: Option<&str>) -> PathBuf {
     for dir in ["rust/app", "rust/cheat-rs"] {
         sh(&repo.join(dir), "cargo", &["fmt"]);
     }
+    // These tests are about what `lift` refuses after the obligation registry (the sweep for
+    // escape hatches, the replay without the original): the obligations are decided, as a person
+    // would, so that the refusal observed is the one the test names.
+    common::decide_obligations(&repo);
     repo
 }
 
@@ -1777,4 +1812,268 @@ fn drift_prints_singular_case_for_one_case_recording() {
         "{printed}"
     );
     std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn record_names_input_lines_that_repeat_an_earlier_case() {
+    // jmespath.py's compliance suite repeats 17 of its cases: a repeated line is not run again,
+    // and the outcome says which line it was and which case it repeats.
+    if !common::have("python3") {
+        return;
+    }
+    let repo = std::env::temp_dir().join(format!("ra-dup-inputs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join("echo.py"),
+        "import sys\nprint(' '.join(sys.argv[1:]))\n",
+    )
+    .unwrap();
+    let inputs = repo.join("inputs.jsonl");
+    std::fs::write(
+        &inputs,
+        "{\"name\": \"first\", \"args\": [\"a\"]}\n\
+         {\"name\": \"other\", \"args\": [\"b\"]}\n\
+         {\"name\": \"again\", \"args\": [\"a\"]}\n",
+    )
+    .unwrap();
+    let outcome = app::record(&RecordOptions {
+        repo: &repo,
+        run: &words("python3 echo.py"),
+        inputs: Some(&inputs),
+        normalize: &[],
+        name: None,
+        traps: false,
+        timeout_secs: None,
+        http: None,
+        server_args: None,
+        fresh: None,
+        pace_ms: None,
+        port: None,
+        float_tolerance: None,
+        float_files: &[],
+        effects: None,
+        ready_secs: None,
+        ready_request: None,
+        sandbox: false,
+    })
+    .unwrap();
+    std::fs::remove_dir_all(&repo).unwrap();
+    assert_eq!(outcome.inputs, 2);
+    assert_eq!(outcome.duplicate_inputs, ["again (first)"]);
+}
+
+#[test]
+fn record_warns_when_every_case_fails_the_same_way() {
+    // A command that never gets to the app (here a module it cannot import) records a failure
+    // per case and nothing else; the recording says so instead of reading as complete.
+    if !common::have("python3") {
+        return;
+    }
+    let repo = std::env::temp_dir().join(format!("ra-same-failure-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join("broken.py"),
+        "import no_such_module_ra_test\nprint('never')\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("picky.py"),
+        "import sys\nsys.exit('bad input: ' + sys.argv[1]) if sys.argv[1] != 'ok' else print('fine')\n",
+    )
+    .unwrap();
+    let inputs = repo.join("inputs.jsonl");
+    std::fs::write(
+        &inputs,
+        "{\"name\": \"one\", \"args\": [\"a\"]}\n{\"name\": \"two\", \"args\": [\"b\"]}\n\
+         {\"name\": \"three\", \"args\": [\"ok\"]}\n",
+    )
+    .unwrap();
+    let record = |run: &str| {
+        app::record(&RecordOptions {
+            repo: &repo,
+            run: &words(run),
+            inputs: Some(&inputs),
+            normalize: &[],
+            name: None,
+            traps: false,
+            timeout_secs: None,
+            http: None,
+            server_args: None,
+            fresh: None,
+            pace_ms: None,
+            port: None,
+            float_tolerance: None,
+            float_files: &[],
+            effects: None,
+            ready_secs: None,
+            ready_request: None,
+            sandbox: false,
+        })
+        .unwrap()
+    };
+    let broken = record("python3 broken.py");
+    // Cases that fail in different ways, or succeed, are the app answering: no warning.
+    let picky = record("python3 picky.py");
+    std::fs::remove_dir_all(&repo).unwrap();
+    assert_eq!(
+        broken.same_failure.as_deref(),
+        Some("ModuleNotFoundError: No module named 'no_such_module_ra_test'")
+    );
+    assert_eq!(picky.same_failure, None);
+}
+
+#[test]
+fn app_record_takes_a_float_tolerance_above_one_in_a_million_only_when_asked() {
+    if !common::have("python3") {
+        return;
+    }
+    let repo = one_off(
+        "large-tolerance",
+        &[
+            ("cli.py", "import sys\nprint(float(sys.argv[1]) * 3)\n"),
+            ("in.jsonl", "{\"name\": \"x\", \"args\": [\"2\"]}\n"),
+        ],
+    );
+    let config = repo.join("rust/app-cases/rust-anything.json");
+    let record = |tolerance: &[&str]| {
+        common::cli()
+            .args(["app", "record", ".", "--inputs", "in.jsonl", "--no-traps"])
+            .args(tolerance)
+            .args(["--", "python3", "cli.py"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+    };
+    let saved = || {
+        std::fs::read_to_string(&config)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .map(|v| v["float_tolerance"].clone())
+    };
+    let call = |arguments: serde_json::Value| {
+        rust_anything::mcp::handle(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "app_record", "arguments": arguments },
+        }))
+        .unwrap()
+    };
+
+    let refused = record(&["--float-tolerance", "0.5"]);
+    let refused_saved = saved();
+    let mcp_refused = call(serde_json::json!({
+        "repo": repo, "run": ["python3", "cli.py"], "inputs": repo.join("in.jsonl"),
+        "traps": false, "float_tolerance": 0.5,
+    }));
+    let mcp_refused_saved = saved();
+    let allowed = record(&["--float-tolerance", "0.5", "--allow-large-tolerance"]);
+    let allowed_saved = saved();
+    let small = record(&["--float-tolerance", "1e-9"]);
+    let small_saved = saved();
+    let mcp_allowed = call(serde_json::json!({
+        "repo": repo, "run": ["python3", "cli.py"], "inputs": repo.join("in.jsonl"),
+        "traps": false, "float_tolerance": 0.5, "allow_large_tolerance": true,
+    }));
+    let mcp_allowed_saved = saved();
+    std::fs::remove_dir_all(&repo).unwrap();
+
+    assert!(!refused.status.success(), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--allow-large-tolerance"), "{stderr}");
+    assert_eq!(refused_saved, None);
+    assert_eq!(mcp_refused["result"]["isError"], true, "{mcp_refused}");
+    assert!(
+        mcp_refused.to_string().contains("allow-large-tolerance"),
+        "{mcp_refused}"
+    );
+    assert_eq!(mcp_refused_saved, None);
+    assert!(allowed.status.success(), "{allowed:?}");
+    assert_eq!(allowed_saved, Some(serde_json::json!(0.5)));
+    assert!(small.status.success(), "{small:?}");
+    assert_eq!(small_saved, Some(serde_json::json!(1e-9)));
+    assert_ne!(mcp_allowed["result"]["isError"], true, "{mcp_allowed}");
+    assert_eq!(mcp_allowed_saved, Some(serde_json::json!(0.5)));
+}
+
+#[test]
+fn a_line_spanning_normalizer_skips_only_the_cases_it_folded_across_lines() {
+    if !common::have("python3") {
+        return;
+    }
+    let cli = "import os, sys\n\
+        case = sys.argv[1]\n\
+        if case == 'inline':\n    print('id=abc done')\n\
+        elif case == 'noise':\n    print('took', os.getpid(), 'ms')\n\
+        else:\n    print('id=abc\\nsecond line')\n";
+    let repo = one_off(
+        "across-lines",
+        &[
+            ("cli.py", cli),
+            (
+                "inputs.jsonl",
+                "{\"name\": \"inline\", \"args\": [\"inline\"]}\n\
+                 {\"name\": \"noise\", \"args\": [\"noise\"]}\n\
+                 {\"name\": \"multi\", \"args\": [\"multi\"]}\n",
+            ),
+        ],
+    );
+    // A lifted app whose `app_cases.rs` was edited by hand: `app record` leaves it alone and
+    // names the skips it needs.
+    let lifted = repo.join("rust/app");
+    std::fs::create_dir_all(lifted.join("tests")).unwrap();
+    std::fs::write(lifted.join("Cargo.toml"), "[package]\nname = \"cli-app\"\n").unwrap();
+    std::fs::write(
+        lifted.join("rust-anything.json"),
+        r#"{"schema":"rust-anything/front-door@1","name":"cli","commands":[],"units":[],"lifted":true,"kind":"cli"}"#,
+    )
+    .unwrap();
+    std::fs::write(lifted.join("tests/app_cases.rs"), "#[test]\nfn mine() {}\n").unwrap();
+    let run = words("python3 cli.py");
+    let recorded = app::record(&RecordOptions {
+        repo: &repo,
+        run: &run,
+        inputs: Some(&repo.join("inputs.jsonl")),
+        normalize: &["ident=id=[^ ]+".to_string()],
+        name: None,
+        traps: false,
+        timeout_secs: None,
+        http: None,
+        server_args: None,
+        fresh: None,
+        pace_ms: None,
+        port: None,
+        float_tolerance: None,
+        float_files: &[],
+        effects: None,
+        ready_secs: None,
+        ready_request: None,
+        sandbox: false,
+    })
+    .unwrap();
+    let cases = app::cases_dir(&repo);
+    let stdout = |name: &str| {
+        std::fs::read_to_string(cases.join(format!("{name}.stdout")))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    let saved = std::fs::read_to_string(cases.join(app::CONFIG_FILE)).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    let (inline, noise, multi) = (stdout("inline"), stdout("noise"), stdout("multi"));
+    std::fs::remove_dir_all(&repo).unwrap();
+
+    assert_eq!(inline, "[..] done\n");
+    assert_eq!(noise, "took [..] ms\n");
+    assert_eq!(multi, "[..] line\n");
+    assert_eq!(
+        saved["across_lines"],
+        serde_json::json!({"multi": ["stdout"]})
+    );
+    let note = recorded.trycmd_test.unwrap();
+    assert!(
+        note.ends_with("required trycmd skips: multi.toml"),
+        "{note}"
+    );
 }
