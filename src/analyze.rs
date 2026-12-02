@@ -247,6 +247,8 @@ struct UnitBuild {
     workspace_deps: BTreeSet<String>,
     external_deps: BTreeSet<String>,
     unresolved: usize,
+    /// One note per parameter decoded inside an exported function (TS/JS).
+    decoded: Vec<String>,
     parse_errors: usize,
     /// The files that counted in `parse_errors`.
     parse_error_files: Vec<usize>,
@@ -408,11 +410,26 @@ pub fn analyze_opts(root: &Path, requested_lang: Option<Lang>) -> Result<Report>
         && let Some(detected) = Lang::detect_optional(root)
         && detected != lang
     {
-        let reasons: String = report.warnings.iter().map(|w| format!(". {w}")).collect();
+        // The mixed-folder warning says this again, and its advice ("passing `--lang` picks
+        // another") is what the user just did (issue #1206).
+        let mixed = format!("no {} source file was analyzed, but ", lang.name());
+        let reasons: String = report
+            .warnings
+            .iter()
+            .filter(|w| !w.starts_with(&mixed))
+            .map(|w| {
+                let mut chars = w.chars();
+                match chars.next() {
+                    Some(first) => format!(". {}{}", first.to_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect();
         bail!(
-            "no {} source files found; the code here looks like {}{reasons}",
+            "no {} source files found; the code here looks like {}: drop --lang, or pass --lang {}{reasons}",
             lang.name(),
-            detected.name()
+            detected.name(),
+            detected.extensions()[0]
         );
     }
     check_bridgeable(root, &mut report, lang);
@@ -726,6 +743,17 @@ fn build(
                 }
             }
         }
+        unit.decoded.extend(f.decoded.iter().map(|d| {
+            format!(
+                "{}: `{}` is decoded inside ({}, {}:{}): {}",
+                d.function,
+                d.param,
+                d.call,
+                file.path,
+                d.line,
+                scan::DECODED_INPUT_ADVICE
+            )
+        }));
         for import in &f.imports {
             match classify(&file.path, &import.specifier) {
                 Target::File(j) => {
@@ -988,6 +1016,7 @@ fn score(u: usize, ctx: &Ctx) -> UnitReport {
             format!("{unknown_deps} {reg} dependencies not in the crate table: check them by hand.")
         });
     }
+    notes.extend(unit.decoded.iter().cloned());
     if unit.unresolved > 0 {
         notes.push(if unit.unresolved == 1 {
             "1 import uses aliases or virtual modules and was not followed.".into()
