@@ -425,12 +425,18 @@ pub fn analyze_opts(root: &Path, requested_lang: Option<Lang>) -> Result<Report>
                 }
             })
             .collect();
+        // The value the CLI accepts, not the file extension: `cs` is `csharp`, `ps1` is `powershell`
+        // (review of #1206). The retained warnings come before the fix, so the sentence ends with
+        // what to do.
+        use clap::ValueEnum as _;
+        let hint = detected
+            .to_possible_value()
+            .map(|v| v.get_name().to_string())
+            .unwrap_or_default();
         bail!(
-            "no {} source files found; the code here looks like {}: drop --lang, or pass --lang {}{reasons}",
+            "no {} source files found; the code here looks like {}{reasons}: drop --lang, or pass --lang {hint}",
             lang.name(),
-            detected.name(),
-            clap::ValueEnum::to_possible_value(&detected)
-                .map_or_else(String::new, |v| v.get_name().to_string())
+            detected.name()
         );
     }
     check_bridgeable(root, &mut report, lang);
