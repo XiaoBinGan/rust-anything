@@ -314,9 +314,48 @@ struct HttpDoor {
 
 impl Drop for HttpDoor {
     fn drop(&mut self) {
+        // Issue #1242: the front door runs the original in a process group of its own and stops it
+        // when it ends. `Child::kill` is SIGKILL, which gives it no chance to: the original then
+        // stays, listening. SIGTERM lets it end as it does for a user, and SIGKILL is what is left
+        // for a front door that does not.
+        #[cfg(unix)]
+        {
+            let _ = Command::new("kill")
+                .args(["-TERM", &self.child.id().to_string()])
+                .stderr(Stdio::null())
+                .status();
+            let asked = Instant::now();
+            while asked.elapsed() < Duration::from_secs(10) {
+                if matches!(self.child.try_wait(), Ok(Some(_)) | Err(_)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// The command lines of the processes still running out of `root`, the test's own folder: an
+/// original that its front door left behind is one of them.
+#[cfg(unix)]
+fn left_running(root: &Path) -> Vec<String> {
+    let folder = format!("{}/", root.file_name().unwrap().to_string_lossy());
+    let ps = Command::new("ps")
+        .args(["-axo", "pid=,command="])
+        .output()
+        .unwrap();
+    assert!(
+        ps.status.success(),
+        "ps failed: {}",
+        String::from_utf8_lossy(&ps.stderr)
+    );
+    String::from_utf8_lossy(&ps.stdout)
+        .lines()
+        .filter(|line| line.contains(&folder))
+        .map(str::to_string)
+        .collect()
 }
 
 fn start_http(exe: &Path, root: &Path, journal: Option<&Path>) -> HttpDoor {
@@ -427,6 +466,13 @@ fn an_http_front_door_journals_the_request_and_its_status_and_never_a_header_or_
     assert!(
         plain.iter().any(|(status, _)| *status >= 400),
         "the script has refusals: {plain:?}"
+    );
+    // Issue #1242: each front door is stopped by now, and its original with it.
+    #[cfg(unix)]
+    assert_eq!(
+        left_running(&root),
+        Vec::<String>::new(),
+        "a stopped front door left its original running"
     );
 
     assert!(

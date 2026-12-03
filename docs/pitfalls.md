@@ -354,6 +354,12 @@ to a demo crate, build it and keep the lockfile it writes.
 differed once ESLint lived in an install prefix. Replay the original from the same install too:
 a run that fails both ways is the path, not the port.
 
+**A port probe kept listening in another thread's child.** `free_port` and the tests'
+`fixed_port` bound a `TcpListener` and dropped it. A process another thread was spawning held a
+copy until it exec'd, so the port was still taken (`Address already in use`) and a client that
+connected to it got `Connection reset by peer`: with eight threads spawning, 300 of 20,000
+rounds. A probe binds and never listens (`http::probe_bind`).
+
 ## Language plugins
 
 **A tree-sitter supertype never appears in the tree.** `tree-sitter-kotlin-ng` lists
@@ -702,6 +708,12 @@ and skips without it; to run those tests, put a current Ruby first on `PATH` (Ho
 other tests were starting processes; a child forked during the write still held the file open for
 writing, so exec failed. Write a script that a test runs from a separate process (`cp` from a text
 file) and never rewrite one that already ran.
+
+**A test stopped a front door with `Child::kill` and its original stayed.** The HTTP front door
+runs the original in a process group of its own and stops it when it ends; SIGKILL gives it no
+chance to, so every full `cargo test` left three `node server.js` listening. A test that starts a
+front door itself stops it with SIGTERM, keeps SIGKILL for one that does not end, and checks with
+`ps` that nothing still runs out of its folder.
 
 ## Verdicts that could be weakened
 
