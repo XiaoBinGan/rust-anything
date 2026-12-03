@@ -2831,16 +2831,23 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         outcome.trycmd_test = save_config(&config)?;
         // Same as the CLI path: a failure says what was already published (issue #1118).
         let staged_snapshot = snapshot.path().is_some();
-        snapshot.commit().with_context(|| {
+        let previous_snapshot = snapshot.commit().with_context(|| {
             format!("{CONFIG_FILE} is published, but the captured-file snapshot is not")
         })?;
-        check_recording_complete(dropped, outcome.trycmd_test.as_deref()).with_context(|| {
-            if staged_snapshot {
-                "the snapshot is published, but the recording is incomplete".to_string()
-            } else {
-                format!("{CONFIG_FILE} is published, but the recording is incomplete")
-            }
-        })?;
+        // The swap hands the previous snapshot back, so this branch drops it once the recording is
+        // known to be complete (review of #1385).
+        let complete = check_recording_complete(dropped, outcome.trycmd_test.as_deref())
+            .with_context(|| {
+                if staged_snapshot {
+                    "the snapshot is published, but the recording is incomplete".to_string()
+                } else {
+                    format!("{CONFIG_FILE} is published, but the recording is incomplete")
+                }
+            });
+        if let Some(previous) = previous_snapshot {
+            let _ = std::fs::remove_dir_all(previous);
+        }
+        complete?;
         if config.http.as_ref().is_some_and(|h| h.fresh.is_empty()) {
             let _ = std::fs::remove_dir_all(
                 cases_dir(&repo)
