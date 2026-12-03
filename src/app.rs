@@ -2558,10 +2558,17 @@ fn swap_in(staged: &Path, dest: &Path, old: &Path) -> Result<()> {
     }
     let renamed = renamed.with_context(|| format!("replacing {}", dest.display()));
     if moved && let Err(restore) = std::fs::rename(old, dest) {
+        // `commit` has already taken the pending folder, so nothing else cleans it up.
+        let _ = std::fs::remove_dir_all(staged);
+        // `{:#}` keeps the installation error's own cause, not just its context (review of #1290).
+        let failed = renamed
+            .as_ref()
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
         anyhow::bail!(
-            "{}; the previous folder could not be put back from {} either ({restore}), so the \
-             folder holds neither",
-            renamed.unwrap_err(),
+            "{failed}; the previous folder could not be put back from {} either ({restore}), so \
+             the folder holds neither",
             old.display()
         );
     }
