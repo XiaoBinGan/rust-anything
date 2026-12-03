@@ -3068,11 +3068,20 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     // The three publishes are still three steps, but a failure in one now says which ones already
     // happened, instead of leaving a recording that looks complete (issue #1118).
     outcome.trycmd_test = save_config(&config)?;
-    snapshot
-        .commit()
-        .with_context(|| "config.json is published, but the fresh-file snapshot is not")?;
-    meta.save(&dir)
-        .with_context(|| "the snapshot is published, but the CLI metadata is not")?;
+    // The name on disk, not "config.json": `app record` writes `rust-anything.json` (review of #1290).
+    let staged_snapshot = snapshot.path().is_some();
+    snapshot.commit().with_context(|| {
+        format!("{CONFIG_FILE} is published, but the fresh-file snapshot is not")
+    })?;
+    meta.save(&dir).with_context(|| {
+        // With no fresh files there is no snapshot to publish, so the message must not claim one
+        // (review of #1290).
+        if staged_snapshot {
+            "the fresh-file snapshot is published, but the CLI metadata is not".to_string()
+        } else {
+            format!("{CONFIG_FILE} is published, but the CLI metadata is not")
+        }
+    })?;
     check_recording_complete(dropped, outcome.trycmd_test.as_deref())?;
     if config.fresh.is_empty() {
         let fresh_dir = dir.join(FRESH_DIR);
