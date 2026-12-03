@@ -2542,18 +2542,31 @@ impl PendingSnapshot {
         name.push(".old");
         let old = self.dest.with_file_name(name);
         let _ = std::fs::remove_dir_all(&old);
-        let moved = std::fs::rename(&self.dest, &old).is_ok();
-        let renamed = std::fs::rename(&dir, &self.dest);
-        if renamed.is_ok() {
-            let _ = std::fs::remove_dir_all(&old);
-        } else {
-            if moved {
-                let _ = std::fs::rename(&old, &self.dest);
-            }
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-        renamed.with_context(|| format!("replacing {}", self.dest.display()))
+        swap_in(&dir, &self.dest, &old)
     }
+}
+
+/// Puts `staged` where `dest` is, keeping whatever was there under `old` until the swap succeeds.
+/// A failed swap puts the previous folder back; if that fails too, both paths are named, so `dest`
+/// is never silently left missing (issue #1118).
+fn swap_in(staged: &Path, dest: &Path, old: &Path) -> Result<()> {
+    let moved = std::fs::rename(dest, old).is_ok();
+    let renamed = std::fs::rename(staged, dest);
+    if renamed.is_ok() {
+        let _ = std::fs::remove_dir_all(old);
+        return Ok(());
+    }
+    let renamed = renamed.with_context(|| format!("replacing {}", dest.display()));
+    if moved && let Err(restore) = std::fs::rename(old, dest) {
+        anyhow::bail!(
+            "{}; the previous folder could not be put back from {} either ({restore}), so the \
+             folder holds neither",
+            renamed.unwrap_err(),
+            old.display()
+        );
+    }
+    let _ = std::fs::remove_dir_all(staged);
+    renamed
 }
 
 impl Drop for PendingSnapshot {
