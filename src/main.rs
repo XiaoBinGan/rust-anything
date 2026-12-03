@@ -2542,7 +2542,10 @@ fn run() -> Result<ExitCode> {
                     say!("  {file}");
                 }
                 say!(
-                    "Next: write what the app does in spec/SPEC.md and its cases in spec/cases (hello is an example to replace), then approve them with `rust-anything spec approve`."
+                    "Next: write what the app does in {} and its cases in {} (hello is an example to replace), then approve them with `rust-anything spec approve {}`.",
+                    dir.join("spec").join("SPEC.md").display(),
+                    dir.join("spec").join("cases").display(),
+                    rust_anything::app::cli_path(&dir)
                 );
             }
         }
@@ -2867,6 +2870,16 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                 check: !no_check,
                 commands: &commands,
             })?;
+            // With no recorded command, `app wire` routes the root under the app's own name, the
+            // one the front door's state keeps (not always the binary's).
+            let root = (outcome.api.is_empty()
+                && outcome.routes.is_empty()
+                && outcome.commands.is_empty())
+            .then(|| {
+                front_door::State::load(&repo)
+                    .map(|s| s.name)
+                    .unwrap_or_else(|_| outcome.binary.clone())
+            });
             if json {
                 say!("{}", serde_json::to_string_pretty(&outcome)?);
             } else {
@@ -2895,8 +2908,8 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                         )
                     } else if !outcome.routes.is_empty() {
                         format!("requests recorded: {}", outcome.routes.join(", "))
-                    } else if outcome.commands.is_empty() {
-                        "commands: none (one root command)".to_string()
+                    } else if let Some(root) = &root {
+                        format!("commands: none (the root command is `{root}`)")
                     } else {
                         format!("commands: {}", outcome.commands.join(", "))
                     }
@@ -2914,6 +2927,12 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                     say!(
                         "Every export is still only in the original. After a unit's crate (from `bridge`) passes gate: rust-anything app wire {} <unit crate>",
                         rust_anything::app::cli_path(&repo)
+                    );
+                } else if let Some(root) = &root {
+                    say!(
+                        "Every command runs the original. After a unit passes gate: rust-anything app wire {} <unit> --command {}",
+                        rust_anything::app::cli_path(&repo),
+                        rust_anything::app::cli_path(root)
                     );
                 } else if outcome.routes.is_empty() {
                     say!(

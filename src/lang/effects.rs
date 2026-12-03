@@ -273,7 +273,23 @@ fn clock_and_random(lang: Lang) -> &'static [&'static str] {
             "Random",
             "Guid.NewGuid",
         ],
-        Lang::Powershell => &["get-date", "get-random", "new-guid", "[datetime]::"],
+        // Only these static members of `[datetime]` read the clock; `IsLeapYear`, `DaysInMonth`
+        // and `Parse` compute from their arguments.
+        Lang::Powershell => &[
+            "get-date",
+            "get-random",
+            "new-guid",
+            "[datetime]::now",
+            "[datetime]::utcnow",
+            "[datetime]::today",
+            "[system.datetime]::now",
+            "[system.datetime]::utcnow",
+            "[system.datetime]::today",
+            "[datetimeoffset]::now",
+            "[datetimeoffset]::utcnow",
+            "[system.datetimeoffset]::now",
+            "[system.datetimeoffset]::utcnow",
+        ],
         Lang::Swift => &[
             "Date()",
             "Date.now",
@@ -1695,6 +1711,24 @@ mod tests {
                 Risk::SharedState,
             ),
             (
+                Lang::Powershell,
+                "x.ps1",
+                "function F { [datetime]::UtcNow }\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Powershell,
+                "x.ps1",
+                "function F { [datetime]::Today.DayOfWeek.ToString() }\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                Lang::Powershell,
+                "x.ps1",
+                "function F { [DateTimeOffset]::Now }\n",
+                Risk::ClockAndRandom,
+            ),
+            (
                 Lang::Swift,
                 "x.swift",
                 "func f() -> Date { return Date() }\n",
@@ -1733,6 +1767,19 @@ mod tests {
             "module A\n  def self.y2k\n    Time.new (2000)\n  end\nend\n",
         ] {
             let facts = crate::lang::scan(Lang::Ruby, "x.rb", code);
+            assert!(
+                !facts.risks.contains_key(&Risk::ClockAndRandom),
+                "{code}: {:?}",
+                facts.risks
+            );
+        }
+        for code in [
+            "function F { [datetime]::IsLeapYear(2024) }\n",
+            "function F { [datetime]::DaysInMonth(2024, 2) }\n",
+            "function F { [datetime]::Parse('2024-02-29') }\n",
+            "function F { [datetime]::MinValue }\n",
+        ] {
+            let facts = crate::lang::scan(Lang::Powershell, "x.ps1", code);
             assert!(
                 !facts.risks.contains_key(&Risk::ClockAndRandom),
                 "{code}: {:?}",

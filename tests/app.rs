@@ -1611,6 +1611,51 @@ fn a_library_front_door_prints_one_export_in_the_singular() {
 }
 
 #[test]
+fn a_front_door_with_no_commands_names_the_root_command() {
+    let Some(python) = common::python() else {
+        return;
+    };
+    let repo = one_off(
+        "root-only",
+        &[("cli.py", "import sys\nprint('hello', *sys.argv[1:])\n")],
+    );
+    let record = common::cli()
+        .args(["app", "record", ".", "--no-traps", "--"])
+        .args([python, "cli.py"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        record.status.success(),
+        "{}",
+        String::from_utf8_lossy(&record.stderr)
+    );
+    let out = common::cli()
+        .args(["app", "front-door", ".", "--no-check"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let state: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(repo.join("rust/app/rust-anything.json")).unwrap_or_default(),
+    )
+    .unwrap_or_default();
+    std::fs::remove_dir_all(&repo).unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let printed = String::from_utf8_lossy(&out.stdout);
+    let root = state["name"].as_str().unwrap_or_default();
+    assert!(!root.is_empty(), "{state}");
+    assert!(
+        printed.contains(&format!("commands: none (the root command is `{root}`)")),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(&format!("<unit> --command {}\n", app::cli_path(root))),
+        "{printed}"
+    );
+    assert!(!printed.contains("<name>"), "{printed}");
+}
+
+#[test]
 fn app_record_keeps_a_saved_timeout_when_none_is_passed() {
     let Some(python) = common::python() else {
         return;
