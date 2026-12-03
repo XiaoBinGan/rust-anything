@@ -3065,9 +3065,14 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     }
     meta.cases
         .retain(|name, _| dir.join(format!("{name}.toml")).is_file());
+    // The three publishes are still three steps, but a failure in one now says which ones already
+    // happened, instead of leaving a recording that looks complete (issue #1118).
     outcome.trycmd_test = save_config(&config)?;
-    snapshot.commit()?;
-    meta.save(&dir)?;
+    snapshot
+        .commit()
+        .with_context(|| "config.json is published, but the fresh-file snapshot is not")?;
+    meta.save(&dir)
+        .with_context(|| "the snapshot is published, but the CLI metadata is not")?;
     check_recording_complete(dropped, outcome.trycmd_test.as_deref())?;
     if config.fresh.is_empty() {
         let fresh_dir = dir.join(FRESH_DIR);
