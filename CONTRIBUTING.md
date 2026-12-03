@@ -113,6 +113,8 @@ paths in what you commit. CI runs it on every file.
   - `tests/go_unsigned.rs`: Go `uint64`, `uint` and `uintptr` keep their range in the port.
   - `tests/java_package_declaration.rs` and `tests/java_replay.rs`: Java recording with comments in
     the package declaration, and replay that tells `null` from a rejected argument.
+  - `tests/java_lone_surrogate.rs`: Java strings holding a lone UTF-16 surrogate, recorded and
+    replayed as `{"$utf16": [...]}`.
   - `tests/ruby_recording.rs`: Ruby results that cannot be encoded.
   - `tests/powershell.rs`: a PowerShell module bridged, recorded, diffed, gated and enabled;
     skipped without `pwsh` 7.4+.
@@ -193,6 +195,16 @@ the same way:
 4. The CLI and HTTP fixtures, a library fixture, and tests in `tests/analyze.rs`, `tests/app.rs`
    and `tests/http.rs`.
 5. `bridge` refuses the language's units until a bridge exists, with a clear message.
+
+## Fix the book
+
+[`book/`](book/README.md) holds *Rust for Everyone*, a beginner book, as Markdown in one folder per
+language. A wrong or unnatural sentence is worth a pull request, and a native speaker's review of a
+translation is the most useful thing anyone can add: [book/REVIEWING.md](book/REVIEWING.md) says what to
+look at first. Leave code blocks, commands and compiler output as they are. The pages are generated
+from source files kept outside this repository, so a fix is applied there too. Book-only changes do not
+run the Rust tests (the `changes` job in `ci.yml` looks only at `src/`, `tests/`, `demo/` and the build
+files).
 
 ## Translate the README
 

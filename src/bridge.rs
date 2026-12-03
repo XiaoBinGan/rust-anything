@@ -2124,6 +2124,18 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
         &defined.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
         &unit.id,
     )?;
+    if lang != crate::lang::Lang::Ts && !opts.as_json.is_empty() {
+        let tip = if lang == crate::lang::Lang::Python {
+            " The Python bridge already maps generic data to JSON values."
+        } else {
+            ""
+        };
+        bail!(
+            "--as-json is for TS/JS units. {wanted} is {} and uses {}.{tip}",
+            lang.name(),
+            Bridge::for_lang(lang).label()
+        );
+    }
     check_as_json(&opts.as_json, &type_params, &unit.id)?;
     if let Some(pair) = defined.windows(2).find(|w| w[0].0 == w[1].0) {
         bail!(
@@ -2913,6 +2925,48 @@ mod tests {
         );
         assert!(!out.exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bridge_refuses_as_json_for_python_units() {
+        let dir = crate::app::temp_dir("bridge-python-as-json").unwrap();
+        std::fs::write(
+            dir.join("gen.py"),
+            "from typing import TypeVar\nT = TypeVar('T')\n\
+             def first(xs: list[T]) -> T:\n    return xs[0]\n",
+        )
+        .unwrap();
+        let run = |as_json, keep| {
+            bridge(&Options {
+                root: &dir,
+                unit: "gen.py",
+                kind: None,
+                out: None,
+                name: None,
+                force: false,
+                lang: None,
+                keep,
+                batch: vec![],
+                allocator: Allocator::default(),
+                as_json,
+            })
+        };
+        let refused = run(vec!["T".into()], vec![]);
+        let bad_keep = run(vec!["T".into()], vec!["missing".into()]);
+        let wrote_rust = dir.join("rust").exists();
+        let default = run(vec![], vec![]);
+        let port = std::fs::read_to_string(dir.join("rust/gen-rs/src/port.rs"));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let err = format!("{:#}", refused.unwrap_err());
+        assert!(err.contains("--as-json is for TS/JS units"), "{err}");
+        assert!(err.contains("gen.py is Python"), "{err}");
+        assert!(err.contains("JSON values"), "{err}");
+        assert!(!wrote_rust);
+        let err = format!("{:#}", bad_keep.unwrap_err());
+        assert!(err.contains("--keep `missing`"), "{err}");
+        assert!(default.is_ok(), "{default:?}");
+        assert!(port.unwrap().contains("Vec<serde_json::Value>"));
     }
 
     #[test]

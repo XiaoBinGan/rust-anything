@@ -231,6 +231,25 @@ fn the_skill_names_every_tool_the_mcp_server_lists() {
 }
 
 #[test]
+fn the_agents_page_names_every_tool_the_mcp_server_lists() {
+    let page = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("website/pages/en/docs/introduction/agents.md"),
+    )
+    .unwrap();
+    let names = mcp_tool_names();
+    assert!(names.len() > 20, "tools/list gave {names:?}");
+    let missing: Vec<&String> = names
+        .iter()
+        .filter(|n| !page.contains(&format!("`{n}`")))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "website/pages/en/docs/introduction/agents.md does not name these MCP tools: {missing:?}"
+    );
+}
+
+#[test]
 fn the_languages_shadow_refuses_are_named_where_the_docs_tell_you_to_run_it() {
     let dir = std::env::temp_dir().join(format!("ra-shadow-refusals-{}", std::process::id()));
     let skill = std::fs::read_to_string(skill_dir().join("SKILL.md")).unwrap();
