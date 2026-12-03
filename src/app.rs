@@ -4735,6 +4735,60 @@ mod tests {
     }
 
     #[test]
+    fn a_swap_puts_the_staged_folder_where_the_old_one_was() {
+        let dir = temp_dir("swap-ok").unwrap();
+        let dest = dir.join("files");
+        let staged = dir.join("files.pending");
+        let old = dir.join("files.old");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("seed.json"), "old").unwrap();
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("seed.json"), "new").unwrap();
+        let swapped = swap_in(&staged, &dest, &old);
+        let kept = std::fs::read_to_string(dest.join("seed.json")).ok();
+        let leftover = old.exists() || staged.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(swapped.is_ok(), "{swapped:?}");
+        assert_eq!(kept.as_deref(), Some("new"));
+        assert!(
+            !leftover,
+            "neither the staged nor the old folder is left behind"
+        );
+    }
+
+    #[test]
+    fn a_failed_swap_puts_the_previous_folder_back_and_drops_the_staged_one() {
+        let dir = temp_dir("swap-back").unwrap();
+        let dest = dir.join("files");
+        let staged = dir.join("files.pending");
+        let old = dir.join("files.old");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("seed.json"), "old").unwrap();
+        // No staged folder: the swap cannot happen.
+        let swapped = swap_in(&staged, &dest, &old);
+        let kept = std::fs::read_to_string(dest.join("seed.json")).ok();
+        let leftover = old.exists() || staged.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(swapped.is_err(), "a swap with nothing staged has to fail");
+        assert_eq!(kept.as_deref(), Some("old"), "the previous folder is back");
+        assert!(!leftover, "neither folder is left behind");
+    }
+
+    #[test]
+    fn a_first_swap_with_no_previous_folder_reports_the_failure() {
+        let dir = temp_dir("swap-first").unwrap();
+        let dest = dir.join("files");
+        let staged = dir.join("files.pending");
+        let old = dir.join("files.old");
+        // Neither exists: `moved` is false, so there is nothing to put back.
+        let swapped = swap_in(&staged, &dest, &old);
+        let _ = std::fs::remove_dir_all(&dir);
+        let err = format!("{:#}", swapped.unwrap_err());
+        assert!(err.contains("replacing"), "{err}");
+        assert!(!err.contains("holds neither"), "{err}");
+    }
+
+    #[test]
     fn a_byte_order_mark_at_the_start_of_an_inputs_file_is_skipped() {
         // Windows PowerShell 5 (`-Encoding utf8`) and older Notepad save a UTF-8 file with one.
         let path =
