@@ -3088,10 +3088,9 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     let previous_snapshot = snapshot.commit().with_context(|| {
         format!("{CONFIG_FILE} is published, but the fresh-file snapshot is not")
     })?;
-    // The snapshot is only kept once the metadata is written; a failure there still names what is
-    // published (issue #1118). Putting the previous snapshot back needs the swap handle that
-    // `commit` does not return yet, so that half is a separate change.
     meta.save(&dir).with_context(|| {
+        // With no fresh files there is no snapshot to publish, so the message must not claim one
+        // (review of #1290).
         if staged_snapshot {
             "the fresh-file snapshot is published, but the CLI metadata is not".to_string()
         } else {
