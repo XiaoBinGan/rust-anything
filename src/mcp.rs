@@ -642,7 +642,11 @@ const FAILURES: &[FailureKind] = &[
     FailureKind {
         code: "cases_mismatch",
         retryable: false,
-        matches: |t| t.contains("recorded cases match; switch it on once they all do"),
+        // `enable` inserts ` (custom batch index differs)` before the `;`, so the two halves are
+        // matched separately (review of #1513).
+        matches: |t| {
+            t.contains("recorded cases match") && t.contains("switch it on once they all do")
+        },
         next: Some("rust-anything diff {path}"),
     },
     // Last: "no folder" and "No such file or directory" are what is left when nothing more
@@ -3028,6 +3032,13 @@ mod tests {
             ("no folder repo/nope", "not_found", false, None),
             (
                 "13/22 recorded cases match; switch it on once they all do, or pass partial, only, or force",
+                "cases_mismatch",
+                false,
+                Some("rust-anything diff rust/slug"),
+            ),
+            // `enable` says the batch index differs in between, which is still a mismatch.
+            (
+                "13/22 recorded cases match (custom batch index differs); switch it on once they all do, or pass partial, only, or force",
                 "cases_mismatch",
                 false,
                 Some("rust-anything diff rust/slug"),
