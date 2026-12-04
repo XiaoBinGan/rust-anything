@@ -12,6 +12,19 @@ use crate::ts::exports::Param;
 
 /// The name a caller in the original language used for this parameter, when it differs from the
 /// binding's snake_case one: `maxLen` stays `maxLen`, so a keyword call keeps working (issue #1379).
+/// Whether this spelling can be a Rust parameter name: `_` on its own cannot, and neither can a
+/// name holding something Rust does not accept.
+fn is_rust_parameter(name: &str) -> bool {
+    let bare = name.strip_prefix("r#").unwrap_or(name);
+    !bare.is_empty()
+        && bare != "_"
+        && bare
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+        && bare.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
 fn original_name(name: &str, source: &[Param]) -> String {
     // `snake_case` returns `r#type` for `Type`, so the comparison is against the escaped form
     // (review of #1438).
@@ -19,7 +32,9 @@ fn original_name(name: &str, source: &[Param]) -> String {
         .iter()
         .find(|p| crate::bridge::snake_case(&p.name) == name)
         .map(|p| p.name.as_str())
-        .filter(|original| !original.is_empty());
+        // `def identity(_: int)` binds as `__`; a bare `_` is not a Rust parameter name, so the
+        // binding keeps its own spelling there (review of #1438).
+        .filter(|original| is_rust_parameter(original));
     match original {
         // The binding is a raw identifier, so the spelling it exposes has to be one too.
         Some(original) if name.starts_with("r#") => format!("r#{original}"),
