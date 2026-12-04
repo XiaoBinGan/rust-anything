@@ -567,7 +567,17 @@ const FAILURES: &[FailureKind] = &[
     FailureKind {
         code: "invalid_arguments",
         retryable: false,
-        matches: |t| t.starts_with('`') && t.contains("` must be ") && !t.contains('\n'),
+        // A combination the server refuses itself (`partial` with `force`, `device` without
+        // `profile`) is the same kind of mistake as a value of the wrong type: the call needs its
+        // arguments fixed, not a retry (issue #1471).
+        matches: |t| {
+            t.starts_with('`')
+                && !t.contains('\n')
+                && (t.contains("` must be ")
+                    || t.contains("cannot be combined with")
+                    || t.contains("needs profile")
+                    || t.contains("need profile"))
+        },
         next: None,
     },
     // Before the other substantive rules: a refusal of `app_lift` also lists other blockers
@@ -638,6 +648,24 @@ const FAILURES: &[FailureKind] = &[
         retryable: false,
         matches: |t| t.starts_with("unknown tool `"),
         next: Some("call tools/list for the tool names"),
+    },
+    FailureKind {
+        code: "cases_mismatch",
+        retryable: false,
+        // `enable` inserts ` (custom batch index differs)` before the `;`, so the two halves are
+        // matched separately (review of #1513).
+        matches: |t| {
+            t.contains("recorded cases match") && t.contains("switch it on once they all do")
+        },
+        next: Some("rust-anything diff {path}"),
+    },
+    // Last: "no folder" and "No such file or directory" are what is left when nothing more
+    // specific recognised the message, so this entry goes after all of them (issue #1470).
+    FailureKind {
+        code: "not_found",
+        retryable: false,
+        matches: |t| t.starts_with("no folder") || t.contains("No such file or directory"),
+        next: None,
     },
 ];
 
@@ -2194,6 +2222,26 @@ mod tests {
     }
 
     #[test]
+    fn a_combination_the_server_refuses_is_classified_as_invalid_arguments() {
+        // Issue #1471: `partial` with `force`, and `device` without `profile`, are the caller's
+        // mistake, not a failure — a client that retries `failed` would loop on them.
+        for (tool, arguments) in [
+            (
+                "enable",
+                json!({ "crate": "rust/slug", "partial": true, "force": true }),
+            ),
+            ("record", json!({ "crate": "rust/slug", "device": true })),
+        ] {
+            let response = handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": tool, "arguments": arguments } }))
+            .unwrap();
+            let s = &response["result"]["structuredContent"];
+            assert_eq!(s["code"], "invalid_arguments", "{tool}: {s}");
+            assert_eq!(s["retryable"], false, "{tool}: {s}");
+        }
+    }
+
+    #[test]
     fn a_bad_enum_value_lang_or_timeout_is_classified_as_invalid_arguments() {
         let dir = std::env::temp_dir().join(format!("ra-mcp-codes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3010,6 +3058,21 @@ mod tests {
 
         let args = json!({ "crate": "rust/slug" });
         let cases = [
+            // Issue #1470: an agent reading `code` could not tell a missing folder from a crash.
+            ("no folder repo/nope", "not_found", false, None),
+            (
+                "13/22 recorded cases match; switch it on once they all do, or pass partial, only, or force",
+                "cases_mismatch",
+                false,
+                Some("rust-anything diff rust/slug"),
+            ),
+            // `enable` says the batch index differs in between, which is still a mismatch.
+            (
+                "13/22 recorded cases match (custom batch index differs); switch it on once they all do, or pass partial, only, or force",
+                "cases_mismatch",
+                false,
+                Some("rust-anything diff rust/slug"),
+            ),
             (
                 "no recorded cases to compare; run `rust-anything record` first",
                 "no_recording",
