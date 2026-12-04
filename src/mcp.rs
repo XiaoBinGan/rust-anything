@@ -639,6 +639,20 @@ const FAILURES: &[FailureKind] = &[
         matches: |t| t.starts_with("unknown tool `"),
         next: Some("call tools/list for the tool names"),
     },
+    FailureKind {
+        code: "cases_mismatch",
+        retryable: false,
+        matches: |t| t.contains("recorded cases match; switch it on once they all do"),
+        next: Some("rust-anything diff {path}"),
+    },
+    // Last: "no folder" and "No such file or directory" are what is left when nothing more
+    // specific recognised the message, so this entry goes after all of them (issue #1470).
+    FailureKind {
+        code: "not_found",
+        retryable: false,
+        matches: |t| t.starts_with("no folder") || t.contains("No such file or directory"),
+        next: None,
+    },
 ];
 
 /// The structuredContent of a failed tool call.
@@ -3010,6 +3024,14 @@ mod tests {
 
         let args = json!({ "crate": "rust/slug" });
         let cases = [
+            // Issue #1470: an agent reading `code` could not tell a missing folder from a crash.
+            ("no folder repo/nope", "not_found", false, None),
+            (
+                "13/22 recorded cases match; switch it on once they all do, or pass partial, only, or force",
+                "cases_mismatch",
+                false,
+                Some("rust-anything diff rust/slug"),
+            ),
             (
                 "no recorded cases to compare; run `rust-anything record` first",
                 "no_recording",
