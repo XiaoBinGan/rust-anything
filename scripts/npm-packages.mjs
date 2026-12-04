@@ -40,7 +40,7 @@ for (const key of platforms) {
   fs.mkdirSync(dir, { recursive: true })
   fs.copyFileSync(from, path.join(dir, exe))
   fs.chmodSync(path.join(dir, exe), 0o755)
-  for (const f of ['LICENSE-MIT', 'LICENSE-APACHE']) fs.copyFileSync(path.join(root, f), path.join(dir, f))
+  for (const f of ['LICENSE-MIT']) fs.copyFileSync(path.join(root, f), path.join(dir, f))
   const pkg = {
     name,
     version,
@@ -51,7 +51,7 @@ for (const key of platforms) {
     author: main.author,
     os: [os],
     cpu: [cpu],
-    files: [exe, 'LICENSE-MIT', 'LICENSE-APACHE'],
+    files: [exe, 'LICENSE-MIT'],
   }
   if (os === 'linux') pkg.libc = ['glibc']
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify(pkg, null, 2) + '\n')
@@ -66,6 +66,6 @@ for (const key of platforms) {
 
 fs.writeFileSync(path.join(mainDir, 'package.json'), JSON.stringify(main, null, 2) + '\n')
 fs.copyFileSync(path.join(root, 'README.md'), path.join(mainDir, 'README.md'))
-for (const f of ['LICENSE-MIT', 'LICENSE-APACHE']) fs.copyFileSync(path.join(root, f), path.join(mainDir, f))
+for (const f of ['LICENSE-MIT']) fs.copyFileSync(path.join(root, f), path.join(mainDir, f))
 
 for (const dir of [...dirs, mainDir]) console.log(dir)

@@ -11,7 +11,7 @@
 <a href="https://www.npmjs.com/package/rust-anything"><img src="https://img.shields.io/npm/v/rust-anything?style=flat&colorA=111111&colorB=b34a1a&label=npm" alt="npm version"></a>
 <a href="https://github.com/erkamyaman/rust-anything/stargazers"><img src="https://img.shields.io/github/stars/erkamyaman/rust-anything?style=flat&colorA=111111&colorB=b34a1a&label=stars" alt="GitHub stars"></a>
 <a href="https://discord.gg/FXhUEA8eBR"><img src="https://img.shields.io/badge/discord-join-111111?style=flat&colorA=111111&colorB=b34a1a" alt="Discord"></a>
-<a href="https://github.com/erkamyaman/rust-anything#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111111?style=flat&colorA=111111&colorB=b34a1a" alt="MIT or Apache-2.0 license"></a><br>
+<a href="https://github.com/erkamyaman/rust-anything#license"><img src="https://img.shields.io/badge/license-MIT-111111?style=flat&colorA=111111&colorB=b34a1a" alt="MIT license"></a><br>
 <a href="https://rustanything.ai/"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Frustanything.ai%2Fbadge-downloads.json&style=flat" alt="Total downloads, crates.io and npm"></a>
 <a href="https://crates.io/crates/rust-anything"><img src="https://img.shields.io/crates/d/rust-anything?style=flat&colorA=111111&colorB=b34a1a&label=crates.io%20downloads" alt="crates.io downloads"></a>
 <a href="https://www.npmjs.com/package/rust-anything"><img src="https://img.shields.io/npm/d18m/rust-anything?style=flat&colorA=111111&colorB=b34a1a&label=npm%20downloads" alt="npm downloads"></a>
@@ -191,12 +191,6 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything log <repo>` | すべての有効化と無効化、wire、lift、gate の結果を `rust/audit.jsonl` から表示 |
 | `rust-anything setup` / `doctor` / `mcp` | エージェント向けインストール、ランタイム確認、MCP サーバー |
 
-## Rust を学ぶ
-
-Rust は初めての方も、他の言語から来た方も。[**みんなのRust**](../book/ja/README.md) は無料の初心者向けの本です。収録しているコード例はすべてコンパイルして実行済みで、GitHub 上でそのまま読めるように書かれています。英語と他の 14 言語で読めます。翻訳はドラフトの段階で、ネイティブスピーカーによる修正を歓迎します（[方法](../book/REVIEWING.md)）。
-
-PDF：[English](../book/en/rust-for-everyone-en.pdf) · [简体中文](../book/zh/rust-for-everyone-zh.pdf) · [Español](../book/es/rust-for-everyone-es.pdf) · [Türkçe](../book/tr/rust-for-everyone-tr.pdf) · [Русский](../book/ru/rust-for-everyone-ru.pdf) · [Українська](../book/uk/rust-for-everyone-uk.pdf) · [Deutsch](../book/de/rust-for-everyone-de.pdf) · [Français](../book/fr/rust-for-everyone-fr.pdf) · [日本語](../book/ja/rust-for-everyone-ja.pdf) · [한국어](../book/ko/rust-for-everyone-ko.pdf) · [Português](../book/pt/rust-for-everyone-pt.pdf) · [العربية](../book/ar/rust-for-everyone-ar.pdf) · [Tiếng Việt](../book/vi/rust-for-everyone-vi.pdf) · [हिन्दी](../book/hi/rust-for-everyone-hi.pdf) · [Bahasa Indonesia](../book/id/rust-for-everyone-id.pdf) · [全15言語](https://rustanything.ai/docs/learn/rust-for-everyone)
-
 ## ライセンス
 
-[MIT](../LICENSE-MIT) / [Apache-2.0](../LICENSE-APACHE) © [Erkam Yaman](https://github.com/erkamyaman)。あなたのリポジトリ内の移植版および生成コードはすべてあなたのものです。
+[MIT](../LICENSE-MIT) © [Erkam Yaman](https://github.com/erkamyaman)。あなたのリポジトリ内の移植版および生成コードはすべてあなたのものです。

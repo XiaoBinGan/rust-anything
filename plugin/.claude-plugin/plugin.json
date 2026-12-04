@@ -9,7 +9,7 @@
   },
   "homepage": "https://github.com/erkamyaman/rust-anything",
   "repository": "https://github.com/erkamyaman/rust-anything",
-  "license": "MIT OR Apache-2.0",
+  "license": "MIT",
   "keywords": [
     "rust",
     "performance",

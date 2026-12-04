@@ -197,18 +197,6 @@ the same way:
    and `tests/http.rs`.
 5. `bridge` refuses the language's units until a bridge exists, with a clear message.
 
-## Fix the book
-
-[`book/`](book/README.md) holds *Rust for Everyone*, a beginner book, as Markdown in one folder per
-language. A wrong or unnatural sentence is worth a pull request, and a native speaker's review of a
-translation is the most useful thing anyone can add: [book/REVIEWING.md](book/REVIEWING.md) says what to
-look at first. Leave code blocks, commands and compiler output as they are. The pages are generated
-from source files kept outside this repository, so a fix is applied there too. A book-only pull request skips
-the macOS job, the long one with every runtime (the `changes` job in `ci.yml` looks only at `src/`,
-`tests/`, `demo/`, `Cargo.toml`, `Cargo.lock`, `build.rs` and `ci.yml` itself). The Ubuntu, Windows,
-PowerShell, MSRV and demo jobs still run (demo only after `check` passes). Pushes to `main`
-always run the macOS job.
-
 ## Translate the README
 
 Translations are welcome and community-maintained. Say which language you are taking in
@@ -256,9 +244,8 @@ small adjustments, a maintainer may add a commit on top rather than ask for anot
 
 ## License of your contribution
 
-rust-anything is licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at the
-user's option. Unless you explicitly state otherwise, any contribution you intentionally submit for
-inclusion in rust-anything, as defined in the Apache-2.0 license, is dual licensed as above, without
+rust-anything is licensed under [MIT](LICENSE-MIT). Unless you explicitly state otherwise, any
+contribution you intentionally submit for inclusion in rust-anything is licensed under MIT, without
 any additional terms or conditions.
 
 ## Share a real port
