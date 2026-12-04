@@ -42,7 +42,7 @@ export default function About() {
             MB while passing 514 of 514 recorded HTTP cases.
           </p>
           <p>
-            Rust Anything is free and open source (MIT OR Apache-2.0). You can reach me at{' '}
+            Rust Anything is free and open source (MIT). You can reach me at{' '}
             <a href="mailto:hello@rustanything.ai">hello@rustanything.ai</a> or on GitHub as{' '}
             <a href="https://github.com/erkamyaman">@erkamyaman</a>. More about me and my other projects is on{' '}
             <a href="https://erkamyaman.dev">erkamyaman.dev</a>.

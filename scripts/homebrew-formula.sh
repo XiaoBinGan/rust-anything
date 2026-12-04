@@ -23,7 +23,7 @@ cat <<EOF
 class RustAnything < Formula
   desc "Migrate apps to Rust one piece at a time, checked against recorded behavior"
   homepage "https://rustanything.ai"
-  license any_of: ["MIT", "Apache-2.0"]
+  license "MIT"
 
   on_macos do
     on_arm do
