@@ -10,6 +10,24 @@ use crate::bridge::Manifest;
 use crate::codegen::{Modules, PortApi, PortFn, Wire, wire};
 use crate::ts::exports::Param;
 
+/// The name a caller in the original language used for this parameter, when it differs from the
+/// binding's snake_case one: `maxLen` stays `maxLen`, so a keyword call keeps working (issue #1379).
+fn original_name(name: &str, source: &[Param]) -> String {
+    let raw = name.starts_with("r#");
+    let bare = name.trim_start_matches("r#");
+    let original = source
+        .iter()
+        .find(|p| crate::bridge::snake_case(&p.name) == bare)
+        .map(|p| p.name.as_str())
+        .filter(|original| !original.is_empty() && *original != bare);
+    match (original, raw) {
+        // A raw identifier keeps its `r#`: the signature is Rust, and the spelling is the point.
+        (Some(original), true) => format!("r#{original}"),
+        (Some(original), false) => original.to_string(),
+        (None, _) => name.to_string(),
+    }
+}
+
 /// A Python signature for `#[pyo3(signature = ...)]`: optional parameters default to `None`,
 /// keyword-only ones follow `*`, the rest parameter is `*name`.
 fn signature(f: &PortFn, source: &[Param]) -> String {
@@ -24,8 +42,9 @@ fn signature(f: &PortFn, source: &[Param]) -> String {
             parts.push("*".to_string());
         }
         // A raw identifier (`r#type`) stays raw: the signature is Rust, and PyO3 shows the
-        // parameter to Python without the `r#`.
-        let py_name = name.as_str();
+        // parameter to Python without the `r#`. A parameter the original spelled differently keeps
+        // that spelling, so `pad(maxLen=5)` reaches the port (issue #1379).
+        let py_name = original_name(name, source);
         match param {
             Some(p) if p.optional => match p.default.as_deref().and_then(rust_literal) {
                 Some(literal) => {
@@ -157,7 +176,7 @@ fn py_params(m: &Manifest, f: &PortFn, source: &[Param]) -> Vec<String> {
             } else {
                 String::new()
             };
-            format!("{from}{n}: {}", binding_type(t))
+            format!("{from}{}: {}", original_name(n, source), binding_type(t))
         })
         .collect()
 }
@@ -700,6 +719,9 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
             body(f, &format!("port::{}", f.rust_name), false)
         );
         let _ = writeln!(out, "/// `{}`.", f.js_name);
+        // A parameter the original spelled `maxLen` or `N` keeps that spelling here, which is not
+        // snake_case (issue #1379).
+        let _ = writeln!(out, "#[allow(non_snake_case)]");
         let _ = writeln!(out, "#[pyfunction]");
         let _ = writeln!(
             out,
@@ -2012,6 +2034,58 @@ mod tests {
             },
         ];
         assert_eq!(signature(&f, &source), "r#type, r#ref=None");
+    }
+
+    #[test]
+    fn a_parameter_spelled_camel_case_in_the_original_keeps_that_spelling() {
+        // Issue #1379: `def pad(text, maxLen=3, N=0)`. The binding is `max_len`/`n`, but a caller
+        // passes `maxLen=` by name, so the exported signature has to accept it.
+        let f = PortFn {
+            js_name: "pad".into(),
+            rust_name: "pad".into(),
+            params: vec![
+                ("text".into(), "String".into()),
+                ("max_len".into(), "i64".into()),
+                ("n".into(), "i64".into()),
+            ],
+            ret: "String".into(),
+            fallible: true,
+            is_async: false,
+        };
+        let source = [
+            Param {
+                name: "text".into(),
+                ..Default::default()
+            },
+            Param {
+                name: "maxLen".into(),
+                optional: true,
+                default: Some("3".into()),
+                ..Default::default()
+            },
+            Param {
+                name: "N".into(),
+                optional: true,
+                default: Some("0".into()),
+                ..Default::default()
+            },
+        ];
+        // A parameter already spelled in snake_case is unchanged.
+        assert_eq!(signature(&f, &source), "text, maxLen=3, N=0");
+        let plain = PortFn {
+            params: vec![("max_len".into(), "i64".into())],
+            ..f.clone()
+        };
+        assert_eq!(
+            signature(
+                &plain,
+                &[Param {
+                    name: "max_len".into(),
+                    ..Default::default()
+                }]
+            ),
+            "max_len"
+        );
     }
 
     #[test]
