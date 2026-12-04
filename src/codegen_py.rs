@@ -13,18 +13,18 @@ use crate::ts::exports::Param;
 /// The name a caller in the original language used for this parameter, when it differs from the
 /// binding's snake_case one: `maxLen` stays `maxLen`, so a keyword call keeps working (issue #1379).
 fn original_name(name: &str, source: &[Param]) -> String {
-    let raw = name.starts_with("r#");
-    let bare = name.trim_start_matches("r#");
+    // `snake_case` returns `r#type` for `Type`, so the comparison is against the escaped form
+    // (review of #1438).
     let original = source
         .iter()
-        .find(|p| crate::bridge::snake_case(&p.name) == bare)
+        .find(|p| crate::bridge::snake_case(&p.name) == name)
         .map(|p| p.name.as_str())
-        .filter(|original| !original.is_empty() && *original != bare);
-    match (original, raw) {
-        // A raw identifier keeps its `r#`: the signature is Rust, and the spelling is the point.
-        (Some(original), true) => format!("r#{original}"),
-        (Some(original), false) => original.to_string(),
-        (None, _) => name.to_string(),
+        .filter(|original| !original.is_empty());
+    match original {
+        // The binding is a raw identifier, so the spelling it exposes has to be one too.
+        Some(original) if name.starts_with("r#") => format!("r#{original}"),
+        Some(original) => original.to_string(),
+        None => name.to_string(),
     }
 }
 
@@ -710,7 +710,14 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
             .map(|(n, t)| format!("{n}: {}", binding_type(t)))
             .collect();
         let inner = format!("{}_inner", f.rust_name.trim_start_matches("r#"));
-        let args: Vec<&str> = f.params.iter().map(|(n, _)| n.as_str()).collect();
+        // The wrapper's parameters carry the caller's spelling, so the call has to name them the same
+        // way (review of #1438).
+        let source = params_of(m, f, None);
+        let args: Vec<String> = f
+            .params
+            .iter()
+            .map(|(n, _)| original_name(n, source))
+            .collect();
         let _ = writeln!(
             out,
             "\nfn {inner}({}) -> Result<{}, String> {{\n{}}}\n",
