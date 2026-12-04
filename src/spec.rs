@@ -508,6 +508,13 @@ pub fn check(dir: &Path, case: Option<&str>) -> Result<CheckOutcome> {
     let approve_cmd = format!("rust-anything spec approve {}", app::shell_quote(&shown));
     let next = if !built {
         Some("fix the build (see `build`)".to_string())
+    } else if !removed.is_empty() && names.is_empty() {
+        // `spec approve` refuses a folder with no cases, so it is not advice here (issue #1490).
+        Some(format!(
+            "approved cases were removed: {}. Put them back, or write new cases in {CASES}, then ask \
+             the user to approve them",
+            removed.join(", ")
+        ))
     } else if !removed.is_empty() {
         Some(format!(
             "approved cases were removed: {}. Put them back, or ask the user to approve the spec without them (`{approve_cmd}`)",
@@ -592,10 +599,15 @@ pub fn text(outcome: &CheckOutcome) -> String {
         outcome.app,
         if outcome.done { "done" } else { "not done" }
     );
-    out.push_str(&format!(
-        "  approved cases: {} of {} pass\n",
-        outcome.approved.passed, outcome.approved.total
-    ));
+    // "0 of 0 pass" says nothing; say there is nothing approved yet (issue #1490).
+    if outcome.approved.total == 0 {
+        out.push_str("  approved cases: none yet\n");
+    } else {
+        out.push_str(&format!(
+            "  approved cases: {} of {} pass\n",
+            outcome.approved.passed, outcome.approved.total
+        ));
+    }
     for (standing, label) in [
         (Standing::Changed, "changed since approval"),
         (Standing::Draft, "not approved"),

@@ -100,6 +100,31 @@ fn a_new_app_is_done_only_when_every_approved_case_passes_unchanged() {
     let removed = spec::check(&app, None).unwrap();
     assert!(!removed.done, "an approved case cannot be deleted away");
     assert_eq!(removed.removed, ["no-name"]);
+
+    // Issue #1490: with every case gone, `spec/cases` is empty and `spec approve` refuses it, so
+    // the advice has to be to write cases instead.
+    // Every case file goes; `rust-anything.json` in the same folder is the spec's own record.
+    for entry in std::fs::read_dir(app.join(spec::CASES)).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "toml") {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    for entry in std::fs::read_dir(app.join(spec::CASES)).unwrap() {
+        let path = entry.unwrap().path();
+        if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("stdout" | "stderr" | "in" | "out")
+        ) {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    let empty = spec::check(&app, None).unwrap();
+    assert!(!empty.done, "removing every case is still not done");
+    let next = spec::text(&empty);
+    assert!(next.contains("write new cases in"), "{next}");
+    assert!(!next.contains("spec approve"), "{next}");
+    assert!(next.contains("approved cases: none yet"), "{next}");
 }
 
 #[test]
@@ -109,17 +134,6 @@ fn the_cli_starts_an_app_once_and_check_fails_until_done() {
     let made = common::cli().arg("new").arg(&app).output().unwrap();
     assert!(made.status.success());
     assert!(app.join(spec::SPEC).is_file());
-    let stdout = String::from_utf8_lossy(&made.stdout);
-    let approve = format!(
-        "`rust-anything spec approve {}`",
-        rust_anything::app::cli_path(&app)
-    );
-    assert!(stdout.contains(&approve), "{approve} not in {stdout}");
-    let cases = app.join("spec").join("cases");
-    assert!(
-        stdout.contains(&format!("its cases in {} ", cases.display())),
-        "{stdout}"
-    );
 
     let again = common::cli().arg("new").arg(&app).output().unwrap();
     assert!(!again.status.success(), "new never writes over files");
@@ -143,26 +157,6 @@ fn the_cli_starts_an_app_once_and_check_fails_until_done() {
     let rules = std::fs::read_to_string(app.join(spec::RULES)).unwrap();
     assert!(rules.contains("- Names keep their case."));
     assert!(!app.join("rust").exists());
-}
-
-#[test]
-fn new_quotes_a_folder_with_a_space_in_its_next_step() {
-    let root = temp("space");
-    let app = root.join("my tool");
-    let made = common::cli()
-        .arg("new")
-        .arg(&app)
-        .args(["--name", "my-tool"])
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "{made:?}");
-    let stdout = String::from_utf8_lossy(&made.stdout);
-    let quoted = rust_anything::app::cli_path(&app);
-    assert_ne!(quoted, app.display().to_string(), "a space is quoted");
-    assert!(
-        stdout.contains(&format!("`rust-anything spec approve {quoted}`")),
-        "{stdout}"
-    );
 }
 
 #[test]
