@@ -2534,7 +2534,7 @@ impl PendingSnapshot {
         self.dir.as_deref()
     }
 
-    fn commit(mut self) -> Result<Option<PathBuf>> {
+    fn commit(mut self) -> Result<Option<Committed>> {
         let Some(dir) = self.dir.take() else {
             return Ok(None);
         };
@@ -2542,7 +2542,44 @@ impl PendingSnapshot {
         name.push(".old");
         let old = self.dest.with_file_name(name);
         let _ = std::fs::remove_dir_all(&old);
-        swap_in(&dir, &self.dest, &old)
+        let previous = swap_in(&dir, &self.dest, &old)?;
+        Ok(Some(Committed {
+            dest: self.dest.clone(),
+            previous,
+        }))
+    }
+}
+
+/// A snapshot that is in place but not yet final: the rest of the publish can still put the previous
+/// folder back, or drop it (issue #1118).
+pub(crate) struct Committed {
+    dest: PathBuf,
+    previous: Option<PathBuf>,
+}
+
+impl Committed {
+    /// Drops the folder this snapshot replaced.
+    fn keep(self) {
+        if let Some(previous) = self.previous {
+            let _ = std::fs::remove_dir_all(previous);
+        }
+    }
+
+    /// Puts the folder this snapshot replaced back where it was.
+    fn undo(self) -> Result<()> {
+        let Some(previous) = self.previous else {
+            return Ok(());
+        };
+        let mut name = self.dest.file_name().unwrap_or_default().to_os_string();
+        name.push(".undo");
+        let aside = self.dest.with_file_name(name);
+        let _ = std::fs::remove_dir_all(&aside);
+        // The swap hands back the folder it displaced — the new snapshot — and that one is what the
+        // undo is discarding.
+        if let Some(displaced) = swap_in(&previous, &self.dest, &aside)? {
+            let _ = std::fs::remove_dir_all(displaced);
+        }
+        Ok(())
     }
 }
 
@@ -2844,8 +2881,8 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
                     format!("{CONFIG_FILE} is published, but the recording is incomplete")
                 }
             });
-        if let Some(previous) = previous_snapshot {
-            let _ = std::fs::remove_dir_all(previous);
+        if let Some(committed) = previous_snapshot {
+            committed.keep();
         }
         complete?;
         if config.http.as_ref().is_some_and(|h| h.fresh.is_empty()) {
@@ -3088,19 +3125,32 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     let previous_snapshot = snapshot.commit().with_context(|| {
         format!("{CONFIG_FILE} is published, but the fresh-file snapshot is not")
     })?;
-    meta.save(&dir).with_context(|| {
-        // With no fresh files there is no snapshot to publish, so the message must not claim one
-        // (review of #1290).
-        if staged_snapshot {
-            "the fresh-file snapshot is published, but the CLI metadata is not".to_string()
-        } else {
-            format!("{CONFIG_FILE} is published, but the CLI metadata is not")
-        }
-    })?;
-    // The swap handed the previous snapshot back instead of removing it, so the publish drops it
-    // once every step has succeeded.
-    if let Some(previous) = previous_snapshot {
-        let _ = std::fs::remove_dir_all(previous);
+    if let Err(error) = meta.save(&dir) {
+        // The snapshot is in place but the metadata is not: put the previous one back, so a reader
+        // never sees the new snapshot with the old metadata (issue #1118).
+        let undone = match previous_snapshot {
+            Some(committed) => committed.undo().map_err(|e| format!("{e:#}")),
+            None => Ok(()),
+        };
+        return Err(error).with_context(|| match undone {
+            Ok(()) => {
+                // With no fresh files there is no snapshot to publish, so the message must not
+                // claim one (review of #1290).
+                if staged_snapshot {
+                    "the CLI metadata was not written; the previous snapshot is back".to_string()
+                } else {
+                    format!("{CONFIG_FILE} is published, but the CLI metadata is not")
+                }
+            }
+            Err(undo) => format!(
+                "the CLI metadata was not written, and the previous snapshot could not be put \
+                 back ({undo})"
+            ),
+        });
+    }
+    // Every step succeeded, so the folder the swap displaced is no longer needed.
+    if let Some(committed) = previous_snapshot {
+        committed.keep();
     }
     check_recording_complete(dropped, outcome.trycmd_test.as_deref())?;
     if config.fresh.is_empty() {
@@ -4815,6 +4865,65 @@ mod tests {
             "the previous folder comes back to the caller"
         );
         assert!(!staged_left, "the staged folder is not left behind");
+    }
+
+    #[test]
+    fn a_committed_swap_can_put_the_previous_folder_back() {
+        // Issue #1118: the publish keeps the previous snapshot until every step has succeeded, so a
+        // failed metadata write can undo the swap.
+        let dir = temp_dir("swap-undo").unwrap();
+        let dest = dir.join("files");
+        let staged = dir.join("files.pending");
+        let old = dir.join("files.old");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("seed.json"), "old").unwrap();
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("seed.json"), "new").unwrap();
+        let previous = swap_in(&staged, &dest, &old).unwrap();
+        let committed = Committed {
+            dest: dest.clone(),
+            previous,
+        };
+        // The new content is in place before the undo.
+        let after_swap = std::fs::read_to_string(dest.join("seed.json")).ok();
+        let undone = committed.undo();
+        let after_undo = std::fs::read_to_string(dest.join("seed.json")).ok();
+        let leftovers = [dir.join("files.old"), dir.join("files.undo")]
+            .iter()
+            .filter(|p| p.exists())
+            .count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(undone.is_ok(), "{undone:?}");
+        assert_eq!(after_swap.as_deref(), Some("new"));
+        assert_eq!(
+            after_undo.as_deref(),
+            Some("old"),
+            "the previous recording is back"
+        );
+        assert_eq!(leftovers, 0, "no folder is left behind");
+    }
+
+    #[test]
+    fn a_committed_swap_keeps_the_new_folder_and_drops_the_old_one() {
+        let dir = temp_dir("swap-keep").unwrap();
+        let dest = dir.join("files");
+        let staged = dir.join("files.pending");
+        let old = dir.join("files.old");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("seed.json"), "old").unwrap();
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("seed.json"), "new").unwrap();
+        let previous = swap_in(&staged, &dest, &old).unwrap();
+        let committed = Committed {
+            dest: dest.clone(),
+            previous,
+        };
+        committed.keep();
+        let kept = std::fs::read_to_string(dest.join("seed.json")).ok();
+        let old_left = old.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept.as_deref(), Some("new"));
+        assert!(!old_left, "the displaced folder is gone");
     }
 
     #[test]
