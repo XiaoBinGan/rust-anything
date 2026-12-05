@@ -788,7 +788,7 @@ fn package_refuses_invalid_version_in_dry_run() {
     .unwrap_err();
     assert!(
         err.to_string()
-            .contains("`bogus` is not a valid package version"),
+            .contains("`--version bogus` is not a valid package version"),
         "{err}"
     );
     let _ = std::fs::remove_dir_all(&root);

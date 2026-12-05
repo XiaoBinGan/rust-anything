@@ -821,7 +821,7 @@ fn a_stored_entry_blocks_standing_and_is_the_fourth_line_of_lift() {
         "{}",
         lines[0]
     );
-    let text = standing_text(&s);
+    let text = standing_text(&s, &root);
     assert!(text.contains(&id) && text.contains("nope"), "{text}");
     let json = serde_json::to_value(&s).unwrap();
     assert_eq!(json["blocking"]["fallbacks"][0]["id"], id);
@@ -1295,7 +1295,7 @@ fn a_skipped_line_blocks_is_never_recorded_or_explained_and_only_a_waiver_lifts_
         lift.len() == 1 && lift[0].contains(&id) && lift[0].contains("fresh journal"),
         "{lift:#?}"
     );
-    assert!(standing_text(&s).contains("fresh journal"));
+    assert!(standing_text(&s, &root).contains("fresh journal"));
     let json = serde_json::to_value(&s).unwrap();
     assert_eq!(json["blocking"]["fallbacks"][0]["kind"], "skipped");
 

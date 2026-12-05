@@ -444,6 +444,89 @@ fn python_diff_distinguishes_bool_from_equal_int_in_a_mutated_argument() {
 }
 
 #[test]
+fn python_diff_observes_mutated_dict_order_unless_ignored() {
+    if common::python().is_none() {
+        return;
+    }
+    let original = PY_SOURCE.replace(
+        "itemCounts['n'] = itemCounts.get('n', 0) + 1",
+        "itemCounts['n'] = itemCounts.pop('n')",
+    );
+    let p = project("py-order-mutation", "m.py", &original, None, Lang::Python);
+    let cases = record(
+        &p,
+        concat!(
+            r#"{"fn":"bump","args":[{"n":1,"other":2}]}"#,
+            "\n",
+            r#"{"fn":"bump","args":[],"kwargs":{"itemCounts":{"n":1,"other":2}}}"#,
+            "\n",
+            r#"{"fn":"bump","args":[{"other":2,"n":1}]}"#,
+            "\n",
+        ),
+    );
+
+    let unordered = || {
+        harness::diff(&DiffOptions {
+            crate_dir: &p.crate_dir,
+            module: None,
+            ignore_key_order: true,
+            float_tolerance: None,
+            node_args: &[],
+        })
+        .unwrap()
+    };
+    py_stand_in(&p, "def bump(item_counts):\n    return item_counts['n']\n");
+    let outcome = diff(&p);
+    assert_eq!((outcome.passed, outcome.failed), (1, 2), "{outcome:?}");
+    assert_eq!(
+        outcome.mismatches[0]["at"]["channel"],
+        "arguments after the call"
+    );
+    assert_eq!(
+        outcome.mismatches[1]["at"]["channel"],
+        "keyword arguments after the call"
+    );
+    assert!(
+        outcome
+            .mismatches
+            .iter()
+            .all(|m| m["at"]["kind"] == "key order")
+    );
+    let positional = case_of(&cases, "bump", 0);
+    let keyword = case_of(&cases, "bump", 1);
+    for state in [
+        &positional["args_after"][0],
+        &keyword["kwargs_after"]["itemCounts"],
+    ] {
+        assert!(
+            state
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .eq(["other", "n"]),
+            "{state}"
+        );
+    }
+    let outcome = unordered();
+    assert_eq!((outcome.passed, outcome.failed), (3, 0), "{outcome:?}");
+
+    py_stand_in(
+        &p,
+        "def bump(item_counts):\n    item_counts['other'] += 1\n    return item_counts['n']\n",
+    );
+    let outcome = unordered();
+    assert_eq!((outcome.passed, outcome.failed), (0, 3), "{outcome:?}");
+
+    py_stand_in(
+        &p,
+        "def bump(item_counts):\n    item_counts['n'] = item_counts.pop('n')\n    return item_counts['n']\n",
+    );
+    let outcome = diff(&p);
+    assert_eq!((outcome.passed, outcome.failed), (3, 0), "{outcome:?}");
+}
+
+#[test]
 fn python_a_recording_without_post_call_state_is_compared_by_return_value_and_says_so() {
     if common::python().is_none() {
         return;

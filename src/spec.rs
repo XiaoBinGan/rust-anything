@@ -38,14 +38,20 @@ pub struct NewOutcome {
     pub files: Vec<String>,
 }
 
-fn crate_name(name: &str) -> Result<String> {
+fn crate_name(name: &str, from_flag: bool) -> Result<String> {
     let ok = name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     ensure!(
         ok,
-        "`{name}` is not a crate name: use letters, digits, `-` and `_`, starting with a letter (pass --name)"
+        "{} is not a crate name: use letters, digits, `-` and `_`, starting with a letter{}",
+        if from_flag {
+            format!("`--name {name}`")
+        } else {
+            format!("`{name}`")
+        },
+        if from_flag { "" } else { " (pass --name)" }
     );
     ensure!(
         !["deps", "examples", "build", "incremental"].contains(&name),
@@ -68,11 +74,12 @@ pub fn new_app(dir: &Path, name: Option<&str>) -> Result<NewOutcome> {
         );
     }
     let name = match name {
-        Some(n) => crate_name(n)?,
+        Some(n) => crate_name(n, true)?,
         None => crate_name(
             &dir.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            false,
         )?,
     };
     let config = serde_json::to_string_pretty(&app::Config::new(&name))? + "\n";
