@@ -167,6 +167,62 @@ fn a_failed_record_keeps_the_last_snapshot() {
     assert_eq!((good.passed, good.total), (2, 2), "{good:?}");
 }
 
+/// The swap hands the previous snapshot back to the publish, which drops it. A metadata write
+/// that fails after the swap must not leave that copy in the cases folder: `files.old` is a second
+/// snapshot nothing reads, and `app record` never mentions it.
+#[test]
+fn a_failed_metadata_write_leaves_no_second_snapshot() {
+    let repo = repo();
+    record(&repo);
+    let dir = app::cases_dir(&repo);
+    std::fs::write(repo.join("fixtures/project/config.txt"), "name = second\n").unwrap();
+    // A folder where the metadata file goes: writing it fails, after the snapshot is published.
+    let meta = dir.join("rust-anything.cases.json");
+    std::fs::remove_file(&meta).unwrap();
+    std::fs::create_dir_all(&meta).unwrap();
+    let inputs = repo.join("inputs.jsonl");
+    let err = app::record(&RecordOptions {
+        repo: &repo,
+        run: &["sh".to_string(), "tool.sh".to_string()],
+        inputs: Some(&inputs),
+        normalize: &[],
+        name: Some("tool"),
+        traps: false,
+        timeout_secs: None,
+        http: None,
+        server_args: None,
+        fresh: Some(&["fixtures/project/".to_string()]),
+        pace_ms: None,
+        port: None,
+        float_tolerance: None,
+        float_files: &[],
+        effects: None,
+        ready_secs: None,
+        ready_request: None,
+        sandbox: false,
+    })
+    .unwrap_err();
+    let published = std::fs::read_to_string(dir.join("files/config.txt")).ok();
+    // The folder itself, not a file inside it: a `files.old` left with its contents already gone
+    // would read as `None` and pass (review of #1637).
+    let old = dir.join("files.old");
+    let old_exists = old.exists();
+    let _ = std::fs::remove_dir_all(&repo);
+    assert!(
+        format!("{err:#}").contains("the CLI metadata is not"),
+        "{err:#}"
+    );
+    assert_eq!(
+        published.as_deref(),
+        Some("name = second\n"),
+        "the new snapshot is not published"
+    );
+    assert!(
+        !old_exists,
+        "the failed publish left the previous snapshot next to the new one"
+    );
+}
+
 #[test]
 fn replay_needs_the_snapshot() {
     let repo = repo();

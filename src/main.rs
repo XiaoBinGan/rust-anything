@@ -2509,7 +2509,8 @@ fn run() -> Result<ExitCode> {
                         "`--check` reads the language from {file}, as `app lift` does: write \
                          `lang = \"{name}\"` there (and `entry = [\"path/to/script\"]` for an \
                          executable that is ignored or has no extension), then run \
-                         `rust-anything obligations --check` again",
+                         `rust-anything obligations {repo} --check` again",
+                        repo = rust_anything::app::cli_path(&repo),
                         file = rust_anything::obligations::source::SOURCE_FILE,
                         name = clap::ValueEnum::to_possible_value(&lang)
                             .map(|v| v.get_name().to_string())
@@ -2523,7 +2524,7 @@ fn run() -> Result<ExitCode> {
             } else {
                 say_raw!(
                     "{}",
-                    rust_anything::obligations::standing::standing_text(&standing)
+                    rust_anything::obligations::standing::standing_text(&standing, &repo)
                 );
             }
             if standing.blocks() {

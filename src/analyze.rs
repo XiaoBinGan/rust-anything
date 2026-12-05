@@ -559,6 +559,16 @@ fn own_header(root: &Path, unit: &str) -> Option<(String, String)> {
         .find_map(|h| Some((h.clone(), std::fs::read_to_string(root.join(&h)).ok()?)))
 }
 
+/// An export `bridge` keeps in the original, and why.
+struct Kept {
+    name: String,
+    why: String,
+    /// It reads something outside its arguments (the clock, the environment, app state).
+    reads: bool,
+    /// A C signature the ABI bridge cannot carry, whatever the body does.
+    abi: bool,
+}
+
 /// Counts each unit's exports that can cross a bridge, with the rules `bridge` applies. A unit
 /// whose exports are all JS-shaped (plugin objects, callbacks) cannot be ported without an API
 /// change: it is marked `caution` and left out of `start_here`.
@@ -602,16 +612,24 @@ fn check_bridgeable(root: &Path, report: &mut Report, lang: Lang) {
         // (issue #1042), so `bridgeable` has to count the same exports as `bridge`.
         let outside = crate::bridge::outside_state_calls(lang, root, &mut outside_index, &foreign);
         // The reason `bridge` gives each kept export, in order: the first one names the note.
-        // `reads` tells something the function reads (the clock, app state) from its shape.
-        let kept: Vec<(String, String, bool)> = foreign
+        let kept: Vec<Kept> = foreign
             .iter()
             .zip(crate::bridge::state_through_calls_with(&foreign, &outside))
-            .filter_map(|(f, state)| match state {
-                Some(why) => Some((f.name.clone(), why, true)),
-                None => crate::bridge::js_only_reason(f, &[]).map(|why| {
-                    let reads = crate::lang::reads_outside_input(&why);
-                    (f.name.clone(), why, reads)
-                }),
+            .filter_map(|(f, state)| {
+                let (why, reads) = match state {
+                    Some(why) => (why, true),
+                    None => {
+                        let why = crate::bridge::js_only_reason(f, &[])?;
+                        let reads = crate::lang::reads_outside_input(&why);
+                        (why, reads)
+                    }
+                };
+                Some(Kept {
+                    name: f.name.clone(),
+                    why,
+                    reads,
+                    abi: lang == Lang::C && !crate::lang::c::crosses_abi(f),
+                })
             })
             .collect();
         bridgeable += foreign.len() - kept.len();
@@ -624,17 +642,23 @@ fn check_bridgeable(root: &Path, report: &mut Report, lang: Lang) {
         if exports > 0 && bridgeable == 0 {
             unit.status = Status::Caution;
             let note = match lang {
-                Lang::C => "No export can cross the C ABI bridge (contexts, function pointers, \
+                // A C export whose signature crosses fine is kept for what it does (`getenv`,
+                // `rand`): that takes the reason below, not a wrapper with plain arguments.
+                Lang::C if kept.first().is_none_or(|k| k.abi) => {
+                    "No export can cross the C ABI bridge (contexts, function pointers, \
                      structs by value, pointers it cannot pair with a length): bridge a wrapper \
                      with plain arguments, an API change."
-                    .to_string(),
+                        .to_string()
+                }
                 Lang::Ts => "Every export is JS-shaped (functions, plugin objects, iterators): \
                      porting the logic means adding a data-only function, an API change."
                     .to_string(),
                 // Other languages keep an export for the reason `bridge` gives (#1402): the
                 // clock, the environment, app state, a type the wrapper cannot carry.
                 _ => match kept.first() {
-                    Some((name, why, reads)) => {
+                    Some(Kept {
+                        name, why, reads, ..
+                    }) => {
                         let advice = if *reads {
                             "Pass what it reads in as a parameter, or change the signature, an \
                              API change."
@@ -1855,6 +1879,55 @@ mod tests {
                 .any(|n| n == "Leaf: imports no other unit."),
             "{:?}",
             leaf.notes
+        );
+    }
+
+    #[test]
+    fn a_c_unit_kept_for_what_it_reads_is_not_told_to_fix_its_signature() {
+        // Issue #1583: plain `int` exports that read `getenv` and `rand` cross the C ABI fine,
+        // so the note names the reason `bridge` gives; a function pointer keeps the ABI note.
+        let root = std::env::temp_dir().join(format!("ra-c-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for (path, text) in [
+            ("src/home.h", "int home_len(int x);\nint roll(void);\n"),
+            (
+                "src/home.c",
+                "#include <stdlib.h>\n#include <string.h>\n#include \"home.h\"\n\n\
+                 int home_len(int x) {\n    const char *h = getenv(\"HOME\");\n    \
+                 return (h ? (int)strlen(h) : 0) + x;\n}\n\n\
+                 int roll(void) {\n    return rand() % 6;\n}\n",
+            ),
+            ("src/each.h", "int each(int (*f)(int), int n);\n"),
+            (
+                "src/each.c",
+                "#include \"each.h\"\n\nint each(int (*f)(int), int n) {\n    return f(n);\n}\n",
+            ),
+        ] {
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        let report = analyze_lang(&root, Lang::C).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let first_note = |id: &str| {
+            let unit = report.units.iter().find(|u| u.id == id);
+            unit.and_then(|u| u.notes.first().cloned())
+                .unwrap_or_else(|| panic!("{id}: {:?}", report.units))
+        };
+        let home = first_note("src/home.c");
+        assert!(
+            home.starts_with(
+                "No export can be bridged: `home_len` stays in C: reads the environment (`getenv`)"
+            ),
+            "{home}"
+        );
+        assert!(
+            home.contains("Pass what it reads in as a parameter"),
+            "{home}"
+        );
+        let each = first_note("src/each.c");
+        assert!(
+            each.starts_with("No export can cross the C ABI bridge"),
+            "{each}"
         );
     }
 

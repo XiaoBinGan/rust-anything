@@ -1440,3 +1440,58 @@ fn the_typescript_shadow_compares_the_calls_where_the_original_throws() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn enable_on_a_c_crate_says_how_c_switches_not_import_or_mode() {
+    let dir = std::env::temp_dir().join(format!(
+        "rust-anything-switch-c-enable-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("calc.c"),
+        "int add(int a, int b) { return a + b; }\n",
+    )
+    .unwrap();
+    let crate_dir = bridge::bridge(&bridge::Options {
+        root: &dir,
+        unit: "calc.c",
+        kind: None,
+        out: None,
+        name: None,
+        force: true,
+        keep: Vec::new(),
+        lang: Some(rust_anything::lang::Lang::C),
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap()
+    .crate_dir;
+
+    let out = common::cli()
+        .args(["enable"])
+        .arg(&crate_dir)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("shadow/flags.txt"), "{stderr}");
+    assert!(stderr.contains("libcalc_rs.a"), "{stderr}");
+    assert!(
+        stderr.contains(crate_dir.to_string_lossy().as_ref()),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("compile the original C sources"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("link the shadow with those compiled objects"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("RUST_ANYTHING_MODE"), "{stderr}");
+    assert!(!stderr.contains("import"), "{stderr}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

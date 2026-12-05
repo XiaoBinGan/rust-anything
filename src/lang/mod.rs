@@ -423,7 +423,7 @@ pub fn scan(lang: Lang, _path: &str, text: &str) -> crate::ts::scan::FileFacts {
     facts
 }
 
-fn scan_syntax(lang: Lang, text: &str) -> crate::ts::scan::FileFacts {
+pub(crate) fn scan_syntax(lang: Lang, text: &str) -> crate::ts::scan::FileFacts {
     match lang {
         Lang::Python => python::scan(text),
         Lang::C => c::scan(text),

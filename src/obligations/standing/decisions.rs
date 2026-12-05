@@ -38,7 +38,7 @@ use anyhow::{Result, bail};
 use toml_edit::{DocumentMut, Item, Table};
 
 use super::super::evidence::{Opened, open};
-use super::super::{Completeness, Family};
+use super::super::{Completeness, Family, Ledger};
 use super::adr;
 
 /// The decisions file, from the repository root.
@@ -99,6 +99,14 @@ pub struct Decisions {
 }
 
 impl Decisions {
+    pub(super) fn resolve_class_aliases(&mut self, ledger: &Ledger) {
+        for id in self.waives.iter_mut().flat_map(|w| &mut w.items) {
+            if let Some(canonical) = ledger.class_aliases.get(id) {
+                id.clone_from(canonical);
+            }
+        }
+    }
+
     /// Each waived id, with the ADR of the decision.
     pub fn waived(&self) -> BTreeMap<&str, &Waive> {
         let mut out = BTreeMap::new();
