@@ -681,7 +681,7 @@ const FAILURES: &[FailureKind] = &[
                 && (t.contains("no rust-anything.json in") || t.contains("no folder "))
         },
         // `bridge` takes the repository and a unit id; the hint names both (review of #1561).
-        next: Some("rust-anything bridge {path} <unit>"),
+        next: Some("rust-anything bridge <root> <unit>"),
     },
     // Last: "no folder" and "No such file or directory" are what is left when nothing more
     // specific recognised the message, so this entry goes after all of them (issue #1470).
@@ -3392,13 +3392,7 @@ mod tests {
         );
         assert_eq!(gone["code"], "not_bridged", "{gone}");
         assert_eq!(gone["retryable"], false, "{gone}");
-        assert_eq!(
-            gone["next"],
-            format!(
-                "rust-anything bridge {} <unit>",
-                crate::app::cli_path(&missing)
-            )
-        );
+        assert_eq!(gone["next"], "rust-anything bridge <root> <unit>", "{gone}");
 
         // A folder that is there but holds no manifest takes the same decision, not `failed`.
         let empty = call("report", &dir);
