@@ -369,6 +369,14 @@ fn normalized_name(name: &str) -> String {
 
 // ---- scanning --------------------------------------------------------------------------------
 
+/// The names `from module import *` binds that `scan` reads the environment or the machine by.
+const READ_BY_NAME: [(&str, &str); 4] = [
+    ("os", "environ"),
+    ("os.path", "expanduser"),
+    ("pathlib", "Path"),
+    ("socket", "gethostname"),
+];
+
 /// Local names of imported modules and functions, to the dotted name they have in their module:
 /// `import re as regex` gives `regex` -> `re`; `from re import sub as s` gives `s` -> `re.sub`.
 fn import_aliases(root: Node, source: &str) -> HashMap<String, String> {
@@ -396,6 +404,16 @@ fn import_aliases(root: Node, source: &str) -> HashMap<String, String> {
             let module = text(module, source);
             if module.starts_with('.') {
                 return;
+            }
+            if named_children(node)
+                .iter()
+                .any(|c| c.kind() == "wildcard_import")
+            {
+                for (from, name) in READ_BY_NAME {
+                    if module == from {
+                        out.insert(name.to_string(), format!("{from}.{name}"));
+                    }
+                }
             }
             let mut cursor = node.walk();
             for name in node.children_by_field_name("name", &mut cursor) {
@@ -427,6 +445,21 @@ fn resolve_alias(callee: &str, aliases: &HashMap<String, String>) -> String {
         Some(full) => format!("{full}.{rest}"),
         None => callee.to_string(),
     }
+}
+
+/// A use of `os.environ`: written out, or by the name it was imported as. The import itself, an
+/// attribute that is only called `environ` (`request.environ`) and a keyword's label, in a call or a
+/// `case` pattern, are not uses.
+fn is_environ(node: Node, source: &str, aliases: &HashMap<String, String>) -> bool {
+    if resolve_alias(text(node, source), aliases) != "os.environ" {
+        return false;
+    }
+    node.parent().is_none_or(|p| match p.kind() {
+        "dotted_name" | "aliased_import" | "keyword_pattern" => false,
+        "attribute" => p.child_by_field_name("attribute") != Some(node),
+        "keyword_argument" => p.child_by_field_name("name") != Some(node),
+        _ => true,
+    })
 }
 
 /// A set written as the last operand of `in` or `not in` is gone once it has answered, so its order
@@ -519,6 +552,10 @@ pub fn scan(source: &str) -> FileFacts {
                 "globals" | "locals" | "vars" => add(&mut facts, Risk::Reflection, node),
                 "time.time"
                 | "time.time_ns"
+                | "time.monotonic"
+                | "time.monotonic_ns"
+                | "time.perf_counter"
+                | "time.perf_counter_ns"
                 | "time.localtime"
                 | "time.gmtime"
                 | "time.strftime"
@@ -570,7 +607,9 @@ pub fn scan(source: &str) -> FileFacts {
                         None => add(&mut facts, Risk::DynamicRegex, node),
                     }
                 }
-                "os.getenv" | "os.environ.get" | "os.getcwd" | "getenv" => {
+                // `os.environ` itself is read below, however it is used.
+                "os.getenv" | "os.getcwd" | "getenv" | "os.path.expanduser"
+                | "pathlib.Path.home" | "pathlib.Path.cwd" | "socket.gethostname" => {
                     add(&mut facts, Risk::SharedState, node)
                 }
                 _ if callee.ends_with(".find")
@@ -617,6 +656,9 @@ pub fn scan(source: &str) -> FileFacts {
             add(&mut facts, Risk::ArrayParameters, node)
         }
         "global_statement" => add(&mut facts, Risk::SharedState, node),
+        "attribute" | "identifier" if is_environ(node, source, &aliases) => {
+            add(&mut facts, Risk::SharedState, node)
+        }
         "raise_statement" | "try_statement" => add(&mut facts, Risk::Exceptions, node),
         "yield" => add(&mut facts, Risk::Generators, node),
         "await" => add(&mut facts, Risk::Async, node),
@@ -1538,6 +1580,25 @@ pub fn infer_numbers(params: &mut [Param], body: Node, source: &str) {
     }
 }
 
+fn yields_in_own_scope(body: Node) -> bool {
+    let mut cursor = body.walk();
+    let mut stack = vec![body];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "yield" {
+            return true;
+        }
+        if matches!(
+            node.kind(),
+            "function_definition" | "lambda" | "class_definition"
+        ) {
+            continue;
+        }
+        let children: Vec<Node> = node.children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev());
+    }
+    false
+}
+
 fn function(
     path: &str,
     node: Node,
@@ -1546,20 +1607,14 @@ fn function(
     method: bool,
 ) -> Option<ExportedFn> {
     let name = text(node.child_by_field_name("name")?, source).to_string();
+    let is_async = text(node, source).starts_with("async");
     let (mut params, mut blocker) =
         parameters(node.child_by_field_name("parameters")?, source, method);
     let body = node.child_by_field_name("body");
     if let Some(body) = body {
         infer_numbers(&mut params, body, source);
     }
-    let mut generator = false;
-    if let Some(body) = body {
-        syntax::walk(body, |n| {
-            if n.kind() == "yield" {
-                generator = true;
-            }
-        });
-    }
+    let generator = body.is_some_and(yields_in_own_scope);
     // An untyped parameter that the body calls is a callable: it cannot cross a bridge.
     if let Some(body) = body {
         let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
@@ -1582,6 +1637,23 @@ fn function(
         .find(|d| !SAFE_DECORATORS.contains(&d.as_str()))
     {
         blocker = blocker.or_else(|| Some(format!("decorated with `@{d}`")));
+    }
+    // No return annotation, but the body returns a `lambda` or an inner `def`: a function
+    // cannot cross a bridge.
+    if blocker.is_none()
+        && node.child_by_field_name("return_type").is_none()
+        && let Some(body) = body
+        && returns_function(body, source)
+    {
+        blocker = Some("returns a function".into());
+    }
+    if is_async && !method {
+        let reason = if generator {
+            "async generator: calling it returns an async generator, not its result"
+        } else {
+            "async: calling it returns a coroutine, not its result"
+        };
+        blocker = blocker.or_else(|| Some(reason.into()));
     }
     let mut returns: String = node
         .child_by_field_name("return_type")
@@ -1617,11 +1689,156 @@ fn function(
         line: syntax::line(node),
         params,
         returns,
-        is_async: text(node, source).starts_with("async"),
+        is_async,
         is_generator: generator,
         blocker,
         ..Default::default()
     })
+}
+
+/// Whether the body `return`s a `lambda` or a `def` inside the function, at its own level.
+fn returns_function(body: Node, source: &str) -> bool {
+    let mut inner_defs: Vec<String> = Vec::new();
+    collect_inner_defs(body, source, &mut inner_defs);
+    let mut returns_function = false;
+    syntax::walk(body, |n| {
+        if n.kind() == "return_statement"
+            && !inside_inner_def(n, body)
+            && let Some(expr) = named_expr(n)
+        {
+            let expr = unwrap_parens(expr);
+            let returns_lambda = expr.kind() == "lambda";
+            let returns_inner_def = expr.kind() == "identifier" && {
+                let name = text(expr, source);
+                inner_defs.iter().any(|n| n == name) && !reassigned_before(name, n, body, source)
+            };
+            if returns_lambda || returns_inner_def {
+                returns_function = true;
+            }
+        }
+    });
+    returns_function
+}
+
+/// Collect `def`s bound in this scope, incl. in control-flow blocks; not inside nested `def`/`class`.
+fn collect_inner_defs(node: Node, source: &str, out: &mut Vec<String>) {
+    for child in named_children(node) {
+        match child.kind() {
+            "function_definition" => {
+                if let Some(name) = child.child_by_field_name("name") {
+                    out.push(text(name, source).to_string());
+                }
+            }
+            "class_definition" => {}
+            _ => collect_inner_defs(child, source, out),
+        }
+    }
+}
+
+/// Whether a `name` in `inner_defs` is definitely reassigned in this scope before `ret`.
+fn reassigned_before(name: &str, ret: Node, body: Node, source: &str) -> bool {
+    let mut found = false;
+    syntax::walk(body, |n| {
+        if !found
+            && n.start_byte() < ret.start_byte()
+            && !inside_inner_def(n, body)
+            && !inside_conditional(n, body)
+            && is_reassignment_of(n, name, source)
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Whether `n` rebinds `name`, excluding `name = name`.
+fn is_reassignment_of(n: Node, name: &str, source: &str) -> bool {
+    let bound = match n.kind() {
+        "assignment" | "augmented_assignment" | "for_statement" => n
+            .child_by_field_name("left")
+            .is_some_and(|l| target_contains(l, name, source)),
+        "named_expression" => n
+            .child_by_field_name("name")
+            .is_some_and(|x| text(x, source) == name),
+        _ => false,
+    };
+    if !bound {
+        return false;
+    }
+    // `name = name` leaves the binding unchanged.
+    !(n.kind() == "assignment"
+        && n.child_by_field_name("right")
+            .is_some_and(|r| r.kind() == "identifier" && text(r, source) == name))
+}
+
+/// Whether `name` appears in an assignment target (incl. tuple/list destructuring).
+fn target_contains(target: Node, name: &str, source: &str) -> bool {
+    if target.kind() == "identifier" {
+        return text(target, source) == name;
+    }
+    named_children(target)
+        .into_iter()
+        .any(|c| target_contains(c, name, source))
+}
+
+/// Whether `node` sits inside a conditional/loop, so a reassignment is not definite.
+fn inside_conditional(node: Node, body: Node) -> bool {
+    let mut parent = node.parent();
+    while let Some(p) = parent {
+        if p.id() == body.id() {
+            break;
+        }
+        if matches!(
+            p.kind(),
+            "if_statement"
+                | "elif_clause"
+                | "else_clause"
+                | "for_statement"
+                | "while_statement"
+                | "try_statement"
+                | "except_clause"
+                | "with_statement"
+                | "match_statement"
+                | "case"
+                | "if_clause"
+        ) {
+            return true;
+        }
+        parent = p.parent();
+    }
+    false
+}
+
+/// First named child, ignoring comments/continuation extras.
+fn named_expr(node: Node) -> Option<Node> {
+    named_children(node)
+        .into_iter()
+        .find(|c| c.kind() != "comment" && c.kind() != "line_continuation")
+}
+
+/// Unwrap parentheses around an expression, keeping calls/tuples opaque.
+fn unwrap_parens(mut node: Node) -> Node {
+    while node.kind() == "parenthesized_expression"
+        && let Some(inner) = named_expr(node)
+    {
+        node = inner;
+    }
+    node
+}
+
+/// Whether `node` sits inside a nested `def`, not just inside `body`.
+fn inside_inner_def(node: Node, body: Node) -> bool {
+    let mut parent = node.parent();
+    while let Some(p) = parent {
+        if p.id() == body.id() {
+            break;
+        }
+        if p.kind() == "function_definition" {
+            return true;
+        }
+        parent = p.parent();
+    }
+    false
 }
 
 /// Parameters in the type dialect, and a reason when the signature cannot cross a bridge.
@@ -2233,6 +2450,153 @@ mod tests {
     }
 
     #[test]
+    fn a_function_returned_in_parentheses_is_blocked() {
+        let (functions, _) = exports(
+            "m.py",
+            "def scale_parens(k):\n    return (lambda x: x * k)\n\ndef make_adder_parens(n):\n    def add(x):\n        return x + n\n    return ((add))\n",
+        );
+        for f in &functions {
+            assert_eq!(
+                f.blocker.as_deref(),
+                Some("returns a function"),
+                "{}",
+                f.name
+            );
+        }
+        assert_eq!(functions.len(), 2);
+    }
+
+    #[test]
+    fn unannotated_return_of_a_function_is_blocked() {
+        let source = "def make_adder(n: int):\n    def add(x):\n        return x + n\n    return add\n\n\
+            def scale(k: float):\n    return lambda x: x * k\n\n\
+            def sorted_key(xs):\n    return sorted(xs, key=lambda x: -x)\n\n\
+            def return_one_with_inner_lambda():\n    def g():\n        return lambda x: x\n    return 1\n\n\
+            def return_one_with_inner_return():\n    def g():\n        return g\n    return 1\n\n\
+            def return_lambda_assigned(xs):\n    f = lambda x: x\n    return f\n";
+        let (fns, _) = exports("m.py", source);
+        let get = |name: &str| fns.iter().find(|f| f.name == name).unwrap();
+
+        for name in ["make_adder", "scale"] {
+            let f = get(name);
+            assert_eq!(
+                f.blocker.as_deref(),
+                Some("returns a function"),
+                "{name}: {f:?}"
+            );
+            assert_eq!(f.returns, "unknown", "{name}: {f:?}");
+        }
+
+        for name in [
+            "sorted_key",
+            "return_one_with_inner_lambda",
+            "return_one_with_inner_return",
+            "return_lambda_assigned",
+        ] {
+            let f = get(name);
+            assert!(f.blocker.is_none(), "{name}: {f:?}");
+        }
+    }
+
+    #[test]
+    fn nested_scope_defs_do_not_affect_outer_return() {
+        let source = "def nested_inside_inner_def():\n    def g():\n        def h(): pass\n        return h\n    return h\n\ndef nested_inside_class():\n    class C:\n        def m(self): pass\n    return m\n";
+        let (fns, _) = exports("m.py", source);
+        for name in ["nested_inside_inner_def", "nested_inside_class"] {
+            let f = fns.iter().find(|f| f.name == name).unwrap();
+            assert!(f.blocker.is_none(), "{name}: {f:?}");
+        }
+    }
+
+    #[test]
+    fn inner_def_in_control_flow_block_is_collected() {
+        let source = "def f(c):
+    if c:
+        def add(x):
+            return x
+    return add
+";
+        let (fns, _) = exports("m.py", source);
+        let f = fns.iter().find(|f| f.name == "f").unwrap();
+        assert_eq!(f.blocker.as_deref(), Some("returns a function"), "{f:?}");
+    }
+
+    #[test]
+    fn reassigned_inner_def_is_not_blocked() {
+        let source = "def reassigned():\n    def add(x):\n        return x\n    add = None\n    return add\n\ndef unchanged():\n    def add(x):\n        return x\n    add = add\n    return add\n";
+        let (fns, _) = exports("m.py", source);
+        let get = |name: &str| fns.iter().find(|f| f.name == name).unwrap();
+        assert!(
+            get("reassigned").blocker.is_none(),
+            "{:?}",
+            get("reassigned")
+        );
+        assert_eq!(
+            get("unchanged").blocker.as_deref(),
+            Some("returns a function"),
+            "{:?}",
+            get("unchanged")
+        );
+    }
+
+    #[test]
+    fn parenthesized_and_commented_returns_are_classified() {
+        let source = "def paren_def():\n    def add(x):\n        return x\n    return (add)\n\ndef paren_lambda():\n    return (lambda x: x)\n\ndef commented_def():\n    def add(x):\n        return x\n    return add  # inner\n\ndef commented_paren():\n    def add(x):\n        return x\n    return (add  # inner\n    )\n\ndef continued_def():\n    def add(x):\n        return x\n    return \\\n        add\n\ndef call_still_opaque(xs):\n    return (sorted(xs, key=lambda x: -x))\n\ndef tuple_not_unwrapped():\n    def add(x):\n        return x\n    return (add,)\n";
+        let (fns, _) = exports("m.py", source);
+        let get = |name: &str| fns.iter().find(|f| f.name == name).unwrap();
+        for name in [
+            "paren_def",
+            "paren_lambda",
+            "commented_def",
+            "commented_paren",
+            "continued_def",
+        ] {
+            let f = get(name);
+            assert_eq!(
+                f.blocker.as_deref(),
+                Some("returns a function"),
+                "{name}: {f:?}"
+            );
+        }
+        assert!(
+            get("call_still_opaque").blocker.is_none(),
+            "{:?}",
+            get("call_still_opaque")
+        );
+        assert!(
+            get("tuple_not_unwrapped").blocker.is_none(),
+            "{:?}",
+            get("tuple_not_unwrapped")
+        );
+    }
+
+    #[test]
+    fn reads_async_def_blocker() {
+        let (functions, _) = exports(
+            "m.py",
+            "async def f(x: int) -> int:\n    return x\n\ndef g(x: int) -> int:\n    return x\n\nasync def gen() -> int:\n    yield 1\n\nasync def nested() -> int:\n    def inner():\n        yield 1\n    return 1\n",
+        );
+        assert_eq!(functions.len(), 4);
+        assert_eq!(
+            functions[0].blocker.as_deref(),
+            Some("async: calling it returns a coroutine, not its result")
+        );
+        assert!(functions[0].is_async);
+        assert!(functions[1].blocker.is_none());
+        assert!(!functions[1].is_async);
+        assert_eq!(
+            functions[2].blocker.as_deref(),
+            Some("async generator: calling it returns an async generator, not its result")
+        );
+        assert!(functions[2].is_async && functions[2].is_generator);
+        assert_eq!(
+            functions[3].blocker.as_deref(),
+            Some("async: calling it returns a coroutine, not its result")
+        );
+        assert!(functions[3].is_async && !functions[3].is_generator);
+    }
+
+    #[test]
     fn reads_all_after_a_docstring_and_imports() {
         let source = "\"\"\"Text helpers.\"\"\"\n\
             from os import path\n\
@@ -2392,6 +2756,14 @@ mod tests {
                 Risk::ClockAndRandom,
             ),
             (
+                "import time\ndef f():\n    return time.perf_counter()\n",
+                Risk::ClockAndRandom,
+            ),
+            (
+                "from time import monotonic_ns\ndef f():\n    return monotonic_ns()\n",
+                Risk::ClockAndRandom,
+            ),
+            (
                 "import random as r\ndef f():\n    return r.random()\n",
                 Risk::ClockAndRandom,
             ),
@@ -2427,10 +2799,89 @@ mod tests {
                 "counter = 0\ndef f():\n    global counter\n    counter += 1\n    return counter\n",
                 Risk::SharedState,
             ),
+            (
+                "import os\ndef f():\n    return os.environ['HOME']\n",
+                Risk::SharedState,
+            ),
+            (
+                "import os as o\ndef f():\n    return o.environ['HOME']\n",
+                Risk::SharedState,
+            ),
+            (
+                "from os import environ\ndef f():\n    return environ['HOME']\n",
+                Risk::SharedState,
+            ),
+            (
+                "from os import environ as env\ndef f():\n    return env.get('HOME')\n",
+                Risk::SharedState,
+            ),
+            (
+                "from os import *\ndef f():\n    return environ['HOME']\n",
+                Risk::SharedState,
+            ),
+            (
+                "import os\ndef f():\n    return 'HOME' in os.environ\n",
+                Risk::SharedState,
+            ),
+            (
+                "from pathlib import Path\ndef f():\n    return Path.home()\n",
+                Risk::SharedState,
+            ),
+            (
+                "from pathlib import Path\ndef f():\n    return Path.cwd()\n",
+                Risk::SharedState,
+            ),
+            (
+                "import pathlib\ndef f():\n    return pathlib.Path.home()\n",
+                Risk::SharedState,
+            ),
+            (
+                "import os\ndef f(p):\n    return os.path.expanduser(p)\n",
+                Risk::SharedState,
+            ),
+            (
+                "from os.path import expanduser\ndef f(p):\n    return expanduser(p)\n",
+                Risk::SharedState,
+            ),
+            (
+                "import socket\ndef f():\n    return socket.gethostname()\n",
+                Risk::SharedState,
+            ),
+            (
+                "import socket as s\ndef f():\n    return s.gethostname()\n",
+                Risk::SharedState,
+            ),
         ];
         for (code, risk) in cases {
             let facts = scan(code);
             assert!(facts.risks.contains_key(risk), "{code}: {:?}", facts.risks);
+        }
+        for code in [
+            "from pathlib import *\ndef f():\n    return Path.home()\n",
+            "from os.path import *\ndef f(p):\n    return expanduser(p)\n",
+            "from socket import *\ndef f():\n    return gethostname()\n",
+        ] {
+            let facts = scan(code);
+            assert!(
+                facts.risks.contains_key(&Risk::SharedState),
+                "{code}: {:?}",
+                facts.risks
+            );
+        }
+        // An attribute or a local that is only called `environ` is not the environment.
+        for code in [
+            "def f(request):\n    return request.environ['PATH_INFO']\n",
+            "def f(environ):\n    return environ['PATH_INFO']\n",
+            "import os\ndef f(p):\n    return os.path.join(p, 'a')\n",
+            "from os import environ\ndef f(r):\n    return r.render(environ={})\n",
+            "from os import environ\ndef f(r):\n    match r:\n        case Request(environ=v):\n            return v\n",
+        ] {
+            let facts = scan(code);
+            assert!(
+                !facts.risks.contains_key(&Risk::SharedState),
+                "{code}: {:?}",
+                facts.risks
+            );
         }
         // `re.escape` and the method on a result are not patterns.
         let facts = scan(

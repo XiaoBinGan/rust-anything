@@ -516,6 +516,8 @@ struct WireFn<'m> {
     params: Vec<Ty>,
     result: Option<Ty>,
     rust: String,
+    /// The name `native` exports the wire function under: `<js>Wire`, unless an export has it.
+    wire_js: String,
 }
 
 /// The types in scope in `file`: its own and those it imports.
@@ -639,8 +641,12 @@ fn wire_fns<'m>(m: &'m Manifest, api: &'m PortApi) -> Vec<WireFn<'m>> {
         } else {
             "_w"
         };
+        let mut wire_js = format!("{}Wire", f.js_name);
+        while api.functions.iter().any(|g| g.js_name == wire_js) {
+            wire_js.push('_');
+        }
         let rust = format!(
-            "\n{statics}\n/// `{js}` over the binary wire.\n#[{attr}(js_name = \"{js}Wire\")]\npub fn {name}_wire({len}) -> {ret} {{\n    \
+            "\n{statics}\n/// `{js}` over the binary wire.\n#[{attr}(js_name = \"{wire_js}\")]\npub fn {name}_wire({len}) -> {ret} {{\n    \
              wire_io({len_arg}|{r}, {w}| {{\n{reads}{write}        Ok(())\n    }})\n}}\n",
             js = f.js_name,
             name = f.rust_name.trim_start_matches("r#"),
@@ -651,6 +657,7 @@ fn wire_fns<'m>(m: &'m Manifest, api: &'m PortApi) -> Vec<WireFn<'m>> {
             params,
             result,
             rust,
+            wire_js,
         });
     }
     out
@@ -721,7 +728,7 @@ pub fn index_cjs(m: &Manifest, api: &PortApi) -> String {
             .result
             .as_ref()
             .map_or_else(String::new, |t| js_dec("t", t, 0));
-        let js = &f.port.js_name;
+        let (js, wire_js) = (&f.port.js_name, &f.wire_js);
         let checks: String = crate::codegen::string_params(f.port)
             .iter()
             .map(|i| {
@@ -734,7 +741,7 @@ pub fn index_cjs(m: &Manifest, api: &PortApi) -> String {
         let _ = write!(
             out,
             "\n// `{js}`: binary wire; the JSON version handles inputs of other shapes.\n{{\n\
-             const json = module.exports.{js}\nconst call = native.{js}Wire\n\
+             const json = module.exports.{js}\nconst call = native.{wire_js}\n\
              const encode = ({args}) => {{\nat = 0\n{enc}return true\n}}\n\
              const decode = () => {{\nlet t\n{dec}return t\n}}\n\
              module.exports.{js} = function {js} ({args}) {{\n{checks}  try {{\n    \

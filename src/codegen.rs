@@ -228,8 +228,9 @@ pub fn port_rs(m: &Manifest) -> String {
             "\n/// Port of class `{}` (`{}:{}`): holds the instance state.",
             c.name, c.file, c.line
         );
-        let _ = writeln!(out, "pub struct {} {{}}\n", c.name);
-        let _ = writeln!(out, "impl {} {{", c.name);
+        let rust = class_rust_name(m, &c.name);
+        let _ = writeln!(out, "pub struct {rust} {{}}\n");
+        let _ = writeln!(out, "impl {rust} {{");
         let ctor = stub_params(m, &c.constructor);
         let _ = writeln!(
             out,
@@ -645,6 +646,63 @@ fn split_top(text: &str) -> Vec<&str> {
     out
 }
 
+/// The Rust name of a napi binding. napi-derive builds helper identifiers from it, so a raw
+/// identifier such as `r#move` becomes `move_`; `js_name` keeps the JavaScript name.
+fn napi_fn_name(rust_name: &str) -> String {
+    match rust_name.strip_prefix("r#") {
+        Some(name) => format!("{name}_"),
+        None => rust_name.to_string(),
+    }
+}
+
+/// The Rust struct name of a class. A class named like a standard type, or like a type the wasm
+/// `lib.rs` takes from the wasm-bindgen prelude, would hide it for the rest of the file
+/// (`Box::into_raw`, `Result<T, String>`, `JsError::new`), so it gets a `Class` suffix; `js_name`
+/// keeps the JavaScript name and `/// Port of class` the original. Another class of the unit that already
+/// has the new name (`BoxClass` next to `Box`) pushes it on to `BoxClassClass`.
+fn class_rust_name(m: &Manifest, js: &str) -> String {
+    let mut rust = js.to_string();
+    if matches!(
+        js,
+        "Box" | "String" | "Result" | "Vec" | "Option" | "JsError" | "JsValue"
+    ) {
+        rust.push_str("Class");
+        while m.classes.iter().any(|o| o.name == rust) {
+            rust.push_str("Class");
+        }
+    }
+    rust
+}
+
+/// The Rust name of an export's binding. `lib.rs` has helpers of its own (`run`, `panic_message`,
+/// `wire_io`) and, for every export `x`, `x_wire` and (wasm) `x_inner`; a binding that would repeat
+/// one of them, or another export's name, gets a trailing `_`. `js_name` keeps the JavaScript name.
+fn binding_name(api: &PortApi, kind: Kind, f: &PortFn) -> String {
+    let others = || api.functions.iter().filter(|g| g.rust_name != f.rust_name);
+    let taken = |n: &str| {
+        n == "wire_io"
+            || (kind == Kind::Napi && matches!(n, "run" | "run_async" | "panic_message"))
+            || others().any(|g| {
+                let base = g.rust_name.trim_start_matches("r#");
+                n.trim_start_matches("r#") == base
+                    || n.trim_start_matches("r#")
+                        .strip_prefix(base)
+                        .is_some_and(|rest| {
+                            rest == "_wire" || (kind != Kind::Napi && rest == "_inner")
+                        })
+            })
+    };
+    let mut name = if kind == Kind::Napi {
+        napi_fn_name(&f.rust_name)
+    } else {
+        f.rust_name.clone()
+    };
+    while taken(&name) {
+        name.push('_');
+    }
+    name
+}
+
 fn camel_case(name: &str) -> String {
     let name = name.trim_start_matches("r#");
     let mut out = String::new();
@@ -896,7 +954,7 @@ fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass) {
                 let _ = writeln!(
                     out,
                     "    pub fn {}({sig}) -> napi::Result<{}> {{",
-                    m.rust_name,
+                    napi_fn_name(&m.rust_name),
                     binding_ret(m, kind, false)
                 );
                 let borrow = if *mutable {
@@ -1050,7 +1108,7 @@ fn js_value(ty: &str, x: &str, none_is_null: bool) -> String {
 /// `{"ret": .., "after": {"<position>": ..}, "error": null | "..", "stdout": ".."}`, which
 /// `index.cjs` unpacks: it writes each changed argument back into the caller's object, prints
 /// `stdout`, then returns `ret` or throws `error`.
-fn bind_effects(out: &mut String, kind: Kind, f: &PortFn, none_is_null: bool) {
+fn bind_effects(out: &mut String, kind: Kind, f: &PortFn, name: &str, none_is_null: bool) {
     let visible = f.visible();
     let params: Vec<String> = visible
         .iter()
@@ -1141,8 +1199,7 @@ fn bind_effects(out: &mut String, kind: Kind, f: &PortFn, none_is_null: bool) {
             let _ = writeln!(out, "#[napi(js_name = \"{}\")]", f.js_name);
             let _ = writeln!(
                 out,
-                "pub {asyncness}fn {}({}) -> napi::Result<String> {{",
-                f.rust_name,
+                "pub {asyncness}fn {name}({}) -> napi::Result<String> {{",
                 params.join(", ")
             );
             if f.is_async {
@@ -1166,8 +1223,7 @@ fn bind_effects(out: &mut String, kind: Kind, f: &PortFn, none_is_null: bool) {
             let _ = writeln!(out, "#[wasm_bindgen(js_name = \"{}\")]", f.js_name);
             let _ = writeln!(
                 out,
-                "pub {asyncness}fn {}({}) -> Result<String, JsError> {{",
-                f.rust_name,
+                "pub {asyncness}fn {name}({}) -> Result<String, JsError> {{",
                 params.join(", ")
             );
             let names: Vec<&str> = visible.iter().map(|(n, _, _)| *n).collect();
@@ -1183,8 +1239,9 @@ fn bind_effects(out: &mut String, kind: Kind, f: &PortFn, none_is_null: bool) {
 }
 
 fn bind(out: &mut String, api: &PortApi, kind: Kind, f: &PortFn, none_is_null: bool) {
+    let name = binding_name(api, kind, f);
     if f.has_effects() {
-        bind_effects(out, kind, f, none_is_null);
+        bind_effects(out, kind, f, &name, none_is_null);
         return;
     }
     let params = binding_params(f).join(", ");
@@ -1204,8 +1261,7 @@ fn bind(out: &mut String, api: &PortApi, kind: Kind, f: &PortFn, none_is_null: b
             let _ = writeln!(out, "#[napi(js_name = \"{}\")]", f.js_name);
             let _ = writeln!(
                 out,
-                "pub {asyncness}fn {}({params}) -> napi::Result<{ret}> {{",
-                f.rust_name
+                "pub {asyncness}fn {name}({params}) -> napi::Result<{ret}> {{"
             );
             if f.is_async {
                 let _ = writeln!(
@@ -1229,8 +1285,7 @@ fn bind(out: &mut String, api: &PortApi, kind: Kind, f: &PortFn, none_is_null: b
             let _ = writeln!(out, "#[wasm_bindgen(js_name = \"{}\")]", f.js_name);
             let _ = writeln!(
                 out,
-                "pub {asyncness}fn {}({params}) -> Result<{ret}, JsError> {{",
-                f.rust_name
+                "pub {asyncness}fn {name}({params}) -> Result<{ret}, JsError> {{"
             );
             let _ = writeln!(
                 out,
@@ -2145,6 +2200,167 @@ fn add_python_module_feature(doc: &mut toml_edit::DocumentMut) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ts::exports::{ExportedClass, Param};
+
+    fn manifest(kind: Kind, exports: Vec<ExportedFn>, classes: Vec<ExportedClass>) -> Manifest {
+        Manifest {
+            schema: "1".into(),
+            root: std::path::PathBuf::from("/tmp"),
+            root_written: None,
+            unit: "a.ts".into(),
+            language: crate::lang::Lang::Ts,
+            kind,
+            crate_name: "a-rs".into(),
+            exports,
+            classes,
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        }
+    }
+
+    fn fn_manifest(kind: Kind, names: &[&str]) -> Manifest {
+        let exports = names
+            .iter()
+            .map(|name| ExportedFn {
+                name: (*name).into(),
+                file: "a.ts".into(),
+                line: 1,
+                params: vec![Param {
+                    name: "n".into(),
+                    ts_type: "number".into(),
+                    ..Default::default()
+                }],
+                returns: "number".into(),
+                ..Default::default()
+            })
+            .collect();
+        manifest(kind, exports, Vec::new())
+    }
+
+    #[test]
+    fn a_class_named_like_a_standard_type_gets_another_rust_name() {
+        for js in [
+            "Box", "String", "Result", "Vec", "Option", "JsError", "JsValue",
+        ] {
+            let class = ExportedClass {
+                name: js.into(),
+                file: "a.ts".into(),
+                line: 1,
+                constructor: Vec::new(),
+                methods: Vec::new(),
+                blocker: None,
+            };
+            for kind in [Kind::Napi, Kind::Wasm] {
+                let m = manifest(kind, Vec::new(), vec![class.clone()]);
+                let port = port_rs(&m);
+                let modules = Modules {
+                    utf16: false,
+                    js: false,
+                };
+                let lib = lib_rs(&m, &parse_port(&port), &modules);
+                for text in [&port, &lib] {
+                    assert!(!text.contains(&format!("pub struct {js} ")), "{text}");
+                    assert!(!text.contains(&format!("impl {js} ")), "{text}");
+                    assert!(text.contains(&format!("pub struct {js}Class ")), "{text}");
+                }
+                assert!(
+                    port.contains(&format!("/// Port of class `{js}` ")),
+                    "{port}"
+                );
+                assert!(lib.contains(&format!("js_name = \"{js}\"")), "{lib}");
+            }
+        }
+    }
+
+    /// The `lib.rs` of a crate with these exports, wire functions included.
+    fn bindings(kind: Kind, names: &[&str]) -> String {
+        let m = fn_manifest(kind, names);
+        let api = parse_port(&port_rs(&m));
+        let modules = Modules {
+            utf16: false,
+            js: false,
+        };
+        lib_rs(&m, &api, &modules) + &crate::codegen_tswire::napi_rs(&m, &api)
+    }
+
+    /// Two bindings with one `js_name` overwrite each other in the module.
+    fn assert_no_js_name_twice(lib: &str) {
+        let mut seen = std::collections::HashSet::new();
+        for part in lib.split("js_name = \"").skip(1) {
+            let js = part.split('"').next().unwrap_or_default();
+            assert!(seen.insert(js), "js_name `{js}` twice in\n{lib}");
+        }
+    }
+
+    /// Every `fn` at the top level of `lib.rs` twice is a compile error.
+    fn assert_no_fn_defined_twice(lib: &str) {
+        let mut seen = std::collections::HashSet::new();
+        for line in lib.lines() {
+            let rest = line.strip_prefix("pub ").unwrap_or(line);
+            let rest = rest.strip_prefix("async ").unwrap_or(rest);
+            let Some(rest) = rest.strip_prefix("fn ") else {
+                continue;
+            };
+            let name: String = rest
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect();
+            assert!(seen.insert(name.clone()), "`{name}` twice in\n{lib}");
+        }
+    }
+
+    #[test]
+    fn a_class_does_not_take_the_new_name_of_another() {
+        let class = |name: &str| ExportedClass {
+            name: name.into(),
+            file: "a.ts".into(),
+            line: 1,
+            constructor: Vec::new(),
+            methods: Vec::new(),
+            blocker: None,
+        };
+        let m = manifest(
+            Kind::Napi,
+            Vec::new(),
+            vec![class("Box"), class("BoxClass")],
+        );
+        let port = port_rs(&m);
+        assert_eq!(port.matches("pub struct BoxClass ").count(), 1, "{port}");
+        assert_eq!(
+            port.matches("pub struct BoxClassClass ").count(),
+            1,
+            "{port}"
+        );
+    }
+
+    #[test]
+    fn a_napi_binding_does_not_take_the_name_of_a_helper() {
+        let lib = bindings(
+            Kind::Napi,
+            &["run", "panicMessage", "wireIo", "area", "areaWire"],
+        );
+        assert_no_fn_defined_twice(&lib);
+        assert_no_js_name_twice(&lib);
+        for js in ["run", "panicMessage", "wireIo", "area", "areaWire"] {
+            assert!(lib.contains(&format!("js_name = \"{js}\")]")), "{lib}");
+        }
+    }
+
+    #[test]
+    fn a_wasm_binding_does_not_take_the_name_of_a_helper() {
+        let lib = bindings(Kind::Wasm, &["area", "areaInner", "wireIo"]);
+        assert_no_fn_defined_twice(&lib);
+        assert_no_js_name_twice(&lib);
+        assert!(!lib.contains("__inner"), "{lib}");
+        for js in ["area", "areaInner", "wireIo"] {
+            assert!(lib.contains(&format!("js_name = \"{js}\")]")), "{lib}");
+        }
+    }
 
     #[test]
     fn reads_port_signatures() {
