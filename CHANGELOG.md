@@ -6,6 +6,9 @@
   requests. Before, it printed `app record --inputs <file>`, which reads `.`, so run from any
   folder but the repository root it was refused with "give the command that runs the original
   after `--`" (#1702 by @XiaoBinGan).
+- `app replay --redact` hides the path of each distinct difference too, as `diff --redact` does.
+  Before, `groups[].path` in `--json` and the distinct differences in `replay-report.md` kept a
+  key such as an email address that the failures already hid (#1703 by @XiaoBinGan).
 - PowerShell: `[System.Console]::` counts as printing, like `[Console]::`, so `bridge` keeps a
   function that writes through the full type name in PowerShell (#1694 by @XiaoBinGan).
 - PowerShell: `[System.Environment]::`, `$PID`, `[System.IO.Path]::GetTempPath(`,
