@@ -1190,6 +1190,18 @@ fn powershell_time_only(raw: &str, code: &str) -> Option<String> {
 /// PowerShell (#1404). `ParseExact` says what the string holds in its format; a string with a date
 /// or a format with a date field computes from its arguments, and so does `NoCurrentDateDefault`,
 /// which fills in 0001-01-01.
+/// Whether `segment` names `NoCurrentDateDefault` as a word: a local
+/// `NoCurrentDateDefaultCulture` is a different identifier (review of #1560).
+fn names_no_current_date(segment: &str) -> bool {
+    const NAME: &str = "NoCurrentDateDefault";
+    segment.match_indices(NAME).any(|(at, _)| {
+        let before = segment[..at].chars().next_back();
+        let after = segment[at + NAME.len()..].chars().next();
+        !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
 fn csharp_time_only(raw: &str, code: &str) -> Option<String> {
     let ws = |s: &str| s.trim_start_matches(char::is_whitespace).len();
     for ty in ["DateTime", "DateTimeOffset"] {
@@ -1201,6 +1213,14 @@ fn csharp_time_only(raw: &str, code: &str) -> Option<String> {
                 let Some((value, after_value)) = literal_at(raw, code, args) else {
                     continue;
                 };
+                // The value has to be the whole first argument: `Parse("09:00" + " 2024-02-29")`
+                // builds a date the first literal hides (review of #1560).
+                if !after_value
+                    .trim_start_matches(char::is_whitespace)
+                    .starts_with([',', ')'])
+                {
+                    continue;
+                }
                 let mut depth = 1;
                 let end = after_value
                     .find(|c| {
@@ -1212,7 +1232,7 @@ fn csharp_time_only(raw: &str, code: &str) -> Option<String> {
                         depth == 0
                     })
                     .unwrap_or(after_value.len());
-                if after_value[..end].contains("NoCurrentDateDefault") {
+                if names_no_current_date(&after_value[..end]) {
                     continue;
                 }
                 let time_only = if member == "ParseExact" {
@@ -2580,6 +2600,9 @@ mod tests {
             "class S { static DateTimeOffset F() { return DateTimeOffset.Parse(\"09:00\"); } }",
             "class S { static DateTime F() { return DateTime.ParseExact(\"0900\", \"HHmm\", null); } }",
             "class S { static DateTime F() { return DateTime.Parse(\"09:00\", CultureInfo.InvariantCulture); } }",
+            // A local whose name merely starts with the style is not the style, so the call still
+            // reads today's date (review of #1560).
+            "class S { static DateTime F(DateTimeStyles NoCurrentDateDefaultCulture) { return DateTime.Parse(\"09:00\", CultureInfo.InvariantCulture, NoCurrentDateDefaultCulture); } }",
         ] {
             let facts = crate::lang::scan(Lang::Csharp, "Stamp.cs", code);
             assert_eq!(
@@ -2612,6 +2635,9 @@ mod tests {
             // A format built by concatenation carries a date field the first literal hides
             // (review of #1560).
             "class S { static DateTime F() { return DateTime.ParseExact(\"09:00 20240229\", \"HH:mm\" + \" yyyyMMdd\", null); } }",
+            // The value itself built by concatenation carries a date the first literal hides
+            // (review of #1560).
+            "class S { static DateTime F() { return DateTime.Parse(\"09:00\" + \" 2024-02-29\", CultureInfo.InvariantCulture); } }",
             "class S { static DateTime F(string s) { return DateTime.Parse(s); } }",
             "class S { static string F() { return \"DateTime.Parse(09:00)\"; } }",
             "class S { static DateTime F() { // DateTime.Parse(\"09:00\")\n        return default; } }",
