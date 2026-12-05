@@ -1212,7 +1212,14 @@ fn is_time_only(text: &str) -> bool {
     });
     // Six digits in a row are a compact date (`20240229`, `240229`).
     let compact_date = b.split(|c| !c.is_ascii_digit()).any(|run| run.len() >= 6);
-    b.contains(&b':') && b.iter().any(u8::is_ascii_digit) && !date_mark && !compact_date
+    if date_mark || compact_date || !b.iter().any(u8::is_ascii_digit) {
+        return false;
+    }
+    // `9 AM`, `9pm`, `12 am`: an hour with a meridiem and no colon is still a time (issue #1456).
+    let meridiem = text
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .any(|word| matches!(word.to_ascii_lowercase().as_str(), "am" | "pm"));
+    b.contains(&b':') || meridiem
 }
 
 /// Whether a .NET date format reads a time and no date: `HH:mm`, `HHmm`, `h:mm tt`, or the
@@ -1224,7 +1231,9 @@ fn is_time_only_format(format: &str) -> bool {
         return matches!(f, "t" | "T");
     }
     let fields: String = f.chars().filter(char::is_ascii_alphabetic).collect();
-    !fields.contains(['d', 'M', 'y', 'g']) && fields.contains(['H', 'h'])
+    // Any time field counts, not only the hour: `mm:ss` and `ss.fff` read a time and no date
+    // (issue #1456). `d`, `M`, `y` and `g` still make it a date.
+    !fields.contains(['d', 'M', 'y', 'g']) && fields.contains(['H', 'h', 'm', 's', 'f'])
 }
 
 /// PowerShell allows spaces between `::` and a static member (`[datetime]:: Now`); the lists
@@ -2432,6 +2441,21 @@ mod tests {
                 !facts.risks.contains_key(&Risk::ClockAndRandom),
                 "{code}: {:?}",
                 facts.risks
+            );
+        }
+        // A meridiem without a colon, and a format with no date field, are times too (#1456).
+        for code in [
+            "function F { [datetime]::Parse('9 AM') }\n",
+            "function F { [datetime]::Parse('9pm') }\n",
+            "function F { [datetime]::Parse('12 am') }\n",
+            "function F { [datetime]::ParseExact('05:30', 'mm:ss', $null) }\n",
+            "function F { [datetime]::ParseExact('05.250', 'ss.fff', $null) }\n",
+        ] {
+            let facts = crate::lang::scan(Lang::Powershell, "x.ps1", code);
+            assert_eq!(
+                facts.risks.get(&Risk::ClockAndRandom),
+                Some(&vec![1]),
+                "{code}"
             );
         }
         for code in [
