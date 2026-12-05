@@ -315,6 +315,40 @@ fn failed_count_reads_fails_for_one_failure_and_fail_for_more() {
 }
 
 #[test]
+fn a_changed_case_that_still_passes_is_not_reported_as_failing() {
+    let root = temp("changed-passing");
+    let app = root.join("greet");
+    spec::new_app(&app, None).unwrap();
+    write(&app.join("src/main.rs"), SIMPLE_HELLO);
+    write(
+        &app.join(spec::CASES).join("hello.toml"),
+        "bin.name = \"greet\"\nargs = []\nstatus.code = 0\nfs.sandbox = true\n",
+    );
+    write(
+        &app.join(spec::CASES).join("hello.stdout"),
+        "Hello, world!\n",
+    );
+    spec::approve(&app, &[]).unwrap();
+
+    // A comment is an edit to the case, so the approval is stale, but the app still matches it.
+    write(
+        &app.join(spec::CASES).join("hello.toml"),
+        "bin.name = \"greet\"\nargs = []\nstatus.code = 0\nfs.sandbox = true\n\n# edited\n",
+    );
+    let check = spec::check(&app, None).unwrap();
+    assert_eq!(standing(&check, "hello"), (Standing::Changed, true));
+    assert!(!check.done, "a changed case still waits for the user");
+    assert_eq!(
+        (check.approved.passed, check.approved.total),
+        (1, 1),
+        "the case passes, so the status line cannot name a failure"
+    );
+    let text = spec::text(&check);
+    assert!(text.contains("approved cases: 1 of 1 pass"), "{text}");
+    assert!(!text.contains("failing hello"), "{text}");
+}
+
+#[test]
 fn spec_check_with_case_reads_the_approved_case_singular() {
     let root = temp("with-case");
     let app = root.join("greet");

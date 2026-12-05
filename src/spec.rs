@@ -419,6 +419,17 @@ fn approved_cases_fail(failed: usize, total: usize) -> String {
     }
 }
 
+/// How many approved cases pass. `total` counts every case with an approval record, changed ones
+/// too, so `passed` counts the same cases: counting only the current approvals made the status
+/// line name a failure that no `failing` line shows, for a case that still passes.
+fn count(cases: &[CaseResult]) -> Count {
+    let approved = || cases.iter().filter(|c| c.standing != Standing::Draft);
+    Count {
+        passed: approved().filter(|c| c.passed).count(),
+        total: approved().count(),
+    }
+}
+
 fn first_line(text: &str) -> &str {
     text.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
 }
@@ -490,14 +501,7 @@ pub fn check(dir: &Path, case: Option<&str>) -> Result<CheckOutcome> {
     } else {
         Vec::new()
     };
-    let approved_cases = cases.iter().filter(|c| c.standing != Standing::Draft);
-    let approved = Count {
-        passed: approved_cases
-            .clone()
-            .filter(|c| c.standing == Standing::Approved && c.passed)
-            .count(),
-        total: approved_cases.count(),
-    };
+    let approved = count(&cases);
     checks.extend(crate::gate::rust_checks(&dir, &target));
     checks.push(placeholders_check(&dir));
     let trend = (built && case.is_none() && approved.total > 0).then(|| {
@@ -716,6 +720,33 @@ pub fn approve_text(outcome: &ApproveOutcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_changed_case_that_passes_counts_as_passing() {
+        let cases = vec![
+            CaseResult {
+                name: "hello".into(),
+                standing: Standing::Changed,
+                passed: true,
+            },
+            CaseResult {
+                name: "no-name".into(),
+                standing: Standing::Approved,
+                passed: true,
+            },
+            CaseResult {
+                name: "draft".into(),
+                standing: Standing::Draft,
+                passed: true,
+            },
+        ];
+        let counted = count(&cases);
+        assert_eq!(
+            (counted.passed, counted.total),
+            (2, 2),
+            "a changed case is not a draft, and it passes"
+        );
+    }
 
     #[test]
     fn an_edited_input_folder_named_by_fs_base_needs_a_new_approval() {
