@@ -604,3 +604,69 @@ fn map_check_fails_for_a_recording_whose_fingerprint_file_is_gone() {
         "map --help must say an untrusted recording fails --check: {help}"
     );
 }
+
+#[test]
+fn a_crate_folder_whose_manifest_does_not_parse_still_maps_its_repository() {
+    // `map <crate folder>` maps the crate's repository, but only while the manifest loads: a hand
+    // edit that leaves the file valid JSON with `root` in it mapped the generated crate again,
+    // listed its `index.cjs` wrapper as a unit not ported, and wrote `rust/PORT_MAP.md` inside the
+    // crate, which is what #1667 fixed for a manifest that loads.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mini");
+    let repo = std::env::temp_dir().join(format!("ra-map-bad-crate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    copy_dir(&fixture, &repo);
+    let crate_dir = repo.join("rust/util-rs");
+    bridge::bridge(&bridge::Options {
+        root: &repo,
+        unit: "packages/a/src/util.ts",
+        kind: None,
+        out: Some(crate_dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+
+    // Break it the way a hand edit does: valid JSON, one required field gone, `root` still there.
+    let path = crate_dir.join("rust-anything.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    manifest["exports"][0]["params"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("optional");
+    std::fs::write(&path, manifest.to_string()).unwrap();
+
+    let map = port_map::map(&crate_dir, &[]).unwrap();
+    assert_eq!(map.root, std::fs::canonicalize(&repo).unwrap(), "{map:#?}");
+    let md = port_map::markdown(&map);
+    assert!(
+        md.contains("## Crate folders that could not be read"),
+        "{md}"
+    );
+    assert!(md.contains("- `rust/util-rs`: "), "{md}");
+    assert!(md.contains("0 of 6 units have a Rust port"), "{md}");
+    assert!(
+        !md.contains("index.cjs"),
+        "the crate's own wrapper is not a unit of the repository: {md}"
+    );
+
+    let out = common::cli()
+        .args(["map", "--write"])
+        .arg(&crate_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "map --write on the crate folder: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(repo.join(port_map::MAP_FILE).is_file());
+    assert!(!crate_dir.join(port_map::MAP_FILE).exists());
+
+    let _ = std::fs::remove_dir_all(&repo);
+}

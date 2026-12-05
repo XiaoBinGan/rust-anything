@@ -31,12 +31,37 @@ pub struct RulesOutcome {
 /// The repository a path stands for: a crate folder made by `bridge` stands for its original's
 /// repository, any other folder for itself.
 pub fn repo_of(path: &Path) -> PathBuf {
-    if path.join(MANIFEST).is_file()
-        && let Ok(m) = Manifest::load(path)
-    {
-        return m.root;
+    if path.join(MANIFEST).is_file() {
+        if let Ok(m) = Manifest::load(path) {
+            return m.root;
+        }
+        // The manifest did not load, but its JSON still names the repository: taking the crate
+        // folder for one of its own analyzed its generated code and wrote the map inside the
+        // crate, as a manifest that loads used to.
+        if let Some(root) = named_root(path) {
+            return root;
+        }
     }
     path.to_path_buf()
+}
+
+/// The repository a manifest that does not load still names: its `root`, resolved from the crate
+/// folder as [`Manifest::load`] resolves one. `None` when the file has no JSON, no `root`, or a
+/// `root` that is not a folder: that says nothing about which repository the folder belongs to.
+fn named_root(crate_dir: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(crate_dir.join(MANIFEST)).ok()?;
+    let raw: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let root = PathBuf::from(raw["root"].as_str()?);
+    let root = if root.is_relative() {
+        crate_dir.join(root)
+    } else {
+        root
+    };
+    if !root.is_dir() {
+        return None;
+    }
+    use crate::walk::Canonical as _;
+    Some(root.canonical().unwrap_or(root))
 }
 
 /// The rules file of `repo`, relative to it: a new app keeps it with its spec.
@@ -263,6 +288,29 @@ mod tests {
         );
         assert!(text.contains(crate::spec::RULES), "{text}");
         assert!(!text.contains(FILE), "{text}");
+    }
+
+    #[test]
+    fn a_crate_folder_whose_manifest_does_not_parse_still_stands_for_its_repository() {
+        let repo = crate::app::temp_dir("rules-broken-manifest").unwrap();
+        let crate_dir = repo.join("rust/one");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        let write = |text: &str| std::fs::write(crate_dir.join(MANIFEST), text).unwrap();
+        // Valid JSON that `Manifest::load` refuses, with a `root` that names the repository.
+        write("{\"schema\": \"x\", \"root\": \"../..\"}\n");
+        let named = repo_of(&crate_dir);
+        // A `root` that names no folder says nothing about which repository this is.
+        write("{\"schema\": \"x\", \"root\": \"../../missing\"}\n");
+        let missing = repo_of(&crate_dir);
+        // No JSON at all: nothing left to read.
+        write("{ not json\n");
+        let garbage = repo_of(&crate_dir);
+        use crate::walk::Canonical as _;
+        let expected = repo.canonical().unwrap();
+        std::fs::remove_dir_all(&repo).unwrap();
+        assert_eq!(named, expected);
+        assert_eq!(missing, crate_dir);
+        assert_eq!(garbage, crate_dir);
     }
 
     #[test]
