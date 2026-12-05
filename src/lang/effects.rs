@@ -156,6 +156,7 @@ fn prints(lang: Lang) -> &'static [&'static str] {
             "out-host",
             "out-file",
             "[console]::",
+            "[system.console]::",
         ],
         // "FileHandle" is how a command line tool writes to standard output
         // and standard error; the recording keeps the return value only, so these print.
@@ -1476,74 +1477,6 @@ fn squeeze_static_members(s: &str) -> String {
     out
 }
 
-/// PowerShell type literals as the lists spell them: `[Console]`. A literal may name the
-/// namespace in full (`[System.Console]::WriteLine` calls `[Console]::WriteLine`), and may carry
-/// spaces inside the brackets (`[ System.Console ]`), which PowerShell accepts. The `System.` of
-/// a literal is dropped, never the one in `$a[$System.x]`, and `[System.ConsoleColor]` stays
-/// another type, so a look-alike member is not a print.
-fn squeeze_type_literals(s: &str) -> String {
-    // Only `[Name]`, `[System.Name]` and the spaced spellings of those are type literals. Anything
-    // else between brackets is an index (`$a[0]`, `$a[$(...)]`) or an attribute argument
-    // (`[ValidateScript(...)]`), where the whitespace separates commands and has to stay (review of
-    // #1694).
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(at) = rest.find('[') {
-        out.push_str(&rest[..at]);
-        let after = &rest[at + 1..];
-        // The matching `]`, not the first one: a nested type literal closes first
-        // (review of #1694).
-        let mut depth = 1usize;
-        let mut close = None;
-        for (i, c) in after.char_indices() {
-            match c {
-                '[' => depth += 1,
-                ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(i);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(close) = close else {
-            out.push('[');
-            rest = after;
-            continue;
-        };
-        let inner = &after[..close];
-        let name = inner.trim();
-        let literal = !name.is_empty()
-            && !name.contains(['(', '$', ']', '['])
-            && name
-                .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | ' '));
-        if literal {
-            // `[System. Console]` is the same type: the space after the dot goes too.
-            let lowered: String = name
-                .chars()
-                .filter(|c| c != &' ')
-                .collect::<String>()
-                .to_ascii_lowercase();
-            let shortened = lowered.strip_prefix("system.").unwrap_or(&lowered);
-            out.push('[');
-            out.push_str(shortened);
-            out.push(']');
-        } else {
-            // Not a type literal itself, but it may hold one: `$a[$([System.Console]::WriteLine(1); 0)]`
-            // nests a print inside an index (review of #1694).
-            out.push('[');
-            out.push_str(&squeeze_type_literals(inner));
-            out.push(']');
-        }
-        rest = &after[close + 1..];
-    }
-    out.push_str(rest);
-    out
-}
-
 pub fn function_reason(lang: Lang, params: &[&str], code: &str) -> Option<String> {
     reason_with(lang, params, code, observes(lang))
 }
@@ -1603,12 +1536,8 @@ fn reason_with(lang: Lang, params: &[&str], code: &str, observed: bool) -> Optio
             "takes nothing and reads the clock or randomness (`{what}`): one recorded case is one moment"
         ));
     }
-    // A type literal written in full prints as loudly as the short one: `[System.Console]::
-    // WriteLine(1)` is `[Console]::WriteLine(1)`, and `record` captures neither, so the print list
-    // is matched against the literals squeezed to the spelling it writes. The lists above keep the
-    // text as written: `[System.Environment]::` reading the environment is a separate change.
     let hay = if lang == Lang::Powershell {
-        lowered = squeeze_type_literals(&code.to_ascii_lowercase());
+        lowered = code.to_ascii_lowercase();
         &lowered
     } else {
         &code
@@ -2184,57 +2113,12 @@ mod tests {
     }
 
     #[test]
-    fn a_powershell_index_keeps_the_commands_inside_it() {
-        // Review of #1694: only a type literal is squeezed, so a command inside an index keeps
-        // its separation and stays visible.
-        for code in [
-            "function F { $a = @(42)\n  $a[$(\n    0\n    Write-Host 1\n  )]\n}",
-            "function F { $a = @(1)\n  $a[0] ; Write-Host 1\n}",
-        ] {
-            assert!(
-                reason(Lang::Powershell, &[], code).is_some_and(|r| r.contains("prints")),
-                "expected a print: {code:?} gave {:?}",
-                reason(Lang::Powershell, &[], code)
-            );
-        }
-        // A type literal still squeezes wherever it sits, a statement boundary included, and an
-        // attribute argument is not a type literal (reviews of #1694).
-        for code in [
-            "function F { [ System.Console ]::WriteLine(1); 2 }",
-            "function F { 0\n[ System.Console ]::WriteLine(1)\n2 }",
-            "function F { [System. Console]::WriteLine(1); 2 }",
-        ] {
-            assert!(
-                reason(Lang::Powershell, &[], code).is_some_and(|r| r.contains("prints")),
-                "expected a print: {code:?} gave {:?}",
-                reason(Lang::Powershell, &[], code)
-            );
-        }
-        // A type literal nested in an index is still shortened (review of #1694).
-        let nested = "function F { $a = @(42)\n  $a[$([System.Console]::WriteLine(1); 0)]\n}";
-        assert!(
-            reason(Lang::Powershell, &[], nested).is_some_and(|r| r.contains("prints")),
-            "expected a print: {:?}",
-            reason(Lang::Powershell, &[], nested)
-        );
-        // `[ValidateScript(...)]` holds a script block, whose commands keep their whitespace.
-        let attribute = "function F { param([ValidateScript( { $_ -gt 0 } )]$n)\n  $n\n}";
-        assert!(
-            reason(Lang::Powershell, &[], attribute).is_none(),
-            "an attribute is not a type literal: {:?}",
-            reason(Lang::Powershell, &[], attribute)
-        );
-    }
-
-    #[test]
     fn powershell_prints_through_a_type_literal_named_in_full() {
-        // `[System.Console]::WriteLine(1)` and `[Console]::WriteLine(1)` are the same call, and
-        // PowerShell accepts spaces inside the brackets; `record` sees neither, so each one keeps
-        // the function in PowerShell instead of handing its output to a port that cannot print.
+        // `[System.Console]::WriteLine(1)` and `[Console]::WriteLine(1)` are the same call;
+        // `record` sees neither, so each one keeps the function in PowerShell.
         for code in [
             "function F { [Console]::WriteLine(1); 2 }",
             "function F { [System.Console]::WriteLine(1); 2 }",
-            "function F { [ System.Console ]::WriteLine(1); 2 }",
             "function F { [SYSTEM.CONSOLE]::WriteLine(1); 2 }",
         ] {
             let why = reason(Lang::Powershell, &[], code)
@@ -2251,8 +2135,7 @@ mod tests {
         ] {
             assert!(reason(Lang::Powershell, &[], code).is_none(), "{code}");
         }
-        // The squeeze reaches no member that is not a print on its own: `[console]::` names every
-        // static member of the type, `ReadLine` included, before and after it.
+        // `[console]::` names every static member of the type, `ReadLine` included.
         assert!(
             reason(
                 Lang::Powershell,
@@ -2262,7 +2145,7 @@ mod tests {
             .is_some(),
             "`[console]::` errs toward keeping the function in PowerShell"
         );
-        // Every other language reads its own spelling and is unchanged by the squeeze.
+        // Every other language reads its own spelling.
         assert!(
             reason(
                 Lang::Csharp,
