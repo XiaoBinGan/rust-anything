@@ -206,8 +206,12 @@ fn new_quotes_a_folder_with_a_space_in_its_next_step() {
 fn a_name_cargo_would_refuse_is_refused_before_any_file_is_written() {
     let root = temp("name");
     let dir = root.join("2fast");
-    assert!(spec::new_app(&dir, None).is_err());
+    let from_folder = spec::new_app(&dir, None).unwrap_err().to_string();
+    assert!(from_folder.contains("(pass --name)"), "{from_folder}");
     assert!(!dir.join("Cargo.toml").exists());
+    let from_flag = spec::new_app(&dir, Some("2fast")).unwrap_err().to_string();
+    assert!(from_flag.contains("--name 2fast"), "{from_flag}");
+    assert!(!from_flag.contains("pass --name"), "{from_flag}");
     assert!(spec::new_app(&dir, Some("fast")).is_ok());
 }
 
@@ -308,6 +312,40 @@ fn failed_count_reads_fails_for_one_failure_and_fail_for_more() {
         "{two_next}"
     );
     assert_eq!(two.approved.total, 2);
+}
+
+#[test]
+fn a_changed_case_that_still_passes_is_not_reported_as_failing() {
+    let root = temp("changed-passing");
+    let app = root.join("greet");
+    spec::new_app(&app, None).unwrap();
+    write(&app.join("src/main.rs"), SIMPLE_HELLO);
+    write(
+        &app.join(spec::CASES).join("hello.toml"),
+        "bin.name = \"greet\"\nargs = []\nstatus.code = 0\nfs.sandbox = true\n",
+    );
+    write(
+        &app.join(spec::CASES).join("hello.stdout"),
+        "Hello, world!\n",
+    );
+    spec::approve(&app, &[]).unwrap();
+
+    // A comment is an edit to the case, so the approval is stale, but the app still matches it.
+    write(
+        &app.join(spec::CASES).join("hello.toml"),
+        "bin.name = \"greet\"\nargs = []\nstatus.code = 0\nfs.sandbox = true\n\n# edited\n",
+    );
+    let check = spec::check(&app, None).unwrap();
+    assert_eq!(standing(&check, "hello"), (Standing::Changed, true));
+    assert!(!check.done, "a changed case still waits for the user");
+    assert_eq!(
+        (check.approved.passed, check.approved.total),
+        (1, 1),
+        "the case passes, so the status line cannot name a failure"
+    );
+    let text = spec::text(&check);
+    assert!(text.contains("approved cases: 1 of 1 pass"), "{text}");
+    assert!(!text.contains("failing hello"), "{text}");
 }
 
 #[test]

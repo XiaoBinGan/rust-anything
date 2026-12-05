@@ -766,6 +766,53 @@ fn merge_cpuprofile(
 
 // ---- Python cProfile ------------------------------------------------------------------------
 
+const CPROFILE_RUN_PY: &str = r#"
+import cProfile, importlib.machinery, io, os, runpy, sys
+
+out = os.path.abspath(sys.argv[1])
+args = sys.argv[2:]
+if not args:
+    sys.exit(2)
+
+prof = cProfile.Profile()
+if args[0] == "-m":
+    if len(args) < 2:
+        sys.exit(2)
+    modname = args[1]
+    launch_dir = os.getcwd()
+    if sys.path:
+        sys.path[0] = launch_dir
+    else:
+        sys.path.insert(0, launch_dir)
+    sys.argv[:] = args[1:]
+    try:
+        prof.runcall(runpy.run_module, modname, run_name="__main__", alter_sys=True)
+    finally:
+        prof.dump_stats(out)
+else:
+    progname = args[0]
+    prog_dir = os.path.dirname(os.path.abspath(progname))
+    if sys.path:
+        sys.path[0] = prog_dir
+    else:
+        sys.path.insert(0, prog_dir)
+    sys.argv[:] = args
+    with io.open_code(progname) as fp:
+        code = compile(fp.read(), progname, "exec")
+    spec = importlib.machinery.ModuleSpec(name="__main__", loader=None, origin=progname)
+    globs = {
+        "__spec__": spec,
+        "__file__": spec.origin,
+        "__name__": spec.name,
+        "__package__": None,
+        "__cached__": None,
+    }
+    try:
+        prof.runctx(code, globs, None)
+    finally:
+        prof.dump_stats(out)
+"#;
+
 const PSTATS_PY: &str = r#"
 import json, os, pstats, sys, sysconfig
 stats = pstats.Stats(sys.argv[1]).stats
@@ -791,11 +838,13 @@ fn python(root: &Path, command: &[String], work: &Path, rerun: &str) -> Result<W
         bail!("for Python, give the interpreter and script: `{rerun} -- python3 bench.py`");
     }
     let stats = work.join("profile.pstats");
+    let runner = work.join("cprofile_run.py");
+    std::fs::write(&runner, CPROFILE_RUN_PY)?;
     let start = std::time::Instant::now();
     let status = crate::process::status(
         Command::new(&command[0])
             .stdout(std::io::stderr())
-            .args(["-m", "cProfile", "-o"])
+            .arg(&runner)
             .arg(&stats)
             .args(&command[1..])
             .current_dir(root),

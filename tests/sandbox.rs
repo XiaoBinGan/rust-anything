@@ -56,7 +56,7 @@ def ping(port: int) -> str:
 
 
 def touch(name: str) -> str:
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), name), "w") as f:
+    with open(os.path.join(os.path.dirname(__file__), name), "w") as f:
         f.write("x")
     return "wrote"
 "#;
@@ -145,7 +145,7 @@ const TOUCH_PY: &str = r#"import os
 
 def touch(n: int) -> int:
     try:
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "marker.txt"), "w") as f:
+        with open(os.path.join(os.path.dirname(__file__), "marker.txt"), "w") as f:
             f.write("x")
     except OSError:
         pass
@@ -216,7 +216,7 @@ try:
     if sys.argv[1] == "ping":
         socket.create_connection(("127.0.0.1", int(sys.argv[2])), timeout=5).close()
     else:
-        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "marker.txt"), "w") as f:
+        with open(os.path.join(os.path.dirname(__file__), "marker.txt"), "w") as f:
             f.write("x")
     print("done")
 except OSError:

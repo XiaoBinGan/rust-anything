@@ -3,6 +3,7 @@
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, Declaration, Expression, FormalParameters, Statement, TSTypeAnnotation,
+    UnaryOperator,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
@@ -271,6 +272,14 @@ fn functions(path: &str, source: &str, declarations: bool) -> Vec<ExportedFn> {
                         // `namespaced = true`: the type comes from the default value.
                         (None, None, Some(Expression::BooleanLiteral(_))) => "boolean".into(),
                         (None, None, Some(Expression::NumericLiteral(_))) => "number".into(),
+                        (None, None, Some(Expression::UnaryExpression(u)))
+                            if matches!(
+                                u.operator,
+                                UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus
+                            ) && matches!(u.argument, Expression::NumericLiteral(_)) =>
+                        {
+                            "number".into()
+                        }
                         (
                             None,
                             None,
@@ -811,7 +820,8 @@ mod tests {
              /** @param {...string} parts */\n\
              export const join = (...parts) => parts.join('')\n\
              /** @param {function(string): number} f */\n\
-             export function apply(f, n = 1) {}\n",
+             export function apply(f, n = 1) {}\n\
+             export function step(n = -1, delta = -0.5, bias = +2) { return n + delta + bias }\n",
         );
         let types = |i: usize| -> Vec<(&str, bool)> {
             found[i]
@@ -825,6 +835,10 @@ mod tests {
         assert_eq!(types(1), [("(string)[]", true)]);
         assert_eq!(found[1].returns, "unknown");
         assert_eq!(types(2), [("unknown", false), ("number", true)]);
+        assert_eq!(
+            types(3),
+            [("number", true), ("number", true), ("number", true)]
+        );
     }
 
     #[test]

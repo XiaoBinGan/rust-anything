@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use super::facts::{FileFacts, MAX_DEPTH, Named, Raise, collapse, dedupe_last};
+use super::facts::{FileFacts, MAX_DEPTH, Named, PythonClass, Raise, collapse, dedupe_last};
 use crate::lang::python::{dunder_all, mentions_all_checked};
 use crate::lang::syntax::{self, line, named_children, text};
 
@@ -18,6 +18,7 @@ enum Bound {
     Import {
         own: bool,
         submodule: bool,
+        from: Option<usize>,
     },
 }
 
@@ -64,6 +65,10 @@ pub(super) fn read(path: &str, source: &str, own: &HashSet<String>) -> FileFacts
     for class in classes {
         class_names.push(class.name.clone());
         covered.push(class.name.clone());
+        facts.python_classes.push(PythonClass::Definition {
+            name: class.name.clone(),
+            line: class.line,
+        });
         if class.methods.is_empty() {
             facts
                 .named
@@ -83,6 +88,18 @@ pub(super) fn read(path: &str, source: &str, own: &HashSet<String>) -> FileFacts
     failures(root, source, &mut facts);
     dynamic_imports(root, source, &mut facts);
     facts.named = dedupe_last(facts.named);
+    if is_init(path) {
+        let reexports: HashSet<&str> = facts
+            .named
+            .iter()
+            .filter(|n| n.detail.as_deref() == Some("re-export"))
+            .map(|n| n.name.as_str())
+            .collect();
+        facts.python_classes.retain(|item| match item {
+            PythonClass::Definition { .. } => true,
+            PythonClass::Reexport { name, .. } => reexports.contains(name.as_str()),
+        });
+    }
     facts
 }
 
@@ -117,9 +134,8 @@ fn targets(node: Node, source: &str, out: &mut Vec<String>, depth: usize) -> boo
 /// The reason for an assignment target too deep to read.
 const DEEP_TARGET: &str = "an assignment target nested too deeply to read";
 
-/// What a `from m import ...` binds: the module, the names under which they arrive, and whether
-/// there is a star.
-fn from_import(stmt: Node, source: &str) -> (String, Vec<String>, bool) {
+/// The module, bound names (with whether they keep their original name), and star flag.
+fn from_import(stmt: Node, source: &str) -> (String, Vec<(String, bool)>, bool) {
     let module = stmt
         .child_by_field_name("module_name")
         .map(|m| text(m, source).to_string())
@@ -130,10 +146,14 @@ fn from_import(stmt: Node, source: &str) -> (String, Vec<String>, bool) {
         match child.kind() {
             "aliased_import" => {
                 if let Some(alias) = child.child_by_field_name("alias") {
-                    names.push(text(alias, source).to_string());
+                    let alias = text(alias, source);
+                    let unchanged = child
+                        .child_by_field_name("name")
+                        .is_some_and(|name| text(name, source) == alias);
+                    names.push((alias.to_string(), unchanged));
                 }
             }
-            _ => names.push(text(child, source).to_string()),
+            _ => names.push((text(child, source).to_string(), true)),
         }
     }
     let star = named_children(stmt)
@@ -195,7 +215,7 @@ impl Module<'_> {
         }
     }
 
-    fn record_import(&mut self, statement: Node) {
+    fn record_import(&mut self, statement: Node, top_level: bool) {
         let at = line(statement);
         let (module, names, star) = from_import(statement, self.source);
         let top = module
@@ -205,9 +225,20 @@ impl Module<'_> {
             .unwrap_or("");
         let own = module.starts_with('.') || self.own.contains(top);
         let submodule = !module.is_empty() && module.chars().all(|c| c == '.');
-        for name in names {
-            self.bound
-                .insert(name, (at, Bound::Import { own, submodule }));
+        for (name, unchanged) in names {
+            let from =
+                (top_level && own && !submodule && unchanged).then_some(self.from_imports.len());
+            self.bound.insert(
+                name,
+                (
+                    at,
+                    Bound::Import {
+                        own,
+                        submodule,
+                        from,
+                    },
+                ),
+            );
         }
         self.from_imports.push((at, module, star));
     }
@@ -235,6 +266,7 @@ impl Module<'_> {
                         Bound::Import {
                             own,
                             submodule: false,
+                            from: None,
                         },
                     ),
                 );
@@ -343,7 +375,7 @@ impl Module<'_> {
                         .next()
                         .unwrap_or("");
                     let own = module.starts_with('.') || self.own.contains(top);
-                    out.extend(names.into_iter().map(|n| (n, own)));
+                    out.extend(names.into_iter().map(|(n, _)| (n, own)));
                 }
                 "block" | "except_clause" | "except_group_clause" => {
                     self.branch_imports(child, depth + 1, out);
@@ -420,7 +452,7 @@ impl Module<'_> {
                     self.assignments(definition, false);
                     self.dynamic(definition);
                 }
-                "import_from_statement" => self.record_import(definition),
+                "import_from_statement" => self.record_import(definition, false),
                 "import_statement" => self.record_plain_import(definition),
                 "type_alias_statement" => self.type_alias(definition, false),
                 kind if BLOCKS.contains(&kind) && !is_main_guard(definition, self.source) => {
@@ -518,7 +550,7 @@ fn module_level(
                 m.assignments(statement, true);
                 m.dynamic(statement);
             }
-            "import_from_statement" => m.record_import(statement),
+            "import_from_statement" => m.record_import(statement, true),
             "import_statement" => m.record_plain_import(statement),
             "type_alias_statement" => m.type_alias(statement, true),
             kind if BLOCKS.contains(&kind) => m.block(statement, 0),
@@ -579,7 +611,7 @@ fn module_level(
                     Bound::Value => listed.push(Named::new(name.clone(), *at, Some("value"))),
                     // Only an `__init__.py` re-exports through its imports, and only those of the
                     // package itself; the fallback import of a `try` counts everywhere.
-                    Bound::Import { own, submodule } => {
+                    Bound::Import { own, submodule, .. } => {
                         if (init && *own && !*submodule) || m.fallback.contains(name) {
                             listed.push(Named::new(name.clone(), *at, Some("re-export")));
                         }
@@ -590,6 +622,23 @@ fn module_level(
     }
     listed.retain(|n| m.public(&n.name));
     listed.sort_by(|a, b| (a.line, &a.name).cmp(&(b.line, &b.name)));
+    if init {
+        facts.python_classes.extend(listed.iter().filter_map(|n| {
+            let (
+                _,
+                Bound::Import {
+                    from: Some(index), ..
+                },
+            ) = m.bound.get(&n.name)?
+            else {
+                return None;
+            };
+            Some(PythonClass::Reexport {
+                name: n.name.clone(),
+                module: m.from_imports[*index].1.clone(),
+            })
+        }));
+    }
     facts.named.extend(listed);
     facts.named.extend(m.conditional);
     facts.unresolved.extend(m.unresolved);

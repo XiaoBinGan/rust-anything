@@ -2622,6 +2622,42 @@ fn with_parse_warning(mut outcome: Outcome, parse_errors: usize) -> Outcome {
     outcome
 }
 
+/// Where a C crate's library and header are, under the crate folder (#1586). The file names are
+/// the ones `build` publishes on this platform (see `cache::publish`). Paths go on from the crate
+/// folder as it was given, with the separator it uses: `rust/add/target/...` after `rust/add`,
+/// and on Windows backslashes after `rust\add` or a `\\?\` path, which Windows does not read `/`
+/// in. Elsewhere a backslash is part of a folder name, so the paths go on with `/`.
+fn c_link_note(crate_dir: &Path, lib: &str) -> String {
+    let c = crate_dir.display().to_string();
+    let sep = if cfg!(windows) && c.contains('\\') && !c.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let under = |rest: &str| {
+        crate::app::cli_path(format!("{c}{sep}{}", rest.replace('/', &sep.to_string())))
+    };
+    let file = |name: String| under(&format!("target/release/{name}"));
+    let (static_lib, shared) = if cfg!(windows) {
+        (
+            file(format!("{lib}.lib")),
+            format!(
+                "{} with {}",
+                file(format!("{lib}.dll")),
+                file(format!("{lib}.dll.lib"))
+            ),
+        )
+    } else if cfg!(target_os = "macos") {
+        (file(format!("lib{lib}.a")), file(format!("lib{lib}.dylib")))
+    } else {
+        (file(format!("lib{lib}.a")), file(format!("lib{lib}.so")))
+    };
+    let header = under(&format!("include/{lib}.h"));
+    format!(
+        "Link {static_lib} (or {shared}) instead of the C objects; {header} has the prototypes."
+    )
+}
+
 fn bridge_c(
     manifest: &Manifest,
     on_disk: &Manifest,
@@ -2653,11 +2689,7 @@ fn bridge_c(
             "Port each function in src/port.rs, then: rust-anything record {0} && rust-anything build {0} && rust-anything diff {0}",
             crate::app::cli_path(crate_dir)
         ),
-        format!(
-            "Link target/release/lib{}.a (or the .so) instead of the C objects; include/{}.h has the prototypes.",
-            manifest.lib_name(),
-            manifest.lib_name()
-        ),
+        c_link_note(crate_dir, &manifest.lib_name()),
     ];
     for j in kept {
         notes.push(format!("`{}` stays in C: {}.", j.name, j.reason));
@@ -3244,6 +3276,89 @@ mod tests {
             assert_eq!(written["root"], vec![".."; depth].join("/"), "{unit}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_c_crate_link_note_names_the_crate_folder_and_this_platform_library() {
+        // Issue #1586: the library and header are under the crate, not where `bridge` ran.
+        let dir = crate::app::temp_dir("bridge-c-link-note").unwrap();
+        std::fs::write(dir.join("add.h"), "int add(int a, int b);\n").unwrap();
+        std::fs::write(
+            dir.join("add.c"),
+            "#include \"add.h\"\n\nint add(int a, int b) { return a + b; }\n",
+        )
+        .unwrap();
+        let out = dir.join("rust").join("add");
+        let outcome = bridge(&Options {
+            root: &dir,
+            unit: "add.c",
+            kind: Some(Kind::CAbi),
+            out: Some(out.clone()),
+            name: None,
+            force: true,
+            lang: Some(crate::lang::Lang::C),
+            keep: vec![],
+            batch: vec![],
+            allocator: Allocator::default(),
+            as_json: vec![],
+        })
+        .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let note = outcome
+            .notes
+            .iter()
+            .find(|n| n.starts_with("Link "))
+            .unwrap_or_else(|| panic!("{:?}", outcome.notes));
+        let (static_lib, shared) = if cfg!(windows) {
+            ("add_rs.lib", "add_rs.dll")
+        } else if cfg!(target_os = "macos") {
+            ("libadd_rs.a", "libadd_rs.dylib")
+        } else {
+            ("libadd_rs.a", "libadd_rs.so")
+        };
+        // The temporary folder is written with this platform's separator, and the note goes on
+        // with the same one.
+        let release = out.join("target").join("release");
+        for path in [
+            release.join(static_lib),
+            release.join(shared),
+            out.join("include").join("add_rs.h"),
+        ] {
+            let path = crate::app::cli_path(&path);
+            assert!(note.contains(&path), "{path} not in {note}");
+        }
+    }
+
+    #[test]
+    fn a_c_link_note_goes_on_with_the_separator_of_the_crate_folder() {
+        // CodeRabbit on #1643: Windows does not read `/` inside a `\\?\` path.
+        let windows = cfg!(windows);
+        for (dir, header) in [
+            ("rust/add", "rust/add/include/add_rs.h"),
+            (
+                r"rust\add",
+                if windows {
+                    r"rust\add\include\add_rs.h"
+                } else {
+                    r"rust\add/include/add_rs.h"
+                },
+            ),
+            (
+                r"\\?\C:\work\rust\add",
+                if windows {
+                    r"\\?\C:\work\rust\add\include\add_rs.h"
+                } else {
+                    r"\\?\C:\work\rust\add/include/add_rs.h"
+                },
+            ),
+        ] {
+            let note = c_link_note(Path::new(dir), "add_rs");
+            assert!(note.contains(header), "{header} not in {note}");
+            if windows || dir.contains('/') {
+                let mixed = if dir.contains('/') { '\\' } else { '/' };
+                assert!(!note.contains(mixed), "{note}");
+            }
+        }
     }
 
     #[cfg(unix)]

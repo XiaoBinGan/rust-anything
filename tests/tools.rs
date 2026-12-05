@@ -253,6 +253,34 @@ fn docs_tools_md_matches_the_tool_list() {
     );
 }
 
+/// A sentence cut by a parenthetical left `;,` in the `go` description (#1621).
+#[test]
+fn no_tool_description_has_a_broken_sentence() {
+    fn walk(at: &str, value: &Value, broken: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                for (key, inner) in map {
+                    if key == "description"
+                        && let Some(text) = inner.as_str()
+                        && text.contains(";,")
+                    {
+                        broken.push(format!("{at}: {text}"));
+                    }
+                    walk(&format!("{at}.{key}"), inner, broken);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(at, item, broken)),
+            _ => {}
+        }
+    }
+    let mut broken = Vec::new();
+    for tool in tools() {
+        let name = tool["name"].as_str().unwrap_or("?").to_string();
+        walk(&name, &tool, &mut broken);
+    }
+    assert!(broken.is_empty(), "`;,` in:\n{}", broken.join("\n"));
+}
+
 /// The description has to name the switch each shadow really reads: `RUST_ANYTHING_MODE` is not
 /// what Java and Kotlin read, and a C shadow has none (#1465).
 #[test]

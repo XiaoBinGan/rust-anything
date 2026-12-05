@@ -95,6 +95,30 @@ impl Card {
     }
 }
 
+/// The noun for a count of cases a `known-diffs.jsonl` entry accepts: "difference" for one.
+///
+/// REPORT.md, the card's headline and its `aria-label` all count this number, and one of them
+/// said "1 accepted as known differences" while another said "1 accepted as known difference".
+/// Every one of them reads the noun from here, so the same card cannot word it two ways.
+fn known_differences(n: usize) -> &'static str {
+    if n == 1 { "difference" } else { "differences" }
+}
+
+/// The note under the table for cases an accepted entry explains. They are counted in `matched`,
+/// so the card has to say how many of those were not a match.
+fn accepted_note(accepted: usize, total: usize) -> Option<String> {
+    (accepted > 0).then(|| {
+        format!(
+            "{} of {} {} accepted as known {} ({}), not matches",
+            accepted,
+            crate::report::count(total, "case"),
+            if total == 1 { "is" } else { "are" },
+            known_differences(accepted),
+            crate::recording::KNOWN_DIFFS
+        )
+    })
+}
+
 pub struct Options<'a> {
     pub crate_dir: &'a Path,
     pub out: Option<&'a Path>,
@@ -148,14 +172,11 @@ pub fn report(opts: &Options) -> Result<Card> {
     let per_function = cases_per_function(&crate_dir);
     let comparison = crate::recording::Loosening::read(&crate_dir);
     let mut notes = verified.notes.clone();
-    if diff.accepted > 0 {
-        notes.push(format!(
-            "{} of {} cases are accepted as known differences ({}), not matches",
-            diff.accepted,
-            diff.total,
-            crate::recording::KNOWN_DIFFS
-        ));
-    }
+    notes.extend(accepted_note(diff.accepted, diff.total));
+    // `diff`, `gate` and the MCP tool all print this line; the card said `Comparison | exact` and
+    // "same result as the original on all N recorded cases" without it, which reads as a stronger
+    // claim than the run made when errors were compared by class only.
+    notes.extend(comparison.messages_line());
     let fallback_cases = diff
         .missing
         .iter()
@@ -353,10 +374,11 @@ pub fn markdown(card: &Card) -> String {
             .unwrap_or(&card.comparison),
         if card.accepted > 0 {
             format!(
-                "{} / {} exactly, {} accepted as known differences",
+                "{} / {} exactly, {} accepted as known {}",
                 card.exact(),
                 card.cases,
-                card.accepted
+                card.accepted,
+                known_differences(card.accepted)
             )
         } else {
             format!("{} / {}", card.matched, card.cases)
@@ -519,11 +541,7 @@ pub fn svg(card: &Card) -> String {
             card.exact(),
             crate::report::count(card.cases, "recorded case"),
             card.accepted,
-            if card.accepted == 1 {
-                "difference"
-            } else {
-                "differences"
-            }
+            known_differences(card.accepted)
         )
     } else {
         format!(
@@ -570,7 +588,11 @@ pub fn svg(card: &Card) -> String {
             card.exact(),
             crate::report::count(card.cases, "recorded case"),
             if card.accepted > 0 {
-                format!(", {} accepted as known differences", card.accepted)
+                format!(
+                    ", {} accepted as known {}",
+                    card.accepted,
+                    known_differences(card.accepted)
+                )
             } else {
                 String::new()
             },
@@ -993,6 +1015,76 @@ mod tests {
             "{}",
             svg(&c)
         );
+    }
+
+    /// REPORT.md's "Recorded cases matched" row, the card's headline and its `aria-label` are
+    /// three renderings of one count: report ran a crate with one accepted case and two of them
+    /// said "1 accepted as known differences" while the third said "difference".
+    #[test]
+    fn every_render_of_the_accepted_count_agrees_on_the_number() {
+        let mut c = card();
+        c.cases = 1;
+        c.matched = 1;
+        c.accepted = 1;
+        let md = markdown(&c);
+        let out = svg(&c);
+        let label = out
+            .split_once("aria-label=\"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map(|(l, _)| l.to_string())
+            .expect("the card has an aria-label");
+        // The visible headline is the line between the last `text-anchor="middle"` and its
+        // `: <tspan>`.
+        let headline = out
+            .split_once("text-anchor=\"middle\">")
+            .map(|(_, rest)| rest.split_once(':').map_or(rest, |(h, _)| h).to_string())
+            .unwrap_or_default();
+        for (what, text) in [
+            ("REPORT.md", md.as_str()),
+            ("aria-label", label.as_str()),
+            ("card.svg", out.as_str()),
+        ] {
+            assert!(
+                text.contains("1 accepted as known difference"),
+                "{what} does not say one difference:\n{text}"
+            );
+            assert!(
+                !text.contains("1 accepted as known differences"),
+                "{what} says `1 ... differences`:\n{text}"
+            );
+        }
+        assert!(
+            headline.contains("1 accepted as known difference"),
+            "the headline does not say one difference: {headline}\n{out}"
+        );
+        // Two or more stay plural in all three.
+        c.accepted = 2;
+        c.cases = 2;
+        c.matched = 2;
+        let md = markdown(&c);
+        let out = svg(&c);
+        for (what, text) in [("REPORT.md", &md), ("card.svg", &out)] {
+            assert!(
+                text.contains("2 accepted as known differences"),
+                "{what} does not say two differences:\n{text}"
+            );
+        }
+    }
+
+    /// The note under the table is the fourth place the accepted count is worded, and it said
+    /// "1 of 1 cases are accepted as known differences".
+    #[test]
+    fn the_accepted_note_counts_one_case_as_one_case() {
+        assert_eq!(
+            accepted_note(1, 1).unwrap(),
+            "1 of 1 case is accepted as known difference (known-diffs.jsonl), not matches"
+        );
+        assert_eq!(
+            accepted_note(12, 412).unwrap(),
+            "12 of 412 cases are accepted as known differences (known-diffs.jsonl), not matches"
+        );
+        // No accepted case, no note: the card does not claim a difference nobody accepted.
+        assert_eq!(accepted_note(0, 412), None);
     }
 
     #[test]

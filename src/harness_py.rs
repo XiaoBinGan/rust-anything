@@ -626,10 +626,7 @@ def run_case(mod, c, rename=None):
     try:
         fn = getattr(mod, c["fn"])
         args = call_args(c["args"], fn)
-        before = (
-            canon([enc(a) for a in args], True),
-            canon({k: enc(v) for k, v in kwargs.items()}, True),
-        )
+        before = argument_state(args, kwargs)
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
             result = {"ok": enc(fn(*args, **call_kwargs(kwargs, rename)))}
@@ -638,27 +635,24 @@ def run_case(mod, c, rename=None):
     except BaseException as e:  # noqa: BLE001
         result = {"error": error_text(e)}
     if args is not None:
+        result["before"] = before
         result["fx"], result["now"] = post_state(args, kwargs, before, buffer)
     return result
 
 
+def argument_state(args, kwargs):
+    return {"args_after": [enc(a) for a in args], "kwargs_after": {k: enc(v) for k, v in kwargs.items()}}
+
+
 def post_state(args, kwargs, before, buffer):
-    """What the call did besides returning: the arguments after it when they changed (`args_after`,
-    `kwargs_after`) and what it wrote to standard output (`stdout`). The second value is the arguments
-    after the call whether they changed or not, for showing a mismatch."""
-    after = [enc(a) for a in args]
-    kw = {k: enc(v) for k, v in kwargs.items()}
-    was_args, was_kwargs = before
-    fx = {}
-    # Compare encoded types: Python equality treats True and 1 as equal.
-    if canon(after, True) != was_args:
-        fx["args_after"] = after
-    if canon(kw, True) != was_kwargs:
-        fx["kwargs_after"] = kw
+    """What changed or was printed, plus the arguments after the call for comparison and diagnostics."""
+    now = argument_state(args, kwargs)
+    # The encoding distinguishes True from 1 and retains dictionary insertion order.
+    fx = {key: value for key, value in now.items() if canon(value, False) != canon(before[key], False)}
     printed = buffer.getvalue() if buffer is not None else ""
     if printed:
         fx["stdout"] = printed
-    return fx, {"args_after": after, "kwargs_after": kw}
+    return fx, now
 
 
 def code_lines(path):
@@ -809,6 +803,7 @@ def record(inputs_path, out_path):
             result = run_case(modules[c["module"]], c)
             line = {k: c[k] for k in ("fn", "class", "ctor", "calls", "args", "kwargs") if k in c}
             fx = result.pop("fx", None)
+            result.pop("before", None)
             result.pop("now", None)
             line.update(result)
             if fx is not None:
@@ -847,11 +842,13 @@ def same(expected, actual, sort, messages=False):
     return canon(expected.get("ok"), sort) == canon(actual.get("ok"), sort)
 
 
-def same_effects(expected, actual, sort):
-    """The call left its arguments and its output as the original did."""
+def same_effects(expected, actual, before, now, sort):
+    """Compare the resulting state, even when only one side recorded a change in key order."""
     for key in ("args_after", "kwargs_after"):
-        if canon(expected.get(key), sort) != canon(actual.get(key), sort):
-            return False
+        if key in expected or key in actual:
+            want = expected.get(key, before.get(key))
+            if canon(want, sort) != canon(now.get(key), sort):
+                return False
     return expected.get("stdout", "") == actual.get("stdout", "")
 
 
@@ -888,6 +885,7 @@ def diff(cases_path, out_path, package_dir, name, key_order, sources_path=None, 
         else:
             expected = {"error": c["error"]} if "error" in c else {"ok": c.get("ok")}
             fx = got.pop("fx", {})
+            before = got.pop("before", {})
             now = got.pop("now", {})
             ok = same(expected, got, sort, messages)
             actual = got
@@ -895,13 +893,15 @@ def diff(cases_path, out_path, package_dir, name, key_order, sources_path=None, 
                 wanted = {k: c[k] for k in ("args_after", "kwargs_after", "stdout") if k in c}
                 expected.update(wanted)
                 actual.update(fx)
-                # A mismatch shows the arguments after the call, changed or not.
+                # Show both final states even when only one side changed an argument.
                 for key in ("args_after", "kwargs_after"):
                     if key in wanted and key not in actual:
                         actual[key] = now.get(key)
+                    if key in fx and key not in wanted:
+                        expected[key] = before.get(key)
                 if "stdout" in wanted and "stdout" not in actual:
                     actual["stdout"] = ""
-                ok = ok and same_effects(wanted, fx, sort)
+                ok = ok and same_effects(wanted, fx, before, now, sort)
             else:
                 summary["legacy_cases"] += 1
         if ok:

@@ -312,3 +312,67 @@ fn report_refuses_a_recording_that_cannot_be_trusted() {
     let err = card::report(&options()).unwrap_err().to_string();
     assert!(err.contains("changed since it was recorded"), "{err}");
 }
+
+#[test]
+fn the_card_says_when_errors_were_compared_by_class_only() {
+    // A crate recorded without `--messages` keeps `unchecked_messages > 0`, and `diff`, `gate` and
+    // the MCP tool all print the line that says so. The card did not, which read as a stronger
+    // claim than the run made (review of #1675).
+    let tmp = TempDir::new("card-messages");
+    let root = tmp.path();
+    write_file(
+        &root.join("package.json"),
+        "{\"name\":\"card-messages\",\"version\":\"1.0.0\"}\n",
+    );
+    write_file(
+        &root.join("src/parse.ts"),
+        "export function parse(s: string): number {\n\
+         \x20 const n = Number(s);\n\
+         \x20 if (Number.isNaN(n)) { throw new Error(\"not a number: \" + s); }\n\
+         \x20 return n;\n\
+         }\n",
+    );
+    let inputs = root.join("inputs.jsonl");
+    write_file(&inputs, "{\"fn\":\"parse\",\"args\":[\"abc\"]}\n");
+
+    let crate_dir = root.join("rust/parse");
+    bridge::bridge(&bridge::Options {
+        root,
+        unit: "src/parse.ts",
+        kind: Some(Kind::Napi),
+        out: Some(crate_dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    harness::record(&RecordOptions {
+        crate_dir: &crate_dir,
+        count: 0,
+        inputs: Some(&inputs),
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .unwrap();
+
+    let out = root.join("report");
+    card::report(&card::Options {
+        crate_dir: &crate_dir,
+        out: Some(&out),
+        min_ms: 1,
+        node_args: &[],
+        resolve_from: None,
+    })
+    .unwrap();
+    let markdown = std::fs::read_to_string(out.join("REPORT.md")).unwrap();
+    assert!(
+        markdown.contains("error messages not compared"),
+        "the card has to say the errors were compared by class only:\n{markdown}"
+    );
+}
