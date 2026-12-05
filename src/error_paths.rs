@@ -232,9 +232,10 @@ pub fn reads_raises(lang: Lang) -> bool {
     lang != Lang::C
 }
 
-/// Every line, inside `range`, where the function fails on purpose, in source order.
-fn raise_lines(lang: Lang, lines: &[&str], range: Range<usize>) -> Vec<usize> {
-    let code = outside_block_comments(lang, lines);
+/// Every line, inside `range`, where the function fails on purpose, in source order. `code` is
+/// `outside_block_comments(lang, lines)`: it depends on the file alone, so a caller that asks about
+/// many functions of one file computes it once.
+fn raise_lines(lang: Lang, lines: &[&str], code: &[String], range: Range<usize>) -> Vec<usize> {
     let find_all = |re: &Regex| -> Vec<usize> {
         range
             .clone()
@@ -272,8 +273,8 @@ fn raise_lines(lang: Lang, lines: &[&str], range: Range<usize>) -> Vec<usize> {
 }
 
 /// The first line, inside `range`, where the function fails on purpose.
-fn raise_line(lang: Lang, lines: &[&str], range: Range<usize>) -> Option<usize> {
-    raise_lines(lang, lines, range).into_iter().next()
+fn raise_line(lang: Lang, lines: &[&str], code: &[String], range: Range<usize>) -> Option<usize> {
+    raise_lines(lang, lines, code, range).into_iter().next()
 }
 
 /// A place where an export fails on purpose.
@@ -286,22 +287,32 @@ pub struct RaiseSite {
     pub text: String,
 }
 
-/// Every place where each export fails on purpose (`raises` keeps only the first of each).
+/// Every place where each export fails on purpose (`raises` keeps only the first of each). The
+/// exports of one file come together, so the file is read and cleaned of its block comments once
+/// for all of them.
 pub fn raise_sites(lang: Lang, root: &Path, exports: &[(String, String, u32)]) -> Vec<RaiseSite> {
+    // A language with no error paths to read has nothing to find: do not open its files.
+    if !reads_raises(lang) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    for (name, file, line) in exports {
+    for same_file in exports.chunk_by(|a, b| a.1 == b.1) {
+        let file = &same_file[0].1;
         let Ok(text) = std::fs::read_to_string(root.join(file)) else {
             continue;
         };
         let lines: Vec<&str> = text.lines().collect();
-        let start = (*line as usize).saturating_sub(1);
-        for at in raise_lines(lang, &lines, body(lang, &lines, start)) {
-            out.push(RaiseSite {
-                export: name.clone(),
-                file: file.clone(),
-                line: u32::try_from(at + 1).unwrap_or(u32::MAX),
-                text: lines[at].trim().to_string(),
-            });
+        let code = outside_block_comments(lang, &lines);
+        for (name, _, line) in same_file {
+            let start = (*line as usize).saturating_sub(1);
+            for at in raise_lines(lang, &lines, &code, body(lang, &lines, start)) {
+                out.push(RaiseSite {
+                    export: name.clone(),
+                    file: file.clone(),
+                    line: u32::try_from(at + 1).unwrap_or(u32::MAX),
+                    text: lines[at].trim().to_string(),
+                });
+            }
         }
     }
     out
@@ -309,21 +320,29 @@ pub fn raise_sites(lang: Lang, root: &Path, exports: &[(String, String, u32)]) -
 
 /// Exports whose original fails on purpose somewhere, with the place.
 pub fn raises(lang: Lang, root: &Path, exports: &[(String, String, u32)]) -> Vec<Raise> {
+    // A language with no error paths to read has nothing to find: do not open its files.
+    if !reads_raises(lang) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    for (name, file, line) in exports {
+    for same_file in exports.chunk_by(|a, b| a.1 == b.1) {
+        let file = &same_file[0].1;
         let Ok(text) = std::fs::read_to_string(root.join(file)) else {
             continue;
         };
         let lines: Vec<&str> = text.lines().collect();
-        let start = (*line as usize).saturating_sub(1);
-        if start >= lines.len() {
-            continue;
-        }
-        if let Some(at) = raise_line(lang, &lines, body(lang, &lines, start)) {
-            out.push(Raise {
-                export: name.clone(),
-                site: format!("{file}:{}", at + 1),
-            });
+        let code = outside_block_comments(lang, &lines);
+        for (name, _, line) in same_file {
+            let start = (*line as usize).saturating_sub(1);
+            if start >= lines.len() {
+                continue;
+            }
+            if let Some(at) = raise_line(lang, &lines, &code, body(lang, &lines, start)) {
+                out.push(Raise {
+                    export: name.clone(),
+                    site: format!("{file}:{}", at + 1),
+                });
+            }
         }
     }
     out
@@ -718,6 +737,42 @@ mod tests {
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].site, "a.py:3");
         assert!(!reads_raises(Lang::C) && reads_raises(Lang::Go));
+    }
+
+    #[test]
+    fn exports_of_one_file_share_its_reading_and_keep_their_order() {
+        let dir =
+            std::env::temp_dir().join(format!("rust-anything-raise-shared-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = "function f() {\n  /* throw 1;\n  throw 2; */\n  throw new Error('f');\n}\nfunction g() {\n  return 1;\n}\nfunction h() {\n  throw new Error('h');\n}\n";
+        let b = "function k() {\n  throw new Error('k');\n}\n";
+        std::fs::write(dir.join("a.ts"), a).unwrap();
+        std::fs::write(dir.join("b.ts"), b).unwrap();
+        // `a.ts` twice, apart: a file is read again when its exports are not together, and the
+        // order of the exports is the order of the result either way.
+        let exports = [
+            ("f".to_string(), "a.ts".to_string(), 1),
+            ("g".to_string(), "a.ts".to_string(), 6),
+            ("k".to_string(), "b.ts".to_string(), 1),
+            ("h".to_string(), "a.ts".to_string(), 9),
+            ("gone".to_string(), "missing.ts".to_string(), 1),
+        ];
+        let sites = raise_sites(Lang::Ts, &dir, &exports);
+        let first = raises(Lang::Ts, &dir, &exports);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let sites: Vec<(&str, &str, u32)> = sites
+            .iter()
+            .map(|s| (s.export.as_str(), s.file.as_str(), s.line))
+            .collect();
+        assert_eq!(
+            sites,
+            [("f", "a.ts", 4), ("k", "b.ts", 2), ("h", "a.ts", 10)]
+        );
+        let first: Vec<(&str, &str)> = first
+            .iter()
+            .map(|r| (r.export.as_str(), r.site.as_str()))
+            .collect();
+        assert_eq!(first, [("f", "a.ts:4"), ("k", "b.ts:2"), ("h", "a.ts:10")]);
     }
 
     #[test]

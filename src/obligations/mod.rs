@@ -21,6 +21,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::analyze::par_map;
 use crate::lang::Lang;
 use crate::ts::discover::{FileKind, Workspace};
 use crate::walk::Canonical;
@@ -38,7 +39,7 @@ pub mod surface;
 mod ts;
 mod ts_file;
 
-use facts::FileFacts;
+use facts::{FileFacts, PythonClass};
 use surface::{Found, Surface};
 
 /// Version of the registry format.
@@ -250,6 +251,14 @@ pub struct Ledger {
     pub families: Vec<FamilyReport>,
     pub obligations: Vec<Obligation>,
     pub unresolved: Vec<Unresolved>,
+    #[serde(skip)]
+    class_aliases: BTreeMap<String, String>,
+}
+
+impl Ledger {
+    fn canonical_id<'a>(&'a self, id: &'a str) -> &'a str {
+        self.class_aliases.get(id).map_or(id, String::as_str)
+    }
 }
 
 /// An obligation with its place in the sources, to sort it and remove duplicates.
@@ -290,6 +299,8 @@ struct Inventory {
     sites: Vec<Site>,
     /// The relative re-exports without a rename: (file, line, specifier).
     reexports: Vec<(String, u32, String)>,
+    python_classes: Vec<(String, PythonClass)>,
+    class_aliases: BTreeMap<String, String>,
     recognised: BTreeSet<(Family, String)>,
     /// The packages that the detector of the last file read cannot classify: (package, line).
     /// The closure takes them up at once, with the file's imports.
@@ -325,7 +336,7 @@ fn package_of(lang: Lang, spec: &str) -> Option<&str> {
 }
 
 /// The surface detector of a file: `(path, text)`.
-pub type Detector<'a> = &'a dyn Fn(&str, &str) -> Surface;
+pub type Detector<'a> = &'a (dyn Fn(&str, &str) -> Surface + Sync);
 
 /// The obligation registry of the repository `root`. `lang` forces the language; otherwise
 /// `rust/obligations-source.toml` does, or it is detected.
@@ -453,6 +464,14 @@ fn build(root: &Path, lang: Option<Lang>, injected: Option<Detector>) -> Result<
             queued.1 = Depth::Entry;
         }
     }
+    // The files of the inventory, loaded on several threads; the loop applies them in order.
+    let mut loaded: HashMap<String, Loaded> = HashMap::new();
+    if reader.loads_anywhere() && sources.len() > 1 {
+        let files = par_map(&sources, facts::stack_for(biggest), |path| {
+            reader.load(path)
+        });
+        loaded.extend(sources.iter().cloned().zip(files));
+    }
     let mut configs_queued = false;
     // The external packages unknown to the detectors, (package, file, line), and the packages
     // with an import that is already an "is not followed" site.
@@ -479,7 +498,8 @@ fn build(root: &Path, lang: Option<Lang>, injected: Option<Detector>) -> Result<
             continue;
         };
         let unit = units.get(path.as_str()).copied();
-        let imports = reader.read(&mut inventory, &path, unit, depth);
+        let file = loaded.remove(&path).unwrap_or_else(|| reader.load(&path));
+        let imports = reader.read(&mut inventory, &path, unit, depth, file);
         let mut by_package: HashMap<&str, Vec<&str>> = HashMap::new();
         for spec in imports.iter().map(|i| i.specifier.as_str()) {
             if let Some(package) = package_of(lang, spec) {
@@ -517,6 +537,7 @@ fn build(root: &Path, lang: Option<Lang>, injected: Option<Detector>) -> Result<
     }
     inventory.unknown_packages(foreign, &unfollowed);
     inventory.resolve_reexports(lang, &known, &bases);
+    inventory.resolve_python_class_aliases(&resolver, &units);
     inventory.add_gaps(gaps::find(&root, lang, &workspace, &inventoried, &read));
     inventory.add_gaps(entries.gaps);
     inventory.scan_lines(lang, &root, &units);
@@ -619,15 +640,23 @@ struct Reader<'a> {
     own: &'a HashSet<String>,
 }
 
+/// What a file gives before it touches the inventory. It depends on the file alone, so the files of
+/// the inventory are loaded on several threads and applied in order.
+enum Loaded {
+    /// A link that leads outside the repository: not opened.
+    Outside,
+    Unreadable,
+    Read {
+        facts: Box<FileFacts>,
+        /// `None` without a detector for the language.
+        surface: Option<Surface>,
+        imports: Vec<Import>,
+    },
+}
+
 impl Reader<'_> {
-    /// Reads a file and returns the specifiers of its imports, for the closure.
-    fn read(
-        &self,
-        inv: &mut Inventory,
-        path: &str,
-        unit: Option<&str>,
-        depth: Depth,
-    ) -> Vec<Import> {
+    /// Opens and reads a file; the inventory is not touched.
+    fn load(&self, path: &str) -> Loaded {
         // Every file of the registry is opened here: a link that leads outside the repository is
         // not followed, wherever it comes from (an import, a manifest, discovery).
         if self
@@ -635,17 +664,53 @@ impl Reader<'_> {
             .as_deref()
             .is_some_and(|real| !resolves_under(real, self.root, path))
         {
-            inv.site_at(depth, path, 1, OUTSIDE);
-            return Vec::new();
+            return Loaded::Outside;
         }
         let Ok(text) = std::fs::read_to_string(self.root.join(path)) else {
-            inv.site_at(depth, path, 1, "the file could not be read as text");
-            return Vec::new();
+            return Loaded::Unreadable;
         };
         let facts = match self.lang {
             Lang::Ts => ts_file::read(path, &text),
             Lang::Python => py_file::read(path, &text, self.own),
             lang => other_facts(lang, path, &text),
+        };
+        Loaded::Read {
+            facts: Box::new(facts),
+            surface: self.detector.map(|detect| detect(path, &text)),
+            imports: self.imports(path, &text),
+        }
+    }
+
+    /// Whether `load` may run on any thread: the languages whose reading keeps no state on the
+    /// thread (C and C# read the project's typedefs and shapes from the thread that set them).
+    fn loads_anywhere(&self) -> bool {
+        matches!(self.lang, Lang::Ts | Lang::Python)
+    }
+
+    /// Records what a loaded file offers and returns the specifiers of its imports, for the
+    /// closure.
+    fn read(
+        &self,
+        inv: &mut Inventory,
+        path: &str,
+        unit: Option<&str>,
+        depth: Depth,
+        loaded: Loaded,
+    ) -> Vec<Import> {
+        let (facts, surface, imports) = match loaded {
+            Loaded::Outside => {
+                inv.site_at(depth, path, 1, OUTSIDE);
+                return Vec::new();
+            }
+            Loaded::Unreadable => {
+                inv.site_at(depth, path, 1, "the file could not be read as text");
+                return Vec::new();
+            }
+            Loaded::Read {
+                facts,
+                surface,
+                imports,
+            } => (*facts, surface, imports),
         };
         if facts.parse_errors > 0 {
             inv.site_at(
@@ -664,10 +729,10 @@ impl Reader<'_> {
         if depth != Depth::Surface {
             self.record(inv, path, unit, facts, depth == Depth::Whole);
         }
-        if let Some(detect) = self.detector {
-            self.surface(inv, path, unit, detect(path, &text));
+        if let Some(surface) = surface {
+            self.surface(inv, path, unit, surface);
         }
-        self.imports(path, &text)
+        imports
     }
 
     /// The specifiers, literal or not, that the file imports, read by the existing scanner.
@@ -729,6 +794,12 @@ impl Reader<'_> {
             }
         }
         if exports {
+            inv.python_classes.extend(
+                facts
+                    .python_classes
+                    .into_iter()
+                    .map(|item| (path.to_string(), item)),
+            );
             for (line, reason) in facts.unresolved {
                 inv.site(Family::Export, path, line, &reason);
             }
@@ -830,7 +901,8 @@ fn other_facts(lang: Lang, path: &str, text: &str) -> FileFacts {
         }
     }
     FileFacts {
-        parse_errors: crate::lang::scan(lang, path, text).parse_errors,
+        // Only the syntax error count is used: the risks of `scan` would be read for nothing.
+        parse_errors: crate::lang::scan_syntax(lang, text).parse_errors,
         named,
         ..FileFacts::default()
     }
@@ -1006,6 +1078,54 @@ impl Inventory {
                 self.site(Family::Export, &file, line, &reason);
             }
         }
+    }
+
+    fn resolve_python_class_aliases(
+        &mut self,
+        resolver: &closure::Resolver<'_>,
+        units: &HashMap<&str, &str>,
+    ) {
+        if self.python_classes.is_empty() {
+            return;
+        }
+        let definitions: HashMap<String, u32> = self
+            .python_classes
+            .iter()
+            .filter_map(|(file, item)| match item {
+                PythonClass::Definition { name, line } => Some((export_id(file, name), *line)),
+                PythonClass::Reexport { .. } => None,
+            })
+            .collect();
+        for (file, item) in std::mem::take(&mut self.python_classes) {
+            let PythonClass::Reexport { name, module } = item else {
+                continue;
+            };
+            let closure::Followed::File(origin) = resolver.follow(&file, &module, false) else {
+                continue;
+            };
+            let id = export_id(&origin, &name);
+            let Some(&line) = definitions.get(&id) else {
+                continue;
+            };
+            if origin == file {
+                continue;
+            }
+            self.class_aliases
+                .insert(export_id(&file, &name), id.clone());
+            self.exports.push(draft(
+                Family::Export,
+                id,
+                &name,
+                &origin,
+                line,
+                units.get(origin.as_str()).copied(),
+                Some("class".to_string()),
+            ));
+        }
+        // Gate and constructor cases use the defining ID. Saved waivers and bindings can still
+        // use the re-export ID without giving the class a second ledger entry.
+        self.exports
+            .retain(|d| !self.class_aliases.contains_key(&d.obligation.id));
     }
 
     /// The error paths of the languages read line by line.
@@ -1203,6 +1323,7 @@ fn assemble(inventory: Inventory, context: &App) -> Ledger {
         families,
         obligations,
         unresolved,
+        class_aliases: inventory.class_aliases,
     }
 }
 
@@ -2055,6 +2176,65 @@ mod tests {
             family(&again, Family::ErrorPath).completeness,
             Completeness::Partial
         );
+    }
+
+    #[test]
+    fn files_loaded_on_several_threads_give_the_same_ledger_on_every_run() {
+        // Every file waits a different time in the detector, so the threads finish out of order;
+        // one file is not text. The ledger must not depend on the order they finish in.
+        let mut files: Vec<(String, String)> = (0..40)
+            .map(|i| {
+                (
+                    format!("pkg/m{i:02}.py"),
+                    format!(
+                        "def f{i}(x):\n    if not x:\n        raise ValueError(x)\n    return x\n"
+                    ),
+                )
+            })
+            .collect();
+        files.push(("pkg/__init__.py".into(), String::new()));
+        let mut refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
+        refs.push((
+            "pyproject.toml",
+            "[project]\nname = \"pkg\"\nversion = \"1\"\n",
+        ));
+        let dir = sample(&refs, "parallel-load");
+        std::fs::write(dir.join("pkg/zz_binary.py"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        let detector = |path: &str, _text: &str| {
+            let n = path.bytes().map(u64::from).sum::<u64>();
+            std::thread::sleep(std::time::Duration::from_micros(n % 11 * 300));
+            let mut surface = Surface::default();
+            surface.found.push(Found {
+                family: Family::Env,
+                name: path.to_string(),
+                line: 1,
+                scope: None,
+                detail: None,
+            });
+            surface
+        };
+        let first = ledger_with(&dir, Some(Lang::Python), &detector).unwrap();
+        let second = ledger_with(&dir, Some(Lang::Python), &detector).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let json = |l: &Ledger| serde_json::to_string(l).unwrap();
+        assert_eq!(json(&first), json(&second));
+        let ids = |f: Family| -> Vec<&str> {
+            first
+                .obligations
+                .iter()
+                .filter(|o| o.family == f)
+                .map(|o| o.id.as_str())
+                .collect()
+        };
+        assert_eq!(ids(Family::Export).len(), 40);
+        assert_eq!(ids(Family::Env).len(), 41);
+        assert_eq!(ids(Family::ErrorPath).len(), 40);
+        assert!(first.unresolved.iter().any(|u| {
+            u.site.contains("zz_binary.py") && u.reason.contains("could not be read as text")
+        }));
     }
 
     #[test]

@@ -206,8 +206,12 @@ fn new_quotes_a_folder_with_a_space_in_its_next_step() {
 fn a_name_cargo_would_refuse_is_refused_before_any_file_is_written() {
     let root = temp("name");
     let dir = root.join("2fast");
-    assert!(spec::new_app(&dir, None).is_err());
+    let from_folder = spec::new_app(&dir, None).unwrap_err().to_string();
+    assert!(from_folder.contains("(pass --name)"), "{from_folder}");
     assert!(!dir.join("Cargo.toml").exists());
+    let from_flag = spec::new_app(&dir, Some("2fast")).unwrap_err().to_string();
+    assert!(from_flag.contains("--name 2fast"), "{from_flag}");
+    assert!(!from_flag.contains("pass --name"), "{from_flag}");
     assert!(spec::new_app(&dir, Some("fast")).is_ok());
 }
 

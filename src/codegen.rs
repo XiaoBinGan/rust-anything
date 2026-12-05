@@ -2352,6 +2352,28 @@ mod tests {
     }
 
     #[test]
+    fn a_wire_function_does_not_take_the_name_of_a_class() {
+        let exports = fn_manifest(Kind::Napi, &["area", "areaWire"]).exports;
+        let class = ExportedClass {
+            name: "areaWire_".into(),
+            file: "a.ts".into(),
+            line: 1,
+            constructor: Vec::new(),
+            methods: Vec::new(),
+            blocker: None,
+        };
+        let m = manifest(Kind::Napi, exports, vec![class]);
+        let api = parse_port(&port_rs(&m));
+        let modules = Modules {
+            utf16: false,
+            js: false,
+        };
+        let lib = lib_rs(&m, &api, &modules) + &crate::codegen_tswire::napi_rs(&m, &api);
+        assert_no_js_name_twice(&lib);
+        assert!(lib.contains("js_name = \"areaWire__\")]"), "{lib}");
+    }
+
+    #[test]
     fn a_wasm_binding_does_not_take_the_name_of_a_helper() {
         let lib = bindings(Kind::Wasm, &["area", "areaInner", "wireIo"]);
         assert_no_fn_defined_twice(&lib);

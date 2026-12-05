@@ -92,15 +92,24 @@ pub fn waive(repo: &Path, items: &[String], reason: &str) -> Result<Waived> {
     let mut patterns: Vec<&str> = Vec::new();
     let mut refusals: Vec<String> = Vec::new();
     for arg in items {
-        if blocking.contains(arg.as_str()) {
+        let arg = world.ledger.canonical_id(arg);
+        if blocking.contains(arg) {
             // An id that blocks is itself, even with a `*` in it (a route `/files/*`): never a
             // pattern.
-            chosen.insert(arg.clone());
+            chosen.insert(arg.to_string());
         } else if !is_known(&world, arg) && arg.contains('*') {
+            let aliases = world
+                .ledger
+                .class_aliases
+                .iter()
+                .filter(|(alias, _)| glob(arg, alias))
+                .map(|(_, canonical)| canonical.as_str())
+                .filter(|id| blocking.contains(*id));
             let hits: Vec<&str> = blocking
                 .iter()
                 .copied()
                 .filter(|id| glob(arg, id))
+                .chain(aliases)
                 .collect();
             if hits.is_empty() {
                 refusals.push(format!(

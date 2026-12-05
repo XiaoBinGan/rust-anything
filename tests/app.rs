@@ -796,10 +796,23 @@ pub fn run(command: &str, matches: &ArgMatches) -> ExitCode {
 }
 ";
 
+fn original_contents(path: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    ignore::WalkBuilder::new(path)
+        .standard_filters(false)
+        .sort_by_file_path(|a, b| a.cmp(b))
+        .build()
+        .map(|entry| {
+            let path = entry.unwrap().into_path();
+            let contents = (!path.is_dir()).then(|| std::fs::read(&path).unwrap());
+            (path, contents)
+        })
+        .collect()
+}
+
 /// Record, front door, wire every command to Rust, lift, then replay the pure binary with the
 /// original moved away: nothing may still need it.
 fn lift_end_to_end(repo: &Path, run: &str, semantics: &Semantics, original: &str) {
-    let original_bytes = std::fs::read(repo.join(original)).unwrap();
+    let before = original_contents(&repo.join(original));
     app::record(&RecordOptions {
         repo,
         run: &words(run),
@@ -963,8 +976,8 @@ fn lift_end_to_end(repo: &Path, run: &str, semantics: &Semantics, original: &str
     }
     assert!(front_door::State::load(repo).unwrap().lifted);
     assert_eq!(
-        std::fs::read(repo.join(original)).unwrap(),
-        original_bytes,
+        original_contents(&repo.join(original)),
+        before,
         "lift left {original} in place, unchanged"
     );
 
