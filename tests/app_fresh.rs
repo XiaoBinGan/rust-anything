@@ -203,11 +203,10 @@ fn a_failed_metadata_write_leaves_no_second_snapshot() {
     })
     .unwrap_err();
     let published = std::fs::read_to_string(dir.join("files/config.txt")).ok();
+    // The folder itself, not a file inside it: a `files.old` left with its contents already gone
+    // would read as `None` and pass (review of #1637).
     let old = dir.join("files.old");
-    let leaked = old
-        .is_dir()
-        .then(|| std::fs::read_to_string(old.join("config.txt")).ok())
-        .flatten();
+    let old_exists = old.exists();
     let _ = std::fs::remove_dir_all(&repo);
     assert!(
         format!("{err:#}").contains("the CLI metadata is not"),
@@ -218,8 +217,8 @@ fn a_failed_metadata_write_leaves_no_second_snapshot() {
         Some("name = second\n"),
         "the new snapshot is not published"
     );
-    assert_eq!(
-        leaked, None,
+    assert!(
+        !old_exists,
         "the failed publish left the previous snapshot next to the new one"
     );
 }
