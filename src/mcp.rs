@@ -681,6 +681,7 @@ const FAILURES: &[FailureKind] = &[
             t.contains("recorded cases match") && t.contains("switch it on once they all do")
         },
         next: Some("rust-anything diff {path}"),
+        next_for_repo: None,
     },
     // `Manifest::missing` ends both of its sentences with this hint, and `error_code` names them
     // `not_bridged` before it looks at `not_found`; `bench`, `report` and `refresh` reach them with
@@ -705,6 +706,7 @@ const FAILURES: &[FailureKind] = &[
         retryable: false,
         matches: |t| t.starts_with("no folder") || t.contains("No such file or directory"),
         next: None,
+        next_for_repo: None,
     },
 ];
 

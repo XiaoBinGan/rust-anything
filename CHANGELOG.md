@@ -3,9 +3,9 @@
 ## Unreleased
 
 - MCP: a `build_failed` from a call whose path is a repository (`app_front_door`, `app_wire`,
-  `app_drift`, `app_lift`) says to fix the compiler errors in `<repo>/rust/app` and call the tool
-  again, instead of `rust-anything build <repo>`, which builds unit crates and failed on the folder
-  it named. Calls that pass `crate` keep the `rust-anything build <crate>` hint (#1469).
+  `app_drift`, `app_lift`) says the compiler errors to fix are in `<repo>/rust/app`, instead of
+  `rust-anything build <repo>`, which builds unit crates and failed on the folder it named. Calls
+  that pass `crate` keep the `rust-anything build <crate>` hint (#1469, #1552 by @XiaoBinGan).
 - TS/JS bridge: an export named `run`, `panicMessage` or `wireIo`, or `area` next to `areaWire`
   (napi) or `areaInner` (wasm), no longer makes `lib.rs` define the same function or `js_name`
   twice. `lib.rs` has helpers and `<name>_wire` or `<name>_inner` functions of its own, so a
