@@ -11,7 +11,7 @@
 <a href="https://www.npmjs.com/package/rust-anything"><img src="https://img.shields.io/npm/v/rust-anything?style=flat&colorA=111111&colorB=b34a1a&label=npm" alt="npm version"></a>
 <a href="https://github.com/erkamyaman/rust-anything/stargazers"><img src="https://img.shields.io/github/stars/erkamyaman/rust-anything?style=flat&colorA=111111&colorB=b34a1a&label=stars" alt="GitHub stars"></a>
 <a href="https://discord.gg/FXhUEA8eBR"><img src="https://img.shields.io/badge/discord-join-111111?style=flat&colorA=111111&colorB=b34a1a" alt="Discord"></a>
-<a href="https://github.com/erkamyaman/rust-anything#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-111111?style=flat&colorA=111111&colorB=b34a1a" alt="MIT or Apache-2.0 license"></a><br>
+<a href="https://github.com/erkamyaman/rust-anything#license"><img src="https://img.shields.io/badge/license-MIT-111111?style=flat&colorA=111111&colorB=b34a1a" alt="MIT license"></a><br>
 <a href="https://rustanything.ai/"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Frustanything.ai%2Fbadge-downloads.json&style=flat" alt="Total downloads, crates.io and npm"></a>
 <a href="https://crates.io/crates/rust-anything"><img src="https://img.shields.io/crates/d/rust-anything?style=flat&colorA=111111&colorB=b34a1a&label=crates.io%20downloads" alt="crates.io downloads"></a>
 <a href="https://www.npmjs.com/package/rust-anything"><img src="https://img.shields.io/npm/d18m/rust-anything?style=flat&colorA=111111&colorB=b34a1a&label=npm%20downloads" alt="npm downloads"></a>
@@ -195,14 +195,8 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything log <repo>` | `rust/audit.jsonl`-ல இருந்து ஒவ்வொரு on/off, wire, lift மற்றும் gate result |
 | `rust-anything setup` / `doctor` / `mcp` | Agents-க்கு install, runtimes check, MCP server |
 
-## Rust கத்துக்கோங்க
-
-Rust-க்கு புதுசா, இல்ல வேற language-ல இருந்து வர்றீங்களா? [**Rust for Everyone**](../book/) ஒரு இலவச beginner book. இதுல இருக்கிற ஒவ்வொரு code example-உம் compile பண்ணி run பண்ணது, இதை GitHub-லயே படிக்கிற மாதிரி எழுதியிருக்கு. இது English-லயும் இன்னும் 14 மொழிகள்லயும் இருக்கு. Translations இன்னும் drafts தான்; தாய்மொழி பேசுறவங்க திருத்தினா வரவேற்போம் ([எப்படி](../book/REVIEWING.md)).
-
-PDF: [English](../book/en/rust-for-everyone-en.pdf) · [简体中文](../book/zh/rust-for-everyone-zh.pdf) · [Español](../book/es/rust-for-everyone-es.pdf) · [Türkçe](../book/tr/rust-for-everyone-tr.pdf) · [Русский](../book/ru/rust-for-everyone-ru.pdf) · [Українська](../book/uk/rust-for-everyone-uk.pdf) · [Deutsch](../book/de/rust-for-everyone-de.pdf) · [Français](../book/fr/rust-for-everyone-fr.pdf) · [日本語](../book/ja/rust-for-everyone-ja.pdf) · [한국어](../book/ko/rust-for-everyone-ko.pdf) · [Português](../book/pt/rust-for-everyone-pt.pdf) · [العربية](../book/ar/rust-for-everyone-ar.pdf) · [Tiếng Việt](../book/vi/rust-for-everyone-vi.pdf) · [हिन्दी](../book/hi/rust-for-everyone-hi.pdf) · [Bahasa Indonesia](../book/id/rust-for-everyone-id.pdf) · [15 மொழிகளும்](https://rustanything.ai/docs/learn/rust-for-everyone)
-
 ## License
 
-உங்க விருப்பப்படி [MIT](../LICENSE-MIT) அல்லது [Apache-2.0](../LICENSE-APACHE) license. © [Erkam Yaman](https://github.com/erkamyaman). உங்க repo-ல இருக்கும் ports மற்றும் generate ஆன code உங்களோடது.
+[MIT](../LICENSE-MIT) license. © [Erkam Yaman](https://github.com/erkamyaman). உங்க repo-ல இருக்கும் ports மற்றும் generate ஆன code உங்களோடது.
 
-நீங்க வெளிப்படையா வேற மாதிரி சொல்லாத வரை, Apache-2.0 license-ல சொல்லியிருக்கிறபடி rust-anything-ல சேர்க்க நீங்க வேண்டுமென்றே submit பண்ற எந்த contribution-உம் மேல இருக்கிற மாதிரி dual license-ல, எந்த extra terms இல்லாம இருக்கும்.
+நீங்க வெளிப்படையா வேற மாதிரி சொல்லாத வரை, rust-anything-ல சேர்க்க நீங்க வேண்டுமென்றே submit பண்ற எந்த contribution-உம் MIT license-ல, எந்த extra terms இல்லாம இருக்கும்.

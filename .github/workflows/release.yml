@@ -50,7 +50,7 @@ jobs:
           bin="target/${{ matrix.target }}/release/rust-anything"
           [ -f "$bin.exe" ] && bin="$bin.exe"
           mkdir -p "dist/$name" npm-bin
-          cp "$bin" README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "dist/$name/"
+          cp "$bin" README.md LICENSE-MIT CHANGELOG.md "dist/$name/"
           cp "$bin" npm-bin/
           cd dist
           if [ "$RUNNER_OS" = Windows ]; then 7z a "$name.zip" "$name" > /dev/null; else tar czf "$name.tar.gz" "$name"; fi

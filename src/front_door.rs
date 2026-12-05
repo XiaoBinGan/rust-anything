@@ -20,6 +20,15 @@ pub const KILL_SWITCH_PREFIX: &str = "RUST_ANYTHING_UNIT_";
 const SCHEMA: &str = "rust-anything/front-door@1";
 const GLUE_MARKER: &str = "unimplemented!(\"glue for";
 
+/// How a unit is reached in a CLI, for the errors of `wire` and `lift`: whole commands, never
+/// call sites.
+pub(crate) const WHOLE_COMMANDS: &str = "`app wire` hands whole commands to a unit: \
+    `units::dispatch` in rust/app/src/main.rs routes each one to the unit's glue \
+    (rust/app/src/units/<unit>.rs), and the glue calls the unit's helpers in `<crate>::port`. A \
+    helper called from Rust code that answers a command before `units::dispatch` is not reached \
+    and cannot be wired on its own: wire that command to the unit and move its Rust code into the \
+    glue, which may call any number of the unit's functions";
+
 /// The glue file still holds the stub `wire` wrote, however rustfmt wrapped it.
 pub(crate) fn is_stub(glue: &str) -> bool {
     let squash = |s: &str| s.split_whitespace().collect::<String>();
@@ -58,6 +67,27 @@ pub enum AppKind {
 impl AppKind {
     fn is_cli(&self) -> bool {
         *self == AppKind::Cli
+    }
+}
+
+/// The `app wire` command to run next for an app of this kind, with the repository as the person
+/// gave it: `app front-door` prints it after building the front door, and `app lift` when nothing
+/// is wired yet. `root` is the app's own name when no command was recorded, the name its root
+/// command is wired under.
+pub fn wire_hint(repo: &Path, kind: AppKind, root: Option<&str>) -> String {
+    let repo = app::cli_path(repo);
+    match (kind, root) {
+        (AppKind::Library, _) => format!("rust-anything app wire {repo} <unit crate>"),
+        // `cli_arg` quotes so that cmd keeps the route one argument too.
+        (AppKind::Http, _) => format!(
+            "rust-anything app wire {repo} <unit> --route {}",
+            app::cli_arg("GET /path/{param}")
+        ),
+        (AppKind::Cli, Some(root)) => format!(
+            "rust-anything app wire {repo} <unit> --command {}",
+            app::cli_path(root)
+        ),
+        (AppKind::Cli, None) => format!("rust-anything app wire {repo} <unit> --command <name>"),
     }
 }
 
@@ -1048,11 +1078,12 @@ fn library_front_door(
     ensure!(
         !state.api.is_empty(),
         "read {} as a library and found no exported function or class. \
-         For a CLI, first run `rust-anything app record {} -- <command>`. \
-         For a server, add `--http <requests.jsonl>` before `--`. \
+         For a CLI, first run `rust-anything app record {repo} -- <command>`. \
+         For a server, first run `rust-anything app record {repo} --http -- <command>`; add \
+         `--inputs <requests.jsonl>` before `--` for requests its docs do not show. \
          For a library, check that this folder is its root.",
         repo.display(),
-        app::cli_path(repo)
+        repo = app::cli_path(repo)
     );
     let files: Vec<(&str, String)> = vec![
         ("Cargo.toml", crate::library::cargo_toml(&package, &name)),
@@ -1246,6 +1277,16 @@ fn wire_unit(opts: &WireOptions) -> Result<WireOutcome> {
         "the app is lifted: there is no fallback left to wire around; call the crate from src/units directly"
     );
     let app_dir = repo.join(APP_DIR);
+    if state.kind == AppKind::Cli {
+        let main = app_dir.join("src/main.rs");
+        let text = std::fs::read_to_string(&main)
+            .with_context(|| format!("reading {}", main.display()))?;
+        ensure!(
+            text.contains("units::dispatch("),
+            "{} never calls `units::dispatch`, so no command wired to a unit would reach it. {WHOLE_COMMANDS}",
+            main.display()
+        );
+    }
     let crate_dir = find_unit(&repo, opts.unit)?;
     let manifest_text = std::fs::read_to_string(crate_dir.join("Cargo.toml"))?;
     let unit_doc: DocumentMut = manifest_text.parse()?;
@@ -1336,7 +1377,9 @@ fn wire_unit(opts: &WireOptions) -> Result<WireOutcome> {
     } else if opts.commands.is_empty() {
         previous
             .map(|i| state.units[i].commands.clone())
-            .with_context(|| format!("name the commands {name} answers with --command"))?
+            .with_context(|| {
+                format!("name the commands {name} answers with --command. {WHOLE_COMMANDS}")
+            })?
     } else {
         opts.commands.to_vec()
     };
@@ -1435,6 +1478,36 @@ fn wire_unit(opts: &WireOptions) -> Result<WireOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wire_hint_has_a_form_for_each_kind_of_app() {
+        // Issue #1324: front-door and lift print these, so a copied command has every argument.
+        let repo = Path::new("my app");
+        let r = app::cli_path(repo);
+        assert_eq!(
+            wire_hint(repo, AppKind::Library, None),
+            format!("rust-anything app wire {r} <unit crate>")
+        );
+        assert_eq!(
+            wire_hint(repo, AppKind::Http, None),
+            format!(
+                "rust-anything app wire {r} <unit> --route {}",
+                app::cli_arg("GET /path/{param}")
+            )
+        );
+        // With no recorded command, the root command is wired under the app's own name.
+        assert_eq!(
+            wire_hint(repo, AppKind::Cli, Some("my cli")),
+            format!(
+                "rust-anything app wire {r} <unit> --command {}",
+                app::cli_path("my cli")
+            )
+        );
+        assert_eq!(
+            wire_hint(repo, AppKind::Cli, None),
+            format!("rust-anything app wire {r} <unit> --command <name>")
+        );
+    }
 
     #[test]
     fn helper_modules_are_read_the_way_rust_reads_them() {
@@ -1646,6 +1719,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(app.join("src/units/mod.rs"), "").unwrap();
+        std::fs::write(app.join("src/main.rs"), MAIN_RS).unwrap();
         for name in crates {
             let dir = repo.join("rust").join(name);
             std::fs::create_dir_all(&dir).unwrap();

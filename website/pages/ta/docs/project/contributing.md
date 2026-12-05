@@ -137,7 +137,7 @@ Pull requests அவற்றோட commits அப்படியே வைக�
 
 ## உங்க contribution-ஓட license
 
-rust-anything பயனரின் விருப்பப்படி [MIT](https://github.com/erkamyaman/rust-anything/blob/main/LICENSE-MIT) அல்லது [Apache-2.0](https://github.com/erkamyaman/rust-anything/blob/main/LICENSE-APACHE) கீழ license செய்யப்பட்டது. நீங்க வெளிப்படையா வேற மாதிரி சொன்னாலன்றி, Apache-2.0 license-ல வரையறுக்கப்பட்டபடி rust-anything-ல சேர்க்க நீங்க வேண்டுமென்றே submit பண்ற எந்த contribution-உம் எந்தக் கூடுதல் நிபந்தனைகளும் இல்லாம மேல உள்ளபடி dual license செய்யப்படும்.
+rust-anything [MIT](https://github.com/erkamyaman/rust-anything/blob/main/LICENSE-MIT) கீழ license செய்யப்பட்டது. நீங்க வெளிப்படையா வேற மாதிரி சொன்னாலன்றி, rust-anything-ல சேர்க்க நீங்க வேண்டுமென்றே submit பண்ற எந்த contribution-உம் எந்தக் கூடுதல் நிபந்தனைகளும் இல்லாம MIT license செய்யப்படும்.
 
 ## ஒரு real port-ஐப் பகிருங்க {#share-a-real-port}
 
