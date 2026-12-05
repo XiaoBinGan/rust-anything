@@ -4845,35 +4845,36 @@ mod tests {
         // reason the folder gave no command was that it holds no `rust/app-cases`, so the refusal
         // said "argument missing" for a missing file; and the `.` it printed made the example
         // record into the folder it was run from instead of the one it was given.
+        // Both halves of the message are spelled the way the code spells them: the folder through
+        // `Path::join`, the example through `cli_path`, which quotes and separates per platform
+        // (review of #1744).
         let cases = |repo: &str| Path::new(repo).join(CASES_DIR).display().to_string();
+        let shown = |repo: &str| crate::app::cli_path(Path::new(repo));
         assert_eq!(
             no_recorded_command(Path::new("."), None),
             format!(
                 "no rust-anything.json in {}: this folder has no command that runs the original, \
-                 so give it after `--`, e.g. `rust-anything app record . -- python3 cli.py`",
-                cases(".")
+                 so give it after `--`, e.g. `rust-anything app record {} -- python3 cli.py`",
+                cases("."),
+                shown(".")
             )
         );
         assert_eq!(
             no_recorded_command(Path::new("apps/one"), None),
             format!(
                 "no rust-anything.json in {}: this folder has no command that runs the original, \
-                 so give it after `--`, e.g. `rust-anything app record apps/one -- python3 cli.py`",
-                cases("apps/one")
+                 so give it after `--`, e.g. `rust-anything app record {} -- python3 cli.py`",
+                cases("apps/one"),
+                shown("apps/one")
             )
         );
-        // The folder is quoted the way a shell needs it, so the example runs as printed.
-        let two_apps = if cfg!(windows) && std::env::var_os("MSYSTEM").is_none() {
-            "\"/tmp/two apps\""
-        } else {
-            "'/tmp/two apps'"
-        };
         assert_eq!(
             no_recorded_command(Path::new("/tmp/two apps"), None),
             format!(
                 "no rust-anything.json in {}: this folder has no command that runs the original, \
-                 so give it after `--`, e.g. `rust-anything app record {two_apps} -- python3 cli.py`",
-                cases("/tmp/two apps")
+                 so give it after `--`, e.g. `rust-anything app record {} -- python3 cli.py`",
+                cases("/tmp/two apps"),
+                shown("/tmp/two apps")
             )
         );
         // A recording whose `run` is empty (what `rust-anything new` writes) is the other state
