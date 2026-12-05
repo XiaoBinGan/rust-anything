@@ -633,7 +633,9 @@ const FAILURES: &[FailureKind] = &[
         // step where the CLI has said `not_recorded` all along. Matching the hint covers every site
         // that writes it, the three above included.
         matches: |t| {
-            t.contains("no recorded cases") || t.contains("run `rust-anything record` first")
+            // The hint is parenthesised in the message, so a crate path that happens to contain
+            // the sentence is not mistaken for it (review of #1645).
+            t.contains("no recorded cases") || t.contains("(run `rust-anything record` first)")
         },
         next: Some("rust-anything record {path}"),
         next_for_repo: None,
@@ -1020,7 +1022,7 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "go",
-            "description": "The hot-path loop in one call: profile the workload, pick the top portable function (the outermost loop; batched where profile says so), bridge it into `rust/<function>-rs`, record generated cases plus the calls the workload makes, write TASK.md, hand the port to `agent` (claude, codex, or a command reading the prompt on stdin), then build, diff and gate, and switch the unit on with `enable` only when every case matches, gate passes and `bench` shows it is not slower as its callers call it. Without `agent` it stops at `waiting_for_port`: port src/port.rs as TASK.md says and call go again; finished steps are kept. Returns the stage (waiting_for_port, thin, mismatch, gate_failed, slower, on, passed): `thin` means too few recorded cases to trust a port against; cases accepted through known-diffs.jsonl stop it at `gate_failed`; `slower` means it matches but `bench` times it slower than the original as its callers call it, so it stays off; `on` means everything passed and the unit is switched on; `passed` means everything passed but this language is switched with the shadow module instead. Also returns the speedup, the pick, the steps and what to do next. TASK.md includes the repository's port rules (`rules`).",
+            "description": "The hot-path loop in one call: profile the workload, pick the top portable function (the outermost loop; batched where profile says so), bridge it into `rust/<function>-rs`, record generated cases plus the calls the workload makes, write TASK.md, hand the port to `agent` (claude, codex, or a command reading the prompt on stdin), then build, diff and gate, and switch the unit on with `enable` only when every case matches, gate passes and `bench` shows it is not slower as its callers call it. Without `agent` it stops at `waiting_for_port`: port src/port.rs as TASK.md says and call go again; finished steps are kept. Returns the stage (waiting_for_port, thin, mismatch, gate_failed, slower, on, passed): `thin` means too few recorded cases to trust a port against; cases accepted through known-diffs.jsonl stop it at `mismatch`; `slower` means it matches but `bench` times it slower than the original as its callers call it, so it stays off; `on` means everything passed and the unit is switched on; `passed` means everything passed but this language is switched with the shadow module instead. Also returns the speedup, the pick, the steps and what to do next. TASK.md includes the repository's port rules (`rules`).",
             "inputSchema": { "type": "object", "properties": {
                 "root": { "type": "string", "description": "Repository root." },
                 "command": { "type": "array", "items": { "type": "string" }, "description": "The workload, run in root: [\"python3\", \"app.py\"]." },
@@ -3498,6 +3500,22 @@ mod tests {
             failure("no recorded cases to compare", &json!({}))["next"],
             "rust-anything record <crate>"
         );
+    }
+
+    #[test]
+    fn a_crate_path_that_reads_like_a_hint_is_not_one() {
+        // Review of #1645: `Manifest::missing` puts the path in the message, so a path holding the
+        // hint would otherwise classify as a missing recording.
+        let odd = failure(
+            "no folder /tmp/run `rust-anything record` first (run `rust-anything bridge` first)",
+            &json!({ "crate": "rust/slug" }),
+        );
+        assert_ne!(odd["code"], "no_recording", "{odd}");
+        let plain = failure(
+            "no cases.jsonl in rust/slug (run `rust-anything record` first)",
+            &json!({ "crate": "rust/slug" }),
+        );
+        assert_eq!(plain["code"], "no_recording", "{plain}");
     }
 
     #[test]
