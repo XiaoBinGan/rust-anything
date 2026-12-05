@@ -193,9 +193,11 @@ fn the_check_and_lift_read_the_same_language_as_the_ledger() {
 
 #[test]
 fn check_with_lang_points_to_the_file_lift_reads() {
-    let repo = Repo::new("check-lang", None);
-    let path = repo.path().to_str().unwrap();
+    let repo = Repo::new("check lang", None);
+    let cwd = repo.path().parent().unwrap();
+    let path = repo.path().file_name().unwrap().to_str().unwrap();
     let refused = Command::new(CLI)
+        .current_dir(cwd)
         .args(["obligations", path, "--check", "--lang", "python"])
         .output()
         .unwrap();
@@ -206,9 +208,16 @@ fn check_with_lang_points_to_the_file_lift_reads() {
         "{stderr}"
     );
 
+    let shown = rust_anything::app::cli_path(path);
+    assert!(
+        stderr.contains(&format!("`rust-anything obligations {shown} --check`")),
+        "{stderr}"
+    );
+
     std::fs::create_dir_all(repo.path().join("rust")).unwrap();
     std::fs::write(repo.path().join("rust/obligations-source.toml"), ENTRY).unwrap();
     let checked = Command::new(CLI)
+        .current_dir(cwd)
         .args(["obligations", path, "--check", "--lang", "python", "--json"])
         .output()
         .unwrap();

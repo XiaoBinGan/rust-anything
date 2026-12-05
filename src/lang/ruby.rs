@@ -649,6 +649,21 @@ pub fn scan(source: &str) -> FileFacts {
     facts
 }
 
+/// Whether the file holds a regex literal, wherever it sits: a `case` pattern (`when /…/`), a
+/// `%r` with any delimiter, an argument or an operand. A literal is its own syntax, so this asks
+/// the grammar instead of reading the text for the shapes a file might use; `risks::uses_regex`
+/// adds the calls that take a pattern from somewhere else (`s.match?(pattern)`, `Regexp.new`).
+pub fn uses_regex(source: &str) -> bool {
+    let Some(tree) = syntax::parse(&language(), source) else {
+        return false;
+    };
+    let mut found = false;
+    syntax::walk(tree.root_node(), |node| {
+        found = found || node.kind() == "regex";
+    });
+    found
+}
+
 /// Ruby's standard library and default gems: no crate needed to replace a `require` of them.
 const STDLIB: &[&str] = &[
     "json",
