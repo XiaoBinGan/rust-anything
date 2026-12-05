@@ -2,10 +2,48 @@
 
 ## Unreleased
 
+- TS/JS napi bridge: an export or method named like a Rust keyword, such as `move`, `match` or
+  `loop`, gives a crate that builds. napi-derive builds helper names from the binding's Rust name,
+  and `r#move_c_callback` is not an identifier, so the binding is now written as `move_` in Rust.
+  JavaScript still calls `move`, through the unchanged `#[napi(js_name = "move")]`, and the
+  binding still calls `port::r#move` (#1483).
+- `analyze`, `map` and `obligations` scan the files of a repository on up to 8 threads instead of
+  one, and the results come back in the same order. On django, `analyze` went from 2.3 s to 1.0 s
+  and `obligations` from 5.9 s to 4.6 s; on redis, `analyze` went from 3.7 s to 2.3 s, and
+  `analyze` on typeorm is 14 to 17% faster.
+  Each thread gets the stack `obligations` gives the biggest file. `app` shares the same helper
+  for its parallel runs.
+- Python bridge: a class method or constructor helper can no longer clash with a top-level function
+  or another class (`Square.area` next to `square_area`, `Square.__init__` next to `square_new`,
+  `Grid.cell_count` next to `GridCell.count`, or `Box.area` next to `box_area`). Class helpers now
+  live as associated functions inside an `impl <Class>` block instead of top-level functions; Python
+  callers stay unchanged (#1502).
+- `analyze`'s note for a unit whose exports all stay in the original writes the reason as
+  `bridge` does (`` `walk` stays in Python: generator: returns a lazy iterator ``), and says "Pass
+  what it reads in as a parameter" only when the export is kept for what it reads: the clock, the
+  environment, app state. One kept for its shape, such as a generator or a function that calls its
+  parameter, is told that porting it means adding a data-only function (#1461).
+- Python: `diff` compares a mutated keyword argument under its original name. A port that
+  sorts the same list passed as `itemList` now matches even when the binding calls it `item_list`.
+
+- Python recording and replay detect mutations that replace an integer with an equal boolean,
+  such as changing a list element from `1` to `True`. Re-record Python cases that may have missed
+  this change before comparing them with a port.
+
+- MCP `fuzz`, `go`, `bench` and `report` now validate zero numeric arguments before resolving paths, and report the tool argument name and value (for example, `` `cases` must be at least 1, not 0 ``) instead of CLI flags. `go` also reports a missing `agent` for `rounds` as `invalid_arguments` (#1310).
+- The tools reference no longer says `build`, `diff`, `shadow` and `spec_check` run the
+  original's code: each open-world tool now names what it actually runs. `build` runs
+  cargo, `diff` replays recorded cases against the built port, `shadow` runs `gofmt` for
+  generated Go modules, and `spec_check` runs cargo and the built app against spec cases
+  (#1353).
 - `docs/faq.md`, `docs/STATUS.md`, `docs/languages.md`, their Tamil copies and the skill's Swift
   notes (`languages/swift.md`) no longer list `bench` among what Swift lacks: `bench` has timed
   Swift crates since #1052. The Swift row of `docs/STATUS.md` names `bench` among what was tested in
   `tests/swift.rs` (#1462, #1518 by @Plastic-time).
+- Ruby: `Dir.getwd`, `File.expand_path(`, `File.absolute_path(` and `$$` count as reading the
+  environment, like `Dir.pwd` and `Process.pid`, so `bridge` keeps a function that uses one in
+  Ruby and `analyze` lists it under "State outside the arguments". Before, such a function was
+  bridged and the recording held this machine's directory or process id (#1447).
 - `app wire` and `app lift` say that a CLI unit is reached through whole commands: `app wire`
   refuses a `rust/app/src/main.rs` that never calls `units::dispatch` (a command answered in Rust
   before it would never reach the unit), its "name the commands" error and lift's "no unit is
@@ -54,6 +92,12 @@
 - A missing argument under `--json` names every missing argument in the error's message, as in
   `the following required arguments were not provided: <REPO>, <UNIT>`, where it stopped at the
   colon. Other usage errors keep their message (#1459, #1493 by @P-r-e-m-i-u-m).
+- `app lift`, when no unit is wired yet, gives the `app wire` command `app front-door` printed, with
+  the repository as it was given: `` `rust-anything app wire <repo> <unit> --command <name>` `` for
+  a CLI (the app's own name when only its root command was recorded), `--route` for a server and
+  `<unit crate>` for a library. Before, it said only `rust-anything app wire`, which fails on its
+  missing arguments. Both commands now come from one place, and on native Windows the server's route
+  is double-quoted, so cmd also reads it as one argument (#1324, #1523 by @Plastic-time).
 - `enable`'s refusal when recorded cases differ names the crate in the command it points at
   (`` `rust-anything diff <crate>` shows them ``), and `gate`'s fix for a failed `ported` check
   names the crate's `src/port.rs` and `rust-anything gate <crate>`. Before, both left the crate
@@ -81,6 +125,10 @@
 - Go: `os.Getpid()`, `os.Getppid()`, `os.Getuid()` and `os.Getgid()` count as reading the
   environment, and `time.Until()` as reading the clock, the mirror of `time.Since()`, so `bridge`
   keeps a function that calls one in Go and `analyze` counts it (#1455).
+- On Windows, usage lines and errors name `rust-anything`, not `rust-anything.exe`, so
+  `website_cli_help_matches_the_binary` passes there and `UPDATE_CLI_HELP=1` or `npm run cli-help`
+  no longer writes `.exe` into `website/content/cli-help.json`. `npm run cli-help` finds the built
+  `rust-anything.exe` and the Windows CI job runs `tests/cli_help.rs` (#1527 by @Plastic-time).
 - Swift: `FileManager.default.temporaryDirectory`, `NSUserName()` and `NSFullUserName()` count as
   reading the environment, as `NSTemporaryDirectory()` and `NSHomeDirectory()` do, so `bridge` keeps
   a function that calls one in Swift and `analyze` lists it under "State outside the arguments"
@@ -439,6 +487,16 @@
   stays in Ruby with the reason, as PHP does: the wrapper and the shadow define the method outside
   the original's module, where the constant raised `NameError`. Literal defaults are bridged as
   before (#1380 by @jakalijey).
+- TS/JS: `bridge` keeps a function that takes nothing and calls `Date()` without `new`, and `bridge` and `analyze` count `process.uptime()` as reading the clock (#1451 by @jakalijey).
+- Python: `bridge` and `analyze` treat `os.path.expanduser`, `os.path.abspath`, `os.getpid`, `getpass.getuser` and `tempfile.gettempdir` as reads of the environment, so a function that calls one stays in Python (#1452 by @jakalijey).
+- Java and Kotlin: `bridge` and `analyze` count `new Date()`, `new java.util.Date()` and Kotlin's `Date()` as reading the clock, so a method that takes nothing and calls one stays in the original (#1446 by @jakalijey).
+- PHP: `bridge` and `analyze` count `new DateTime()`, `new DateTimeImmutable()` (also with a leading `\`), `date_create()`, `date_create_immutable()` and `hrtime()` as reading the clock (#1308 by @jakalijey).
+- Python: `bridge` counts `time.time_ns`, `time.monotonic_ns`, `time.perf_counter`, `time.perf_counter_ns` and `os.urandom` as clock or randomness reads, and `analyze` counts `time.monotonic`, `time.monotonic_ns`, `time.perf_counter` and `time.perf_counter_ns`, so both now name these `time` and `os` calls (#1320 by @jakalijey).
+- Python: `bridge` treats `os.path.expanduser`, `os.path.abspath`, `os.getpid`, `getpass.getuser` and `tempfile.gettempdir` as reads of the environment, so a function that calls one stays in Python (#1452 by @jakalijey).
+- Swift: a function that writes through `FileHandle.standardOutput` or `FileHandle.standardError`
+  counts as printing, like `print(` and `fputs(`, so `bridge` keeps it in Swift: the recording
+  holds only the return value, and a port that writes nothing passed (#1507 by @lnuxe).
+- TS/JS: `bridge` keeps a function that takes nothing and calls `Date()` without `new`, and `bridge` and `analyze` count `process.uptime()` as reading the clock (#1451 by @jakalijey).
 
 ## 5.1.1 (2026-12-02)
 
