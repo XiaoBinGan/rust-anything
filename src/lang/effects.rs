@@ -132,7 +132,9 @@ fn prints(lang: Lang) -> &'static [&'static str] {
         ],
         Lang::Csharp => &[
             "Console.Write",
+            "Console.Out.",
             "Console.Error",
+            "Console.OpenStandardOutput(",
             "Debug.Write",
             "Trace.Write",
         ],
@@ -1150,8 +1152,9 @@ fn stdout_printers(lang: Lang) -> &'static [&'static str] {
         Lang::Java => &["System.out."],
         // `println` and `print` write to `System.out`, which the driver swaps.
         Lang::Kotlin => &["println(", "print(", "System.out."],
-        // `Console.Error` is standard error; `Debug` and `Trace` go to listeners.
-        Lang::Csharp => &["Console.Write"],
+        // `Console.SetOut` redirects `Console.Out` and `Console.Write*`, while a stream from
+        // `Console.OpenStandardOutput` writes directly to the original stdout handle.
+        Lang::Csharp => &["Console.Write", "Console.Out."],
         // `error_log` goes to the log. `print_r($x, true)` returns its text and prints nothing,
         // which only makes the function "print" for a port that need not.
         Lang::Php => &[
@@ -1989,6 +1992,14 @@ mod tests {
         assert!(reason(Lang::Powershell, &[], "function F { Write-Host 1; 2 }").is_some());
         assert!(
             reason(
+                Lang::Csharp,
+                &[],
+                "int F() { Console.Out.WriteLine(1); return 2; }"
+            )
+            .is_some()
+        );
+        assert!(
+            reason(
                 Lang::C,
                 &[],
                 "int f(int d) { putc('0' + d, stdout); return d; }"
@@ -2019,6 +2030,21 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn csharp_observes_the_console_writer_but_not_the_raw_stdout_stream() {
+        for captured in [
+            "int F() { Console.Out.Write(1); return 2; }",
+            "int F() { global::System.Console.Out.WriteLine(1); return 2; }",
+        ] {
+            assert!(observed(Lang::Csharp, &[], captured).prints);
+            assert!(function_reason(Lang::Csharp, &[], captured).is_none());
+        }
+
+        let raw = "int F() { Console.OpenStandardOutput().WriteByte(65); return 2; }";
+        assert!(!observed(Lang::Csharp, &[], raw).prints);
+        assert!(function_reason(Lang::Csharp, &[], raw).is_some());
     }
 
     #[test]

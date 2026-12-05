@@ -188,8 +188,9 @@ impl World {
     /// The language is never forced: `lift` does not force it either.
     pub(super) fn load(repo: &Path) -> Result<Self> {
         let root = crate::walk::resolve_root(repo)?;
-        let decisions = decisions::read(&root)?;
+        let mut decisions = decisions::read(&root)?;
         let ledger = super::ledger(&root, None)?;
+        decisions.resolve_class_aliases(&ledger);
         let evidence = evidence::evidence(&root, &ledger)?;
         let sources = Sources::read(&root)?;
         let wildcards = wildcard::scan(&root, &sources);
@@ -472,9 +473,19 @@ pub fn standing(repo: &Path) -> Result<Standing> {
 
 /// The ids waived by `rust/obligations-decisions.toml` of the repository `repo`, for `gate`. A
 /// missing file waives nothing; a bad file is an error.
-pub(crate) fn waived_ids(repo: &Path) -> Result<BTreeSet<String>> {
+pub(crate) fn waived_ids(repo: &Path, language: Lang) -> Result<BTreeSet<String>> {
     let root = crate::walk::resolve_root(repo)?;
-    Ok(decisions::read(&root)?
+    let mut decisions = decisions::read(&root)?;
+    if language == Lang::Python
+        && decisions.waives.iter().flat_map(|w| &w.items).any(|id| {
+            id.strip_prefix("export:")
+                .and_then(|rest| rest.rsplit_once('#'))
+                .is_some_and(|(file, _)| file.rsplit('/').next() == Some("__init__.py"))
+        })
+    {
+        decisions.resolve_class_aliases(&super::ledger(&root, Some(language))?);
+    }
+    Ok(decisions
         .waived()
         .keys()
         .map(|id| (*id).to_string())

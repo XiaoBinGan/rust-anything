@@ -227,6 +227,23 @@ fn a_pattern_stores_the_ids_it_expanded_to_and_a_later_obligation_blocks() {
 }
 
 #[test]
+fn a_pattern_matches_a_reexported_class_through_its_alias() {
+    let root = scratch("python-alias-pattern");
+    copy_dir(&fixture("python"), &root);
+    let done = waive(
+        &root,
+        &["export:src/textkit/__init__.py#Sta*".to_string()],
+        "the re-export is the same class",
+    )
+    .unwrap();
+    assert_eq!(done.items, ["export:src/textkit/stack.py#Stack"]);
+    assert!(waived(
+        &standing(&root).unwrap(),
+        "export:src/textkit/stack.py#Stack"
+    ));
+}
+
+#[test]
 fn a_pattern_that_matches_nothing_blocking_is_refused() {
     let root = repo("ts-cli", "pattern-none");
     let err = format!(

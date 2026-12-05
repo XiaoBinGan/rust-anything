@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- C# bridge: captures `Console.Out.Write` and `Console.Out.WriteLine` in recorded cases just
+  like `Console.WriteLine`. Functions that use `Console.OpenStandardOutput` stay in C# because
+  the raw stream bypasses the recorder's writer (#1573).
+- C: when every export of a unit stays in C, `analyze` names the first one and the reason
+  `bridge` gives, as for the other languages, if its signature crosses the C ABI fine: `int
+  home_len(int x)` that reads `getenv` is told to pass what it reads in as a parameter, not to
+  bridge a wrapper with plain arguments. The C ABI note stays for exports that take a function
+  pointer, a pointer or a struct by value (#1583).
+- `obligations` is faster on large repositories, with the same ledger. For Python and TypeScript it
+  reads the files of the inventory on up to 8 threads and applies them in the same order. For the
+  languages with a line-based error-path reader, the error paths of all the functions of a file
+  are read from one reading of the file instead of one per function; a language with no error
+  paths (C) no longer opens its files for them; and a language without a tree reader no longer
+  scans for risks just to count syntax errors. Median of 3 runs: on django 5.9 s to 3.8 s, on
+  redis 11.4 s to 5.2 s (#1634 by @kolinabir).
+- Ruby: `record` gives a file's string parameters the Unicode regex traps when the file holds a
+  regex literal anywhere: a `case` pattern (`when /\A[a-z]+\z/`), a `%r` with any delimiter
+  (`%r[…]`, `%r!…!`), and a literal passed where the text check did not look (`s.grep(/re/)`,
+  `s.gsub( /re/, " ")`). The file is now parsed for the literal, as `lang::ruby::scan` already
+  parses it for the regexes that need `fancy-regex`, instead of the text being searched for the
+  shapes a file might use. Before, `/\w/` in a `case` pattern left the port's `\w` untested
+  (ASCII in Ruby, Unicode in Rust), so such a port could pass `diff` and `gate` while answering
+  differently on `ſ` or `K`.
+- Obligations: a Python class that a package's `__init__.py` re-exports under its own name is
+  listed once, at the file that defines it (`export:src/textkit/stack.py#Stack`), the id `gate`'s
+  coverage check prints, so `obligations waive` accepts that id. Waivers and case bindings saved
+  with the old `__init__.py` id still count (#1317, #1594 by @athrvd77).
+- `enable` on a C crate gives the C steps instead of the shadow-module sentence written for
+  TS/JS, Python and the others: link `target/release/lib<name>.a` in place of the C objects to
+  switch to Rust, or run `rust-anything shadow`, compile the original C sources with the `-D`
+  flags in `shadow/flags.txt` and link the shadow to compare both. A C shadow is linked, not
+  imported, and never reads `RUST_ANYTHING_MODE` (#1410, #1418 by @jay23606).
 - MCP: a `build_failed` from a call whose path is a repository (`app_front_door`, `app_wire`,
   `app_drift`, `app_lift`) says the compiler errors to fix are in `<repo>/rust/app`, instead of
   `rust-anything build <repo>`, which builds unit crates and failed on the folder it named. Calls
@@ -12,6 +44,9 @@
   binding that would repeat one of those names is written with a trailing `_` in Rust (`run_`),
   and a wire function whose `<name>Wire` is an export's name is registered as `<name>Wire_`.
   Each export keeps its `js_name` (#1496, #1512 by @kolinabir).
+- TS/JS bridge: a wire function's `js_name` also stays clear of a class's: with exports `area` and
+  `areaWire` and a class `areaWire_`, the wire function of `area` is registered as `areaWire__`
+  (#1496, #1595 by @kolinabir).
 - TS/JS bridge: a class named `Box`, `String`, `Result`, `Vec`, `Option`, `JsError` or `JsValue`
   gives a crate that builds. The Rust struct would hide the standard or wasm-bindgen type for the
   rest of `port.rs` and `lib.rs`, so it is written as `BoxClass` and so on. JavaScript still sees

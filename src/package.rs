@@ -259,7 +259,7 @@ pub fn package(opts: &Options) -> Result<Outcome> {
             module = Some(m);
         }
         Kind::Napi => {
-            validate_npm_name(&name)?;
+            validate_npm_name(&name, opts.name.is_some())?;
             platforms = PLATFORMS
                 .iter()
                 .map(|p| format!("{name}-{}", p.key))
@@ -269,7 +269,7 @@ pub fn package(opts: &Options) -> Result<Outcome> {
             )?;
         }
         Kind::Wasm => {
-            validate_npm_name(&name)?;
+            validate_npm_name(&name, opts.name.is_some())?;
             wasm_files(&crate_dir, &manifest, &name, &version, &mut files)?;
             notes.push(format!(
                 "npm pack {} gives one tarball that runs on every platform.",
@@ -400,7 +400,7 @@ fn safe_relative(path: &str) -> bool {
         .all(|c| matches!(c, Component::Normal(_)))
 }
 
-fn validate_npm_name(name: &str) -> Result<()> {
+fn validate_npm_name(name: &str, from_flag: bool) -> Result<()> {
     // A scoped name is exactly `@scope/name`, and npm applies the `.`/`_` rule to each segment:
     // `@x18n/.hidden`, `@x18n/_private`, `@x18n/fuzzy/extra`, `@x18n` and `@/fuzzy` are all
     // refused at publish time, so they are refused here instead of in the generated package.
@@ -419,7 +419,15 @@ fn validate_npm_name(name: &str) -> Result<()> {
             c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_' | '@' | '/')
         });
     if !ok {
-        bail!("`{name}` is not a valid npm package name (lowercase, URL-safe); pass --name");
+        bail!(
+            "{} is not a valid npm package name (lowercase, URL-safe){}",
+            if from_flag {
+                format!("`--name {name}`")
+            } else {
+                format!("`{name}`")
+            },
+            if from_flag { "" } else { "; pass --name" }
+        );
     }
     Ok(())
 }
@@ -446,7 +454,7 @@ fn validate_version(version: &str) -> Result<()> {
         });
     if !ok {
         bail!(
-            "`{version}` is not a valid package version (MAJOR.MINOR.PATCH, e.g. 1.2.0); pass --version"
+            "`--version {version}` is not a valid package version (MAJOR.MINOR.PATCH, e.g. 1.2.0)"
         );
     }
     Ok(())
@@ -1302,19 +1310,24 @@ mod tests {
 
     #[test]
     fn npm_names() {
-        assert!(validate_npm_name("fuzzy-rs").is_ok());
-        assert!(validate_npm_name("@x18n/fuzzy").is_ok());
-        assert!(validate_npm_name("Fuzzy").is_err());
-        assert!(validate_npm_name("@x18n/").is_err());
+        assert!(validate_npm_name("fuzzy-rs", true).is_ok());
+        assert!(validate_npm_name("@x18n/fuzzy", true).is_ok());
+        assert!(validate_npm_name("Fuzzy", true).is_err());
+        assert!(validate_npm_name("@x18n/", true).is_err());
         // npm applies the `.`/`_` rule to each segment, and a scope is `@scope/name` exactly.
-        assert!(validate_npm_name("@x18n/.hidden").is_err());
-        assert!(validate_npm_name("@x18n/_private").is_err());
-        assert!(validate_npm_name("@x18n/fuzzy/extra").is_err());
-        assert!(validate_npm_name("@x18n").is_err());
-        assert!(validate_npm_name("@/fuzzy").is_err());
-        assert!(validate_npm_name("fuzzy/extra").is_err());
-        assert!(validate_npm_name("fuzzy@1").is_err());
-        assert!(validate_npm_name("@x18n/fuzzy@1").is_err());
+        assert!(validate_npm_name("@x18n/.hidden", true).is_err());
+        assert!(validate_npm_name("@x18n/_private", true).is_err());
+        assert!(validate_npm_name("@x18n/fuzzy/extra", true).is_err());
+        assert!(validate_npm_name("@x18n", true).is_err());
+        assert!(validate_npm_name("@/fuzzy", true).is_err());
+        assert!(validate_npm_name("fuzzy/extra", true).is_err());
+        assert!(validate_npm_name("fuzzy@1", true).is_err());
+        assert!(validate_npm_name("@x18n/fuzzy@1", true).is_err());
+        let from_flag = validate_npm_name("Calc", true).unwrap_err().to_string();
+        assert!(from_flag.starts_with("`--name Calc` is not"), "{from_flag}");
+        assert!(!from_flag.contains("pass --name"), "{from_flag}");
+        let from_crate = validate_npm_name("Calc", false).unwrap_err().to_string();
+        assert!(from_crate.ends_with("; pass --name"), "{from_crate}");
     }
 
     #[test]
@@ -1337,6 +1350,9 @@ mod tests {
         ] {
             assert!(validate_version(bad).is_err(), "{bad:?}");
         }
+        let refused = validate_version("2.0").unwrap_err().to_string();
+        assert!(refused.starts_with("`--version 2.0` is not"), "{refused}");
+        assert!(!refused.contains("pass --version"), "{refused}");
     }
 
     #[test]

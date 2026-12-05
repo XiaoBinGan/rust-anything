@@ -182,6 +182,7 @@ fn read_file(path: &str, source: &str) -> FileFacts {
     let mut unresolved = module.unresolved;
     unresolved.extend(walk.unresolved);
     FileFacts {
+        python_classes: Vec::new(),
         parse_errors: ret.diagnostics.len(),
         named: dedupe_last(named),
         unresolved,

@@ -949,6 +949,16 @@ fn allocates(body: Node, source: &str) -> bool {
     found
 }
 
+const VARIADIC: &str = "is variadic";
+
+/// Whether an export's signature can cross the C ABI bridge. A parameter or return it cannot
+/// carry is typed `unknown` by [`exports`]; what the body does (`getenv`, `rand`) is not looked at.
+pub fn crosses_abi(f: &ExportedFn) -> bool {
+    f.blocker.as_deref() != Some(VARIADIC)
+        && f.returns != "unknown"
+        && f.params.iter().all(|p| p.ts_type != "unknown")
+}
+
 /// Non-`static` function definitions in `.c` files.
 pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
     if !path.ends_with(".c") {
@@ -997,7 +1007,7 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
         if let Some(list) = function.child_by_field_name("parameters") {
             for (i, p) in named_children(list).into_iter().enumerate() {
                 if p.kind() == "variadic_parameter" {
-                    blocker = Some("is variadic".to_string());
+                    blocker = Some(VARIADIC.to_string());
                     continue;
                 }
                 if p.kind() != "parameter_declaration" {

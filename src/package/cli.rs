@@ -60,7 +60,7 @@ pub(super) fn package(app: &Path, opts: &Options) -> Result<Outcome> {
         .name
         .clone()
         .unwrap_or_else(|| format!("{}-rs", state.name));
-    super::validate_npm_name(&name)?;
+    super::validate_npm_name(&name, opts.name.is_some())?;
     let version = opts
         .version
         .clone()
