@@ -32,6 +32,9 @@
   returns its `toString()` text, and is no longer passed to its callers, so such a seam over money
   code can be bridged. A method that also reads a singleton, a static field, the clock or the
   default locale keeps that reason, and callers inherit it as before.
+- `spec check`: an approved case that was edited since its approval but still passes counts as
+  passing in "approved cases: N of M pass". Before, it counted in the total only, so the line named
+  a failure that no `failing` line showed (#1671 by @XiaoBinGan).
 - HTTP recordings can opt into response bindings: capture a generated resource ID and use it
   in later request paths. Response references check that later requests reached the same resource;
   replaying one flow case includes its preceding state changes. Existing recordings are unchanged
