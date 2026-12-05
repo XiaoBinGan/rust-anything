@@ -799,6 +799,7 @@ pub fn run(command: &str, matches: &ArgMatches) -> ExitCode {
 /// Record, front door, wire every command to Rust, lift, then replay the pure binary with the
 /// original moved away: nothing may still need it.
 fn lift_end_to_end(repo: &Path, run: &str, semantics: &Semantics, original: &str) {
+    let original_bytes = std::fs::read(repo.join(original)).unwrap();
     app::record(&RecordOptions {
         repo,
         run: &words(run),
@@ -961,6 +962,11 @@ fn lift_end_to_end(repo: &Path, run: &str, semantics: &Semantics, original: &str
         assert!(!cargo.contains("cdylib"), "{cargo}");
     }
     assert!(front_door::State::load(repo).unwrap().lifted);
+    assert_eq!(
+        std::fs::read(repo.join(original)).unwrap(),
+        original_bytes,
+        "lift left {original} in place, unchanged"
+    );
 
     let hidden = repo.join(format!("{original}.hidden"));
     std::fs::rename(repo.join(original), &hidden).unwrap();

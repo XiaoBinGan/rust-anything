@@ -44,8 +44,8 @@ values (a case recorded without `post` compares no effects); calls that return n
 every value. Swift compares the message unless the type is a trap, and a recorded trap is matched
 by a Rust panic as well as by a returned error. So a different message fails there with or without
 `--messages`. Python has one exception, in the scalar comparison only: a differing error whose
-message starts `TypeError: argument '` is accepted when the original raised any error — a prefix
-check, not a check of what refused the argument. The batch check compares the type without that
+message starts `TypeError: argument '` is accepted when the original raised any error (a prefix
+check, not a check of what refused the argument). The batch check compares the type without that
 exception. A lone surrogate is the usual cause: printing one raises `UnicodeEncodeError` in the
 original, while Rust refuses the argument (though a call that only reads the length does not raise,
 so the two can agree there).
