@@ -3122,7 +3122,15 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     let previous_snapshot = snapshot.commit().with_context(|| {
         format!("{CONFIG_FILE} is published, but the fresh-file snapshot is not")
     })?;
-    meta.save(&dir).with_context(|| {
+    // The swap handed the previous snapshot back instead of removing it, so the publish drops it
+    // as soon as the new one is in place: no later step puts it back (issue #1118 did not make the
+    // three publishes one), and returning on the metadata write would leave `files.old` in the
+    // cases folder beside the published snapshot, where nothing reads it and no message names it.
+    let metadata = meta.save(&dir);
+    if let Some(previous) = previous_snapshot {
+        let _ = std::fs::remove_dir_all(previous);
+    }
+    metadata.with_context(|| {
         // With no fresh files there is no snapshot to publish, so the message must not claim one
         // (review of #1290).
         if staged_snapshot {
@@ -3131,11 +3139,6 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
             format!("{CONFIG_FILE} is published, but the CLI metadata is not")
         }
     })?;
-    // The swap handed the previous snapshot back instead of removing it, so the publish drops it
-    // once every step has succeeded.
-    if let Some(previous) = previous_snapshot {
-        let _ = std::fs::remove_dir_all(previous);
-    }
     check_recording_complete(dropped, outcome.trycmd_test.as_deref())?;
     if config.fresh.is_empty() {
         let fresh_dir = dir.join(FRESH_DIR);
