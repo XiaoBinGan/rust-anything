@@ -698,6 +698,7 @@ const FAILURES: &[FailureKind] = &[
         },
         // `bridge` takes the repository and a unit id; the hint names both (review of #1561).
         next: Some("rust-anything bridge <root> <unit>"),
+        next_for_repo: None,
     },
     // Last: "no folder" and "No such file or directory" are what is left when nothing more
     // specific recognised the message, so this entry goes after all of them (issue #1470).
