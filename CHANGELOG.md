@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `app record` with no command after `--` names the reason: `no rust-anything.json in <folder>`
+  for a folder with no recording, or that `spec/cases/rust-anything.json` holds no `run` for an
+  app started with `new`. Its example names the folder that was asked for. Before, it said to
+  give the command with an example that used `.`, which recorded into the current folder, and a
+  new app ended at "empty command" (#1744 by @XiaoBinGan).
 - The Port page no longer tells Java ports to use the generated `src/utf16.rs`: only a TS/JS unit
   with string offsets gets one, and a Java port indexes through `encode_utf16()`. A test checks
   that a Java crate gets no `src/utf16.rs` (#1660, #1706 by @iyazici00).
