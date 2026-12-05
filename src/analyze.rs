@@ -576,12 +576,23 @@ fn check_bridgeable(root: &Path, report: &mut Report, lang: Lang) {
                      porting the logic means adding a data-only function, an API change."
                     .to_string(),
                 // Other languages keep an export for the reason `bridge` gives (#1402): the
-                // clock, the environment, app state, a type the wrapper cannot carry.
+                // clock, the environment, app state, a type the wrapper cannot carry. The reason
+                // is worded the way `bridge` words it, and the advice follows the kind of reason:
+                // a unit kept for its shape reads nothing, so nothing can be passed in (#1461).
                 _ => match kept.first() {
-                    Some((name, why)) => format!(
-                        "No export can be bridged: `{name}` {why}. Pass what it reads in as a \
-                         parameter, or change the signature, an API change."
-                    ),
+                    Some((name, why)) => {
+                        let advice = if crate::lang::reads_something(why) {
+                            "Pass what it reads in as a parameter, or change the signature, an \
+                             API change."
+                        } else {
+                            "Porting it means adding a data-only function next to it, an API \
+                             change."
+                        };
+                        format!(
+                            "No export can be bridged: `{name}` stays in {}: {why}. {advice}",
+                            lang.name()
+                        )
+                    }
                     None => "No export can be bridged as it is: `bridge` names each export's \
                          reason; porting means an API change."
                         .to_string(),

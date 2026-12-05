@@ -59,6 +59,28 @@ pub fn holds_state(reason: &str) -> bool {
         .any(|p| reason.starts_with(p))
 }
 
+/// Whether `reason` says the export is kept for something it reads (the clock, the environment,
+/// app state, a value it takes from outside) rather than for its shape (a generator, a callback).
+/// Only the first kind is answered by passing that value in: a unit kept for its shape reads
+/// nothing, so its way out is a data-only function next to it (issue #1461).
+pub fn reads_something(reason: &str) -> bool {
+    const READS: [&str; 7] = [
+        "takes nothing and reads the clock",
+        "reads the clock",
+        "reads the environment (",
+        "reads the default locale (",
+        "uses state outside its arguments (",
+        "reads app state (",
+        "uses the class `",
+    ];
+    // A helper in another unit carries the reason the chain continues with: `calls `X.y`, which
+    // reads app state (…)`. The call as the plugin wrote it names the helper, not the read.
+    match reason.split_once(", which ") {
+        Some((_, why)) => reads_something(why),
+        None => READS.iter().any(|p| reason.starts_with(p)),
+    }
+}
+
 /// Whether `call`, as a plugin names it in `ExportedFn::calls`, reaches a singleton through a
 /// static accessor: `LocaleManager.instance`, `AppService.getInstance`, a bare `getInstance`.
 pub fn is_singleton_call(call: &str) -> bool {
@@ -504,6 +526,27 @@ pub fn lookup(lang: Lang, name: &str) -> Option<crate::ts::deps::CrateMatch> {
 mod tests {
     use super::Lang;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_reason_names_a_read_only_when_it_is_one() {
+        // #1461: the advice that follows the reason depends on which of the two it is.
+        for reason in [
+            "takes nothing and reads the clock or randomness (`time.time`): one recorded case is one moment",
+            "reads the environment (`process.env.HOME`): the recording would hold this machine's value",
+            "uses state outside its arguments (`total`): a port would own a second copy",
+            "calls `h.stamp`, which reads app state (PostDataHelper.language)",
+        ] {
+            assert!(super::reads_something(reason), "{reason}");
+        }
+        for reason in [
+            "generator: returns a lazy iterator",
+            "calls its parameter `fn`: a callable",
+            "takes or returns a function",
+            "uses `Words`, which has function members",
+        ] {
+            assert!(!super::reads_something(reason), "{reason}");
+        }
+    }
 
     fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

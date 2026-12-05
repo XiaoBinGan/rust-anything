@@ -1445,6 +1445,9 @@ fn a_unit_kept_for_the_clock_says_so_instead_of_js_shaped() {
     assert!(note.contains("`stamp`"), "{note}");
     assert!(note.contains("time.time"), "{note}");
     assert!(!note.contains("JS-shaped"), "{note}");
+    // The clock is what `stamp` reads, so passing it in stays the way out (#1461).
+    assert!(note.contains("Pass what it reads"), "{note}");
+    assert!(note.contains("stays in Python:"), "{note}");
     assert!(
         !text.contains("constants, types or nothing a port could call"),
         "{text}"
@@ -1454,6 +1457,35 @@ fn a_unit_kept_for_the_clock_says_so_instead_of_js_shaped() {
         text.contains("`stamp`") && text.contains("time.time"),
         "{text}"
     );
+}
+
+#[test]
+fn a_unit_kept_for_its_shape_gets_the_reason_bridge_gives_and_no_pass_it_in() {
+    // #1461: a generator reads nothing, so "pass what it reads in as a parameter" fits no part of
+    // it: the note names the reason the way `bridge` does and asks for a data-only function.
+    let root = std::env::temp_dir().join(format!("ra-analyze-shape-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("gen")).unwrap();
+    std::fs::write(
+        root.join("gen/__init__.py"),
+        "def walk(items):\n    for item in items:\n        yield item\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname = \"gen\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let report = analyze(&root).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    let u = &report.units[0];
+    assert_eq!(u.status, Status::Caution, "{u:?}");
+    assert_eq!((u.exports, u.bridgeable), (1, 0), "{u:?}");
+    let note = &u.notes[0];
+    assert!(note.contains("generator"), "{note}");
+    assert!(note.contains("stays in Python:"), "{note}");
+    assert!(note.contains("data-only function"), "{note}");
+    assert!(!note.contains("Pass what it reads"), "{note}");
 }
 
 #[test]
