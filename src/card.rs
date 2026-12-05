@@ -173,6 +173,10 @@ pub fn report(opts: &Options) -> Result<Card> {
     let comparison = crate::recording::Loosening::read(&crate_dir);
     let mut notes = verified.notes.clone();
     notes.extend(accepted_note(diff.accepted, diff.total));
+    // `diff`, `gate` and the MCP tool all print this line; the card said `Comparison | exact` and
+    // "same result as the original on all N recorded cases" without it, which reads as a stronger
+    // claim than the run made when errors were compared by class only.
+    notes.extend(comparison.messages_line());
     let fallback_cases = diff
         .missing
         .iter()
