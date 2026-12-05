@@ -16,7 +16,7 @@
 //! version exercises nothing. Only the files a rule uses are opened, and only if they stay under
 //! the root once their links are resolved; what is refused is listed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -175,8 +175,19 @@ pub fn evidence(root: &Path, ledger: &Ledger) -> Result<Evidence> {
         .canonical()
         .with_context(|| format!("finding the cases of {}", root.display()))?;
     let sources = Sources::read(&root)?;
-    let ids: BTreeSet<&str> = ledger.obligations.iter().map(|o| o.id.as_str()).collect();
-    let declared = bindings::read(&root, &ids, &sources.references(), &sources.skipped())?;
+    let ids: BTreeSet<&str> = ledger
+        .obligations
+        .iter()
+        .map(|o| o.id.as_str())
+        .chain(ledger.class_aliases.keys().map(String::as_str))
+        .collect();
+    let mut declared = BTreeMap::new();
+    for (id, cases) in bindings::read(&root, &ids, &sources.references(), &sources.skipped())? {
+        declared
+            .entry(ledger.canonical_id(&id).to_string())
+            .or_insert_with(BTreeSet::new)
+            .extend(cases);
+    }
 
     let units = unit::Index::new(&sources.units, ledger);
     let cli = cli::Index::new(ledger, &sources.cli);

@@ -172,6 +172,18 @@ fn python_error_paths_are_listed_with_the_class_method_name() {
 }
 
 #[test]
+fn python_reexported_class_has_one_obligation_at_its_definition() {
+    let ledger = obligations::ledger(&fixture("python"), None).unwrap();
+    let classes: Vec<_> = ledger
+        .obligations
+        .iter()
+        .filter(|o| o.family == Family::Export && o.name == "Stack")
+        .map(|o| o.id.as_str())
+        .collect();
+    assert_eq!(classes, ["export:src/textkit/stack.py#Stack"]);
+}
+
+#[test]
 fn a_language_without_detectors_is_unknown_not_empty() {
     for (name, lang) in [("go", Lang::Go), ("c", Lang::C)] {
         let ledger = obligations::ledger(&fixture(name), None).unwrap();

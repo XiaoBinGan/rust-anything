@@ -302,6 +302,20 @@ fn is_error(step: &Value) -> bool {
     step.get("error").is_some()
 }
 
+// The values have already compared equal apart from object key order.
+fn same_object_order(expected: &Value, actual: &Value) -> bool {
+    match (expected, actual) {
+        (Value::Object(e), Value::Object(a)) => e
+            .iter()
+            .zip(a)
+            .all(|((ek, ev), (ak, av))| ek == ak && same_object_order(ev, av)),
+        (Value::Array(e), Value::Array(a)) => {
+            e.iter().zip(a).all(|(ev, av)| same_object_order(ev, av))
+        }
+        _ => true,
+    }
+}
+
 /// The first difference between a unit's recorded result and the port's: `{ok}` and `{error}`
 /// results, or a class scenario's list of steps.
 pub fn locate_value(expected: &Value, actual: &Value) -> At {
@@ -326,13 +340,19 @@ pub fn locate_value(expected: &Value, actual: &Value) -> At {
     }
     let (e_ok, a_ok) = (expected.get("ok"), actual.get("ok"));
     let (e_err, a_err) = (expected.get("error"), actual.get("error"));
+    let matching_panic = expected.get("panic").is_some()
+        && actual
+            .get("panic")
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.contains("Rust panic:"));
     // The result agrees: the call differed in what it did besides returning.
     let result_agrees = match (e_ok, a_ok, e_err, a_err) {
         (Some(e), Some(a), _, _) => e == a,
         (_, _, Some(_), Some(_)) => true,
-        _ => false,
+        _ => matching_panic,
     };
     if result_agrees {
+        let mut reordered = None;
         for (key, channel) in [
             ("args_after", "arguments after the call"),
             ("kwargs_after", "keyword arguments after the call"),
@@ -346,6 +366,21 @@ pub fn locate_value(expected: &Value, actual: &Value) -> At {
                     ..locate_in(e.unwrap_or(&Value::Null), a.unwrap_or(&Value::Null))
                 };
             }
+            // Value equality ignores object key order. Prefer a structural difference in
+            // another effect, then report order if it is the only difference.
+            if reordered.is_none()
+                && let (Some(e), Some(a)) = (e, a)
+                && !same_object_order(e, a)
+            {
+                reordered = Some(channel);
+            }
+        }
+        if let Some(channel) = reordered {
+            return At {
+                channel: channel.into(),
+                path: Some("$".into()),
+                ..At::new("key order")
+            };
         }
     }
     match (e_ok, a_ok, e_err, a_err) {
