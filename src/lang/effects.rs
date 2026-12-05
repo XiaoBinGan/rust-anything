@@ -1295,7 +1295,7 @@ fn csharp_time_only(raw: &str, code: &str) -> Option<String> {
     for ty in ["DateTime", "DateTimeOffset"] {
         for member in ["Parse", "ParseExact"] {
             let needle = format!("{ty}.{member}(");
-            for at in find_all(code, &needle) {
+            for at in find_all(Lang::Csharp, code, &needle) {
                 let after = &code[at + needle.len()..];
                 let args = &after[after.len() - ws(after)..];
                 let Some((value, after_value)) = literal_at(raw, code, args) else {
