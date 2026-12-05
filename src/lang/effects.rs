@@ -1491,7 +1491,24 @@ fn squeeze_type_literals(s: &str) -> String {
     while let Some(at) = rest.find('[') {
         out.push_str(&rest[..at]);
         let after = &rest[at + 1..];
-        let Some(close) = after.find(']') else {
+        // The matching `]`, not the first one: a nested type literal closes first
+        // (review of #1694).
+        let mut depth = 1usize;
+        let mut close = None;
+        for (i, c) in after.char_indices() {
+            match c {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else {
             out.push('[');
             rest = after;
             continue;
@@ -1515,8 +1532,10 @@ fn squeeze_type_literals(s: &str) -> String {
             out.push_str(shortened);
             out.push(']');
         } else {
+            // Not a type literal itself, but it may hold one: `$a[$([System.Console]::WriteLine(1); 0)]`
+            // nests a print inside an index (review of #1694).
             out.push('[');
-            out.push_str(inner);
+            out.push_str(&squeeze_type_literals(inner));
             out.push(']');
         }
         rest = &after[close + 1..];
@@ -2182,6 +2201,13 @@ mod tests {
                 reason(Lang::Powershell, &[], code)
             );
         }
+        // A type literal nested in an index is still shortened (review of #1694).
+        let nested = "function F { $a = @(42)\n  $a[$([System.Console]::WriteLine(1); 0)]\n}";
+        assert!(
+            reason(Lang::Powershell, &[], nested).is_some_and(|r| r.contains("prints")),
+            "expected a print: {:?}",
+            reason(Lang::Powershell, &[], nested)
+        );
         // `[ValidateScript(...)]` holds a script block, whose commands keep their whitespace.
         let attribute = "function F { param([ValidateScript( { $_ -gt 0 } )]$n)\n  $n\n}";
         assert!(
