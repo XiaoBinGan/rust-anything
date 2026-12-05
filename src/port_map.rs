@@ -174,6 +174,12 @@ pub fn map(root: &Path, extra: &[PathBuf]) -> Result<PortMap> {
             root.display()
         );
     }
+    // A crate folder made by `bridge` stands for its original's repository, as it does for
+    // `log` and `rules`: mapping the crate itself would analyze its generated code and list
+    // its wrapper as a unit not ported yet. Any other folder stands for itself.
+    let root = crate::rules::repo_of(&root);
+    let root =
+        std::fs::canonicalize(&root).with_context(|| format!("mapping {}", root.display()))?;
     let mut crate_dirs = manifests(&root);
     for dir in extra {
         let dir =
@@ -400,6 +406,31 @@ pub fn markdown_with(map: &PortMap, repo: &Path, written: bool) -> String {
     let mut out = String::new();
     let _ = render(&mut out, map, repo, written);
     out
+}
+
+/// Write the map to `rust/PORT_MAP.md` under the mapped repository and return its path.
+/// A folder with nothing to map is refused before anything is created: the map would hold one
+/// line, and a `rust/` folder in a docs folder or a mistyped path looks like the start of a port.
+/// A map written before is left as it was, and the refusal says so.
+pub fn write(map: &PortMap, repo: &Path) -> Result<PathBuf> {
+    let path = map.root.join(MAP_FILE);
+    if map.nothing_to_map() {
+        let kept = if path.exists() {
+            format!("left the existing {MAP_FILE} as it was")
+        } else {
+            format!("wrote no {MAP_FILE}")
+        };
+        bail!(
+            "nothing to map under `{}`: {}; {kept}",
+            crate::app::cli_path(repo),
+            crate::analyze::NO_SOURCE
+        );
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, markdown_with(map, repo, true))?;
+    Ok(path)
 }
 
 fn render(out: &mut String, map: &PortMap, repo: &Path, written: bool) -> std::fmt::Result {

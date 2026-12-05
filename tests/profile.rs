@@ -115,6 +115,113 @@ assert total == 9000
 }
 
 #[test]
+fn profile_python_workload_propagates_sys_exit_and_supports_module() {
+    let py = python_bin().expect("Python 3 is required for profiling integration tests");
+    let tmp = TempDir::new("profile-py-exit");
+    std::fs::write(
+        tmp.path().join("fail_exit.py"),
+        r#"import sys
+
+def score(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += i * i
+    return s
+
+score(1000)
+sys.exit(1)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("ok_exit.py"),
+        r#"import sys
+
+def work(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += i * i
+    return s
+
+assert sum(work(20000) for _ in range(100)) > 0
+sys.exit(0)
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("mod_work.py"),
+        r#"import sys
+
+def mod_work(n: int) -> int:
+    s = 0
+    for i in range(n):
+        s += i * i
+    return s
+
+assert sum(mod_work(20000) for _ in range(100)) > 0
+if "--fail" in sys.argv:
+    sys.exit(2)
+"#,
+    )
+    .unwrap();
+
+    let _guard = PROFILE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+
+    let err = profile::profile(
+        tmp.path(),
+        &[py.to_string(), "fail_exit.py".to_string()],
+        Some(Lang::Python),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("the workload failed"),
+        "expected workload failure for sys.exit(1), got: {err}"
+    );
+
+    let ok_report = profile::profile(
+        tmp.path(),
+        &[py.to_string(), "ok_exit.py".to_string()],
+        Some(Lang::Python),
+    )
+    .unwrap();
+    assert!(
+        ok_report.hot.iter().any(|h| h.name == "work"),
+        "expected `work` in hot functions for sys.exit(0), got: {:?}",
+        ok_report.hot
+    );
+
+    let mod_report = profile::profile(
+        tmp.path(),
+        &[py.to_string(), "-m".to_string(), "mod_work".to_string()],
+        Some(Lang::Python),
+    )
+    .unwrap();
+    assert!(
+        mod_report.hot.iter().any(|h| h.name == "mod_work"),
+        "expected `mod_work` in hot functions for `-m`, got: {:?}",
+        mod_report.hot
+    );
+
+    let mod_err = profile::profile(
+        tmp.path(),
+        &[
+            py.to_string(),
+            "-m".to_string(),
+            "mod_work".to_string(),
+            "--fail".to_string(),
+        ],
+        Some(Lang::Python),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        mod_err.contains("the workload failed"),
+        "expected workload failure for `-m` sys.exit(2), got: {mod_err}"
+    );
+}
+
+#[test]
 fn profile_node_workload_finds_hot_function() {
     if !node_24_plus() {
         return;

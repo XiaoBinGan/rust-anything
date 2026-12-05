@@ -642,7 +642,9 @@ fn wire_fns<'m>(m: &'m Manifest, api: &'m PortApi) -> Vec<WireFn<'m>> {
             "_w"
         };
         let mut wire_js = format!("{}Wire", f.js_name);
-        while api.functions.iter().any(|g| g.js_name == wire_js) {
+        while api.functions.iter().any(|g| g.js_name == wire_js)
+            || api.classes.iter().any(|c| c.js_name == wire_js)
+        {
             wire_js.push('_');
         }
         let rust = format!(

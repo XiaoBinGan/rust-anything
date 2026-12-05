@@ -188,8 +188,9 @@ impl World {
     /// The language is never forced: `lift` does not force it either.
     pub(super) fn load(repo: &Path) -> Result<Self> {
         let root = crate::walk::resolve_root(repo)?;
-        let decisions = decisions::read(&root)?;
+        let mut decisions = decisions::read(&root)?;
         let ledger = super::ledger(&root, None)?;
+        decisions.resolve_class_aliases(&ledger);
         let evidence = evidence::evidence(&root, &ledger)?;
         let sources = Sources::read(&root)?;
         let wildcards = wildcard::scan(&root, &sources);
@@ -472,9 +473,19 @@ pub fn standing(repo: &Path) -> Result<Standing> {
 
 /// The ids waived by `rust/obligations-decisions.toml` of the repository `repo`, for `gate`. A
 /// missing file waives nothing; a bad file is an error.
-pub(crate) fn waived_ids(repo: &Path) -> Result<BTreeSet<String>> {
+pub(crate) fn waived_ids(repo: &Path, language: Lang) -> Result<BTreeSet<String>> {
     let root = crate::walk::resolve_root(repo)?;
-    Ok(decisions::read(&root)?
+    let mut decisions = decisions::read(&root)?;
+    if language == Lang::Python
+        && decisions.waives.iter().flat_map(|w| &w.items).any(|id| {
+            id.strip_prefix("export:")
+                .and_then(|rest| rest.rsplit_once('#'))
+                .is_some_and(|(file, _)| file.rsplit('/').next() == Some("__init__.py"))
+        })
+    {
+        decisions.resolve_class_aliases(&super::ledger(&root, Some(language))?);
+    }
+    Ok(decisions
         .waived()
         .keys()
         .map(|id| (*id).to_string())
@@ -596,14 +607,15 @@ fn by_family(families: impl Iterator<Item = Family>) -> String {
 }
 
 /// The standing for a human: per group the count per family and the first items, the command
-/// that unblocks, then what is waived and attested.
-pub fn standing_text(s: &Standing) -> String {
+/// that unblocks, then what is waived and attested. Use the repository path as the caller
+/// supplied it, or `"."` for the current directory.
+pub fn standing_text(s: &Standing, repo: impl AsRef<Path>) -> String {
     let mut out = String::new();
-    let _ = render(&mut out, s);
+    let _ = render(&mut out, s, &crate::app::cli_path(repo));
     out
 }
 
-fn render(out: &mut String, s: &Standing) -> std::fmt::Result {
+fn render(out: &mut String, s: &Standing, repo: &str) -> std::fmt::Result {
     let b = &s.blocking;
     if s.blocks() {
         writeln!(
@@ -638,7 +650,7 @@ fn render(out: &mut String, s: &Standing) -> std::fmt::Result {
         more_line(out, b.uncovered.len())?;
         writeln!(
             out,
-            "  Record a case for each, name the case that exercises it in rust/obligations-bindings.toml\n  (`[[bind]]` with `obligation`, `cases` and `reason`), or decide it is not worth one\n  (an id or a pattern such as 'flag:*'):\n    rust-anything obligations waive <id>... --reason \"<why>\"\n"
+            "  Record a case for each, name the case that exercises it in rust/obligations-bindings.toml\n  (`[[bind]]` with `obligation`, `cases` and `reason`), or decide it is not worth one\n  (an id or a pattern such as 'flag:*'):\n    rust-anything obligations waive <id>... --reason \"<why>\" --repo {repo}\n"
         )?;
     }
     if !b.families.is_empty() {
@@ -668,7 +680,7 @@ fn render(out: &mut String, s: &Standing) -> std::fmt::Result {
         let names: Vec<&str> = b.families.iter().map(|f| f.family.label()).collect();
         writeln!(
             out,
-            "  A person signs what the ledger cannot see:\n    rust-anything obligations attest {} --reason \"<why>\"\n",
+            "  A person signs what the ledger cannot see:\n    rust-anything obligations attest {} --reason \"<why>\" --repo {repo}\n",
             names.join(" ")
         )?;
     }
@@ -687,7 +699,7 @@ fn render(out: &mut String, s: &Standing) -> std::fmt::Result {
         more_line(out, b.wildcards.len())?;
         writeln!(
             out,
-            "  A `...` line makes the file accept any output between its neighbours:\n    rust-anything obligations waive <id>... --reason \"<why>\"\n  A file that could not be opened is fixed, not waived.\n"
+            "  A `...` line makes the file accept any output between its neighbours:\n    rust-anything obligations waive <id>... --reason \"<why>\" --repo {repo}\n  A file that could not be opened is fixed, not waived.\n"
         )?;
     }
     if !b.fallbacks.is_empty() {
@@ -705,10 +717,10 @@ fn render(out: &mut String, s: &Standing) -> std::fmt::Result {
         writeln!(
             out,
             "  Record each as a case, then record it:
-    rust-anything obligations fallbacks <journal>... --inputs <file>
-    rust-anything app record --inputs <file>
+    rust-anything obligations fallbacks <journal>... --repo {repo} --inputs <file>
+    rust-anything app record {repo} --inputs <file>
   or decide it is not worth one:
-    rust-anything obligations waive <id>... --reason \"<why>\"
+    rust-anything obligations waive <id>... --reason \"<why>\" --repo {repo}
 "
         )?;
         if b.fallbacks.iter().any(|f| is_unreadable_kind(&f.kind)) {
@@ -824,23 +836,38 @@ mod tests {
 
     #[test]
     fn the_text_names_each_group_and_the_command_that_unblocks_it() {
-        let text = standing_text(&sample());
+        let text = standing_text(&sample(), "../my app");
         assert!(text.contains("5 block `app lift`"), "{text}");
         assert!(
             text.contains("Obligations with no recorded case: 2 (export 1, flag 1)"),
             "{text}"
         );
         assert!(text.contains("to record it: {\"fn\":\"f\"}"), "{text}");
-        assert!(
-            text.contains("rust-anything obligations waive <id>... --reason \"<why>\""),
-            "{text}"
+        let repo = crate::app::cli_path("../my app");
+        let waive =
+            format!(r#"rust-anything obligations waive <id>... --reason "<why>" --repo {repo}"#);
+        let commands: Vec<_> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("rust-anything "))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                waive.clone(),
+                format!(
+                    r#"rust-anything obligations attest command --reason "<why>" --repo {repo}"#
+                ),
+                waive.clone(),
+                format!(
+                    "rust-anything obligations fallbacks <journal>... --repo {repo} --inputs <file>"
+                ),
+                format!("rust-anything app record {repo} --inputs <file>"),
+                waive,
+            ]
         );
         assert!(
             text.contains("attested under ADR-004 when it had 5 listed"),
-            "{text}"
-        );
-        assert!(
-            text.contains("rust-anything obligations attest command --reason \"<why>\""),
             "{text}"
         );
         assert!(
@@ -904,7 +931,7 @@ mod tests {
                 candidate: None,
             })
             .collect();
-        let text = standing_text(&s);
+        let text = standing_text(&s, ".");
         assert!(text.contains("... and 10 more (see --json)"), "{text}");
         assert!(text.contains("export:a.ts#f49"));
         assert!(!text.contains("export:a.ts#f50"));
@@ -917,7 +944,7 @@ mod tests {
         let mut s = sample();
         s.blocking = Blocking::default();
         assert!(!s.blocks());
-        assert!(standing_text(&s).contains("nothing blocks `app lift`"));
+        assert!(standing_text(&s, ".").contains("nothing blocks `app lift`"));
         assert!(lift_blockers(&s, ".").is_empty());
     }
 }

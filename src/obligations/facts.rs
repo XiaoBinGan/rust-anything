@@ -37,11 +37,18 @@ pub(super) struct FileFacts {
     pub unresolved: Vec<(u32, String)>,
     /// Relative re-exports without a rename: the registry checks that the target is inventoried.
     pub relative_reexports: Vec<(u32, String)>,
+    pub python_classes: Vec<PythonClass>,
     /// What the file hides from every family without naming it: nesting that is too deep, a
     /// relative import whose specifier is not a literal: (line, reason).
     pub unreadable: Vec<(u32, String)>,
     /// The error-raising sites of the whole file; empty for languages without AST reading.
     pub raises: Vec<Raise>,
+}
+
+#[derive(Debug)]
+pub(super) enum PythonClass {
+    Definition { name: String, line: u32 },
+    Reexport { name: String, module: String },
 }
 
 /// Depth beyond which a tree is no longer read: the node becomes an unenumerated site.
