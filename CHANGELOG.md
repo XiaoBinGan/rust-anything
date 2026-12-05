@@ -2,6 +2,144 @@
 
 ## Unreleased
 
+- TS/JS: `record` and `fuzz` generate byte arrays for a `Uint8Array` parameter. Before, they
+  passed general JSON values, so most cases only recorded the original throwing. A port that
+  returns `Option` for a `Uint8Array | null` function now returns `null`, not `undefined`
+  (#1663).
+- CLI: `-V --json` and `--json -V` now print the same version and schemas as `--version --json`
+  (#1664).
+- `--float-tolerance` compares a float with a whole value, which Python records as
+  `{"$float": "1.0"}`, like any other float. Before, `1.0` against `0.9999999999999999` failed
+  while `0.6000000000000001` against `0.6` passed (#1669).
+- `record --inputs` and `fuzz --generator` refuse a line with an integer that neither `i64` nor
+  `u64` holds, naming `{"$int": "digits"}` for Python and Ruby. Before, it was read as the nearest
+  float without a word, and the original's answer to that float was recorded (#1666).
+- Go: `record` keeps argument mutations and stdout from calls that panic, and `diff` checks
+  both even when the port also panics. Re-record older Go cases that include panics to capture
+  these effects (#1698).
+- Go: the built-in `print(` and `log/slog`'s top-level `slog.Info(`, `slog.Warn(`,
+  `slog.Error(`, `slog.Debug(` and `slog.Log(` count as printing, like `println(` and
+  `log.Print`, so `bridge` keeps a function that writes to standard error in Go (#1564).
+- TS/JS: `process.pid`, `process.ppid`, `os.cpus(` and `os.availableParallelism(` count as
+  reading the environment, like `os.hostname(`, so `bridge` keeps a function that uses one in
+  TypeScript. `process.pid` is read as a whole member, so `process.pidfd` does not count (#1565).
+- Ruby: `Kernel.rand(` and `Kernel.puts` count as the global calls, as `Kernel::rand(` and
+  `Kernel::puts` already did, so `bridge` keeps a function that rolls `Kernel.rand` in Ruby and
+  gives one that prints with `Kernel.puts` a `stdout` parameter. `x.rand(`, `Foo.rand(` and
+  `MyKernel.rand(` still do not count (#1569).
+- Java: a method that takes or returns `java.math.BigDecimal` or `BigInteger` still stays in Java,
+  but its reason now calls it an immutable JDK value, suggests a `public static` seam that takes and
+  returns its `toString()` text, and is no longer passed to its callers, so such a seam over money
+  code can be bridged. A method that also reads a singleton, a static field, the clock or the
+  default locale keeps that reason, and callers inherit it as before.
+- `spec check`: an approved case that was edited since its approval but still passes counts as
+  passing in "approved cases: N of M pass". Before, it counted in the total only, so the line named
+  a failure that no `failing` line showed (#1671 by @XiaoBinGan).
+- HTTP recordings can opt into response bindings: capture a generated resource ID and use it
+  in later request paths. Response references check that later requests reached the same resource;
+  replaying one flow case includes its preceding state changes. Existing recordings are unchanged
+  (#1299 by @shiroha777777).
+- MCP: `bridge`, `refresh` and `enable` are marked open-world (`openWorldHint: true`) with a note
+  saying what they run: `bridge` and `refresh` run rustfmt (and gofmt for a Go crate) on the
+  generated code, and `enable` runs cargo and loads the built module. A client that approves
+  closed-world or non-destructive tools on its own now asks before `bridge` and `refresh` too, as it
+  already did for `build` and `shadow`. The `go` description now says accepted known differences
+  stop it at `mismatch`, and that a parenthesised "(run `rust-anything record` first)" is what marks
+  a missing recording. `docs/tools.md` says the same (#1645 by @XiaoBinGan).
+- C bridge: the link note goes on with the crate folder's own separator, so an `--out` given as
+  `rust\add` or an extended-length `\\?\C:\...` path names files Windows can open (follow-up to
+  #1643).
+- `map` given a crate folder made by `bridge` maps the crate's repository, as `log` and `rules` do:
+  before, it mapped the generated crate, listed its `python/<name>_rs/` wrapper as a unit not
+  ported yet, and `--write` put a `rust/PORT_MAP.md` inside the crate. The MCP `map` tool does the
+  same (#1667, #1695 by @SPD-RYUK).
+- Docs: the Bench page says `bench` prints a slower port as "N.Nx slower" (each row and the overall
+  line) and that only `--json` keeps the raw ratio below 1 in `speedup`. The Bench table, the C, Go,
+  Java and TS/JS pages and the real-world results they quote use the same wording (#1668, #1696 by
+  @SPD-RYUK).
+- TS/JS shadow: the shadow module re-exports what it does not wrap (`export * from` each original
+  file), so an app importing an exported constant, type or interface through it keeps working. A
+  default export is re-exported too when one file of the unit has it; with several, none is, since
+  two would not load (#1629, #1697 by @cosmic399).
+- Skill: the Java notes (`languages/java.md`) add traps a port met: `Long.parseLong`,
+  `Character.digit` and `new BigDecimal(String)` take Unicode digits up to U+FFFF, `String.trim()`
+  and `Character.isWhitespace` leave out U+00A0, `split` drops trailing empty strings,
+  `Math.abs(Integer.MIN_VALUE)` stays negative, and `gate` has no held-out step for Java (#1678 by
+  default locale, or also takes or returns a project class, keeps that reason, and callers inherit
+  it as before; so does a `BigDecimal` imported from the project's own package (#1674, #1677 by
+  @bhesaniaaarish).
+- PHP: `realpath(`, `posix_getpid(`, `posix_getppid(`, `posix_getuid(`, `posix_geteuid(`,
+  `posix_getgid(`, `posix_getlogin(`, `posix_uname(`, `getmygid(` and `date_default_timezone_get(`
+  count as reading the environment, like `getmypid(` and `php_uname(`, so `bridge` keeps a function
+  that uses one in PHP. `$path->realpath(` and `Foo::realpath(` still do not count (#1571).
+- C#: `Environment.ExpandEnvironmentVariables`, `Environment.CommandLine`,
+  `Environment.SystemDirectory`, `Environment.Is64BitProcess` and `Environment.GetLogicalDrives`
+  count as reading the environment, like `Environment.GetEnvironmentVariable` and
+  `Environment.GetCommandLineArgs`, so `bridge` keeps a method that uses one in C# (#1574).
+- Java and Kotlin: `Runtime.getRuntime(` and `ProcessHandle.current(` count as reading the
+  environment, like `System.getenv(`, so `bridge` keeps a method that asks for the core count,
+  memory or process id in the source language. Before, it was bridged and the recording held this
+  machine's values (#1579).
+- Go: `user.Current(`, `user.LookupId(` (`os/user`), `runtime.NumCPU(` and `runtime.GOMAXPROCS(`
+  count as reading the environment, like `os.Getpid(` and `os.Hostname(`, so `bridge` keeps a
+  function that uses one in Go. Before, it was bridged and the recording held this machine's user
+  or core count (#1563).
+- Docs: the risk table in how-it-works (and the website's Analyze page) names C in "Clock and
+  random numbers" (`time`, `rand`, `clock_gettime`) and among the environment reads of "State
+  outside the arguments", which `analyze` already reports for C (#1584).
+- C bridge: the note after `bridge` names the library and header under the crate folder
+  (`rust/add/target/release/libadd_rs.a`, `rust/add/include/add_rs.h`) instead of paths
+  relative to a folder the user is not in, and names the shared library this platform builds:
+  `.so`, `.dylib`, or `.dll` with its `.dll.lib` on Windows, where the static library is
+  `add_rs.lib` (#1586).
+- C: `write(1, ...)`, `write(STDOUT_FILENO, ...)` (and `2` / `STDERR_FILENO`) and the
+  `<wchar.h>` prints (`wprintf`, `fwprintf`, `vwprintf`, `vfwprintf`, `putwchar`, `putwc`,
+  `fputwc`, `fputws`) are seen as printing, so a function that calls them stays in C instead of
+  being bridged. `write` to any other descriptor is not a print (#1582).
+- C exports that reach printing through same-file static helpers stay in C. The recording cannot
+  compare their output (#1640).
+- Python: `os.getlogin(`, `os.getuid(`, `os.getgid(`, `os.cpu_count(`,
+  `multiprocessing.cpu_count(` and `platform.node(` count as reading the environment, like
+  `getpass.getuser(`, `os.getpid(` and `socket.gethostname(`, so `bridge` keeps a function that
+  uses one in Python. Before, it was bridged and the recording held this machine's login name,
+  user id, core count or host name (#1567).
+- C# bridge: captures `Console.Out.Write` and `Console.Out.WriteLine` in recorded cases just
+  like `Console.WriteLine`. Functions that use `Console.OpenStandardOutput` stay in C# because
+  the raw stream bypasses the recorder's writer (#1573).
+- C: when every export of a unit stays in C, `analyze` names the first one and the reason
+  `bridge` gives, as for the other languages, if its signature crosses the C ABI fine: `int
+  home_len(int x)` that reads `getenv` is told to pass what it reads in as a parameter, not to
+  bridge a wrapper with plain arguments. The C ABI note stays for exports that take a function
+  pointer, a pointer or a struct by value (#1583).
+- `obligations` is faster on large repositories, with the same ledger. For Python and TypeScript it
+  reads the files of the inventory on up to 8 threads and applies them in the same order. For the
+  languages with a line-based error-path reader, the error paths of all the functions of a file
+  are read from one reading of the file instead of one per function; a language with no error
+  paths (C) no longer opens its files for them; and a language without a tree reader no longer
+  scans for risks just to count syntax errors. Median of 3 runs: on django 5.9 s to 3.8 s, on
+  redis 11.4 s to 5.2 s (#1634 by @kolinabir).
+- Ruby: `record` gives a file's string parameters the Unicode regex traps when the file holds a
+  regex literal anywhere: a `case` pattern (`when /\A[a-z]+\z/`), a `%r` with any delimiter
+  (`%r[…]`, `%r!…!`), and a literal passed where the text check did not look (`s.grep(/re/)`,
+  `s.gsub( /re/, " ")`). The file is now parsed for the literal, as `lang::ruby::scan` already
+  parses it for the regexes that need `fancy-regex`, instead of the text being searched for the
+  shapes a file might use. Before, `/\w/` in a `case` pattern left the port's `\w` untested
+  (ASCII in Ruby, Unicode in Rust), so such a port could pass `diff` and `gate` while answering
+  differently on `ſ` or `K`.
+- Obligations: a Python class that a package's `__init__.py` re-exports under its own name is
+  listed once, at the file that defines it (`export:src/textkit/stack.py#Stack`), the id `gate`'s
+  coverage check prints, so `obligations waive` accepts that id. Waivers and case bindings saved
+  with the old `__init__.py` id still count (#1317, #1594 by @athrvd77).
+- MCP: `diff` and `bench` on a bridged crate with no `cases.jsonl` answer `no_recording` with
+  `rust-anything record <crate>` as the next step, as the CLI's `not_recorded` does, instead of
+  `failed` with no next step. `diff` on a folder that was never bridged says to run
+  `rust-anything bridge` first (`not_bridged`), as the CLI does, instead of telling the agent to
+  record a crate that is not there (#1326, #1327, #1631 by @XiaoBinGan).
+- `enable` on a C crate gives the C steps instead of the shadow-module sentence written for
+  TS/JS, Python and the others: link `target/release/lib<name>.a` in place of the C objects to
+  switch to Rust, or run `rust-anything shadow`, compile the original C sources with the `-D`
+  flags in `shadow/flags.txt` and link the shadow to compare both. A C shadow is linked, not
+  imported, and never reads `RUST_ANYTHING_MODE` (#1410, #1418 by @jay23606).
 - MCP: a `build_failed` from a call whose path is a repository (`app_front_door`, `app_wire`,
   `app_drift`, `app_lift`) says the compiler errors to fix are in `<repo>/rust/app`, instead of
   `rust-anything build <repo>`, which builds unit crates and failed on the folder it named. Calls
@@ -12,6 +150,9 @@
   binding that would repeat one of those names is written with a trailing `_` in Rust (`run_`),
   and a wire function whose `<name>Wire` is an export's name is registered as `<name>Wire_`.
   Each export keeps its `js_name` (#1496, #1512 by @kolinabir).
+- TS/JS bridge: a wire function's `js_name` also stays clear of a class's: with exports `area` and
+  `areaWire` and a class `areaWire_`, the wire function of `area` is registered as `areaWire__`
+  (#1496, #1595 by @kolinabir).
 - TS/JS bridge: a class named `Box`, `String`, `Result`, `Vec`, `Option`, `JsError` or `JsValue`
   gives a crate that builds. The Rust struct would hide the standard or wasm-bindgen type for the
   rest of `port.rs` and `lib.rs`, so it is written as `BoxClass` and so on. JavaScript still sees
@@ -23,6 +164,9 @@
   `lambda` (`return sorted(xs, key=lambda x: -x)`) is still bridged (#1484, #1536 by @SPD-RYUK).
 - `app record` and `app drift` recognize documented invocations of the configured script,
   such as `python3 cli.py hello` or `node cli.js hello` (#1325).
+- The commands printed by `obligations <repo> --check` now target the repository you checked,
+  including when its path contains spaces (#1305). Rust callers must now pass that path to
+  `standing_text(&standing, repo)`. Use `standing_text(&standing, ".")` for the current directory.
 
 - Python bridge: a top-level `async def` stays in Python (`async: calling it returns a coroutine,
   not its result`, or the async-generator form) instead of being scaffolded into a crate that
@@ -58,6 +202,9 @@
   such a function in C# and `analyze` lists it. A string or format with a date, and
   `DateTimeStyles.NoCurrentDateDefault`, still compute from their arguments, as in PowerShell
   (#1560 by @XiaoBinGan).
+- C#: `TimeProvider.System` counts as reading the clock, so `bridge` keeps a function that takes
+  nothing and calls `GetUtcNow`, `GetLocalNow`, `GetTimestamp` or `LocalTimeZone` on it, and
+  `analyze` lists it. A `TimeProvider` passed in as a parameter still does not count (#1575).
 - `gate`'s `error cases` line says what it counts and names it: "the 1 function that raises an
   error on purpose (`chunk`) has a recorded failing case", and up to three names, then "and N
   more", when there are several. It no longer reads as if only one function can fail next to a
@@ -590,6 +737,8 @@
   (`getenv ('HOME')`, `time (NULL)`, `printf ("%d", x)`) counts as the call, in `bridge` and
   `analyze`, and a Python `print (x, file=sys.stderr)` still counts as writing elsewhere (#1499 by
   @iyazici00).
+- Python replay observes changes to dictionary insertion order in arguments. Re-record Python
+  cases that only changed key order. `--ignore-key-order` still permits a different order.
 
 ## 5.1.1 (2026-12-02)
 

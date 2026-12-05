@@ -543,10 +543,13 @@ pub fn uses_regex(lang: crate::lang::Lang, source: &str) -> bool {
                     .is_match(source)
         }
         Lang::Python => has(&["re.compile("]) || python_imports_regex(source),
-        Lang::Ruby => has(&[
-            "=~", "Regexp", "%r{", ".match(", ".scan(/", ".gsub(/", ".sub(/", ".split(/",
-            ".match?(",
-        ]),
+        Lang::Ruby => {
+            // A literal (`/…/`, `%r{…}`) is its own syntax: the grammar finds it wherever it sits,
+            // a `case` pattern included, as `ruby::scan` does. A pattern held in a variable is a
+            // regex too, and only the call or operator that takes one names it: `s.match?(pattern)`,
+            // `Regexp.new(text)`, `s =~ pattern`.
+            crate::lang::ruby::uses_regex(source) || has(&["=~", "Regexp", ".match(", ".match?("])
+        }
         Lang::Go => has(&["\"regexp\""]),
         Lang::Java => has(&[
             "java.util.regex",
@@ -834,6 +837,27 @@ mod tests {
         assert!(uses_regex(Lang::Ruby, "s =~ /a/"));
         assert!(uses_regex(Lang::Java, "Pattern.compile(\"a+\")"));
         assert!(uses_regex(Lang::C, "#include <regex.h>"));
+    }
+
+    #[test]
+    fn a_ruby_regex_literal_counts_wherever_it_sits() {
+        // A literal is its own syntax, so a `case` pattern, a `%r` with any delimiter, an
+        // argument and an operand all count, as `ruby::scan` sees them.
+        for src in [
+            "case code\nwhen /\\A[a-z_]+\\z/ then :ident\nend\n",
+            "if /a/ === value\n  1\nend\n",
+            "s = %r[a-z]+\n",
+            "s = %r!a[bc]!\n",
+            "list.grep(/\\d+/)\n",
+            "s.gsub( /\\s+/, \" \")\n",
+            "s.grep(/re/)\n",
+        ] {
+            assert!(uses_regex(Lang::Ruby, src), "expected regex: {src:?}");
+        }
+        // Division and a slash in a string are not regexes.
+        for src in ["half = a / b\n", "s = \"a/b\"\n", "path = \"x/y/z\"\n"] {
+            assert!(!uses_regex(Lang::Ruby, src), "unexpected regex: {src:?}");
+        }
     }
 
     #[test]
