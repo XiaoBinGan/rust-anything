@@ -638,9 +638,7 @@ const FAILURES: &[FailureKind] = &[
         retryable: false,
         matches: |t| t.contains("cargo build") && t.contains("failed"),
         next: Some("fix the compiler errors in the message, then rust-anything build {path}"),
-        next_for_repo: Some(
-            "fix the compiler errors in the message (in {app}), then call the tool again",
-        ),
+        next_for_repo: Some("fix the compiler errors in the message; they are in {app}"),
     },
     FailureKind {
         code: "invalid_arguments",
@@ -684,7 +682,17 @@ fn failure(text: &str, args: &Value) -> Value {
         "code": kind.map_or("failed", |k| k.code),
         "message": text,
         "retryable": kind.is_some_and(|k| k.retryable),
-        "next": next.map(|hint| hint.replace("{path}", &path).replace("{app}", &app_dir)),
+        "next": next.map(|hint| {
+            // `{app}` only appears in the app tools' hint, so its replacement stays inside the
+            // `repo` branch: a crate path that happens to contain `{app}` keeps its text (review
+            // of #1552).
+            let hint = hint.replace("{path}", &path);
+            if app_dir.is_empty() {
+                hint
+            } else {
+                hint.replace("{app}", &app_dir)
+            }
+        }),
     })
 }
 
@@ -3120,9 +3128,12 @@ mod tests {
         let repo = json!({ "repo": "repo" });
         let app = failure("cargo build in repo/rust/app failed:\nerror[E0308]", &repo);
         assert_eq!(app["code"], "build_failed");
+        // The folder is spelled the way `cli_path` spells it, separators and quotes included, so
+        // the assertion holds on every platform (review of #1552).
+        let spelled = crate::app::cli_path(Path::new("repo").join("rust").join("app"));
         assert_eq!(
             app["next"],
-            "fix the compiler errors in the message (in repo/rust/app), then call the tool again"
+            format!("fix the compiler errors in the message; they are in {spelled}")
         );
         assert!(
             !app["next"]
@@ -3135,12 +3146,14 @@ mod tests {
             "cargo build in /tmp/my app/rust/app failed:\nerror[E0308]",
             &json!({ "repo": "/tmp/my app" }),
         );
+        let spaced_dir = crate::app::cli_path(Path::new("/tmp/my app").join("rust").join("app"));
         assert!(
-            spaced["next"]
-                .as_str()
-                .unwrap()
-                .contains("'/tmp/my app/rust/app'"),
+            spaced["next"].as_str().unwrap().contains(&spaced_dir),
             "{spaced}"
+        );
+        assert!(
+            spaced_dir.contains("my app"),
+            "the folder stays one argument: {spaced_dir}"
         );
 
         // The open registry: recognised by the texts `lift` writes (the read that fails, a
