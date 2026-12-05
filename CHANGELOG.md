@@ -29,6 +29,11 @@
   listed once, at the file that defines it (`export:src/textkit/stack.py#Stack`), the id `gate`'s
   coverage check prints, so `obligations waive` accepts that id. Waivers and case bindings saved
   with the old `__init__.py` id still count (#1317, #1594 by @athrvd77).
+- MCP: `diff` and `bench` on a bridged crate with no `cases.jsonl` answer `no_recording` with
+  `rust-anything record <crate>` as the next step, as the CLI's `not_recorded` does, instead of
+  `failed` with no next step. `diff` on a folder that was never bridged says to run
+  `rust-anything bridge` first (`not_bridged`), as the CLI does, instead of telling the agent to
+  record a crate that is not there (#1326, #1327, #1631 by @XiaoBinGan).
 - `enable` on a C crate gives the C steps instead of the shadow-module sentence written for
   TS/JS, Python and the others: link `target/release/lib<name>.a` in place of the C objects to
   switch to Rust, or run `rust-anything shadow`, compile the original C sources with the `-D`
