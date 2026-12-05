@@ -1221,7 +1221,17 @@ fn csharp_time_only(raw: &str, code: &str) -> Option<String> {
                         .strip_prefix(',')
                         .map(|r| &r[r.len() - ws(r)..]);
                     match next.and_then(|r| literal_at(raw, code, r)) {
-                        Some((format, _)) => is_time_only_format(format),
+                        // A format built by concatenation is not one format: `"HH:mm" + " yyyyMMdd"`
+                        // reads a date too, and the first literal alone would call it time-only
+                        // (review of #1560).
+                        Some((format, after_format))
+                            if after_format
+                                .trim_start_matches(char::is_whitespace)
+                                .starts_with([',', ')']) =>
+                        {
+                            is_time_only_format(format)
+                        }
+                        Some(_) => false,
                         None => is_time_only(value),
                     }
                 } else {
@@ -2599,6 +2609,9 @@ mod tests {
             "class S { static DateTime F() { return DateTime.ParseExact(\"20240229 09:00\", \"yyyyMMdd HH:mm\", null); } }",
             "class S { static DateTime F() { return DateTime.Parse(\"09:00\", CultureInfo.InvariantCulture, DateTimeStyles.NoCurrentDateDefault); } }",
             "class S { static DateTime F() { return MyDateTime.Parse(\"09:00\"); } }",
+            // A format built by concatenation carries a date field the first literal hides
+            // (review of #1560).
+            "class S { static DateTime F() { return DateTime.ParseExact(\"09:00 20240229\", \"HH:mm\" + \" yyyyMMdd\", null); } }",
             "class S { static DateTime F(string s) { return DateTime.Parse(s); } }",
             "class S { static string F() { return \"DateTime.Parse(09:00)\"; } }",
             "class S { static DateTime F() { // DateTime.Parse(\"09:00\")\n        return default; } }",
