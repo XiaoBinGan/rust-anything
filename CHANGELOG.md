@@ -31,6 +31,11 @@
   written from the root (`::DateTime.now`), so `bridge` keeps a function that uses one in Ruby and
   `analyze` lists it. Longer names (`Time.current_offset`, `DateTime.now?`) and calls on another
   owner (`Foo::DateTime.now`, `MyTime.current`) do not count (#1307 by @brixtonpham).
+- C#: `DateTime.Parse("09:00")`, `DateTimeOffset.Parse` and a `ParseExact` whose format has a time
+  and no date (`"HHmm"`) count as clock reads, since .NET fills in today's date, so `bridge` keeps
+  such a function in C# and `analyze` lists it. A string or format with a date, and
+  `DateTimeStyles.NoCurrentDateDefault`, still compute from their arguments, as in PowerShell
+  (#1560 by @XiaoBinGan).
 - `gate`'s `error cases` line says what it counts and names it: "the 1 function that raises an
   error on purpose (`chunk`) has a recorded failing case", and up to three names, then "and N
   more", when there are several. It no longer reads as if only one function can fail next to a
