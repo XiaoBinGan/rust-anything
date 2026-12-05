@@ -1668,10 +1668,10 @@ fn a_library_front_door_names_the_folder_when_no_exports_are_read() {
         .output()
         .unwrap();
     let repo_name = repo.file_name().unwrap().to_str().unwrap().to_owned();
-    let suggested_command = format!(
-        "rust-anything app record {} -- <command>",
-        app::cli_path(repo.canonical().unwrap())
-    );
+    let cli_repo = app::cli_path(repo.canonical().unwrap());
+    let suggested_command = format!("rust-anything app record {cli_repo} -- <command>");
+    // Issue #1458: `--http` is a switch, so the server form must not give it a value.
+    let suggested_server = format!("rust-anything app record {cli_repo} --http -- <command>");
     std::fs::remove_dir_all(&repo).unwrap();
 
     assert!(!out.status.success(), "{out:?}");
@@ -1679,6 +1679,12 @@ fn a_library_front_door_names_the_folder_when_no_exports_are_read() {
     assert!(error.contains(&repo_name), "{error}");
     assert!(error.contains("as a library"), "{error}");
     assert!(error.contains(&suggested_command), "{error}");
+    assert!(error.contains(&suggested_server), "{error}");
+    assert!(
+        error.contains("add `--inputs <requests.jsonl>` before `--`"),
+        "{error}"
+    );
+    assert!(!error.contains("--http <"), "{error}");
     assert!(
         error.contains("check that this folder is its root"),
         "{error}"
