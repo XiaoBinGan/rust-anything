@@ -88,7 +88,8 @@ paths in what you commit. CI runs it on every file.
   - `tests/doctor.rs`: `doctor --json` and its exit code.
   - `tests/report.rs`: what the plan says about units you cannot start with.
   - `tests/card.rs`: `report` (`card::report`) end to end on a built N-API crate.
-  - `tests/port_map.rs`: the port map, upstream changes and unreadable manifests.
+  - `tests/port_map.rs`: the port map, upstream changes, unreadable manifests and `--write` in a
+    folder with nothing to map.
   - `tests/overloads.rs`: Java, C# and Kotlin overloads kept in the original while the rest is
     bridged.
   - `tests/error_resolution.rs`: C# and PHP exception class resolution (qualified, nested,
@@ -136,7 +137,8 @@ paths in what you commit. CI runs it on every file.
   - `tests/go_shadow.rs`: the Go shadow wrapper running a port once per call.
   - `tests/held_out.rs`: fresh gate inputs and ports that only match their recordings.
   - `tests/json_output.rs`: the CLI's JSON schemas, metadata and errors.
-  - `tests/obligations.rs`: the obligation ledger built from the original's source.
+  - `tests/obligations.rs`: the obligation ledger built from the original's source, and
+    `--write` in a folder with nothing to list.
   - `tests/obligations_blocking.rs`: open obligations, attestations and waivers that control lift.
   - `tests/obligations_core_closure.rs`: import resolution, aliases and package closure.
   - `tests/obligations_core_packages.rs`: unclassified packages and linked source files.

@@ -172,6 +172,18 @@ fn python_error_paths_are_listed_with_the_class_method_name() {
 }
 
 #[test]
+fn python_reexported_class_has_one_obligation_at_its_definition() {
+    let ledger = obligations::ledger(&fixture("python"), None).unwrap();
+    let classes: Vec<_> = ledger
+        .obligations
+        .iter()
+        .filter(|o| o.family == Family::Export && o.name == "Stack")
+        .map(|o| o.id.as_str())
+        .collect();
+    assert_eq!(classes, ["export:src/textkit/stack.py#Stack"]);
+}
+
+#[test]
 fn a_language_without_detectors_is_unknown_not_empty() {
     for (name, lang) in [("go", Lang::Go), ("c", Lang::C)] {
         let ledger = obligations::ledger(&fixture(name), None).unwrap();
@@ -358,6 +370,101 @@ fn the_command_writes_the_file_and_refuses_write_with_json() {
         .unwrap();
     assert!(!both.status.success());
     std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
+fn write_refuses_a_folder_with_nothing_to_list() {
+    let base = scratch("nothing-to-list");
+    let folder = |name: &str, files: &[(&str, &str)]| {
+        let dir = base.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (path, text) in files {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        dir
+    };
+    let run = |dir: &Path, args: &[&str]| {
+        let out = Command::new(CLI)
+            .arg("obligations")
+            .arg(dir.file_name().unwrap())
+            .args(args)
+            .current_dir(&base)
+            .output()
+            .unwrap();
+        (out.status.code(), String::from_utf8(out.stderr).unwrap())
+    };
+
+    // Only a README: the write is refused before `rust/` exists, with or without `--evidence`.
+    let docs = folder("docs", &[("README.md", "# docs only\n")]);
+    for args in [&["--write"][..], &["--evidence", "--write"]] {
+        let (code, stderr) = run(&docs, args);
+        assert_eq!(code, Some(2), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "nothing to list under `docs`: {}; nothing was written",
+                rust_anything::analyze::NO_SOURCE
+            )),
+            "{args:?}: {stderr}"
+        );
+        assert!(!docs.join("rust").exists(), "{args:?}");
+    }
+    // A ledger written before stays as it was.
+    std::fs::create_dir_all(docs.join("rust")).unwrap();
+    std::fs::write(docs.join(obligations::LEDGER_FILE), "old\n").unwrap();
+    let (code, stderr) = run(&docs, &["--write"]);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("nothing was written; left the existing rust/OBLIGATIONS.json as it was"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(docs.join(obligations::LEDGER_FILE)).unwrap(),
+        "old\n"
+    );
+    // Printing the ledger is unchanged, and a language given by hand is taken at its word.
+    assert_eq!(run(&docs, &[]).0, Some(0));
+    let (code, stderr) = run(&docs, &["--write", "--lang", "python"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_ne!(
+        std::fs::read_to_string(docs.join(obligations::LEDGER_FILE)).unwrap(),
+        "old\n"
+    );
+
+    // No source either, but the language is declared, or something is listed: a command declared
+    // by hand (an obligation) or an entry with no extension (sites left open). All are written.
+    let lang = folder(
+        "lang",
+        &[
+            ("README.md", "# docs\n"),
+            ("rust/obligations-source.toml", "lang = \"python\"\n"),
+        ],
+    );
+    let declared = folder(
+        "declared",
+        &[
+            ("README.md", "# docs\n"),
+            ("rust/obligations-source.toml", "commands = [\"status\"]\n"),
+        ],
+    );
+    let entry = folder(
+        "entry",
+        &[
+            ("bin/tool", "#!/usr/bin/env node\nconsole.log(1);\n"),
+            ("rust/obligations-source.toml", "entry = [\"bin/tool\"]\n"),
+        ],
+    );
+    for dir in [&lang, &declared, &entry] {
+        let (code, stderr) = run(dir, &["--write"]);
+        assert_eq!(code, Some(0), "{}: {stderr}", dir.display());
+        assert!(
+            dir.join(obligations::LEDGER_FILE).is_file(),
+            "{}",
+            dir.display()
+        );
+    }
+    std::fs::remove_dir_all(&base).unwrap();
 }
 
 #[test]

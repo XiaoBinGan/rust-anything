@@ -249,6 +249,73 @@ fn map_refuses_a_file_instead_of_printing_an_empty_map() {
 }
 
 #[test]
+fn map_on_a_crate_folder_maps_its_repository() {
+    // A crate folder stands for its repository, as it does for `log` and `rules`: mapping the
+    // folder itself used to analyze the generated code, list the crate's Python wrapper as a
+    // unit not ported yet, and write the map inside the crate.
+    let repo = std::env::temp_dir().join(format!("ra-map-crate-folder-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(repo.join("pkg")).unwrap();
+    std::fs::write(
+        repo.join("pyproject.toml"),
+        "[project]\nname = \"t\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("pkg/__init__.py"), "").unwrap();
+    std::fs::write(
+        repo.join("pkg/one.py"),
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+    )
+    .unwrap();
+    let crate_dir = repo.join("rust/one");
+    bridge::bridge(&bridge::Options {
+        root: &repo,
+        unit: "pkg/one.py",
+        kind: None,
+        out: Some(crate_dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+
+    let map = port_map::map(&crate_dir, &[]).unwrap();
+    assert_eq!(map.root, std::fs::canonicalize(&repo).unwrap(), "{map:#?}");
+    assert_eq!(map.ports.len(), 1, "{map:#?}");
+    assert_eq!(map.ports[0].unit, "pkg/one.py");
+    assert_eq!(map.ports[0].crate_dir, "rust/one");
+    assert!(
+        map.not_ported
+            .iter()
+            .all(|u| !u.unit.starts_with("python/")),
+        "no `python/` unit of the crate itself: {:?}",
+        map.not_ported.iter().map(|u| &u.unit).collect::<Vec<_>>()
+    );
+    let md = port_map::markdown(&map);
+    assert!(md.contains("1 of 1 unit has a Rust port"), "{md}");
+    assert!(!md.contains("python/one_rs/"), "{md}");
+
+    let out = common::cli()
+        .args(["map", "--write"])
+        .arg(&crate_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "map --write on the crate folder: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(repo.join(port_map::MAP_FILE).is_file());
+    assert!(!crate_dir.join(port_map::MAP_FILE).exists());
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
 fn one_unit_bridged_twice_counts_as_one_unit() {
     let repo = std::env::temp_dir().join(format!("ra-map-twice-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&repo);
@@ -404,6 +471,74 @@ fn map_footer_includes_passed_root_and_omits_commit_hint_on_stdout() {
     );
 
     let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn map_write_refuses_a_folder_with_nothing_to_map() {
+    // A docs folder or a mistyped path used to get a `rust/PORT_MAP.md` holding only the
+    // "Nothing to map" line, and a `rust/` folder that looks like the start of a port.
+    let dir = std::env::temp_dir().join(format!("rust-anything-map-docs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("README.md"), "# docs only\n").unwrap();
+
+    let write = |dir: &Path| {
+        let out = common::cli()
+            .args(["map", "--write"])
+            .arg(dir)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let refusal = |tail: &str| {
+        format!(
+            "nothing to map under `{}`: {}; {tail}",
+            rust_anything::app::cli_path(&dir),
+            rust_anything::analyze::NO_SOURCE
+        )
+    };
+
+    let (code, stderr) = write(&dir);
+    let rust_dir = dir.join("rust").exists();
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains(&refusal(&format!("wrote no {}", port_map::MAP_FILE))),
+        "{stderr}"
+    );
+    assert!(
+        !rust_dir,
+        "map --write created rust/ in a folder with nothing to map"
+    );
+
+    // A map written before stays as it was, and the refusal says it is there.
+    std::fs::create_dir_all(dir.join("rust")).unwrap();
+    std::fs::write(dir.join(port_map::MAP_FILE), "old map\n").unwrap();
+    let (code, stderr) = write(&dir);
+    let kept = std::fs::read_to_string(dir.join(port_map::MAP_FILE)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains(&refusal(&format!(
+            "left the existing {} as it was",
+            port_map::MAP_FILE
+        ))),
+        "{stderr}"
+    );
+    assert_eq!(kept, "old map\n");
+
+    // No source but whole-app glue is something to map: it is written.
+    let glue = std::env::temp_dir().join(format!("rust-anything-map-glue-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&glue);
+    std::fs::create_dir_all(glue.join("rust/app/src/units")).unwrap();
+    std::fs::write(glue.join("rust/app/src/units/one.rs"), "pub fn one() {}\n").unwrap();
+    let (code, stderr) = write(&glue);
+    let written = glue.join(port_map::MAP_FILE).is_file();
+    let _ = std::fs::remove_dir_all(&glue);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(written, "map --write wrote no map for a folder with glue");
 }
 
 #[test]
