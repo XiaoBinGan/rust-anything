@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `app shadow --keep` names the repository in the `app record` command it prints for the kept
+  requests. Before, it printed `app record --inputs <file>`, which reads `.`, so run from any
+  folder but the repository root it was refused with "give the command that runs the original
+  after `--`" (#1702 by @XiaoBinGan).
 - PowerShell: `[System.Console]::` counts as printing, like `[Console]::`, so `bridge` keeps a
   function that writes through the full type name in PowerShell (#1694 by @XiaoBinGan).
 - PowerShell: `[System.Environment]::`, `$PID`, `[System.IO.Path]::GetTempPath(`,
