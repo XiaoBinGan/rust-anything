@@ -489,8 +489,8 @@ enum Cmd {
     /// a tiny built-in original in a scratch folder, and require `diff` or `gate` to refuse
     /// each one and to pass one correct port. Prints each planted bug and whether it was caught.
     Selftest {
-        /// Languages to test; every one whose toolchain is on PATH when omitted.
-        #[arg(long, value_enum)]
+        /// Languages to test: ts or python; any other language is listed as not run.
+        #[arg(long, value_enum, hide_possible_values = true)]
         lang: Vec<rust_anything::lang::Lang>,
         /// Leave the scratch folder in place and print where it is.
         #[arg(long)]
@@ -569,7 +569,7 @@ enum Cmd {
     /// diff, its last switch from the audit log, the whole app's glue, and which recordings the
     /// original changed past since they were made. Commit the map (`--write`) to see upstream changes in it.
     Map {
-        /// Repository root.
+        /// Repository root, or a crate folder made by `bridge`.
         #[arg(default_value = ".")]
         repo: PathBuf,
         /// Also look for crates in this folder (crates kept outside the repository).
@@ -615,7 +615,8 @@ enum Cmd {
         /// the ledger), an expected output file with a `...` line that matches any number of
         /// lines or that cannot be opened, and an entry of rust/obligations-fallbacks.jsonl that no
         /// recorded case, no registry entry and no waiver covers. It is an error when rust/obligations-bindings.toml or
-        /// rust/obligations-decisions.toml is invalid. With `--json` it prints the standing
+        /// rust/obligations-decisions.toml is invalid, and when the folder has no source of a
+        /// supported language, nothing listed and no recorded case. With `--json` it prints the standing
         /// (schema `rust-anything/standing@1`).
         #[arg(long, conflicts_with_all = ["write", "evidence"])]
         check: bool,
@@ -728,7 +729,9 @@ enum ObligationsCmd {
     /// rust/DECISIONS.md and an entry in rust/obligations-decisions.toml. An item is an exact id
     /// or a pattern with `*`, expanded now into the ids that block today. It refuses (and writes
     /// nothing) an item that is not blocking, that is already waived, or that names a file that
-    /// could not be opened, and a reason that is empty or on several lines.
+    /// could not be opened, and a reason that is empty or on several lines. A folder with no
+    /// source of a supported language, nothing listed and no recorded case is refused the same
+    /// way.
     Waive {
         /// Obligation ids (`export:src/a.ts#f`) or patterns with `*` (`export:src/*`).
         #[arg(required = true)]
@@ -743,7 +746,8 @@ enum ObligationsCmd {
     /// Attest families the ledger cannot prove complete, with the reason: it writes an ADR and an
     /// entry that holds the state and a fingerprint of the family, so it stops holding when the
     /// ledger of that family changes. It refuses a family that is complete, one already attested
-    /// with the current ledger, and an empty reason.
+    /// with the current ledger, and an empty reason; and, without writing anything, a folder with
+    /// no source of a supported language, nothing listed and no recorded case.
     Attest {
         /// Families: export, command, flag, route, env or error-path.
         #[arg(required = true)]
@@ -941,7 +945,7 @@ enum AppCmd {
         /// PORT and `{port}`.
         #[arg(long)]
         port: Option<u16>,
-        /// Replay only this case, by the name the report gives it (a library: only this unit).
+        /// Replay this case (a library: only this unit). HTTP flow cases include all earlier cases.
         /// The fast, repeatable loop for fixing one mismatch.
         #[arg(long)]
         case: Option<String>,
@@ -1274,8 +1278,10 @@ fn version_json() -> String {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() == 2
-        && args.contains(&"--version".to_string())
-        && args.contains(&"--json".to_string())
+        && args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "--version" | "-V"))
+        && args.iter().any(|arg| arg == "--json")
     {
         println!("{}", version_json());
         return ExitCode::SUCCESS;
@@ -1367,6 +1373,9 @@ fn run() -> Result<ExitCode> {
             {
                 anyhow::bail!("no folder {}", root.display());
             }
+            // A crate folder made by `bridge` stands for its repository, as `analyze` plans it:
+            // the title and `--whole-app` describe the folder the plan is about, not the crate.
+            let root = rust_anything::rules::repo_of(&root);
             let mut report = analyze::analyze_opts(&root, lang)
                 .with_context(|| format!("analyzing {}", root.display()))?;
             if whole_app {
@@ -2405,14 +2414,7 @@ fn run() -> Result<ExitCode> {
             if json {
                 say!("{}", serde_json::to_string_pretty(&map)?);
             } else if write {
-                let path = map.root.join(rust_anything::port_map::MAP_FILE);
-                if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                std::fs::write(
-                    &path,
-                    rust_anything::port_map::markdown_with(&map, &repo, true),
-                )?;
+                let path = rust_anything::port_map::write(&map, &repo)?;
                 say!("Wrote {}", path.display());
             } else {
                 say_raw!(
@@ -2509,7 +2511,8 @@ fn run() -> Result<ExitCode> {
                         "`--check` reads the language from {file}, as `app lift` does: write \
                          `lang = \"{name}\"` there (and `entry = [\"path/to/script\"]` for an \
                          executable that is ignored or has no extension), then run \
-                         `rust-anything obligations --check` again",
+                         `rust-anything obligations {repo} --check` again",
+                        repo = rust_anything::app::cli_path(&repo),
                         file = rust_anything::obligations::source::SOURCE_FILE,
                         name = clap::ValueEnum::to_possible_value(&lang)
                             .map(|v| v.get_name().to_string())
@@ -2517,13 +2520,13 @@ fn run() -> Result<ExitCode> {
                     );
                 }
             }
-            let standing = rust_anything::obligations::standing::standing(&repo)?;
+            let standing = rust_anything::obligations::standing::check(&repo)?;
             if json {
                 say!("{}", serde_json::to_string_pretty(&standing)?);
             } else {
                 say_raw!(
                     "{}",
-                    rust_anything::obligations::standing::standing_text(&standing)
+                    rust_anything::obligations::standing::standing_text(&standing, &repo)
                 );
             }
             if standing.blocks() {
@@ -2891,11 +2894,7 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                     .as_ref()
                     .filter(|_| !outcome.mismatches.is_empty())
                 {
-                    say!(
-                        "Kept: {} (`rust-anything app record --inputs {}` makes them cases)",
-                        inputs.display(),
-                        rust_anything::app::cli_path(inputs)
-                    );
+                    say!("{}", shadow_kept_hint(&repo, inputs));
                 }
             }
             if !outcome.mismatches.is_empty() {
@@ -3167,6 +3166,18 @@ fn absolute(arg: &str) -> Result<PathBuf, String> {
     std::path::absolute(arg).map_err(|e| e.to_string())
 }
 
+/// The `--inputs` hint after `app shadow --keep`: the file, and the repository it was kept in.
+/// `app record` reads `.` when no folder is given, so `app shadow <repo>` run from anywhere but
+/// the repository root printed a command that could not be run there.
+fn shadow_kept_hint(repo: &std::path::Path, inputs: &std::path::Path) -> String {
+    format!(
+        "Kept: {} (`rust-anything app record {} --inputs {}` makes them cases)",
+        inputs.display(),
+        rust_anything::app::cli_path(repo),
+        rust_anything::app::cli_path(inputs)
+    )
+}
+
 fn rules_empty_hint(root: &std::path::Path, file: &std::path::Path) -> String {
     format!(
         "No port rules yet in {}. Add one with `rust-anything rules{} --add \"...\"`.",
@@ -3179,7 +3190,7 @@ fn rules_empty_hint(root: &std::path::Path, file: &std::path::Path) -> String {
 mod tests {
     use super::{
         bench_summary_lines, diff_group_lines, error_code, fuzz_mismatch_lines, group_lines,
-        recorded_summary, rules_empty_hint,
+        recorded_summary, rules_empty_hint, shadow_kept_hint,
     };
     use rust_anything::harness::{BenchRow, DiffOutcome, verdict};
     use rust_anything::lang::Lang;
@@ -3279,6 +3290,18 @@ mod tests {
                 "Timed as callers call it, crossing included. Overall 2.0x faster (geometric mean); 1 of 1 function at least 1.1x faster.".to_string(),
                 "Ship it: every function is faster in Rust, call included.".to_string(),
             ]
+        );
+
+        // A slower port reads "Nx slower" in the overall line too, never a speedup below 1:
+        // the wording the Bench page quotes.
+        let slow = vec![bench_row("double", 0.5, false)];
+        let v_slow = verdict(&slow, Lang::Ts, cd);
+        let joined_slow = bench_summary_lines(&slow, &v_slow, cd).join("\n");
+        assert!(
+            joined_slow.contains(
+                "Overall 2.0x slower (geometric mean); 0 of 1 function at least 1.1x faster."
+            ),
+            "{joined_slow}"
         );
 
         let mixed = vec![
@@ -3408,6 +3431,28 @@ mod tests {
             format!(
                 "No port rules yet in my repo/rust/RULES.md. Add one with `rust-anything rules {quoted} --add \"...\"`."
             )
+        );
+    }
+
+    #[test]
+    fn the_kept_inputs_hint_names_the_repository_the_cases_go_into() {
+        // `app shadow <repo> --keep` printed `app record --inputs <file>`: `app record` reads `.`
+        // when no folder is given, so from any folder but the repository root the command failed
+        // with "give the command that runs the original after `--`".
+        assert_eq!(
+            shadow_kept_hint(
+                Path::new("/tmp/sh/repo"),
+                Path::new("/tmp/sh/repo/rust/app-cases/shadow/inputs.jsonl")
+            ),
+            "Kept: /tmp/sh/repo/rust/app-cases/shadow/inputs.jsonl (`rust-anything app record /tmp/sh/repo --inputs /tmp/sh/repo/rust/app-cases/shadow/inputs.jsonl` makes them cases)"
+        );
+        // Recorded in the folder itself: `.`, spelled the way the rest of the hints spell it.
+        assert_eq!(
+            shadow_kept_hint(
+                Path::new("."),
+                Path::new("./rust/app-cases/shadow/inputs.jsonl")
+            ),
+            "Kept: ./rust/app-cases/shadow/inputs.jsonl (`rust-anything app record . --inputs ./rust/app-cases/shadow/inputs.jsonl` makes them cases)"
         );
     }
 
