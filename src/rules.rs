@@ -305,7 +305,8 @@ mod tests {
         // No JSON at all: nothing left to read.
         write("{ not json\n");
         let garbage = repo_of(&crate_dir);
-        let expected = std::fs::canonicalize(&repo).unwrap();
+        use crate::walk::Canonical as _;
+        let expected = repo.canonical().unwrap();
         std::fs::remove_dir_all(&repo).unwrap();
         assert_eq!(named, expected);
         assert_eq!(missing, crate_dir);

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `map`, `rules` and `log` given a crate folder whose `rust-anything.json` no longer loads (a hand
+  edit that drops a required field) still use the repository its `root` names, as they do for a
+  manifest that loads. Before, `map` mapped the generated crate, listed its `index.cjs` wrapper as
+  a unit not ported yet, and `--write` put a `rust/PORT_MAP.md` inside the crate (#1743 by
+  @XiaoBinGan).
 - The Port page no longer tells Java ports to use the generated `src/utf16.rs`: only a TS/JS unit
   with string offsets gets one, and a Java port indexes through `encode_utf16()`. A test checks
   that a Java crate gets no `src/utf16.rs` (#1660, #1706 by @iyazici00).
