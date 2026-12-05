@@ -2743,6 +2743,25 @@ fn custom_normalizer(spec: &str) -> Result<Option<(&str, &str)>> {
     Ok(Some((name, pattern)))
 }
 
+/// The refusal when `record` has no command that runs the original: `--` was not given and the
+/// recording holds none of its own. It names the file that holds no `run`, and spells the command
+/// with the folder it was asked to record. The sentence it replaces read as "you left out `--`"
+/// even for a folder that holds no recording, its `.` recorded into the folder `app record <repo>`
+/// was run from instead of the one named, and a config with an empty `run` (what `rust-anything
+/// new` writes) ended at "empty command" with no folder in it (review of #1702).
+fn no_recorded_command(repo: &Path, saved: Option<&Config>) -> String {
+    let dir = cases_dir(repo);
+    let why = match saved {
+        Some(_) => format!("{} holds no `run`", dir.join(CONFIG_FILE).display()),
+        None => format!("no {CONFIG_FILE} in {}", dir.display()),
+    };
+    format!(
+        "{why}: this folder has no command that runs the original, so give it after `--`, e.g. \
+         `rust-anything app record {} -- python3 cli.py`",
+        cli_path(repo)
+    )
+}
+
 pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     check_timeout(opts.timeout_secs)?;
     for n in opts.normalize {
@@ -2754,12 +2773,14 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     let previous_skips = crate::lift::previous_cases_test_skips(&repo, existing.as_ref());
     let run = if !opts.run.is_empty() {
         opts.run.to_vec()
-    } else if let Some(c) = &existing {
-        c.run.clone()
+    } else if let Some(run) = existing
+        .as_ref()
+        .map(|c| &c.run)
+        .filter(|run| !run.is_empty())
+    {
+        run.clone()
     } else {
-        bail!(
-            "give the command that runs the original after `--`, e.g. `rust-anything app record . -- python3 cli.py`"
-        );
+        bail!("{}", no_recorded_command(&repo, existing.as_ref()));
     };
     let mut normalize = existing
         .as_ref()
@@ -3122,7 +3143,15 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     let previous_snapshot = snapshot.commit().with_context(|| {
         format!("{CONFIG_FILE} is published, but the fresh-file snapshot is not")
     })?;
-    meta.save(&dir).with_context(|| {
+    // The swap handed the previous snapshot back instead of removing it, so the publish drops it
+    // as soon as the new one is in place: no later step puts it back (issue #1118 did not make the
+    // three publishes one), and returning on the metadata write would leave `files.old` in the
+    // cases folder beside the published snapshot, where nothing reads it and no message names it.
+    let metadata = meta.save(&dir);
+    if let Some(previous) = previous_snapshot {
+        let _ = std::fs::remove_dir_all(previous);
+    }
+    metadata.with_context(|| {
         // With no fresh files there is no snapshot to publish, so the message must not claim one
         // (review of #1290).
         if staged_snapshot {
@@ -3131,11 +3160,6 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
             format!("{CONFIG_FILE} is published, but the CLI metadata is not")
         }
     })?;
-    // The swap handed the previous snapshot back instead of removing it, so the publish drops it
-    // once every step has succeeded.
-    if let Some(previous) = previous_snapshot {
-        let _ = std::fs::remove_dir_all(previous);
-    }
     check_recording_complete(dropped, outcome.trycmd_test.as_deref())?;
     if config.fresh.is_empty() {
         let fresh_dir = dir.join(FRESH_DIR);
@@ -4811,6 +4835,48 @@ mod tests {
         assert!(
             missing_config.ends_with("or pass --build"),
             "{missing_config}"
+        );
+    }
+
+    #[test]
+    fn a_record_without_a_command_names_the_file_that_holds_none() {
+        // `app record <repo>` in a folder with no recording was refused with one fixed sentence,
+        // "give the command that runs the original after `--`, e.g. `app record . -- ...`". The
+        // reason the folder gave no command was that it holds no `rust/app-cases`, so the refusal
+        // said "argument missing" for a missing file; and the `.` it printed made the example
+        // record into the folder it was run from instead of the one it was given.
+        assert_eq!(
+            no_recorded_command(Path::new("."), None),
+            "no rust-anything.json in ./rust/app-cases: this folder has no command that runs the \
+             original, so give it after `--`, e.g. `rust-anything app record . -- python3 cli.py`"
+        );
+        assert_eq!(
+            no_recorded_command(Path::new("apps/one"), None),
+            "no rust-anything.json in apps/one/rust/app-cases: this folder has no command that \
+             runs the original, so give it after `--`, e.g. `rust-anything app record apps/one -- \
+             python3 cli.py`"
+        );
+        // The folder is quoted the way a shell needs it, so the example runs as printed.
+        let two_apps = if cfg!(windows) && std::env::var_os("MSYSTEM").is_none() {
+            "\"/tmp/two apps\""
+        } else {
+            "'/tmp/two apps'"
+        };
+        assert_eq!(
+            no_recorded_command(Path::new("/tmp/two apps"), None),
+            format!(
+                "no rust-anything.json in /tmp/two apps/rust/app-cases: this folder has no command \
+                 that runs the original, so give it after `--`, e.g. `rust-anything app record \
+                 {two_apps} -- python3 cli.py`"
+            )
+        );
+        // A recording whose `run` is empty (what `rust-anything new` writes) is the other state
+        // that gave `record` no command: it used to end at "empty command", with no folder in it.
+        assert_eq!(
+            no_recorded_command(Path::new("apps/two"), Some(&Config::new("app"))),
+            "apps/two/rust/app-cases/rust-anything.json holds no `run`: this folder has no command \
+             that runs the original, so give it after `--`, e.g. `rust-anything app record \
+             apps/two -- python3 cli.py`"
         );
     }
 
