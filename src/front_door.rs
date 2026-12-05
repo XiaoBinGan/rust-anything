@@ -1057,11 +1057,12 @@ fn library_front_door(
     ensure!(
         !state.api.is_empty(),
         "read {} as a library and found no exported function or class. \
-         For a CLI, first run `rust-anything app record {} -- <command>`. \
-         For a server, add `--http <requests.jsonl>` before `--`. \
+         For a CLI, first run `rust-anything app record {repo} -- <command>`. \
+         For a server, first run `rust-anything app record {repo} --http -- <command>`; add \
+         `--inputs <requests.jsonl>` before `--` for requests its docs do not show. \
          For a library, check that this folder is its root.",
         repo.display(),
-        app::cli_path(repo)
+        repo = app::cli_path(repo)
     );
     let files: Vec<(&str, String)> = vec![
         ("Cargo.toml", crate::library::cargo_toml(&package, &name)),
