@@ -1482,33 +1482,47 @@ fn squeeze_static_members(s: &str) -> String {
 /// a literal is dropped, never the one in `$a[$System.x]`, and `[System.ConsoleColor]` stays
 /// another type, so a look-alike member is not a print.
 fn squeeze_type_literals(s: &str) -> String {
-    // A `[` that follows a variable, a name or a closing bracket is an index (`$a[0]`,
-    // `$h[$k]`), not a type: its whitespace separates commands and must stay (review of #1694).
-    let index_position = |before: Option<char>| {
-        before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | ')' | ']' | '}'))
-    };
+    // Only `[Name]`, `[System.Name]` and the spaced spellings of those are type literals. Anything
+    // else between brackets is an index (`$a[0]`, `$a[$(...)]`) or an attribute argument
+    // (`[ValidateScript(...)]`), where the whitespace separates commands and has to stay (review of
+    // #1694).
     let mut out = String::with_capacity(s.len());
-    let mut depth = 0usize;
-    let mut previous: Option<char> = None;
-    for c in s.chars() {
-        match c {
-            '[' => {
-                let type_literal = !index_position(previous);
-                depth = if type_literal { depth + 1 } else { 0 };
-                out.push(c);
-            }
-            ']' => {
-                depth = depth.saturating_sub(1);
-                out.push(c);
-            }
-            c if depth > 0 && c.is_whitespace() => {}
-            c => out.push(c),
+    let mut rest = s;
+    while let Some(at) = rest.find('[') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let Some(close) = after.find(']') else {
+            out.push('[');
+            rest = after;
+            continue;
+        };
+        let inner = &after[..close];
+        let name = inner.trim();
+        let literal = !name.is_empty()
+            && !name.contains(['(', '$', ']', '['])
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | ' '));
+        if literal {
+            // `[System. Console]` is the same type: the space after the dot goes too.
+            let lowered: String = name
+                .chars()
+                .filter(|c| c != &' ')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            let shortened = lowered.strip_prefix("system.").unwrap_or(&lowered);
+            out.push('[');
+            out.push_str(shortened);
+            out.push(']');
+        } else {
+            out.push('[');
+            out.push_str(inner);
+            out.push(']');
         }
-        if !c.is_whitespace() {
-            previous = Some(c);
-        }
+        rest = &after[close + 1..];
     }
-    out.replace("[system.", "[")
+    out.push_str(rest);
+    out
 }
 
 pub fn function_reason(lang: Lang, params: &[&str], code: &str) -> Option<String> {
@@ -2155,17 +2169,29 @@ mod tests {
                 reason(Lang::Powershell, &[], code)
             );
         }
-        // A type literal still squeezes, so the full spelling keeps matching.
+        // A type literal still squeezes wherever it sits, a statement boundary included, and an
+        // attribute argument is not a type literal (reviews of #1694).
+        for code in [
+            "function F { [ System.Console ]::WriteLine(1); 2 }",
+            "function F { 0\n[ System.Console ]::WriteLine(1)\n2 }",
+            "function F { [System. Console]::WriteLine(1); 2 }",
+        ] {
+            assert!(
+                reason(Lang::Powershell, &[], code).is_some_and(|r| r.contains("prints")),
+                "expected a print: {code:?} gave {:?}",
+                reason(Lang::Powershell, &[], code)
+            );
+        }
+        // `[ValidateScript(...)]` holds a script block, whose commands keep their whitespace.
+        let attribute = "function F { param([ValidateScript( { $_ -gt 0 } )]$n)\n  $n\n}";
         assert!(
-            reason(
-                Lang::Powershell,
-                &[],
-                "function F { [ System.Console ]::WriteLine(1); 2 }"
-            )
-            .is_some_and(|r| r.contains("prints"))
+            reason(Lang::Powershell, &[], attribute).is_none(),
+            "an attribute is not a type literal: {:?}",
+            reason(Lang::Powershell, &[], attribute)
         );
     }
 
+    #[test]
     fn powershell_prints_through_a_type_literal_named_in_full() {
         // `[System.Console]::WriteLine(1)` and `[Console]::WriteLine(1)` are the same call, and
         // PowerShell accepts spaces inside the brackets; `record` sees neither, so each one keeps
