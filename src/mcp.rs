@@ -626,7 +626,15 @@ const FAILURES: &[FailureKind] = &[
     FailureKind {
         code: "no_recording",
         retryable: false,
-        matches: |t| t.contains("no recorded cases"),
+        // The sentence in front of the hint differs per site and the hint does not: `bench`, `diff`
+        // and `enable --partial` say "no cases.jsonl in ... (run `rust-anything record` first)"
+        // while the rest say "no recorded cases", and this rule listed only the second, so MCP
+        // `diff` on a crate that has a manifest and no recording answered `failed` with no next
+        // step where the CLI has said `not_recorded` all along. Matching the hint covers every site
+        // that writes it, the three above included.
+        matches: |t| {
+            t.contains("no recorded cases") || t.contains("run `rust-anything record` first")
+        },
         next: Some("rust-anything record {path}"),
         next_for_repo: None,
     },
@@ -789,18 +797,18 @@ impl ToolMeta {
 /// code, test commands, cargo, the built port or formatters are open-world; app_lift, enable,
 /// disable and go rewrite files the user wrote (enable puts a block in the original sources,
 /// go enables), so a client that approves non-destructive tools by itself still asks.
+///
+/// "Runs cargo, the built port or formatters" is the test, not the tool's kind: `bridge` and
+/// `refresh` format what they write with `rustfmt`, and with `gofmt` when the crate has a Go
+/// module, and `enable` builds with cargo and loads the built module before it edits a source
+/// file (the `shadow` gofmt, `build`'s cargo and `diff`'s port are open-world for the same
+/// reasons), so a client that approves non-destructive tools by itself asks for these three too.
 const TOOL_META: &[ToolMeta] = &[
     meta("analyze", "Analyze repository", [true, false, true, false]),
-    meta(
-        "bridge",
-        "Scaffold unit crate",
-        [false, false, false, false],
-    ),
-    meta(
-        "refresh",
-        "Regenerate bindings",
-        [false, false, true, false],
-    ),
+    meta("bridge", "Scaffold unit crate", [false, false, false, true])
+        .note("Runs rustfmt and gofmt on the generated code"),
+    meta("refresh", "Regenerate bindings", [false, false, true, true])
+        .note("Runs rustfmt and gofmt on the generated code"),
     meta(
         "record",
         "Record original behavior",
@@ -819,7 +827,8 @@ const TOOL_META: &[ToolMeta] = &[
         "Port the hot path end to end",
         [false, true, false, true],
     ),
-    meta("enable", "Switch a unit on", [false, true, true, false]),
+    meta("enable", "Switch a unit on", [false, true, true, true])
+        .note("Runs cargo and the built module"),
     meta("disable", "Switch a unit off", [false, true, true, false]),
     meta("report", "Write a report card", [false, false, true, true]),
     meta("bench", "Benchmark port", [false, false, true, true]),
@@ -1011,7 +1020,7 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "go",
-            "description": "The hot-path loop in one call: profile the workload, pick the top portable function (the outermost loop; batched where profile says so), bridge it into `rust/<function>-rs`, record generated cases plus the calls the workload makes, write TASK.md, hand the port to `agent` (claude, codex, or a command reading the prompt on stdin), then build, diff and gate, and switch the unit on with `enable` only when every case matches, gate passes and `bench` shows it is not slower as its callers call it. Without `agent` it stops at `waiting_for_port`: port src/port.rs as TASK.md says and call go again; finished steps are kept. Returns the stage (waiting_for_port, thin, mismatch, gate_failed, slower, on, passed), where `thin` means too few recorded cases to trust a port against and cases accepted through known-diffs.jsonl stop it at gate_failed;, the speedup, the pick, the steps and what to do next. TASK.md includes the repository's port rules (`rules`).",
+            "description": "The hot-path loop in one call: profile the workload, pick the top portable function (the outermost loop; batched where profile says so), bridge it into `rust/<function>-rs`, record generated cases plus the calls the workload makes, write TASK.md, hand the port to `agent` (claude, codex, or a command reading the prompt on stdin), then build, diff and gate, and switch the unit on with `enable` only when every case matches, gate passes and `bench` shows it is not slower as its callers call it. Without `agent` it stops at `waiting_for_port`: port src/port.rs as TASK.md says and call go again; finished steps are kept. Returns the stage (waiting_for_port, thin, mismatch, gate_failed, slower, on, passed): `thin` means too few recorded cases to trust a port against; cases accepted through known-diffs.jsonl stop it at `gate_failed`; `slower` means it matches but `bench` times it slower than the original as its callers call it, so it stays off; `on` means everything passed and the unit is switched on; `passed` means everything passed but this language is switched with the shadow module instead. Also returns the speedup, the pick, the steps and what to do next. TASK.md includes the repository's port rules (`rules`).",
             "inputSchema": { "type": "object", "properties": {
                 "root": { "type": "string", "description": "Repository root." },
                 "command": { "type": "array", "items": { "type": "string" }, "description": "The workload, run in root: [\"python3\", \"app.py\"]." },
@@ -1717,22 +1726,25 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                     .transpose()?,
             };
             let redact = opt_bool(args, "redact")?.unwrap_or(false);
-            let mut d = match profile_arg(args)? {
-                Profile::Host => {
-                    if !args["device"].is_null() || !args["jni_libs"].is_null() {
-                        anyhow::bail!("`device` and `jni_libs` need profile `android`");
-                    }
-                    harness::diff(&opts)?
-                }
-                Profile::Android => {
-                    let device = opt_string(args, "device")?;
-                    let jni_libs = opt_string(args, "jni_libs")?;
-                    harness::diff_android(
-                        &opts,
-                        device.as_deref(),
-                        jni_libs.as_deref().map(Path::new),
-                    )?
-                }
+            let profile = profile_arg(args)?;
+            // The profile's arguments before the folder is read: a value of the wrong type is an
+            // argument error whatever the folder holds.
+            let device = opt_string(args, "device")?;
+            let jni_libs = opt_string(args, "jni_libs")?;
+            if profile == Profile::Host && (device.is_some() || jni_libs.is_some()) {
+                anyhow::bail!("`device` and `jni_libs` need profile `android`");
+            }
+            // Before the harness, which would otherwise say "run record first" for a crate that is
+            // not there: the CLI's `diff` loads the manifest first for exactly this reason, and
+            // `bench`, `report` and `refresh` reach the same decision through their own load.
+            crate::bridge::Manifest::load(&crate_dir)?;
+            let mut d = match profile {
+                Profile::Host => harness::diff(&opts)?,
+                Profile::Android => harness::diff_android(
+                    &opts,
+                    device.as_deref(),
+                    jni_libs.as_deref().map(Path::new),
+                )?,
             };
             if redact {
                 crate::mismatch::redact_diff(&mut d);
@@ -2924,8 +2936,11 @@ mod tests {
     fn open_world_notes_name_what_runs() {
         let list = tools();
         for (name, expected) in [
+            ("bridge", "Runs rustfmt and gofmt on the generated code"),
             ("build", "Runs cargo"),
             ("diff", "Runs the built port against recorded cases"),
+            ("enable", "Runs cargo and the built module"),
+            ("refresh", "Runs rustfmt and gofmt on the generated code"),
             ("shadow", "Runs gofmt for generated Go modules"),
             (
                 "spec_check",
@@ -2944,7 +2959,7 @@ mod tests {
             if tool["annotations"]["openWorldHint"] == true
                 && !matches!(
                     tool["name"].as_str().unwrap(),
-                    "build" | "diff" | "shadow" | "spec_check"
+                    "bridge" | "build" | "diff" | "enable" | "refresh" | "shadow" | "spec_check"
                 )
             {
                 assert_eq!(
@@ -2954,6 +2969,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The three tools that start a program without `build`, `diff` or `shadow` in their name:
+    /// `bridge` and `refresh` format what they write (`format_rust` and `format_wrapper` in
+    /// `bridge.rs`, which is the `gofmt` the `shadow` note already declares), and `enable` builds
+    /// with cargo and loads the built module before it touches a source file (`harness::build` and
+    /// `enable::probe`). A client that approves non-destructive tools by itself reads the hint, so
+    /// the hint has to say it.
+    #[test]
+    fn the_tools_that_run_a_program_say_they_do() {
+        let list = tools();
+        let by_name = |n: &str| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == n)
+                .unwrap()["annotations"]
+                .clone()
+        };
+        for name in ["bridge", "refresh"] {
+            assert_eq!(
+                by_name(name)["openWorldHint"],
+                true,
+                "{name} writes the crate through rustfmt and `gofmt -w`"
+            );
+            assert_eq!(
+                by_name(name)["openWorldNote"],
+                "Runs rustfmt and gofmt on the generated code",
+                "{name}"
+            );
+            assert_eq!(
+                by_name(name)["destructiveHint"],
+                false,
+                "{name} only writes the crate it just made"
+            );
+        }
+        assert_eq!(
+            by_name("enable")["openWorldHint"],
+            true,
+            "enable runs cargo and loads the built module"
+        );
+        assert_eq!(
+            by_name("enable")["openWorldNote"],
+            "Runs cargo and the built module",
+            "enable"
+        );
+        // The one that runs nothing keeps saying so.
+        assert_eq!(by_name("disable")["openWorldHint"], false, "disable");
     }
 
     #[test]
@@ -3286,6 +3349,14 @@ mod tests {
                 false,
                 Some("rust-anything record rust/slug"),
             ),
+            // `bench`, `diff` and `enable --partial` name `cases.jsonl` instead of saying "no
+            // recorded cases", which is the same condition and the same next step.
+            (
+                "no cases.jsonl in rust/slug (run `rust-anything record` first)",
+                "no_recording",
+                false,
+                Some("rust-anything record rust/slug"),
+            ),
             (
                 "no cases in rust/app-cases: run `rust-anything app record` first",
                 "no_recording",
@@ -3482,6 +3553,54 @@ mod tests {
         );
         assert_eq!(empty["code"], "not_bridged", "{empty}");
         assert_eq!(empty["retryable"], false, "{empty}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_crate_with_nothing_recorded_is_told_to_record_through_mcp_too() {
+        // `error_code` in main.rs names "no cases.jsonl in <crate> (run `rust-anything record`
+        // first)" `not_recorded`, and the MCP classifier knew only the "no recorded cases" wording
+        // of the same condition, so `diff` answered `failed` with no next step. A crate the bridge
+        // never made keeps saying `not_bridged`: `diff` loads the manifest first, as the CLI does.
+        let dir = std::env::temp_dir().join(format!("ra-mcp-unrecorded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = r#"{"schema": "rust-anything/bridge@1", "root": ".", "unit": "src/x.ts", "kind": "napi", "crate_name": "x-rs", "exports": []}"#;
+        std::fs::write(dir.join(bridge::MANIFEST), manifest).unwrap();
+        let call = |tool: &str, path: &Path| {
+            handle(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": tool, "arguments": { "crate": path } },
+            }))
+            .unwrap()["result"]["structuredContent"]
+                .clone()
+        };
+
+        let unrecorded = call("diff", &dir);
+        assert_eq!(
+            unrecorded["message"],
+            format!(
+                "no cases.jsonl in {} (run `rust-anything record` first)",
+                dir.display()
+            )
+        );
+        assert_eq!(unrecorded["code"], "no_recording", "{unrecorded}");
+        assert_eq!(unrecorded["retryable"], false, "{unrecorded}");
+        let next = unrecorded["next"].as_str().unwrap_or_default();
+        assert!(next.starts_with("rust-anything record "), "{unrecorded}");
+        assert!(next.contains(&dir.display().to_string()), "{unrecorded}");
+
+        let missing = dir.join("not-bridged");
+        let gone = call("diff", &missing);
+        assert_eq!(
+            gone["message"],
+            format!(
+                "no folder {} (run `rust-anything bridge` first)",
+                missing.display()
+            )
+        );
+        assert_eq!(gone["code"], "not_bridged", "{gone}");
+        assert_eq!(gone["next"], "rust-anything bridge <root> <unit>", "{gone}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
