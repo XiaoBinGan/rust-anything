@@ -104,6 +104,14 @@ fn prints(lang: Lang) -> &'static [&'static str] {
             "vfprintf(",
             "fwrite(",
             "perror(",
+            "wprintf(",
+            "fwprintf(",
+            "vwprintf(",
+            "vfwprintf(",
+            "putwchar(",
+            "putwc(",
+            "fputwc(",
+            "fputws(",
         ],
         Lang::Go => &[
             "fmt.Print",
@@ -132,7 +140,9 @@ fn prints(lang: Lang) -> &'static [&'static str] {
         ],
         Lang::Csharp => &[
             "Console.Write",
+            "Console.Out.",
             "Console.Error",
+            "Console.OpenStandardOutput(",
             "Debug.Write",
             "Trace.Write",
         ],
@@ -189,6 +199,12 @@ fn environment(lang: Lang) -> &'static [&'static str] {
             "getpass.getuser(",
             "tempfile.gettempdir(",
             "socket.gethostname(",
+            "os.getlogin(",
+            "os.getuid(",
+            "os.getgid(",
+            "os.cpu_count(",
+            "multiprocessing.cpu_count(",
+            "platform.node(",
         ],
         Lang::Go => &[
             "os.Getenv(",
@@ -207,6 +223,10 @@ fn environment(lang: Lang) -> &'static [&'static str] {
             "os.Getppid(",
             "os.Getuid(",
             "os.Getgid(",
+            "user.Current(",
+            "user.LookupId(",
+            "runtime.NumCPU(",
+            "runtime.GOMAXPROCS(",
         ],
         Lang::Java | Lang::Kotlin => &[
             "System.getenv(",
@@ -217,6 +237,8 @@ fn environment(lang: Lang) -> &'static [&'static str] {
             "TimeZone.getDefault(",
             "ZoneId.systemDefault(",
             "Charset.defaultCharset(",
+            "Runtime.getRuntime(",
+            "ProcessHandle.current(",
         ],
         Lang::Ruby => &[
             "ENV[",
@@ -246,6 +268,16 @@ fn environment(lang: Lang) -> &'static [&'static str] {
             "getmyuid(",
             "get_current_user(",
             "php_uname(",
+            "realpath(",
+            "posix_getpid(",
+            "posix_getppid(",
+            "posix_getuid(",
+            "posix_geteuid(",
+            "posix_getgid(",
+            "posix_getlogin(",
+            "posix_uname(",
+            "getmygid(",
+            "date_default_timezone_get(",
         ],
         Lang::Csharp => &[
             "Environment.GetEnvironmentVariable",
@@ -261,6 +293,11 @@ fn environment(lang: Lang) -> &'static [&'static str] {
             "Environment.UserDomainName",
             "Environment.GetCommandLineArgs",
             "AppContext.BaseDirectory",
+            "Environment.ExpandEnvironmentVariables",
+            "Environment.CommandLine",
+            "Environment.SystemDirectory",
+            "Environment.Is64BitProcess",
+            "Environment.GetLogicalDrives",
         ],
         Lang::Powershell => &["$env:", "[environment]::", "get-location", "$pwd", "$home"],
         Lang::Swift => &[
@@ -1150,8 +1187,9 @@ fn stdout_printers(lang: Lang) -> &'static [&'static str] {
         Lang::Java => &["System.out."],
         // `println` and `print` write to `System.out`, which the driver swaps.
         Lang::Kotlin => &["println(", "print(", "System.out."],
-        // `Console.Error` is standard error; `Debug` and `Trace` go to listeners.
-        Lang::Csharp => &["Console.Write"],
+        // `Console.SetOut` redirects `Console.Out` and `Console.Write*`, while a stream from
+        // `Console.OpenStandardOutput` writes directly to the original stdout handle.
+        Lang::Csharp => &["Console.Write", "Console.Out."],
         // `error_log` goes to the log. `print_r($x, true)` returns its text and prints nothing,
         // which only makes the function "print" for a port that need not.
         Lang::Php => &[
@@ -1438,6 +1476,31 @@ fn squeeze_static_members(s: &str) -> String {
     out
 }
 
+/// PowerShell type literals as the lists spell them: `[Console]`. A literal may name the
+/// namespace in full (`[System.Console]::WriteLine` calls `[Console]::WriteLine`), and may carry
+/// spaces inside the brackets (`[ System.Console ]`), which PowerShell accepts. The `System.` of
+/// a literal is dropped, never the one in `$a[$System.x]`, and `[System.ConsoleColor]` stays
+/// another type, so a look-alike member is not a print.
+fn squeeze_type_literals(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for c in s.chars() {
+        match c {
+            '[' => {
+                depth += 1;
+                out.push(c);
+            }
+            ']' => {
+                depth = depth.saturating_sub(1);
+                out.push(c);
+            }
+            c if depth > 0 && c.is_whitespace() => {}
+            c => out.push(c),
+        }
+    }
+    out.replace("[system.", "[")
+}
+
 pub fn function_reason(lang: Lang, params: &[&str], code: &str) -> Option<String> {
     reason_with(lang, params, code, observes(lang))
 }
@@ -1497,8 +1560,12 @@ fn reason_with(lang: Lang, params: &[&str], code: &str, observed: bool) -> Optio
             "takes nothing and reads the clock or randomness (`{what}`): one recorded case is one moment"
         ));
     }
+    // A type literal written in full prints as loudly as the short one: `[System.Console]::
+    // WriteLine(1)` is `[Console]::WriteLine(1)`, and `record` captures neither, so the print list
+    // is matched against the literals squeezed to the spelling it writes. The lists above keep the
+    // text as written: `[System.Environment]::` reading the environment is a separate change.
     let hay = if lang == Lang::Powershell {
-        lowered = code.to_ascii_lowercase();
+        lowered = squeeze_type_literals(&code.to_ascii_lowercase());
         &lowered
     } else {
         &code
@@ -1519,7 +1586,25 @@ fn reason_with(lang: Lang, params: &[&str], code: &str, observed: bool) -> Optio
             ));
         }
     }
+    // POSIX `write` prints only to standard output or error: `write(fd, ...)` may be a file.
+    if lang == Lang::C
+        && find_all(lang, hay, "write(").any(|at| writes_to_console(call_text(hay, at)))
+    {
+        return Some(
+            "prints (`write`): the recording only compares return values, not output".into(),
+        );
+    }
     None
+}
+
+/// Whether a C `write(...)` call's first argument is standard output or error.
+fn writes_to_console(call: &str) -> bool {
+    let fd = call
+        .strip_prefix("write")
+        .and_then(call_args)
+        .and_then(|args| args.split(',').next())
+        .map(str::trim);
+    matches!(fd, Some("1" | "2" | "STDOUT_FILENO" | "STDERR_FILENO"))
 }
 
 /// Adds the clock, randomness, environment and shared-state risks to a file's facts, by the
@@ -1989,6 +2074,14 @@ mod tests {
         assert!(reason(Lang::Powershell, &[], "function F { Write-Host 1; 2 }").is_some());
         assert!(
             reason(
+                Lang::Csharp,
+                &[],
+                "int F() { Console.Out.WriteLine(1); return 2; }"
+            )
+            .is_some()
+        );
+        assert!(
+            reason(
                 Lang::C,
                 &[],
                 "int f(int d) { putc('0' + d, stdout); return d; }"
@@ -2019,6 +2112,89 @@ mod tests {
             )
             .is_none()
         );
+        // `write` to standard output or error, and the wide-character prints (#1582).
+        for code in [
+            "int f(int d) { write(STDOUT_FILENO, \"x\", 1); return d; }",
+            "int f(int d) { write(2, \"x\", 1); return d; }",
+            "int f(int d) { wprintf(L\"x\"); return d; }",
+            "int f(int d) { putwchar(L'*'); return d; }",
+            "int f(int d) { fputws(L\"x\", stderr); return d; }",
+        ] {
+            assert!(reason(Lang::C, &[], code).is_some(), "{code}");
+        }
+        for code in [
+            "int f(int fd, int n) { write(fd, \"x\", n); return n; }",
+            "int f(struct ops *ops, int c) { ops->write(1, \"x\", 1); return c; }",
+            "int f(struct s s, int c) { s.write(1, \"x\", 1); return c; }",
+        ] {
+            assert!(reason(Lang::C, &[], code).is_none(), "{code}");
+        }
+    }
+
+    #[test]
+    fn powershell_prints_through_a_type_literal_named_in_full() {
+        // `[System.Console]::WriteLine(1)` and `[Console]::WriteLine(1)` are the same call, and
+        // PowerShell accepts spaces inside the brackets; `record` sees neither, so each one keeps
+        // the function in PowerShell instead of handing its output to a port that cannot print.
+        for code in [
+            "function F { [Console]::WriteLine(1); 2 }",
+            "function F { [System.Console]::WriteLine(1); 2 }",
+            "function F { [ System.Console ]::WriteLine(1); 2 }",
+            "function F { [SYSTEM.CONSOLE]::WriteLine(1); 2 }",
+        ] {
+            let why = reason(Lang::Powershell, &[], code)
+                .unwrap_or_else(|| panic!("`[console]::` prints: {code}"));
+            assert!(why.contains("prints"), "{code}: {why}");
+        }
+        // Another type whose name starts with the same letters, a string that names the call, a
+        // variable called `$System`, and an element of an array are not prints.
+        for code in [
+            "function F { [System.ConsoleColor]::Red; 2 }",
+            "function F { \"[System.Console]::WriteLine(1)\" ; 2 }",
+            "function F { $System = @{}; $System.Console; 2 }",
+            "function F { $a = @(1); $a[$System.Index]; 2 }",
+        ] {
+            assert!(reason(Lang::Powershell, &[], code).is_none(), "{code}");
+        }
+        // The squeeze reaches no member that is not a print on its own: `[console]::` names every
+        // static member of the type, `ReadLine` included, before and after it.
+        assert!(
+            reason(
+                Lang::Powershell,
+                &[],
+                "function F { [Console]::ReadLine(); 2 }"
+            )
+            .is_some(),
+            "`[console]::` errs toward keeping the function in PowerShell"
+        );
+        // Every other language reads its own spelling and is unchanged by the squeeze.
+        assert!(
+            reason(
+                Lang::Csharp,
+                &[],
+                "int F() { System.Console.Out.WriteLine(1); return 2; }"
+            )
+            .is_some()
+        );
+        assert!(
+            reason(Lang::Powershell, &[], "function F { Write-Host 1; 2 }").is_some(),
+            "the short cmdlets keep working"
+        );
+    }
+
+    #[test]
+    fn csharp_observes_the_console_writer_but_not_the_raw_stdout_stream() {
+        for captured in [
+            "int F() { Console.Out.Write(1); return 2; }",
+            "int F() { global::System.Console.Out.WriteLine(1); return 2; }",
+        ] {
+            assert!(observed(Lang::Csharp, &[], captured).prints);
+            assert!(function_reason(Lang::Csharp, &[], captured).is_none());
+        }
+
+        let raw = "int F() { Console.OpenStandardOutput().WriteByte(65); return 2; }";
+        assert!(!observed(Lang::Csharp, &[], raw).prints);
+        assert!(function_reason(Lang::Csharp, &[], raw).is_some());
     }
 
     #[test]
@@ -2042,6 +2218,9 @@ mod tests {
                 "def f(x):\n    return getpass.getuser() + ':' + x",
             ),
             (Lang::Python, "def f(x):\n    return os.path.abspath(x)"),
+            (Lang::Python, "def f(x):\n    return os.getlogin() + x"),
+            (Lang::Python, "def f(x):\n    return platform.node() + x"),
+            (Lang::Python, "def f(x):\n    return os.cpu_count() * x"),
             (Lang::Ts, "function f(x){ return process.env.HOME + x }"),
             (Lang::Ts, "function f(x){ return os.tmpdir() + x }"),
             (
@@ -2061,8 +2240,24 @@ mod tests {
                 "func F(x string) string { return strconv.Itoa(os.Getpid()) + x }",
             ),
             (
+                Lang::Go,
+                "func F(x int) int { return runtime.NumCPU() * x }",
+            ),
+            (
+                Lang::Go,
+                "func F(x string) string { u, _ := user.Current(); return u.Username + x }",
+            ),
+            (
                 Lang::Java,
                 "String f(String x){ return System.getenv(\"HOME\") + x; }",
+            ),
+            (
+                Lang::Java,
+                "int f(int x){ return Runtime.getRuntime().availableProcessors() * x; }",
+            ),
+            (
+                Lang::Java,
+                "long f(long x){ return ProcessHandle.current().pid() + x; }",
             ),
             (
                 Lang::Csharp,
@@ -2071,6 +2266,10 @@ mod tests {
             (
                 Lang::Csharp,
                 "public static string F(string x) => Path.Combine(AppContext.BaseDirectory, x);",
+            ),
+            (
+                Lang::Csharp,
+                "public static string F(string x) => Environment.ExpandEnvironmentVariables(\"%HOME%\") + x;",
             ),
             (Lang::Ruby, "def self.f(x)\n  ENV.fetch('HOME') + x\nend"),
             (Lang::Ruby, "def self.f(x)\n  File.join(Dir.tmpdir, x)\nend"),
@@ -2088,6 +2287,8 @@ mod tests {
                 "function f($x) { return sys_get_temp_dir() . $x; }",
             ),
             (Lang::Php, "function f($x) { return getmypid() . $x; }"),
+            (Lang::Php, "function f($x) { return realpath('.') . $x; }"),
+            (Lang::Php, "function f($x) { return posix_getpid() . $x; }"),
             (
                 Lang::Swift,
                 "public func f(_ x: String) -> String {\n    return FileManager.default.temporaryDirectory.path + x\n}",
@@ -2201,6 +2402,12 @@ mod tests {
             ),
             None
         );
+        for code in [
+            "function f($p) {\n    return $p->realpath('.');\n}\n",
+            "function f() {\n    return Files::realpath('.');\n}\n",
+        ] {
+            assert_eq!(reason(Lang::Php, &[], code), None, "{code}");
+        }
         // Ruby's `Kernel::` is the global function itself.
         assert!(reason(Lang::Ruby, &[], "def self.roll\n  Kernel::rand(6)\nend\n").is_some());
         assert!(
