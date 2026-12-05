@@ -38,9 +38,13 @@ or a value where the original threw, fails the case. The **message text is not c
 default** (a message often holds a path, a line number or a library's wording), so a port can
 differ from the original there without `diff` noticing; check the messages callers read by hand.
 `record --messages` turns the comparison on, and every later `diff` and `gate` keeps it. **Go and
-Swift compare the message always**: Go's `error` value is a string and the whole result is
-compared, and Swift compares the message unless the type is a trap. So a different message fails
-there with or without `--messages`.
+Swift compare the message always**: Go's `error` value is a string, and when a call returns an
+error Go compares its message and the effects, not the other return values; calls that return no
+error compare every value. Swift compares the message unless the type is a trap. So a different
+message fails there with or without `--messages`. Python has one exception: when the original
+raised any error and the port's `String` binding rejects the argument with a message starting
+`TypeError: argument '`, `diff` accepts the differing errors — a lone surrogate is the usual
+cause, because the original raises `UnicodeEncodeError` there while Rust refuses the argument.
 If the Rust code panics anyway, the bridge catches it at the boundary and returns an error
 ("Rust panic: ..."), and a panic never counts as the original's error. `gate` fails a port that
 uses `unwrap`, `expect` or `panic!` where the original throws, and needs a recorded failing case
