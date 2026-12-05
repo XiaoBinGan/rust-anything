@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- MCP: a `build_failed` from a call whose path is a repository (`app_front_door`, `app_wire`,
+  `app_drift`, `app_lift`) says to fix the compiler errors in `<repo>/rust/app` and call the tool
+  again, instead of `rust-anything build <repo>`, which builds unit crates and failed on the folder
+  it named. Calls that pass `crate` keep the `rust-anything build <crate>` hint (#1469).
 - `docs/faq.md`, `docs/STATUS.md`, `docs/languages.md`, their Tamil copies and the skill's Swift
   notes (`languages/swift.md`) no longer list `bench` among what Swift lacks: `bench` has timed
   Swift crates since #1052. The Swift row of `docs/STATUS.md` names `bench` among what was tested in
