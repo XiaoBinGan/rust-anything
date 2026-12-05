@@ -655,8 +655,15 @@ const FAILURES: &[FailureKind] = &[
     FailureKind {
         code: "not_bridged",
         retryable: false,
-        matches: |t| t.contains("run `rust-anything bridge` first"),
-        next: Some("rust-anything bridge {path}"),
+        // `Manifest::load` appends the same hint to a read error, which is a different problem
+        // (the manifest is there and cannot be parsed), so only the two "missing" sentences count
+        // (review of #1561).
+        matches: |t| {
+            t.contains("run `rust-anything bridge` first")
+                && (t.contains("no rust-anything.json in") || t.contains("no folder "))
+        },
+        // `bridge` takes the repository and a unit id; the hint names both (review of #1561).
+        next: Some("rust-anything bridge {path} <unit>"),
     },
     // Last: "no folder" and "No such file or directory" are what is left when nothing more
     // specific recognised the message, so this entry goes after all of them (issue #1470).
@@ -3169,6 +3176,17 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_that_cannot_be_read_is_not_reported_as_unbridged() {
+        // Review of #1561: `Manifest::load` adds the bridge hint to read errors too, and those are
+        // not a missing manifest.
+        let unreadable = failure(
+            "reading rust/slug/rust-anything.json (run `rust-anything bridge` first)",
+            &json!({ "crate": "rust/slug" }),
+        );
+        assert_ne!(unreadable["code"], "not_bridged", "{unreadable}");
+    }
+
+    #[test]
     fn a_crate_that_was_never_bridged_is_not_bridged_here_too() {
         // `error_code` in main.rs names these two sentences `not_bridged`, before it looks at
         // `not_found`; `bench`, `report` and `refresh` reach them through MCP as well, so an agent
@@ -3198,7 +3216,10 @@ mod tests {
         assert_eq!(gone["retryable"], false, "{gone}");
         assert_eq!(
             gone["next"],
-            format!("rust-anything bridge {}", crate::app::cli_path(&missing))
+            format!(
+                "rust-anything bridge {} <unit>",
+                crate::app::cli_path(&missing)
+            )
         );
 
         // A folder that is there but holds no manifest takes the same decision, not `failed`.
