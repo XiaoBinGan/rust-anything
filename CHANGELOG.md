@@ -35,6 +35,9 @@
 - `spec check`: an approved case that was edited since its approval but still passes counts as
   passing in "approved cases: N of M pass". Before, it counted in the total only, so the line named
   a failure that no `failing` line showed (#1671 by @XiaoBinGan).
+- `report`: REPORT.md, `card.svg` and its `aria-label` all say "1 accepted as known difference"
+  for one accepted case, and REPORT.md notes "error messages not compared: N checked by class only"
+  when errors were matched on their class, as `diff` and `gate` already say (#1675 by @XiaoBinGan).
 - HTTP recordings can opt into response bindings: capture a generated resource ID and use it
   in later request paths. Response references check that later requests reached the same resource;
   replaying one flow case includes its preceding state changes. Existing recordings are unchanged
