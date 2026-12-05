@@ -1482,12 +1482,19 @@ fn squeeze_static_members(s: &str) -> String {
 /// a literal is dropped, never the one in `$a[$System.x]`, and `[System.ConsoleColor]` stays
 /// another type, so a look-alike member is not a print.
 fn squeeze_type_literals(s: &str) -> String {
+    // A `[` that follows a variable, a name or a closing bracket is an index (`$a[0]`,
+    // `$h[$k]`), not a type: its whitespace separates commands and must stay (review of #1694).
+    let index_position = |before: Option<char>| {
+        before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | ')' | ']' | '}'))
+    };
     let mut out = String::with_capacity(s.len());
     let mut depth = 0usize;
+    let mut previous: Option<char> = None;
     for c in s.chars() {
         match c {
             '[' => {
-                depth += 1;
+                let type_literal = !index_position(previous);
+                depth = if type_literal { depth + 1 } else { 0 };
                 out.push(c);
             }
             ']' => {
@@ -1496,6 +1503,9 @@ fn squeeze_type_literals(s: &str) -> String {
             }
             c if depth > 0 && c.is_whitespace() => {}
             c => out.push(c),
+        }
+        if !c.is_whitespace() {
+            previous = Some(c);
         }
     }
     out.replace("[system.", "[")
@@ -2132,6 +2142,30 @@ mod tests {
     }
 
     #[test]
+    fn a_powershell_index_keeps_the_commands_inside_it() {
+        // Review of #1694: only a type literal is squeezed, so a command inside an index keeps
+        // its separation and stays visible.
+        for code in [
+            "function F { $a = @(42)\n  $a[$(\n    0\n    Write-Host 1\n  )]\n}",
+            "function F { $a = @(1)\n  $a[0] ; Write-Host 1\n}",
+        ] {
+            assert!(
+                reason(Lang::Powershell, &[], code).is_some_and(|r| r.contains("prints")),
+                "expected a print: {code:?} gave {:?}",
+                reason(Lang::Powershell, &[], code)
+            );
+        }
+        // A type literal still squeezes, so the full spelling keeps matching.
+        assert!(
+            reason(
+                Lang::Powershell,
+                &[],
+                "function F { [ System.Console ]::WriteLine(1); 2 }"
+            )
+            .is_some_and(|r| r.contains("prints"))
+        );
+    }
+
     fn powershell_prints_through_a_type_literal_named_in_full() {
         // `[System.Console]::WriteLine(1)` and `[Console]::WriteLine(1)` are the same call, and
         // PowerShell accepts spaces inside the brackets; `record` sees neither, so each one keeps
