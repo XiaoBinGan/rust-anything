@@ -359,6 +359,7 @@ fn clock_and_random(lang: Lang) -> &'static [&'static str] {
             "strtotime(",
             "gettimeofday(",
         ],
+        // `DateTime.Parse("09:00")` reads today's date from the clock: see `csharp_time_only`.
         Lang::Csharp => &[
             "DateTime.Now",
             "DateTime.UtcNow",
@@ -1184,6 +1185,57 @@ fn powershell_time_only(raw: &str, code: &str) -> Option<String> {
     None
 }
 
+/// `DateTime.Parse("09:00")` and `DateTimeOffset.Parse("09:00")`: a .NET parse of a string with a
+/// time and no date fills in today's date from the clock, as `[datetime]::Parse('09:00')` does in
+/// PowerShell (#1404). `ParseExact` says what the string holds in its format; a string with a date
+/// or a format with a date field computes from its arguments, and so does `NoCurrentDateDefault`,
+/// which fills in 0001-01-01.
+fn csharp_time_only(raw: &str, code: &str) -> Option<String> {
+    let ws = |s: &str| s.trim_start_matches(char::is_whitespace).len();
+    for ty in ["DateTime", "DateTimeOffset"] {
+        for member in ["Parse", "ParseExact"] {
+            let needle = format!("{ty}.{member}(");
+            for at in find_all(code, &needle) {
+                let after = &code[at + needle.len()..];
+                let args = &after[after.len() - ws(after)..];
+                let Some((value, after_value)) = literal_at(raw, code, args) else {
+                    continue;
+                };
+                let mut depth = 1;
+                let end = after_value
+                    .find(|c| {
+                        match c {
+                            '(' => depth += 1,
+                            ')' => depth -= 1,
+                            _ => {}
+                        }
+                        depth == 0
+                    })
+                    .unwrap_or(after_value.len());
+                if after_value[..end].contains("NoCurrentDateDefault") {
+                    continue;
+                }
+                let time_only = if member == "ParseExact" {
+                    let next = after_value
+                        .trim_start_matches(char::is_whitespace)
+                        .strip_prefix(',')
+                        .map(|r| &r[r.len() - ws(r)..]);
+                    match next.and_then(|r| literal_at(raw, code, r)) {
+                        Some((format, _)) => is_time_only_format(format),
+                        None => is_time_only(value),
+                    }
+                } else {
+                    is_time_only(value)
+                };
+                if time_only {
+                    return Some(format!("{ty}.{member}"));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The string literal that starts `rest` (a tail of `code`), read from `raw` at the same place,
 /// and the part of `code` after its closing quote.
 fn literal_at<'a>(raw: &'a str, code: &'a str, rest: &'a str) -> Option<(&'a str, &'a str)> {
@@ -1289,10 +1341,10 @@ fn reason_with(lang: Lang, params: &[&str], code: &str, observed: bool) -> Optio
         ));
     }
     if params.is_empty()
-        && let Some(what) = find(state_hay, clock_and_random(lang)).or_else(|| {
-            (lang == Lang::Powershell)
-                .then(|| powershell_time_only(raw, &lower_hay))
-                .flatten()
+        && let Some(what) = find(state_hay, clock_and_random(lang)).or_else(|| match lang {
+            Lang::Powershell => powershell_time_only(raw, &lower_hay),
+            Lang::Csharp => csharp_time_only(raw, &code),
+            _ => None,
         })
     {
         return Some(format!(
@@ -1361,8 +1413,15 @@ pub fn scan_risks(lang: Lang, source: &str, facts: &mut crate::ts::scan::FileFac
         } else {
             line
         };
-        let time_only = lang == Lang::Powershell
-            && powershell_time_only(raw_lines.get(n).copied().unwrap_or(""), line).is_some();
+        let time_only = match lang {
+            Lang::Powershell => {
+                powershell_time_only(raw_lines.get(n).copied().unwrap_or(""), line).is_some()
+            }
+            Lang::Csharp => {
+                csharp_time_only(raw_lines.get(n).copied().unwrap_or(""), line).is_some()
+            }
+            _ => false,
+        };
         for (needles, risk) in &lists {
             let hit = needles.iter().any(|needle| {
                 let needle = if lang == Lang::Powershell {
@@ -2498,6 +2557,60 @@ mod tests {
             "func f() -> String? { return [\"a\", \"b\"].randomElement() }\n",
         );
         assert!(facts.risks.contains_key(&Risk::ClockAndRandom));
+    }
+
+    /// `DateTime.Parse("09:00")` fills in today's date from the clock, as
+    /// `[datetime]::Parse('09:00')` does in PowerShell (#1404).
+    #[test]
+    fn csharp_time_only_parse_reads_todays_date() {
+        use crate::risks::Risk;
+        for code in [
+            "class S { static System.DateTime F() { return System.DateTime.Parse(\"09:00\"); } }",
+            "class S { static DateTime F() { return DateTime.Parse(\"17:30:15\"); } }",
+            "class S { static DateTimeOffset F() { return DateTimeOffset.Parse(\"09:00\"); } }",
+            "class S { static DateTime F() { return DateTime.ParseExact(\"0900\", \"HHmm\", null); } }",
+            "class S { static DateTime F() { return DateTime.Parse(\"09:00\", CultureInfo.InvariantCulture); } }",
+        ] {
+            let facts = crate::lang::scan(Lang::Csharp, "Stamp.cs", code);
+            assert_eq!(
+                facts.risks.get(&Risk::ClockAndRandom),
+                Some(&vec![1]),
+                "{code}: {:?}",
+                facts.risks
+            );
+            assert!(
+                reason(Lang::Csharp, &[], code).is_some_and(|r| r.contains("clock")),
+                "{code}"
+            );
+        }
+        // The string may sit on the line after `(`: `bridge` reads the whole function.
+        assert!(
+            reason(
+                Lang::Csharp,
+                &[],
+                "class S { static DateTime F() { return DateTime.Parse(\n        \"09:00\"); } }"
+            )
+            .is_some_and(|r| r.contains("clock"))
+        );
+        // A string with a date, a format with a date field or `NoCurrentDateDefault` computes.
+        for code in [
+            "class S { static DateTime F() { return DateTime.Parse(\"2024-02-29 09:00\"); } }",
+            "class S { static DateTime F() { return DateTime.Parse(\"20240229 09:00\"); } }",
+            "class S { static DateTime F() { return DateTime.ParseExact(\"20240229 09:00\", \"yyyyMMdd HH:mm\", null); } }",
+            "class S { static DateTime F() { return DateTime.Parse(\"09:00\", CultureInfo.InvariantCulture, DateTimeStyles.NoCurrentDateDefault); } }",
+            "class S { static DateTime F() { return MyDateTime.Parse(\"09:00\"); } }",
+            "class S { static DateTime F(string s) { return DateTime.Parse(s); } }",
+            "class S { static string F() { return \"DateTime.Parse(09:00)\"; } }",
+            "class S { static DateTime F() { // DateTime.Parse(\"09:00\")\n        return default; } }",
+        ] {
+            let facts = crate::lang::scan(Lang::Csharp, "Stamp.cs", code);
+            assert!(
+                !facts.risks.contains_key(&Risk::ClockAndRandom),
+                "{code}: {:?}",
+                facts.risks
+            );
+            assert_eq!(reason(Lang::Csharp, &[], code), None, "{code}");
+        }
     }
 
     #[test]
