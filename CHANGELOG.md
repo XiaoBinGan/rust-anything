@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Ruby: `record` gives a file's string parameters the Unicode regex traps when the file holds a
+  regex literal anywhere: a `case` pattern (`when /\A[a-z]+\z/`), a `%r` with any delimiter
+  (`%r[…]`, `%r!…!`), and a literal passed where the text check did not look (`s.grep(/re/)`,
+  `s.gsub( /re/, " ")`). The file is now parsed for the literal, as `lang::ruby::scan` already
+  parses it for the regexes that need `fancy-regex`, instead of the text being searched for the
+  shapes a file might use. Before, `/\w/` in a `case` pattern left the port's `\w` untested
+  (ASCII in Ruby, Unicode in Rust), so such a port could pass `diff` and `gate` while answering
+  differently on `ſ` or `K`.
 - MCP: a `build_failed` from a call whose path is a repository (`app_front_door`, `app_wire`,
   `app_drift`, `app_lift`) says the compiler errors to fix are in `<repo>/rust/app`, instead of
   `rust-anything build <repo>`, which builds unit crates and failed on the folder it named. Calls
