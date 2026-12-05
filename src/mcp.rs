@@ -571,8 +571,15 @@ const FAILURES: &[FailureKind] = &[
         // `profile`) is the same kind of mistake as a value of the wrong type: the call needs its
         // arguments fixed, not a retry (issue #1471).
         matches: |t| {
+            // A timeout is its own kind even when the command it quotes holds these words
+            // (review of #1516).
             t.starts_with('`')
                 && !t.contains('\n')
+                // Only after the quoted command, so a value that merely reads like a timeout
+                // inside the arguments still classifies as what it is (review of #1516).
+                && !t.split('`').nth(2).is_some_and(|rest| {
+                    rest.trim_start().starts_with("is still running after")
+                })
                 && (t.contains("` must be ")
                     || t.contains("cannot be combined with")
                     || t.contains("needs profile")
@@ -2239,6 +2246,24 @@ mod tests {
             assert_eq!(s["code"], "invalid_arguments", "{tool}: {s}");
             assert_eq!(s["retryable"], false, "{tool}: {s}");
         }
+    }
+
+    #[test]
+    fn a_timeout_that_quotes_those_words_stays_a_timeout() {
+        // Review of #1516: the command a timeout quotes may hold `need profile`; the kind is the
+        // timeout, not an argument mistake.
+        let timed_out = failure(
+            "`cargo test -p rust/slug` is still running after 300s; it needs profile `android`",
+            &json!({ "crate": "rust/slug" }),
+        );
+        assert_eq!(timed_out["code"], "timed_out", "{timed_out}");
+        assert_eq!(timed_out["retryable"], true, "{timed_out}");
+        // A quoted value inside the arguments is not a timeout sentence.
+        let value = failure(
+            "`unit` must be a string, and \"still running after 5s\" is not one",
+            &json!({ "crate": "rust/slug" }),
+        );
+        assert_eq!(value["code"], "invalid_arguments", "{value}");
     }
 
     #[test]
