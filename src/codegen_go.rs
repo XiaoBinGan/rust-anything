@@ -2233,6 +2233,24 @@ func main() {
 }
 "#;
 
+/// A name for a binding the shadow package generates: `want`, then `_`s, until none of `taken` is
+/// spelled like it.
+fn shadow_name(want: &str, taken: &[&str]) -> String {
+    let mut name = want.to_string();
+    while taken.contains(&name.as_str()) {
+        name.push('_');
+    }
+    name
+}
+
+/// The parameter names of every export.
+fn shadow_params(m: &Manifest) -> Vec<&str> {
+    m.exports
+        .iter()
+        .flat_map(|f| f.params.iter().map(|p| p.name.as_str()))
+        .collect()
+}
+
 /// A shadow package with the original's API: each call runs the original and the Rust port
 /// (through the wrapper), returns the original's results and logs mismatches.
 /// `RUST_ANYTHING_MODE=old` runs the original only, `new` the port only.
@@ -2245,17 +2263,28 @@ pub fn shadow(m: &Manifest, original: &str) -> String {
     } else {
         ""
     };
+    // A shadowed function keeps the original's parameter names, and a parameter shares the body's
+    // scope with the names generated there: one spelled like an import hides the package the body
+    // calls, and one spelled like a helper hides the helper.
+    let taken = shadow_params(m);
+    let orig = shadow_name("orig", &taken);
+    let port = shadow_name("port", &taken);
+    let mode = shadow_name("mode", &taken);
+    let convert = shadow_name("convert", &taken);
+    let compare = shadow_name("compare", &taken);
+    let err_text = shadow_name("errText", &taken);
+    let remap = shadow_name("remapErr", &taken);
     let mut out = format!(
         "// Package {pkg} runs the Go original and the Rust port of `{unit}` side by side. Generated\n\
          // by rust-anything: import it in place of {original}. RUST_ANYTHING_MODE=old|shadow|new.\n\
          package {pkg}\n\n\
          import (\n\t\"encoding/json\"\n{extra_imports}\t\"log\"\n\t\"os\"\n\t\"reflect\"\n\t\"sync/atomic\"\n\n\
-         \torig \"{original}\"\n\tport \"{wrapper}\"\n)\n\n\
-         var mode = func() string {{\n\tif m := os.Getenv(\"RUST_ANYTHING_MODE\"); m != \"\" {{\n\t\treturn m\n\t}}\n\treturn \"shadow\"\n}}()\n\n\
+         \t{orig} \"{original}\"\n\t{port} \"{wrapper}\"\n)\n\n\
+         var {mode} = func() string {{\n\tif m := os.Getenv(\"RUST_ANYTHING_MODE\"); m != \"\" {{\n\t\treturn m\n\t}}\n\treturn \"shadow\"\n}}()\n\n\
          // Calls and Mismatches count shadowed calls.\nvar Calls, Mismatches atomic.Int64\n\n\
-         // convert moves a value between the original's and the wrapper's identical types.\n\
-         func convert[T any](v any) T {{\n\tvar out T\n\tif text, err := json.Marshal(v); err == nil {{\n\t\t_ = json.Unmarshal(text, &out)\n\t}}\n\treturn out\n}}\n\n\
-         func compare(name string, expected, actual []any) {{\n\tCalls.Add(1)\n\tif !reflect.DeepEqual(expected, actual) {{\n\
+         // {convert} moves a value between the original's and the wrapper's identical types.\n\
+         func {convert}[T any](v any) T {{\n\tvar out T\n\tif text, err := json.Marshal(v); err == nil {{\n\t\t_ = json.Unmarshal(text, &out)\n\t}}\n\treturn out\n}}\n\n\
+         func {compare}(name string, expected, actual []any) {{\n\tCalls.Add(1)\n\tif !reflect.DeepEqual(expected, actual) {{\n\
          \t\tif Mismatches.Add(1) <= 10 {{\n\t\t\tlog.Printf(\"[rust-anything] mismatch in %s: expected %v, got %v\", name, expected, actual)\n\t\t}}\n\t}}\n}}\n",
         pkg = package_name(m),
         unit = m.unit,
@@ -2263,43 +2292,45 @@ pub fn shadow(m: &Manifest, original: &str) -> String {
     for t in used_types(m) {
         let _ = write!(
             out,
-            "\n// {t} is the original's type.\ntype {t} = orig.{t}\n"
+            "\n// {t} is the original's type.\ntype {t} = {orig}.{t}\n"
         );
     }
     for s in &sentinels {
         let _ = write!(
             out,
-            "\n// {} is the original's sentinel error.\nvar {} = orig.{}\n",
-            s.name, s.name, s.name
+            "\n// {} is the original's sentinel error.\nvar {} = {}.{}\n",
+            s.name, s.name, orig, s.name
         );
     }
     if remap_sentinels {
-        out.push_str(
-            "\nfunc remapErr(err error) error {\n\tif err == nil {\n\t\treturn nil\n\t}\n",
+        let _ = write!(
+            out,
+            "\nfunc {remap}(err error) error {{\n\tif err == nil {{\n\t\treturn nil\n\t}}\n"
         );
         for s in &sentinels {
             let n = &s.name;
             let _ = write!(
                 out,
-                "\tif err == port.{n} {{\n\t\treturn orig.{n}\n\t}}\n\
-                 \tif errors.Is(err, port.{n}) {{\n\
+                "\tif err == {port}.{n} {{\n\t\treturn {orig}.{n}\n\t}}\n\
+                 \tif errors.Is(err, {port}.{n}) {{\n\
                  \t\tmsg := err.Error()\n\
-                 \t\ttext := port.{n}.Error()\n\
+                 \t\ttext := {port}.{n}.Error()\n\
                  \t\tif prefix := text + \": \"; strings.HasPrefix(msg, prefix) {{\n\
-                 \t\t\treturn fmt.Errorf(\"%w: %s\", orig.{n}, strings.TrimPrefix(msg, prefix))\n\
+                 \t\t\treturn fmt.Errorf(\"%w: %s\", {orig}.{n}, strings.TrimPrefix(msg, prefix))\n\
                  \t\t}}\n\
                  \t\tif suffix := \": \" + text; strings.HasSuffix(msg, suffix) {{\n\
-                 \t\t\treturn fmt.Errorf(\"%s: %w\", strings.TrimSuffix(msg, suffix), orig.{n})\n\
+                 \t\t\treturn fmt.Errorf(\"%s: %w\", strings.TrimSuffix(msg, suffix), {orig}.{n})\n\
                  \t\t}}\n\
-                 \t\treturn orig.{n}\n\
+                 \t\treturn {orig}.{n}\n\
                  \t}}\n"
             );
         }
         out.push_str("\treturn err\n}\n");
     }
-    out.push_str(
-        "\ntype rustAnythingHeld struct{}\n\nfunc (rustAnythingHeld) Write(p []byte) (int, error) { return len(p), nil }\n\n\
-         func init() {\n\tif mode != \"new\" {\n\t\tport.RustAnythingStdout = rustAnythingHeld{}\n\t}\n}\n",
+    let _ = write!(
+        out,
+        "\ntype rustAnythingHeld struct{{}}\n\nfunc (rustAnythingHeld) Write(p []byte) (int, error) {{ return len(p), nil }}\n\n\
+         func init() {{\n\tif {mode} != \"new\" {{\n\t\t{port}.RustAnythingStdout = rustAnythingHeld{{}}\n\t}}\n}}\n"
     );
     for f in &m.exports {
         let (results, fallible) = results(f);
@@ -2317,8 +2348,13 @@ pub fn shadow(m: &Manifest, original: &str) -> String {
             1 => format!(" {}", all[0]),
             _ => format!(" ({})", all.join(", ")),
         };
-        let names: Vec<String> = (0..all.len()).map(|i| format!("o{i}")).collect();
-        let rust_names: Vec<String> = (0..all.len()).map(|i| format!("n{i}")).collect();
+        let own: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
+        let names: Vec<String> = (0..all.len())
+            .map(|i| shadow_name(&format!("o{i}"), &own))
+            .collect();
+        let rust_names: Vec<String> = (0..all.len())
+            .map(|i| shadow_name(&format!("n{i}"), &own))
+            .collect();
         let args: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
         let port_args: Vec<String> = f
             .params
@@ -2329,8 +2365,8 @@ pub fn shadow(m: &Manifest, original: &str) -> String {
                     p.name.clone()
                 } else {
                     format!(
-                        "convert[{}]({})",
-                        qualify(t).replace("pkg.", "port."),
+                        "{convert}[{}]({})",
+                        qualify(t).replace("pkg.", &format!("{port}.")),
                         p.name
                     )
                 }
@@ -2348,11 +2384,11 @@ pub fn shadow(m: &Manifest, original: &str) -> String {
             .zip(&rust_names)
             .map(|(t, n)| {
                 if t == "error" && remap_sentinels {
-                    format!("remapErr({n})")
+                    format!("{remap}({n})")
                 } else if local_types(t).is_empty() {
                     n.clone()
                 } else {
-                    format!("convert[{t}]({n})")
+                    format!("{convert}[{t}]({n})")
                 }
             })
             .collect();
@@ -2361,7 +2397,7 @@ pub fn shadow(m: &Manifest, original: &str) -> String {
                 .zip(&all)
                 .map(|(n, t)| {
                     if t == "error" {
-                        format!("errText({n})")
+                        format!("{err_text}({n})")
                     } else {
                         n.clone()
                     }
@@ -2383,7 +2419,7 @@ pub fn shadow(m: &Manifest, original: &str) -> String {
         };
         let _ = writeln!(
             out,
-            "\tif mode == \"new\" {{\n\t\t{}port.{}({})\n\t\t{ret_new}\n\t}}",
+            "\tif {mode} == \"new\" {{\n\t\t{}{port}.{}({})\n\t\t{ret_new}\n\t}}",
             lhs(&rust_names),
             f.name,
             port_args.join(", ")
@@ -2400,15 +2436,25 @@ pub fn shadow(m: &Manifest, original: &str) -> String {
             .collect();
         let effectful = !changed.is_empty() || f.prints;
         let mut port_args = port_args;
+        let mut copies: Vec<(usize, String)> = Vec::new();
         if effectful {
             for i in &changed {
                 let p = &f.params[*i];
-                let t = qualify(p.native_type.as_deref().unwrap_or("any")).replace("pkg.", "port.");
-                let _ = writeln!(out, "\trc{i} := convert[{t}]({})", p.name);
-                port_args[*i] = format!("rc{i}");
+                let t = qualify(p.native_type.as_deref().unwrap_or("any"))
+                    .replace("pkg.", &format!("{port}."));
+                let copy = shadow_name(&format!("rc{i}"), &own);
+                let _ = writeln!(out, "\t{copy} := {convert}[{t}]({})", p.name);
+                port_args[*i] = copy.clone();
+                copies.push((*i, copy));
             }
         }
-        let _ = writeln!(out, "\t{}orig.{}({})", lhs(&names), f.name, args.join(", "));
+        let _ = writeln!(
+            out,
+            "\t{}{orig}.{}({})",
+            lhs(&names),
+            f.name,
+            args.join(", ")
+        );
         let ret_old = if all.is_empty() {
             "return".to_string()
         } else {
@@ -2416,15 +2462,15 @@ pub fn shadow(m: &Manifest, original: &str) -> String {
         };
         let mut want = errors_text(&names);
         let mut got = errors_text(&back);
-        for i in &changed {
+        for (i, copy) in &copies {
             want.push(f.params[*i].name.clone());
-            got.push(format!("rc{i}"));
+            got.push(copy.clone());
         }
         let _ = writeln!(
             out,
-            "\tif mode != \"old\" {{\n\t\tfunc() {{\n\t\t\tdefer func() {{\n\t\t\t\tif r := recover(); r != nil {{\n\
-             \t\t\t\t\tcompare(\"{name}\", []any{{\"no panic\"}}, []any{{r}})\n\t\t\t\t}}\n\t\t\t}}()\n\
-             \t\t\t{}port.{name}({})\n\t\t\tcompare(\"{name}\", []any{{{}}}, []any{{{}}})\n\t\t}}()\n\t}}\n\t{ret_old}\n}}",
+            "\tif {mode} != \"old\" {{\n\t\tfunc() {{\n\t\t\tdefer func() {{\n\t\t\t\tif r := recover(); r != nil {{\n\
+             \t\t\t\t\t{compare}(\"{name}\", []any{{\"no panic\"}}, []any{{r}})\n\t\t\t\t}}\n\t\t\t}}()\n\
+             \t\t\t{}{port}.{name}({})\n\t\t\t{compare}(\"{name}\", []any{{{}}}, []any{{{}}})\n\t\t}}()\n\t}}\n\t{ret_old}\n}}",
             lhs(&rust_names),
             port_args.join(", "),
             want.join(", "),
@@ -2432,7 +2478,10 @@ pub fn shadow(m: &Manifest, original: &str) -> String {
             name = f.name,
         );
     }
-    out.push_str("\nfunc errText(err error) any {\n\tif err == nil {\n\t\treturn nil\n\t}\n\treturn err.Error()\n}\n");
+    let _ = write!(
+        out,
+        "\nfunc {err_text}(err error) any {{\n\tif err == nil {{\n\t\treturn nil\n\t}}\n\treturn err.Error()\n}}\n"
+    );
     out
 }
 
@@ -3057,6 +3106,139 @@ func Sum32(xs []float32) float64 {
             lines[7]["ok"],
             serde_json::json!({"$num": "-Infinity"}),
             "{lines:?}"
+        );
+    }
+
+    /// The shadow keeps the original's parameter names, and a parameter shares its body's scope
+    /// with the names generated there: a parameter called `port` hid the wrapper package the body
+    /// calls, so the generated package did not compile.
+    #[test]
+    fn shadow_keeps_the_original_parameter_names_and_still_compiles() {
+        if !std::process::Command::new("go")
+            .arg("version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "rust-anything-go-shadow-names-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["store", "shadow", "wrapper"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let src = r#"package store
+
+import "errors"
+
+func Listen(port int) (int, error) {
+	if port < 0 {
+		return 0, errors.New("negative")
+	}
+	return port + 1, nil
+}
+
+func Merge(orig, other int) int { return orig + other }
+
+func Toggle(mode string) string { return mode }
+
+func Count(o0, n0 int) (int, error) { return o0 + n0, nil }
+
+func Rename(convert int, compare string, errText bool) string { return compare }
+
+func Fill(rc0 []int) {
+	for i := range rc0 {
+		rc0[i] = i
+	}
+}
+"#;
+        std::fs::write(dir.join("store/store.go"), src).unwrap();
+        let m = Manifest {
+            schema: String::new(),
+            root: dir.clone(),
+            root_written: None,
+            unit: "store/".into(),
+            language: crate::lang::Lang::Go,
+            kind: crate::bridge::Kind::Ffi,
+            crate_name: "store-rs".into(),
+            exports: crate::lang::go::exports("store/store.go", src),
+            classes: vec![],
+            js_only: vec![],
+            batches: vec![],
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let s = shadow(&m, "example.com/app/store");
+        // The names the body generates moved out of the way of the parameters, and the signature
+        // keeps the original's.
+        assert!(s.contains("\torig_ \"example.com/app/store\""), "{s}");
+        assert!(
+            s.contains("\tport_ \"rust-anything.local/store_rs\""),
+            "{s}"
+        );
+        assert!(s.contains("var mode_ = func() string"), "{s}");
+        assert!(s.contains("func convert_[T any](v any) T"), "{s}");
+        assert!(
+            s.contains("func compare_(name string, expected, actual []any)"),
+            "{s}"
+        );
+        assert!(s.contains("func errText_(err error) any"), "{s}");
+        assert!(s.contains("func Listen(port int) (int, error) {"), "{s}");
+        assert!(s.contains("\to0_, o1 := orig_.Count(o0, n0)"), "{s}");
+        assert!(s.contains("rc0_ := convert_[[]int](rc0)"), "{s}");
+        // `shadow.rs` puts the kill switch in front of this lookup, whose spelling no parameter
+        // can change.
+        assert!(
+            s.contains("\tif m := os.Getenv(\"RUST_ANYTHING_MODE\"); m != \"\" {\n"),
+            "{s}"
+        );
+        std::fs::write(dir.join("shadow/shadow.go"), s).unwrap();
+        // The wrapper the shadow imports: the same API, as cgo would generate it.
+        std::fs::write(
+            dir.join("wrapper/go.mod"),
+            "module rust-anything.local/store_rs\n\ngo 1.21\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("wrapper/wrapper.go"),
+            r#"package store_rs
+
+var RustAnythingStdout interface{ Write([]byte) (int, error) }
+
+func Listen(port int) (int, error) { return port + 1, nil }
+
+func Merge(orig, other int) int { return orig + other }
+
+func Toggle(mode string) string { return mode }
+
+func Count(o0, n0 int) (int, error) { return o0 + n0, nil }
+
+func Rename(convert int, compare string, errText bool) string { return compare }
+
+func Fill(rc0 []int) {}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("go.mod"),
+            "module example.com/app\n\ngo 1.22\n\nrequire rust-anything.local/store_rs v0.0.0\n\nreplace rust-anything.local/store_rs => ./wrapper\n",
+        )
+        .unwrap();
+        let out = std::process::Command::new("go")
+            .current_dir(&dir)
+            .args(["build", "./..."])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }
