@@ -87,15 +87,34 @@ pub fn set(crate_dir: &Path, on: bool) -> Result<Option<PathBuf>> {
         );
     }
     let pin = load(crate_dir)?.unwrap_or_default();
-    std::fs::write(&path, serde_json::to_string_pretty(&pin)? + "\n")
+    write_whole(&path, &(serde_json::to_string_pretty(&pin)? + "\n"))
         .with_context(|| format!("writing {}", path.display()))?;
     let helper = crate_dir.join(HELPER);
     if helper.exists() {
         return Ok(None);
     }
     std::fs::create_dir_all(helper.parent().unwrap_or(crate_dir))?;
-    std::fs::write(&helper, HELPER_RS).with_context(|| format!("writing {}", helper.display()))?;
+    write_whole(&helper, HELPER_RS).with_context(|| format!("writing {}", helper.display()))?;
     Ok(Some(helper))
+}
+
+/// `path` holding all of `text` or still holding what it had.
+///
+/// Writing in place empties the file first: a run stopped between that and the write (Ctrl-C, a
+/// CI timeout, a full disk) leaves an empty `pinned.json`, and every command that reads the
+/// crate then fails on it — `record --pin-clock` included, since it reads the setting before it
+/// writes one. The copy is renamed over `path` instead, as `record` writes the recording.
+fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// Sets the pinned environment on a driver command, or clears it when the crate is not pinned,
@@ -311,5 +330,58 @@ mod tests {
         assert_eq!(v["s"], "string");
         assert_eq!(v["inst"], true);
         assert_eq!(v["case"], "1");
+    }
+
+    /// A crate folder with a manifest that pinning supports and no setting yet.
+    fn crate_dir(tag: &str) -> PathBuf {
+        let dir = crate::app::temp_dir(tag).unwrap();
+        std::fs::write(
+            dir.join(crate::bridge::MANIFEST),
+            r#"{"schema":"rust-anything/bridge@1","root":".","unit":"slow.py",
+                "language":"python","kind":"pyo3","crate_name":"slow_rs","exports":[]}"#,
+        )
+        .unwrap();
+        dir
+    }
+
+    /// A run stopped between emptying `pinned.json` and writing it (Ctrl-C, a CI timeout, a full
+    /// disk) must not leave a setting every command then fails on. `ulimit -f 0` stops the write
+    /// the way a killed run does: the file is created, then nothing can be written to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_stopped_mid_write_keeps_the_setting_it_had() {
+        // The other half: this test, run by the shell below with the folder to write.
+        if let Some(dir) = std::env::var_os("RA_PIN_WRITE_INTO") {
+            let _ = set(Path::new(&dir), true);
+            return;
+        }
+        let dir = crate_dir("pin-stopped");
+        set(&dir, true).unwrap();
+        let before = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        let stopped = Command::new("sh")
+            .args([
+                "-c",
+                "ulimit -f 0; exec \"$0\" --exact pin::tests::a_run_stopped_mid_write_keeps_the_setting_it_had",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .env("RA_PIN_WRITE_INTO", &dir)
+            .output()
+            .unwrap();
+        assert!(
+            !stopped.status.success(),
+            "the shell did not stop the run (ulimit -f 0): {stopped:?}"
+        );
+        let after = std::fs::read_to_string(dir.join(FILE)).unwrap_or_default();
+        let still = load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            after, before,
+            "the setting was left half written (stopped run: {stopped:?})"
+        );
+        assert_eq!(
+            still.unwrap(),
+            Some(Pin::default()),
+            "the setting still reads"
+        );
     }
 }
