@@ -9,7 +9,7 @@ description: 逐条数据调用一次的移植版会输给 JIT。批处理把整
 rust-anything bridge <repo> <unit> --batch fn:param    # 或：rust-anything refresh <crate> --batch fn:param
 ```
 
-`--batch` 生成一个类，它只接收一次 `param` 值并把它们留在 Rust 中：`new FnBatch(items)`（TS、Python、Java）、`Mod::FnBatch.new(items)`（Ruby）、`NewFnBatch(items)`（Go）。每次查询时，`run(<other args>)` 以一个数组返回所有结果，`rank(<other args>, min)` 返回按得分从高到低排列的数据项索引。它在全部核心上运行，错误与原实现一致。除 C 以外的每种语言都支持批处理。
+`--batch` 生成一个类，它只接收一次 `param` 值并把它们留在 Rust 中：`new FnBatch(items)`（TS、Java）、`FnBatch(items)`（Python、Kotlin）、`Mod::FnBatch.new(items)`（Ruby）、`NewFnBatch(items)`（Go）。每次查询时，`run(<other args>)` 以一个数组返回所有结果，`rank(<other args>, min)` 返回按得分从高到低排列的数据项索引。它在全部核心上运行，错误与原实现一致。除 C 以外的每种语言都支持批处理。
 
 逐条数据调用一次的移植版，每条数据都要跨一次桥接层，会输给 JIT。真正能赢的是
 把循环迁过去：`profile` 找到它，`--batch` 生成一个类，只接收一次数据，

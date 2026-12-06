@@ -21,8 +21,6 @@
 앱을 Rust로 다시 작성하고, 여전히 똑같이 동작함을 증명하세요.
 </p>
 
-<p align="center">🚀 <b>Rust Anything가 오늘 Product Hunt에 올라왔습니다.</b> 다시 작성하는 수고를 덜었다면 <a href="https://www.producthunt.com/products/rust-anything?launch=rust-anything">들러서 인사해 주세요</a>.</p>
-
 <p align="center">
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/daily?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the day on Trendshift" width="250" height="55"/></a>
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/weekly?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the week on Trendshift" width="250" height="55"/></a>
@@ -117,7 +115,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 > [!WARNING]
 > 기록은 원본의 실제 코드를 실행합니다. 복사본에서 작업하고, 서버는 테스트 데이터베이스를 가리키게 하세요.
-> `record --sandbox`와 `app record --sandbox`는 네트워크 없이, 저장소는 읽기 전용으로, CPU와 메모리 제한을 걸고 실행합니다 (Linux에서는 bubblewrap, macOS에서는 sandbox-exec; `doctor`가 있는지 확인합니다).
+> `record --sandbox`와 `app record --sandbox`는 네트워크 없이, 저장소는 읽기 전용으로, CPU 제한을 걸고 실행합니다 (macOS에서는 sandbox-exec, Linux에서는 bubblewrap; `doctor`가 있는지 확인합니다). macOS에는 메모리 제한이 없고, Linux 경로는 아직 실행해 보지 않았습니다 ([STATUS.md](STATUS.md) 참고).
 
 > [!TIP]
 > **에이전트:** 설치 단계, 모든 명령, 포팅 흐름은 [rustanything.ai/llms.txt](https://rustanything.ai/llms.txt)를 읽으세요.
@@ -131,7 +129,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
   </picture>
 </p>
 
-**무엇이 완료인가.** 여러분의 테스트가 아니라 동작입니다. `record`는 생성된 입력과 주어진 입력으로 원본을 실행하고, 각 호출이 반환하고 던지고 출력하는 것을 저장합니다. `gate`가 통과하면 포팅이 완료됩니다: 기록된 모든 케이스가 일치하고, fmt, clippy, `cargo test`, `unsafe` 검사, 스텁 검사, 기록된 답을 포팅 코드에 붙여 넣었는지 보는 검사가 모두 통과해야 합니다. 여러분의 테스트도 함께 실행됩니다.
+**무엇이 완료인가.** 여러분의 테스트가 아니라 동작입니다. `record`는 생성된 입력과 주어진 입력으로 원본을 실행하고, 각 호출이 반환하고 던지고 출력하는 것을 저장합니다. `gate`가 통과하면 포팅이 완료됩니다: 기록된 모든 케이스가 일치하고(오류 타입 포함), fmt, clippy, `cargo test`, `unsafe` 검사, 스텁 검사, 기록된 답을 포팅 코드에 붙여 넣었는지 보는 검사가 모두 통과해야 합니다. 오류 메시지는 기본적으로 무시됩니다. `record --messages`를 쓰면 이후 모든 `diff`와 `gate`에서 메시지를 비교합니다. Go와 Swift는 `--messages` 여부와 관계없이 메시지를 비교하며, Swift 트랩만 예외입니다. 여러분의 테스트도 함께 실행됩니다.
 
 **여러분의 테스트가 케이스가 됩니다.** `record --from-tests -- npx jest`(또는 `pytest`)는 원본 자체의 테스트 스위트를 실행하고, 그것이 유닛에 하는 모든 호출을 기록합니다. `--pin-clock`은 양쪽의 시계와 난수를 고정하므로, 날짜에 의존하는 코드도 일치할 수 있습니다.
 
@@ -152,7 +150,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 **결정은 여러분이 합니다.** 포팅의 동작을 바로잡으면 `rules --add "<rule>"`가 그것을 보관하고, 이후의 모든 에이전트 프롬프트에 포함됩니다. rust-anything이 쓰는 모든 것은 `<repo>/rust/`에 있습니다.
 
-**보고서 또는 마이그레이션, 선택은 여러분의 몫.** `analyze`와 `profile`은 보고만 합니다: 무엇을 포팅할지 순위를 매긴 계획과, 실제 워크로드에서 무엇이 뜨거운지. 일반 명령이므로 보고서에는 토큰이 들지 않습니다. `go`는 한 유닛을 마이그레이션합니다: 가장 뜨거운 함수를 브리지하고, 기록하고, 포팅을 에이전트에 넘긴 뒤, 빌드하고 diff로 비교하고 `gate`를 실행하며, 모든 것이 일치할 때만 켭니다 (TS/JS, Python, PowerShell; `disable`로 다시 끌 수 있습니다).
+**보고서 또는 마이그레이션, 선택은 여러분의 몫.** `analyze`와 `profile`은 보고만 합니다: 무엇을 포팅할지 순위를 매긴 계획과, 실제 워크로드에서 무엇이 뜨거운지. 일반 명령이므로 보고서에는 토큰이 들지 않습니다. `go`는 한 유닛을 마이그레이션합니다: 가장 뜨거운 함수를 브리지하고, 기록하고, 포팅을 에이전트에 넘긴 뒤, 빌드하고 diff로 비교하고 `gate`를 실행하며, 모든 것이 일치할 때만 켭니다. `go`는 `profile`이 필요하므로 TS/JS, Python, Go, Ruby, Java에서 실행됩니다. TS/JS와 Python에서는 그 자리에서 유닛을 켜고(`disable`로 다시 끌 수 있습니다), 나머지 언어에서는 `gate`와 `bench` 뒤에 멈춥니다. PowerShell 유닛은 `bridge`, `record`, `diff`, `gate`, `enable`을 직접 거칩니다. `profile`은 PowerShell을 실행하지 않습니다.
 
 **한 번 실행에 걸리는 시간.** `go`를 한 번 실행하면 한 유닛을 포팅하며, 에이전트 턴은 최대 `--rounds`번(기본값 3)입니다: 포팅에 한 번, 그 뒤 실패한 diff나 gate마다 한 번. 앱 전체는 유닛마다 한 번씩 실행하므로, 어느 실행 뒤에든 멈출 수 있습니다.
 
@@ -172,7 +170,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | C | 검증됨 | ffmpeg의 libavutil, glibc |
 | C# | 검증됨 | Google.Protobuf (2,941/2,941) |
 | PHP | 검증됨 | PEAR `XML_Util` (1,838/1,838) |
-| Kotlin | 테스트됨 | 이 저장소의 픽스처, Android 포함 |
+| Kotlin | 테스트됨 | 이 저장소의 픽스처; TV 한 대의 Android에서 291개 케이스 중 279개 일치, 12개는 아직 조사하지 않음 |
 | PowerShell | 테스트됨 | 이 저장소의 픽스처 |
 | Swift | 테스트됨 | 이 저장소의 픽스처 |
 
@@ -195,6 +193,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything enable` / `disable <crate>` | 호출자를 Rust로, 또는 다시 원래대로 전환 |
 | `rust-anything report <crate>` | `REPORT.md`와 풀 리퀘스트용 카드 |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | CLI나 서버 전체를 포팅 |
+| `rust-anything obligations <repo>` | 원본이 제공하는 것, `--check`로는 아직 `app lift`를 막고 있는 것 |
 | `rust-anything rules <repo> --add "<rule>"` | 여러분이 바로잡은 동작, 이후 모든 포팅에서 유지 |
 | `rust-anything map <repo>` | 모든 유닛과 그 크레이트, 케이스, 마지막 diff |
 | `rust-anything log <repo>` | 모든 켜기와 끄기, wire, lift, gate 결과를 `rust/audit.jsonl`에서 보여 줌 |

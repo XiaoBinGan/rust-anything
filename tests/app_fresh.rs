@@ -167,23 +167,30 @@ fn a_failed_record_keeps_the_last_snapshot() {
     assert_eq!((good.passed, good.total), (2, 2), "{good:?}");
 }
 
-/// The swap hands the previous snapshot back to the publish, which drops it. A metadata write
-/// that fails after the swap must not leave that copy in the cases folder: `files.old` is a second
-/// snapshot nothing reads, and `app record` never mentions it.
-#[test]
-fn a_failed_metadata_write_leaves_no_second_snapshot() {
-    let repo = repo();
-    record(&repo);
-    let dir = app::cases_dir(&repo);
-    std::fs::write(repo.join("fixtures/project/config.txt"), "name = second\n").unwrap();
-    // A folder where the metadata file goes: writing it fails, after the snapshot is published.
-    let meta = dir.join("rust-anything.cases.json");
-    std::fs::remove_file(&meta).unwrap();
-    std::fs::create_dir_all(&meta).unwrap();
+fn tree(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        for entry in std::fs::read_dir(&next).unwrap().flatten() {
+            let path = entry.path();
+            let rel = path.strip_prefix(dir).unwrap().to_path_buf();
+            if path.is_dir() {
+                out.push((rel, None));
+                stack.push(path);
+            } else {
+                out.push((rel, Some(std::fs::read(&path).unwrap())));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn record_again(repo: &Path, script: &str) -> anyhow::Error {
     let inputs = repo.join("inputs.jsonl");
-    let err = app::record(&RecordOptions {
-        repo: &repo,
-        run: &["sh".to_string(), "tool.sh".to_string()],
+    app::record(&RecordOptions {
+        repo,
+        run: &["sh".to_string(), script.to_string()],
         inputs: Some(&inputs),
         normalize: &[],
         name: Some("tool"),
@@ -201,26 +208,67 @@ fn a_failed_metadata_write_leaves_no_second_snapshot() {
         ready_request: None,
         sandbox: false,
     })
-    .unwrap_err();
-    let published = std::fs::read_to_string(dir.join("files/config.txt")).ok();
-    // The folder itself, not a file inside it: a `files.old` left with its contents already gone
-    // would read as `None` and pass (review of #1637).
-    let old = dir.join("files.old");
-    let old_exists = old.exists();
+    .unwrap_err()
+}
+
+#[test]
+fn a_publish_that_fails_after_the_case_files_leaves_the_previous_recording_intact() {
+    let repo = repo();
+    record(&repo);
+    let dir = app::cases_dir(&repo);
+    let config = dir.join("rust-anything.json");
+    let mut readonly = std::fs::metadata(&config).unwrap().permissions();
+    readonly.set_readonly(true);
+    std::fs::set_permissions(&config, readonly).unwrap();
+    let before = tree(&dir);
+    std::fs::write(repo.join("fixtures/project/config.txt"), "name = second\n").unwrap();
+    std::fs::write(repo.join("louder.sh"), TOOL.replace("built", "built twice")).unwrap();
+    let err = record_again(&repo, "louder.sh");
+    let after = tree(&dir);
+    let staged = repo.join("rust/.app-record/staged").exists();
+    std::fs::write(repo.join("fixtures/project/config.txt"), "name = demo\n").unwrap();
+    let good = replay(&repo, "sh tool.sh");
     let _ = std::fs::remove_dir_all(&repo);
     assert!(
-        format!("{err:#}").contains("the CLI metadata is not"),
+        before.iter().any(|(p, _)| p.ends_with("build.out/out.txt")),
+        "{before:?}"
+    );
+    assert_eq!(before, after, "the failed record changed the recording");
+    assert!(format!("{err:#}").contains("rust-anything.json"), "{err:#}");
+    assert!(!staged, "the failed record left its staged copy behind");
+    assert_eq!((good.passed, good.total), (2, 2), "{good:?}");
+}
+
+/// A metadata write that fails is a failed publish too: the previous snapshot stays, and no
+/// second copy of it is left in the cases folder.
+#[test]
+fn a_failed_metadata_write_keeps_the_previous_snapshot_alone() {
+    let repo = repo();
+    record(&repo);
+    let dir = app::cases_dir(&repo);
+    std::fs::write(repo.join("fixtures/project/config.txt"), "name = second\n").unwrap();
+    let meta = dir.join("rust-anything.cases.json");
+    std::fs::remove_file(&meta).unwrap();
+    std::fs::create_dir_all(&meta).unwrap();
+    let err = record_again(&repo, "tool.sh");
+    let published = std::fs::read_to_string(dir.join("files/config.txt")).ok();
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".pending") || n.contains(".old"))
+        .collect();
+    let _ = std::fs::remove_dir_all(&repo);
+    assert!(
+        format!("{err:#}").contains("rust-anything.cases.json"),
         "{err:#}"
     );
     assert_eq!(
         published.as_deref(),
-        Some("name = second\n"),
-        "the new snapshot is not published"
+        Some("name = demo\n"),
+        "the failed record replaced the snapshot"
     );
-    assert!(
-        !old_exists,
-        "the failed publish left the previous snapshot next to the new one"
-    );
+    assert!(leftovers.is_empty(), "{leftovers:?}");
 }
 
 #[test]

@@ -9,7 +9,7 @@ description: Әр элемент үшін бір рет шақырылатын �
 rust-anything bridge <repo> <unit> --batch fn:param    # немесе: rust-anything refresh <crate> --batch fn:param
 ```
 
-`--batch` `param` мәндерін бір рет алып, оларды Rust ішінде ұстайтын класты генерациялайды: `new FnBatch(items)` (TS, Python, Java), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)` (Go). Әр сұраныста `run(<other args>)` барлық нәтижені бір массив ретінде қайтарады, ал `rank(<other args>, min)` элемент индекстерін ең жақсысынан бастап қайтарады. Ол барлық ядроларда жұмыс істейді, ал қателер түпнұсқанікі. C-дан басқа әр тіл batch-тарды алады.
+`--batch` `param` мәндерін бір рет алып, оларды Rust ішінде ұстайтын класты генерациялайды: `new FnBatch(items)` (TS, Java), `FnBatch(items)` (Python, Kotlin), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)` (Go). Әр сұраныста `run(<other args>)` барлық нәтижені бір массив ретінде қайтарады, ал `rank(<other args>, min)` элемент индекстерін ең жақсысынан бастап қайтарады. Ол барлық ядроларда жұмыс істейді, ал қателер түпнұсқанікі. C-дан басқа әр тіл batch-тарды алады.
 
 Әр элемент үшін бір рет шақырылатын порт bridge үшін әр элементке бір рет төлейді және JIT-тен ұтылады. Ұтатын нәрсе
 циклды көшіру: `profile` оны табады, ал `--batch` элементтерді бір рет алып, әр шақыруда функцияны олардың

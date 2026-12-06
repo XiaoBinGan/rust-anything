@@ -354,7 +354,12 @@ fn write(
             }
         }
         listed = old.files;
-    } else if out.exists() && std::fs::read_dir(out)?.next().is_some() {
+    } else if out.exists()
+        && std::fs::read_dir(out)
+            .with_context(|| format!("reading {}", out.display()))?
+            .next()
+            .is_some()
+    {
         bail!(
             "{} is not empty and was not written by `rust-anything package`; pass --out with an \
              empty or new folder",
@@ -375,7 +380,7 @@ fn write(
             version: version.into(),
             files,
         };
-        std::fs::create_dir_all(out)?;
+        std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
         std::fs::write(&stamp_path, serde_json::to_string_pretty(&stamp)? + "\n")?;
         Ok(())
     };
@@ -383,7 +388,8 @@ fn write(
     for (path, content) in &files {
         let target = out.join(path);
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
         }
         match content {
             Content::Text(text) => std::fs::write(&target, text),
@@ -1290,6 +1296,28 @@ mod tests {
         write(&out, Layout::Napi, "x", "1.0.0", files("lib.rs")).unwrap();
         assert!(out.join("mine.txt").is_file());
         std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn package_names_an_output_path_blocked_by_a_file() {
+        let dir = crate::app::temp_dir("package-blocked-output").unwrap();
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "notes\n").unwrap();
+        let child = file.join("pkg");
+        let read = write(&file, Layout::Napi, "x", "1.0.0", vec![]).unwrap_err();
+        let create = write(&child, Layout::Napi, "x", "1.0.0", vec![]).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            read.to_string()
+                .contains(&format!("reading {}", file.display())),
+            "{read:#}"
+        );
+        assert!(
+            create
+                .to_string()
+                .contains(&format!("creating {}", child.display())),
+            "{create:#}"
+        );
     }
 
     #[test]

@@ -181,6 +181,24 @@ fn native(m: &Manifest, api_has_effects: bool) -> String {
     )
 }
 
+/// One of the four locals the wrapper and the shadow read a magnus answer into — the result, the
+/// changed arguments, what was printed and the port's error — named past the caller's arguments the
+/// way the extension's own binders are named: `ra0`, `ra1`, ... for the arguments, so these start
+/// after them. It used to be `ret`, `after`, `text` and `failure`: a parameter the caller named
+/// `after` then was the changed-arguments list itself, so the write back replaced that list with its
+/// own first element and the caller's argument stayed as it was.
+fn answer(visible: usize, taken: &[&str], slot: usize) -> String {
+    // The response locals sit after the arguments, so a parameter declared later cannot take one of
+    // their names by accident — but one declared `ra2` still can. Growing the name until it is free
+    // asks the function's own parameter list, not a list that has to be kept in step (review of
+    // #1795).
+    let mut name = format!("ra{}", visible + slot);
+    while taken.contains(&name.as_str()) {
+        name.push('_');
+    }
+    name
+}
+
 fn module_functions(m: &Manifest, lib: &str, api: &crate::codegen::PortApi) -> String {
     let mut out = String::new();
     let mut by_module: Vec<(String, Vec<String>)> = Vec::new();
@@ -190,27 +208,35 @@ fn module_functions(m: &Manifest, lib: &str, api: &crate::codegen::PortApi) -> S
         let args: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
         let port = api.functions.iter().find(|p| p.js_name == f.name);
         let def = if let Some(port) = port.filter(|p| p.has_effects()) {
-            // The extension answers `[result, changed arguments, printed text, error]`.
-            let changed: Vec<String> = port
+            // The extension answers `[result, changed arguments, printed text, error]`, read into
+            // locals of the generator's own, past the caller's arguments: a parameter called
+            // `after` cannot take the second.
+            let (ret, after, text, failure) = (
+                answer(args.len(), &args, 0),
+                answer(args.len(), &args, 1),
+                answer(args.len(), &args, 2),
+                answer(args.len(), &args, 3),
+            );
+            let changed: Vec<usize> = port
                 .visible()
                 .iter()
                 .enumerate()
                 .filter(|(_, (_, _, mutable))| *mutable)
-                .map(|(i, _)| i.to_string())
+                .map(|(i, _)| i)
                 .collect();
             let writes: String = changed
                 .iter()
                 .enumerate()
                 .map(|(n, i)| {
                     format!(
-                        "  RustAnythingEffects.write_back({}, after[{n}])\n",
-                        args.get(i.parse::<usize>().unwrap_or(0)).unwrap_or(&"nil")
+                        "  RustAnythingEffects.write_back({}, {after}[{n}])\n",
+                        args.get(*i).unwrap_or(&"nil")
                     )
                 })
                 .collect();
             format!(
-                "def {name}({sig})\n  ret, after, text, failure = RustAnythingNative{}.{}({})\n{writes}  \
-                 RustAnythingEffects.finish(text, failure)\n  ret\nend",
+                "def {name}({sig})\n  {ret}, {after}, {text}, {failure} = RustAnythingNative{}.{}({})\n\
+                 {writes}  RustAnythingEffects.finish({text}, {failure})\n  {ret}\nend",
                 camel(lib),
                 f.name,
                 args.join(", ")
@@ -323,55 +349,66 @@ end
                 .filter(|(_, p)| f.mutates.contains(&p.name))
                 .map(|(i, _)| i)
                 .collect();
+            // The same answer, read into the generator's own locals here too: the arguments after
+            // the call must not land in a parameter of the same name.
+            let taken: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
+            let (ret, after, text, failure) = (
+                answer(f.params.len(), &taken, 0),
+                answer(f.params.len(), &taken, 1),
+                answer(f.params.len(), &taken, 2),
+                answer(f.params.len(), &taken, 3),
+            );
             let writes: String = changed
                 .iter()
                 .enumerate()
                 .map(|(n, i)| {
                     format!(
-                        "      RustAnythingEffects.write_back({}, after[{n}])\n",
+                        "      RustAnythingEffects.write_back({}, {after}[{n}])\n",
                         f.params[*i].name
                     )
                 })
                 .collect();
             let wanted: Vec<String> = changed.iter().map(|i| f.params[*i].name.clone()).collect();
-            let got: Vec<String> = (0..changed.len()).map(|n| format!("after[{n}]")).collect();
+            let got: Vec<String> = (0..changed.len())
+                .map(|n| format!("{after}[{n}]"))
+                .collect();
             let _ = write!(
                 out,
                 "
 {recv}.singleton_class.prepend(Module.new do
   def {name}({sig})
     if RustAnythingShadow::MODE == \"new\"
-      ret, after, text, failure = {call}.{fname}({args})
-{writes}      RustAnythingEffects.finish(text, failure)
-      return ret
+      {ret}, {after}, {text}, {failure} = {call}.{fname}({args})
+{writes}      RustAnythingEffects.finish({text}, {failure})
+      return {ret}
     end
 
-    copies = begin
+    ra_copies = begin
       Marshal.load(Marshal.dump([{args}]))
     rescue StandardError
       nil
     end
-    printed = StringIO.new
-    raised = nil
-    expected = nil
+    ra_printed = StringIO.new
+    ra_raised = nil
+    ra_expected = nil
     begin
-      expected = RustAnythingStdout.printed(printed, true) {{ super }}
+      ra_expected = RustAnythingStdout.printed(ra_printed, true) {{ super }}
     rescue StandardError => e
-      raised = e
+      ra_raised = e
     end
-    if copies && RustAnythingShadow::MODE != \"old\"
-      ret, after, text, failure = begin
-        {call}.{fname}(*copies)
+    if ra_copies && RustAnythingShadow::MODE != \"old\"
+      {ret}, {after}, {text}, {failure} = begin
+        {call}.{fname}(*ra_copies)
       rescue StandardError => e
         [nil, [], \"\", e.message]
       end
-      want = [raised ? {{ \"error\" => true }} : {{ \"ok\" => expected }}, [{wanted}], printed.string]
-      got = [failure ? {{ \"error\" => true }} : {{ \"ok\" => ret }}, [{got}], text]
+      want = [ra_raised ? {{ \"error\" => true }} : {{ \"ok\" => ra_expected }}, [{wanted}], ra_printed.string]
+      got = [{failure} ? {{ \"error\" => true }} : {{ \"ok\" => {ret} }}, [{got}], {text}]
       RustAnythingShadow.compare(\"{recv}.{name}\", want, got)
     end
-    raise raised if raised
+    raise ra_raised if ra_raised
 
-    expected
+    ra_expected
   end
 end)
 ",
@@ -388,16 +425,16 @@ end)
   def {name}({sig})
     return {call}.{fname}({args}) if RustAnythingShadow::MODE == \"new\"
 
-    expected = super
+    ra_expected = super
     unless RustAnythingShadow::MODE == \"old\"
-      actual = begin
+      ra_actual = begin
         {call}.{fname}({args})
       rescue StandardError => e
         e
       end
-      RustAnythingShadow.compare(\"{recv}.{name}\", expected, actual)
+      RustAnythingShadow.compare(\"{recv}.{name}\", ra_expected, ra_actual)
     end
-    expected
+    ra_expected
   end
 end)
 ",
@@ -454,11 +491,16 @@ def effects_of(args, kwargs, before, buffer)
   [fx, { "args_after" => after[0], "kwargs_after" => after[1] }]
 end
 
+def required_count(method)
+  method.parameters.take_while { |kind, _| kind == :req }.size
+end
+
 def call(c)
   recv, name = TARGETS.fetch(c["fn"])
   # A copy: a String the call changes in place must not change the case that is written next.
   args = Marshal.load(Marshal.dump(c["args"] || []))
-  args.pop while args.any? && args.last.is_a?(Hash) && args.last.key?("$undefined")
+  keep = required_count(Object.const_get(recv).method(name))
+  args.pop while args.size > keep && args.last.is_a?(Hash) && args.last.key?("$undefined")
   args = RustAnythingCodec.dec(args)
   kwargs = RustAnythingCodec.dec(Marshal.load(Marshal.dump(c["kwargs"] || {}))).transform_keys(&:to_sym)
   before = [RustAnythingCodec.enc(args).inspect, RustAnythingCodec.enc(kwargs).inspect]
@@ -564,9 +606,10 @@ when "bench"
     # Arguments are decoded once, the method looked up once: only the calls are timed.
     recv, meth = TARGETS.fetch(name)
     target = Object.const_get(recv).method(meth)
+    keep = required_count(target)
     prepared = cases.map do |c|
       args = (c["args"] || []).dup
-      args.pop while args.any? && args.last.is_a?(Hash) && args.last.key?("$undefined")
+      args.pop while args.size > keep && args.last.is_a?(Hash) && args.last.key?("$undefined")
       [RustAnythingCodec.dec(args), RustAnythingCodec.dec(c["kwargs"] || {}).transform_keys(&:to_sym)]
     end
     once = lambda do
@@ -620,43 +663,70 @@ fn to_rb_expr(ty: &str, x: &str) -> String {
     }
 }
 
+/// The local an argument is read into: `ra0`, `ra1`, ... The name is the generator's, not the
+/// port's, so a parameter the caller named cannot take it. A port parameter called `after` used
+/// to be the local this binding hands back too, so the answer held the list of changed arguments
+/// inside itself; one called `ruby` repeated `&Ruby` and the crate did not compile.
+fn binder(index: usize) -> String {
+    format!("ra{index}")
+}
+
 /// The extension function of a port function that changes arguments or prints, and its
 /// registration. It answers `[result, [changed arguments], printed text, error or nil]`.
 fn effects_binding(f: &crate::codegen::PortFn) -> (String, String) {
     let visible = f.visible();
+    // The sink of what the port prints is the one binder past the caller's arguments.
+    let sink = binder(visible.len());
+    let mut next = 0;
+    let binders: Vec<String> = f
+        .params
+        .iter()
+        .map(|(n, t)| {
+            if n == "stdout" && t.trim() == "&mut String" {
+                sink.clone()
+            } else {
+                let name = binder(next);
+                next += 1;
+                name
+            }
+        })
+        .collect();
     let params: Vec<String> = visible
         .iter()
-        .map(|(n, t, _)| {
+        .enumerate()
+        .map(|(i, (_, t, _))| {
             if via_json(t) {
-                format!("{n}: magnus::Value")
+                format!("{}: magnus::Value", binder(i))
             } else {
-                format!("{n}: {t}")
+                format!("{}: {t}", binder(i))
             }
         })
         .collect();
     let mut body = String::new();
-    for (n, t, mutable) in &visible {
+    for (i, (_, t, mutable)) in visible.iter().enumerate() {
         let keyword = if *mutable { "mut " } else { "" };
         if via_json(t) {
             let _ = writeln!(
                 body,
-                "    let {keyword}{n}: {t} = rbconv::arg({n}).map_err(|m| error(ruby, m))?;"
+                "    let {keyword}{}: {t} = rbconv::arg({}).map_err(|m| error(ruby, m))?;",
+                binder(i),
+                binder(i)
             );
         } else if *mutable {
-            let _ = writeln!(body, "    let mut {n} = {n};");
+            let _ = writeln!(body, "    let mut {} = {};", binder(i), binder(i));
         }
     }
     if f.prints() {
-        body.push_str("    let mut stdout = String::new();\n");
+        let _ = writeln!(body, "    let mut {sink} = String::new();");
     }
-    let args: Vec<String> = f
-        .params
+    let args: Vec<String> = binders
         .iter()
-        .map(|(n, t)| {
+        .zip(&f.params)
+        .map(|(b, (_, t))| {
             if t.trim_start().starts_with("&mut ") {
-                format!("&mut {n}")
+                format!("&mut {b}")
             } else {
-                n.clone()
+                b.clone()
             }
         })
         .collect();
@@ -678,12 +748,13 @@ fn effects_binding(f: &crate::codegen::PortFn) -> (String, String) {
     // The arguments are kept to be handed back: a copy goes to Ruby.
     let after: Vec<String> = visible
         .iter()
-        .filter(|(_, _, m)| *m)
-        .map(|(n, t, _)| {
+        .enumerate()
+        .filter(|(_, (_, _, m))| *m)
+        .map(|(i, (_, t, _))| {
             if via_json(t) {
-                to_rb_expr(t, n)
+                to_rb_expr(t, &binder(i))
             } else {
-                to_rb_expr(t, &format!("{n}.clone()"))
+                to_rb_expr(t, &format!("{}.clone()", binder(i)))
             }
         })
         .collect();
@@ -691,7 +762,11 @@ fn effects_binding(f: &crate::codegen::PortFn) -> (String, String) {
     for expr in &after {
         let _ = writeln!(body, "    after.push({expr})?;");
     }
-    let printed = if f.prints() { "&stdout" } else { "\"\"" };
+    let printed = if f.prints() {
+        format!("&{sink}")
+    } else {
+        "\"\"".to_string()
+    };
     let _ = writeln!(
         body,
         "    let error = failure.map_or(ruby.qnil().as_value(), |e| ruby.str_new(&e).as_value());\n    \
@@ -813,25 +888,30 @@ pub fn lib_rs(m: &Manifest, api: &crate::codegen::PortApi) -> Result<String, Str
             defs.push(def);
             continue;
         }
+        let binders: Vec<String> = (0..f.params.len()).map(binder).collect();
         let params: Vec<String> = f
             .params
             .iter()
-            .map(|(n, t)| {
+            .zip(&binders)
+            .map(|((_, t), b)| {
                 if via_json(t) {
-                    format!("{n}: magnus::Value")
+                    format!("{b}: magnus::Value")
                 } else {
-                    format!("{n}: {t}")
+                    format!("{b}: {t}")
                 }
             })
             .collect();
         let mut body = String::new();
-        for (n, t) in f.params.iter().filter(|(_, t)| via_json(t)) {
-            let _ = writeln!(
-                body,
-                "    let {n}: {t} = rbconv::arg({n}).map_err(|m| error(ruby, m))?;"
-            );
+        for (i, (_, t)) in f.params.iter().enumerate() {
+            if via_json(t) {
+                let _ = writeln!(
+                    body,
+                    "    let {b}: {t} = rbconv::arg({b}).map_err(|m| error(ruby, m))?;",
+                    b = binder(i)
+                );
+            }
         }
-        let args: Vec<&str> = f.params.iter().map(|(n, _)| n.as_str()).collect();
+        let args: Vec<&str> = binders.iter().map(String::as_str).collect();
         let call = format!("port::{}({})", f.rust_name, args.join(", "));
         let guarded = if args.is_empty() && f.fallible {
             format!("guard(ruby, port::{})", f.rust_name)
@@ -1137,19 +1217,122 @@ Tiny::Calc.singleton_class.prepend(Module.new do
   def add(a, b)
     return RustAnythingNativeTinyRs.add(a, b) if RustAnythingShadow::MODE == \"new\"
 
-    expected = super
+    ra_expected = super
     unless RustAnythingShadow::MODE == \"old\"
-      actual = begin
+      ra_actual = begin
         RustAnythingNativeTinyRs.add(a, b)
       rescue StandardError => e
         e
       end
-      RustAnythingShadow.compare(\"Tiny::Calc.add\", expected, actual)
+      RustAnythingShadow.compare(\"Tiny::Calc.add\", ra_expected, ra_actual)
     end
-    expected
+    ra_expected
   end
 end)";
         assert_eq!(block, expected);
+    }
+
+    #[test]
+    fn the_shadow_calls_the_original_with_parameters_named_like_its_locals() {
+        let param = |name: &str| crate::ts::exports::Param {
+            name: name.into(),
+            ..Default::default()
+        };
+        let m = Manifest {
+            schema: String::new(),
+            root: std::path::PathBuf::new(),
+            root_written: None,
+            unit: "lib/check.rb".into(),
+            language: crate::lang::Lang::Ruby,
+            kind: crate::bridge::Kind::Ffi,
+            crate_name: "check-rs".into(),
+            exports: vec![
+                crate::ts::exports::ExportedFn {
+                    name: "report".into(),
+                    prototype: Some("Check.report(expected, actual)".into()),
+                    params: vec![param("expected"), param("actual")],
+                    prints: true,
+                    ..Default::default()
+                },
+                crate::ts::exports::ExportedFn {
+                    name: "seen".into(),
+                    prototype: Some("Check.seen(copies, printed, raised)".into()),
+                    params: vec![param("copies"), param("printed"), param("raised")],
+                    prints: true,
+                    ..Default::default()
+                },
+                crate::ts::exports::ExportedFn {
+                    name: "near".into(),
+                    prototype: Some("Check.near(expected, actual)".into()),
+                    params: vec![param("expected"), param("actual")],
+                    ..Default::default()
+                },
+            ],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let rb = shadow(&m, "check_native");
+        let report = &rb[rb.find("def report(").unwrap()..];
+        let report = &report[..report.find("super").unwrap()];
+        for local in ["expected", "actual", "copies", "printed", "raised"] {
+            assert!(!report.contains(&format!("\n    {local} =")), "{report}");
+        }
+        if !have_ruby() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "rust-anything-ruby-shadow-locals-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("check.rb"),
+            "module Check\n  def self.report(expected, actual)\n    puts \"want #{expected}, got #{actual}\"\n    \
+             expected == actual\n  end\n\n  def self.seen(copies, printed, raised)\n    puts copies\n    \
+             [copies, printed, raised]\n  end\n\n  def self.near(expected, actual)\n    expected - actual\n  end\nend\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("check_native.rb"),
+            "module RustAnythingNativeCheckRs\n  def self.report(expected, actual)\n    \
+             [expected == actual, [], \"want #{expected}, got #{actual}\\n\", nil]\n  end\n\n  \
+             def self.seen(copies, printed, raised)\n    [[copies, printed, raised], [], \"#{copies}\\n\", nil]\n  end\n\n  \
+             def self.near(expected, actual)\n    expected - actual\n  end\nend\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("check_shadow.rb"), &rb).unwrap();
+        for mode in ["old", "shadow"] {
+            let out = std::process::Command::new("ruby")
+                .args([
+                    "-e",
+                    "require ARGV[0]\nrequire ARGV[1]\np Check.report(1, 1)\np Check.seen(1, 2, 3)\n\
+                     p Check.near(5, 2)\np RustAnythingShadow.mismatches\n",
+                ])
+                .arg(dir.join("check.rb"))
+                .arg(dir.join("check_shadow.rb"))
+                .env("RUST_ANYTHING_MODE", mode)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "want 1, got 1\ntrue\n1\n[1, 2, 3]\n3\n0\n",
+                "{mode}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn run_shadow(name: &str, script: &str) -> serde_json::Value {
@@ -1230,6 +1413,125 @@ end)";
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success())
+    }
+
+    /// A port that changes its first argument, called once `after` and once `xs`: the wrapper and
+    /// the shadow must reach the caller's own array through both names.
+    #[test]
+    fn a_mutable_argument_called_after_still_reaches_the_caller() {
+        if !have_ruby() {
+            return;
+        }
+        let changed = |name: &str, arg: &str, prototype: &str| crate::ts::exports::ExportedFn {
+            name: name.into(),
+            prototype: Some(prototype.into()),
+            params: vec![
+                crate::ts::exports::Param {
+                    name: arg.into(),
+                    ..Default::default()
+                },
+                crate::ts::exports::Param {
+                    name: "word".into(),
+                    ..Default::default()
+                },
+            ],
+            mutates: vec![arg.into()],
+            ..Default::default()
+        };
+        let m = Manifest {
+            schema: String::new(),
+            root: std::path::PathBuf::new(),
+            root_written: None,
+            unit: "lib/raft/".into(),
+            language: crate::lang::Lang::Ruby,
+            kind: crate::bridge::Kind::Ffi,
+            crate_name: "raft-rs".into(),
+            exports: vec![
+                changed("append", "after", "Raft::Words.append(after, word)"),
+                changed("push_word", "xs", "Raft::Words.push_word(xs, word)"),
+            ],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let api = crate::codegen::parse_port(
+            "/// Port of `Raft::Words.append`.\npub fn append(after: &mut Vec<String>, word: String) -> \
+             Result<Vec<String>, String> {\n    Ok(after.clone())\n}\n\n\
+             /// Port of `Raft::Words.push_word`.\npub fn push_word(xs: &mut Vec<String>, word: String) -> \
+             Result<Vec<String>, String> {\n    Ok(xs.clone())\n}\n",
+        );
+        let dir = crate::app::temp_dir("ruby-mutable-argument").unwrap();
+        // The extension's answer, `[result, [changed arguments], printed text, error]`, with the
+        // result and the changed argument two objects, as magnus hands them over.
+        std::fs::write(
+            dir.join("raft_rs_native.rb"),
+            "module RustAnythingNativeRaftRs\n  module_function\n\n  \
+             def append(after, word)\n    fresh = after + [word]\n    [fresh, [fresh.dup], \"\", nil]\n  end\n\n  \
+             def push_word(xs, word)\n    fresh = xs + [word]\n    [fresh, [fresh.dup], \"\", nil]\n  end\nend\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("words.rb"),
+            "module Raft\n  module Words\n    module_function\n\n    \
+             def append(after, word)\n      after << word\n    end\n\n    \
+             def push_word(xs, word)\n      xs << word\n    end\n  end\nend\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("raft_rs.rb"), wrapper(&m, &api).unwrap()).unwrap();
+        std::fs::write(dir.join("raft_rs_shadow.rb"), shadow(&m, "raft_rs_native")).unwrap();
+        let run = |script: &str, files: &[&str]| {
+            let out = std::process::Command::new("ruby")
+                .args(["-W0", "-e", script])
+                .args(files.iter().map(|f| dir.join(f)))
+                .env_remove("RUST_ANYTHING_MODE")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_str::<serde_json::Value>(String::from_utf8_lossy(&out.stdout).trim())
+                .unwrap()
+        };
+        // Both calls, on a fresh array each: the original and the extension change the array the
+        // caller passed, not a copy of the answer.
+        let body = "a = [\"a\"]\nret = Raft::Words.append(a, \"b\")\n\
+                    x = [\"a\"]\nret2 = Raft::Words.push_word(x, \"b\")\n\
+                    out = {\"append\" => ret, \"after\" => a, \"push_word\" => ret2, \"xs\" => x}\n";
+        // The wrapper over the extension: the caller's own array holds the change.
+        assert_eq!(
+            run(
+                &format!("require \"json\"\nrequire ARGV[0]\n{body}puts JSON.generate(out)\n"),
+                &["raft_rs.rb"],
+            ),
+            serde_json::json!({
+                "append": ["a", "b"], "after": ["a", "b"],
+                "push_word": ["a", "b"], "xs": ["a", "b"],
+            })
+        );
+        // The shadow runs the original and the port side by side: they agree on both.
+        assert_eq!(
+            run(
+                &format!(
+                    "require \"json\"\nrequire ARGV[0]\nrequire ARGV[1]\n{body}\
+                     puts JSON.generate(out.merge(\"calls\" => RustAnythingShadow.calls, \
+                     \"mismatches\" => RustAnythingShadow.mismatches))\n"
+                ),
+                &["words.rb", "raft_rs_shadow.rb"],
+            ),
+            serde_json::json!({
+                "append": ["a", "b"], "after": ["a", "b"],
+                "push_word": ["a", "b"], "xs": ["a", "b"],
+                "calls": 2, "mismatches": 0,
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1313,6 +1615,76 @@ end)";
         assert!(rs.contains("guard(ruby, port::pong)"), "{rs}");
         assert!(!rs.contains("guard(ruby, || port::pong())"), "{rs}");
         assert!(rs.contains("guard(ruby, || Ok(port::pure_pong()))"), "{rs}");
-        assert!(rs.contains("guard(ruby, || port::echo(s))"), "{rs}");
+        assert!(rs.contains("guard(ruby, || port::echo(ra0))"), "{rs}");
+    }
+
+    #[test]
+    fn an_argument_binder_never_takes_the_ports_own_parameter_name() {
+        // The binding used to read every argument into a local named after the port's parameter,
+        // so a parameter called `after` was also the list of changed arguments (the answer held
+        // itself) and one called `ruby` repeated `&Ruby`, so the crate did not compile.
+        let m = Manifest {
+            schema: String::new(),
+            root: std::path::PathBuf::new(),
+            root_written: None,
+            unit: "lib/shadowkit.rb".into(),
+            language: crate::lang::Lang::Ruby,
+            kind: crate::bridge::Kind::Ffi,
+            crate_name: "shadowkit-rs".into(),
+            exports: Vec::new(),
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let api = crate::codegen::parse_port(
+            "pub fn append(after: &mut Vec<String>, word: String) -> Result<i64, String> {\n\
+                 after.push(word);\n    Ok(after.len() as i64)\n}\n\
+             pub fn ruby(ruby: String, n: i64) -> Result<i64, String> { Ok(n) }\n\
+             pub fn result(result: serde_json::Value) -> Result<serde_json::Value, String> { Ok(result) }\n\
+             pub fn log(line: String, stdout: &mut String) -> Result<(), String> { Ok(()) }\n",
+        );
+        let rs = lib_rs(&m, &api).unwrap();
+        assert!(
+            rs.contains("fn rb_append(ruby: &Ruby, ra0: Vec<String>, ra1: String)"),
+            "{rs}"
+        );
+        assert!(rs.contains("let mut ra0 = ra0;"), "{rs}");
+        assert!(rs.contains("port::append(&mut ra0, ra1)"), "{rs}");
+        // The answer holds the argument the port changed, never the list it goes into.
+        assert!(
+            rs.contains("after.push(magnus::IntoValue::into_value_with(ra0.clone(), ruby))?;"),
+            "{rs}"
+        );
+        assert!(
+            rs.contains("fn rb_ruby(ruby: &Ruby, ra0: String, ra1: i64)"),
+            "{rs}"
+        );
+        assert!(
+            rs.contains("fn rb_result(ruby: &Ruby, ra0: magnus::Value)"),
+            "{rs}"
+        );
+        assert!(
+            rs.contains("let ra0: serde_json::Value = rbconv::arg(ra0)"),
+            "{rs}"
+        );
+        // The sink of what the port prints is a binder past the caller's arguments, filled here.
+        assert!(
+            rs.contains("fn rb_log(ruby: &Ruby, ra0: String) -> Result<magnus::Value, Error>"),
+            "{rs}"
+        );
+        assert!(rs.contains("let mut ra1 = String::new();"), "{rs}");
+        assert!(rs.contains("port::log(ra0, &mut ra1)"), "{rs}");
+        assert!(rs.contains("ruby.str_new(&ra1)"), "{rs}");
+        for name in ["after", "ruby", "result", "word", "line", "n"] {
+            assert!(!rs.contains(&format!("let mut {name} = {name};")), "{rs}");
+            assert!(!rs.contains(&format!("{name}: Vec<String>")), "{rs}");
+            assert!(!rs.contains(&format!("{name}: magnus::Value")), "{rs}");
+            assert!(!rs.contains(&format!("{name}: String, ")), "{rs}");
+        }
     }
 }

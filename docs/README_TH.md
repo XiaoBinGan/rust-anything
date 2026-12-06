@@ -21,8 +21,6 @@
 เขียนแอปของคุณใหม่ด้วย Rust และพิสูจน์ว่าพฤติกรรมการทำงานยังคงเหมือนเดิมทุกประการ
 </p>
 
-<p align="center">🚀 <b>Rust Anything เปิดตัวบน Product Hunt วันนี้</b> ถ้ามันช่วยให้คุณไม่ต้องเขียนใหม่ <a href="https://www.producthunt.com/products/rust-anything?launch=rust-anything">แวะมาทักทายกันได้</a></p>
-
 <p align="center">
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/daily?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the day on Trendshift" width="250" height="55"/></a>
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/weekly?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the week on Trendshift" width="250" height="55"/></a>
@@ -119,7 +117,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 > [!WARNING]
 > การบันทึกจะรันโค้ดจริงของต้นฉบับ ให้ทำงานบนสำเนา และชี้เซิร์ฟเวอร์ไปที่ฐานข้อมูลทดสอบ
-> `record --sandbox` และ `app record --sandbox` รันโดยไม่มีเครือข่าย รีโปเป็นแบบอ่านอย่างเดียว และจำกัด CPU กับหน่วยความจำ (bubblewrap บน Linux, sandbox-exec บน macOS; `doctor` ตรวจว่ามีหรือไม่)
+> `record --sandbox` และ `app record --sandbox` รันโดยไม่มีเครือข่าย รีโปเป็นแบบอ่านอย่างเดียว และจำกัด CPU (sandbox-exec บน macOS, bubblewrap บน Linux; `doctor` ตรวจว่ามีหรือไม่) บน macOS ไม่มีการจำกัดหน่วยความจำ และเส้นทางบน Linux ยังไม่เคยรันจริง (ดู [STATUS.md](STATUS.md))
 
 > [!TIP]
 > **สำหรับเอเจนต์:** อ่าน [rustanything.ai/llms.txt](https://rustanything.ai/llms.txt) เพื่อดูขั้นตอนติดตั้ง คำสั่งทั้งหมด และขั้นตอนการพอร์ต
@@ -133,7 +131,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
   </picture>
 </p>
 
-**อะไรนับว่าเสร็จ** พฤติกรรม ไม่ใช่เทสต์ของคุณ `record` รันโค้ดต้นฉบับกับอินพุตที่สร้างขึ้นและอินพุตที่กำหนดให้ แล้วบันทึกสิ่งที่แต่ละการเรียกคืนค่า โยนออกมา และพิมพ์ออกมา การพอร์ตถือว่าเสร็จเมื่อ `gate` ผ่าน: ทุกเคสที่บันทึกไว้ตรงกัน และ fmt, clippy, `cargo test`, การตรวจ `unsafe`, การตรวจ stub และการตรวจว่ามีคำตอบที่บันทึกไว้ถูกแปะลงในโค้ดที่พอร์ตหรือไม่ ผ่านทั้งหมด เทสต์ของคุณเองก็รันด้วย
+**อะไรนับว่าเสร็จ** พฤติกรรม ไม่ใช่เทสต์ของคุณ `record` รันโค้ดต้นฉบับกับอินพุตที่สร้างขึ้นและอินพุตที่กำหนดให้ แล้วบันทึกสิ่งที่แต่ละการเรียกคืนค่า โยนออกมา และพิมพ์ออกมา การพอร์ตถือว่าเสร็จเมื่อ `gate` ผ่าน: ทุกเคสที่บันทึกไว้ตรงกัน (รวมถึงชนิดของ error) และ fmt, clippy, `cargo test`, การตรวจ `unsafe`, การตรวจ stub และการตรวจว่ามีคำตอบที่บันทึกไว้ถูกแปะลงในโค้ดที่พอร์ตหรือไม่ ผ่านทั้งหมด ข้อความ error จะถูกข้ามไปโดยค่าเริ่มต้น `record --messages` จะเปรียบเทียบข้อความเหล่านี้ใน `diff` และ `gate` ทุกครั้งหลังจากนั้น Go และ Swift เปรียบเทียบข้อความเสมอไม่ว่าจะใส่ `--messages` หรือไม่ ยกเว้น trap ของ Swift เทสต์ของคุณเองก็รันด้วย
 
 **เทสต์ของคุณกลายเป็นเคส** `record --from-tests -- npx jest` (หรือ `pytest`) รันชุดเทสต์ของต้นฉบับเอง และบันทึกทุกการเรียกที่ชุดเทสต์ทำกับยูนิต `--pin-clock` ตรึงนาฬิกาและตัวเลขสุ่มทั้งสองฝั่ง โค้ดที่ขึ้นกับวันที่จึงตรงกันได้
 
@@ -154,7 +152,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 **คุณเป็นคนตัดสินใจ** เมื่อคุณแก้พฤติกรรมของโค้ดที่พอร์ต `rules --add "<rule>"` จะเก็บไว้ และพรอมต์ของเอเจนต์ทุกครั้งหลังจากนั้นจะใส่มันด้วย ทุกอย่างที่ rust-anything เขียนอยู่ใน `<repo>/rust/`
 
-**รายงานหรือย้ายจริง คุณเลือกได้** `analyze` และ `profile` แค่รายงาน: แผนที่จัดลำดับว่าควรพอร์ตอะไร และส่วนไหนร้อนที่สุดภายใต้งานจริง ทั้งสองเป็นคำสั่งธรรมดา รายงานจึงไม่เสียโทเค็นเลย `go` ย้ายทีละหนึ่งยูนิต: สร้างบริดจ์ให้ฟังก์ชันที่ร้อนที่สุด บันทึกมัน ส่งงานพอร์ตให้เอเจนต์ของคุณ จากนั้น build, diff และรัน `gate` แล้วเปิดใช้เฉพาะเมื่อทุกอย่างตรงกัน (TS/JS, Python และ PowerShell; `disable` ปิดกลับได้)
+**รายงานหรือย้ายจริง คุณเลือกได้** `analyze` และ `profile` แค่รายงาน: แผนที่จัดลำดับว่าควรพอร์ตอะไร และส่วนไหนร้อนที่สุดภายใต้งานจริง ทั้งสองเป็นคำสั่งธรรมดา รายงานจึงไม่เสียโทเค็นเลย `go` ย้ายทีละหนึ่งยูนิต: สร้างบริดจ์ให้ฟังก์ชันที่ร้อนที่สุด บันทึกมัน ส่งงานพอร์ตให้เอเจนต์ของคุณ จากนั้น build, diff และรัน `gate` แล้วเปิดใช้เฉพาะเมื่อทุกอย่างตรงกัน `go` ต้องใช้ `profile` จึงรันได้กับ TS/JS, Python, Go, Ruby และ Java โดยใน TS/JS และ Python จะเปิดใช้ยูนิตในที่เดิม (`disable` ปิดกลับได้) ส่วนภาษาอื่นจะหยุดหลัง `gate` และ `bench` ยูนิต PowerShell ต้องผ่าน `bridge`, `record`, `diff`, `gate` และ `enable` ด้วยมือ เพราะ `profile` ไม่รัน PowerShell
 
 **การรันหนึ่งครั้งใช้เวลาแค่ไหน** การรัน `go` หนึ่งครั้งพอร์ตหนึ่งยูนิต โดยใช้เอเจนต์ไม่เกิน `--rounds` รอบ (ค่าเริ่มต้น 3): หนึ่งรอบสำหรับการพอร์ต แล้วอีกหนึ่งรอบต่อ diff หรือ gate ที่ไม่ผ่าน ทั้งแอปคือการรันหนึ่งครั้งต่อหนึ่งยูนิต คุณจึงหยุดหลังครั้งไหนก็ได้
 
@@ -174,7 +172,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | C | ยืนยันแล้ว | libavutil ของ ffmpeg, glibc |
 | C# | ยืนยันแล้ว | Google.Protobuf (2,941/2,941) |
 | PHP | ยืนยันแล้ว | PEAR `XML_Util` (1,838/1,838) |
-| Kotlin | ทดสอบแล้ว | fixture ของรีโปนี้ รวมถึง Android |
+| Kotlin | ทดสอบแล้ว | fixture ของรีโปนี้; Android บนทีวีหนึ่งเครื่อง ตรงกัน 279 จาก 291 เคส อีก 12 เคสยังไม่ได้ตรวจสอบ |
 | PowerShell | ทดสอบแล้ว | fixture ของรีโปนี้ |
 | Swift | ทดสอบแล้ว | fixture ของรีโปนี้ |
 
@@ -197,6 +195,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything enable` / `disable <crate>` | สลับผู้เรียกไปใช้ Rust หรือสลับกลับ |
 | `rust-anything report <crate>` | `REPORT.md` และการ์ดสำหรับ pull request |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | พอร์ตทั้ง CLI หรือทั้งเซิร์ฟเวอร์ |
+| `rust-anything obligations <repo>` | สิ่งที่ต้นฉบับมีให้ และเมื่อใช้ `--check` จะบอกว่าอะไรยังขวาง `app lift` อยู่ |
 | `rust-anything rules <repo> --add "<rule>"` | พฤติกรรมที่คุณแก้ไว้ ถูกเก็บไว้ในการพอร์ตทุกครั้งหลังจากนั้น |
 | `rust-anything map <repo>` | ทุกยูนิต พร้อม crate เคส และ diff ล่าสุด |
 | `rust-anything log <repo>` | ทุกการเปิดหรือปิด และผลของ wire, lift และ gate ทุกครั้ง จาก `rust/audit.jsonl` |

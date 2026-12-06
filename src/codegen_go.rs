@@ -2303,10 +2303,12 @@ pub fn shadow(m: &Manifest, original: &str) -> String {
     );
     for f in &m.exports {
         let (results, fallible) = results(f);
+        let arg_names: Vec<String> = (0..f.params.len()).map(wrapper_arg).collect();
         let params: Vec<String> = f
             .params
             .iter()
-            .map(|p| format!("{} {}", p.name, p.native_type.as_deref().unwrap_or("any")))
+            .zip(&arg_names)
+            .map(|(p, n)| format!("{n} {}", p.native_type.as_deref().unwrap_or("any")))
             .collect();
         let mut all: Vec<String> = results.clone();
         if fallible {
@@ -2319,20 +2321,17 @@ pub fn shadow(m: &Manifest, original: &str) -> String {
         };
         let names: Vec<String> = (0..all.len()).map(|i| format!("o{i}")).collect();
         let rust_names: Vec<String> = (0..all.len()).map(|i| format!("n{i}")).collect();
-        let args: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
+        let args: Vec<&str> = arg_names.iter().map(String::as_str).collect();
         let port_args: Vec<String> = f
             .params
             .iter()
-            .map(|p| {
+            .zip(&arg_names)
+            .map(|(p, n)| {
                 let t = p.native_type.as_deref().unwrap_or("any");
                 if local_types(t).is_empty() {
-                    p.name.clone()
+                    n.clone()
                 } else {
-                    format!(
-                        "convert[{}]({})",
-                        qualify(t).replace("pkg.", "port."),
-                        p.name
-                    )
+                    format!("convert[{}]({n})", qualify(t).replace("pkg.", "port."))
                 }
             })
             .collect();
@@ -2404,7 +2403,7 @@ pub fn shadow(m: &Manifest, original: &str) -> String {
             for i in &changed {
                 let p = &f.params[*i];
                 let t = qualify(p.native_type.as_deref().unwrap_or("any")).replace("pkg.", "port.");
-                let _ = writeln!(out, "\trc{i} := convert[{t}]({})", p.name);
+                let _ = writeln!(out, "\trc{i} := convert[{t}]({})", arg_names[*i]);
                 port_args[*i] = format!("rc{i}");
             }
         }
@@ -2417,7 +2416,7 @@ pub fn shadow(m: &Manifest, original: &str) -> String {
         let mut want = errors_text(&names);
         let mut got = errors_text(&back);
         for i in &changed {
-            want.push(f.params[*i].name.clone());
+            want.push(arg_names[*i].clone());
             got.push(format!("rc{i}"));
         }
         let _ = writeln!(
@@ -2519,6 +2518,49 @@ func Json(raw uint64) uint64 { return raw }"#,
         assert!(typed.contains("port::typed(ra_arg0, ra_arg1)"));
         let wire = wire_rs(&manifest, &api);
         assert!(wire.contains("port::wire(ra_arg0, ra_arg1)"));
+    }
+
+    #[test]
+    fn the_shadow_keeps_parameters_named_port_orig_or_mode_off_its_own_names() {
+        let exports = crate::lang::go::exports(
+            "addr.go",
+            r#"package addr
+func Join(host string, port int) string { return host }
+func Label(mode string, orig string) string { return mode + orig }"#,
+        );
+        let manifest = Manifest {
+            schema: String::new(),
+            root: std::path::PathBuf::new(),
+            root_written: None,
+            unit: "addr.go".into(),
+            language: crate::lang::Lang::Go,
+            kind: crate::bridge::Kind::Ffi,
+            crate_name: "addr-rs".into(),
+            exports,
+            classes: vec![],
+            js_only: vec![],
+            batches: vec![],
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let s = shadow(&manifest, "example.com/addr");
+        assert!(
+            s.contains("func Join(raArg0 string, raArg1 int) string {"),
+            "{s}"
+        );
+        assert!(
+            s.contains("func Label(raArg0 string, raArg1 string) string {"),
+            "{s}"
+        );
+        assert!(s.contains("n0 := port.Label(raArg0, raArg1)"), "{s}");
+        assert!(s.contains("o0 := orig.Label(raArg0, raArg1)"), "{s}");
+        assert!(s.contains("o0 := orig.Join(raArg0, raArg1)"), "{s}");
+        let label = &s[s.find("func Label(").unwrap()..];
+        assert!(label.contains("\tif mode == \"new\" {"), "{s}");
+        assert!(label.contains("\tif mode != \"old\" {"), "{s}");
     }
 
     #[test]

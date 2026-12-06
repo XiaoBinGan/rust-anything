@@ -9,7 +9,7 @@ description: Hər element üçün bir dəfə çağırılan port JIT-ə uduzur. B
 rust-anything bridge <repo> <unit> --batch fn:param    # və ya: rust-anything refresh <crate> --batch fn:param
 ```
 
-`--batch` `param` dəyərlərini bir dəfə qəbul edib Rust-da saxlayan sinif yaradır: `new FnBatch(items)` (TS, Python, Java), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)` (Go). Hər sorğu üçün `run(<other args>)` bütün nəticələri bir massiv kimi qaytarır, `rank(<other args>, min)` isə element indekslərini, ən yaxşısı birinci olmaqla, qaytarır. O, bütün nüvələrdə işləyir, xətalar isə orijinalınkıdır. C-dən başqa hər dil batch-lər alır.
+`--batch` `param` dəyərlərini bir dəfə qəbul edib Rust-da saxlayan sinif yaradır: `new FnBatch(items)` (TS, Java), `FnBatch(items)` (Python, Kotlin), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)` (Go). Hər sorğu üçün `run(<other args>)` bütün nəticələri bir massiv kimi qaytarır, `rank(<other args>, min)` isə element indekslərini, ən yaxşısı birinci olmaqla, qaytarır. O, bütün nüvələrdə işləyir, xətalar isə orijinalınkıdır. C-dən başqa hər dil batch-lər alır.
 
 Hər element üçün bir dəfə çağırılan port körpünün haqqını hər element üçün bir dəfə ödəyir və JIT-ə uduzur. Qazandıran şey
 dövrü köçürməkdir: `profile` onu tapır, `--batch` isə elementləri bir dəfə qəbul edən

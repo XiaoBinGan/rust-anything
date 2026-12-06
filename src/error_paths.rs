@@ -287,6 +287,23 @@ pub struct RaiseSite {
     pub text: String,
 }
 
+/// Resolve an export's 0-based start line in `lines` (stripped of `enable` blocks).
+/// Uses the real AST export declarations (`parsed`) so both original-coordinate manifests
+/// and legacy manifests created from an enabled file (`line == orig_line + shift`) resolve
+/// accurately without string-matching comments, recursive calls, or re-exports.
+fn resolve_export_start(parsed: &[(String, u32)], name: &str, line: u32, shift: usize) -> usize {
+    let start = (line as usize).saturating_sub(1);
+    let shift_u32 = u32::try_from(shift).unwrap_or(u32::MAX);
+    if shift_u32 > 0
+        && let Some(shifted) = line.checked_sub(shift_u32)
+        && !parsed.iter().any(|(n, l)| n == name && *l == line)
+        && parsed.iter().any(|(n, l)| n == name && *l == shifted)
+    {
+        return (shifted as usize).saturating_sub(1);
+    }
+    start
+}
+
 /// Every place where each export fails on purpose (`raises` keeps only the first of each). The
 /// exports of one file come together, so the file is read and cleaned of its block comments once
 /// for all of them.
@@ -298,13 +315,19 @@ pub fn raise_sites(lang: Lang, root: &Path, exports: &[(String, String, u32)]) -
     let mut out = Vec::new();
     for same_file in exports.chunk_by(|a, b| a.1 == b.1) {
         let file = &same_file[0].1;
-        let Ok(text) = std::fs::read_to_string(root.join(file)) else {
+        let Some((text, shift)) = crate::recording::original_text_with_shift(&root.join(file))
+        else {
             continue;
+        };
+        let parsed = if shift > 0 {
+            crate::bridge::export_lines(lang, file, &text)
+        } else {
+            Vec::new()
         };
         let lines: Vec<&str> = text.lines().collect();
         let code = outside_block_comments(lang, &lines);
         for (name, _, line) in same_file {
-            let start = (*line as usize).saturating_sub(1);
+            let start = resolve_export_start(&parsed, name, *line, shift);
             for at in raise_lines(lang, &lines, &code, body(lang, &lines, start)) {
                 out.push(RaiseSite {
                     export: name.clone(),
@@ -327,13 +350,19 @@ pub fn raises(lang: Lang, root: &Path, exports: &[(String, String, u32)]) -> Vec
     let mut out = Vec::new();
     for same_file in exports.chunk_by(|a, b| a.1 == b.1) {
         let file = &same_file[0].1;
-        let Ok(text) = std::fs::read_to_string(root.join(file)) else {
+        let Some((text, shift)) = crate::recording::original_text_with_shift(&root.join(file))
+        else {
             continue;
+        };
+        let parsed = if shift > 0 {
+            crate::bridge::export_lines(lang, file, &text)
+        } else {
+            Vec::new()
         };
         let lines: Vec<&str> = text.lines().collect();
         let code = outside_block_comments(lang, &lines);
         for (name, _, line) in same_file {
-            let start = (*line as usize).saturating_sub(1);
+            let start = resolve_export_start(&parsed, name, *line, shift);
             if start >= lines.len() {
                 continue;
             }
@@ -900,6 +929,94 @@ mod tests {
         assert_eq!(
             checks_four[0].detail,
             "each of the 4 functions that raise an error on purpose (`parse`, `second`, `third` and 1 more) has a recorded failing case"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn raises_and_raise_sites_ignore_enable_blocks() {
+        let dir = crate::app::temp_dir("error-paths-enable-block").unwrap();
+        let original = "export function add(a: number, b: number): number {\n  return a + b;\n}\nexport function div(a: number, b: number): number {\n  if (b === 0) throw new Error('zero');\n  return a / b;\n}\n";
+        let block = "// >>> rust-anything: calc-rs is on. `rust-anything disable rust/calc-rs` removes this block.\nconst __rustAnything_calc_rs = (() => {\n  try { return null; } catch (e) { if (process.env.RUST_ANYTHING_MODE === 'new') throw e; return null; }\n})();\n// <<< rust-anything: calc-rs\n";
+        let enabled = format!("{block}{original}");
+        std::fs::write(dir.join("calc.ts"), enabled).unwrap();
+
+        let exports = vec![
+            ("add".to_string(), "calc.ts".to_string(), 1),
+            ("div".to_string(), "calc.ts".to_string(), 4),
+        ];
+
+        let found = raises(Lang::Ts, &dir, &exports);
+        assert_eq!(
+            found,
+            vec![Raise {
+                export: "div".to_string(),
+                site: "calc.ts:5".to_string(),
+            }]
+        );
+
+        let sites = raise_sites(Lang::Ts, &dir, &exports);
+        assert_eq!(
+            sites,
+            vec![RaiseSite {
+                export: "div".to_string(),
+                file: "calc.ts".to_string(),
+                line: 5,
+                text: "if (b === 0) throw new Error('zero');".to_string(),
+            }]
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn raises_and_raise_sites_handle_legacy_enabled_manifest_lines() {
+        let dir = crate::app::temp_dir("error-paths-legacy-enabled").unwrap();
+        let block = "// >>> rust-anything: calc-rs is on. `rust-anything disable rust/calc-rs` removes this block.\nconst __a = 1;\nconst __b = 2;\nconst __c = 3;\nconst __d = 4;\n// <<< rust-anything: calc-rs\n";
+        assert_eq!(block.lines().count(), 6);
+        let original = "export function div(a: number, b: number): number {\n  if (b === 0) throw new Error('zero');\n  return a / b;\n}\n";
+        std::fs::write(dir.join("short.ts"), format!("{block}{original}")).unwrap();
+
+        // Legacy manifest created from the enabled file saved `div` at line 7 (past EOF once stripped).
+        let legacy_exports = vec![("div".to_string(), "short.ts".to_string(), 7)];
+        assert_eq!(
+            raises(Lang::Ts, &dir, &legacy_exports),
+            vec![Raise {
+                export: "div".to_string(),
+                site: "short.ts:2".to_string(),
+            }]
+        );
+        assert_eq!(
+            raise_sites(Lang::Ts, &dir, &legacy_exports),
+            vec![RaiseSite {
+                export: "div".to_string(),
+                file: "short.ts".to_string(),
+                line: 2,
+                text: "if (b === 0) throw new Error('zero');".to_string(),
+            }]
+        );
+
+        // Non-ASCII identifier and re-export preceded by a comment mentioning the alias:
+        // must not panic on UTF-8 boundaries or mis-shift original coordinates onto the comment.
+        let alias_src = "// exposed\nconst pad1 = 1;\nconst pad2 = 2;\nconst pad3 = 3;\nconst pad4 = 4;\nconst pad5 = 5;\nfunction inner(n: number): number {\n  if (n < 0) throw new Error('neg');\n  return n;\n}\nexport { inner as exposed };\nfunction xé(): number { return 1; }\nexport function é(n: number): number {\n  if (n === 0) throw new Error('zero');\n  return xé() + n;\n}\n";
+        std::fs::write(dir.join("alias.ts"), format!("{block}{alias_src}")).unwrap();
+        let orig_exports = vec![
+            ("exposed".to_string(), "alias.ts".to_string(), 7),
+            ("é".to_string(), "alias.ts".to_string(), 13),
+        ];
+        assert_eq!(
+            raises(Lang::Ts, &dir, &orig_exports),
+            vec![
+                Raise {
+                    export: "exposed".to_string(),
+                    site: "alias.ts:8".to_string(),
+                },
+                Raise {
+                    export: "é".to_string(),
+                    site: "alias.ts:14".to_string(),
+                },
+            ]
         );
 
         std::fs::remove_dir_all(&dir).unwrap();

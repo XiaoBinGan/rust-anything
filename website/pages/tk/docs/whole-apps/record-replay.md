@@ -5,7 +5,7 @@ description: app record tutuş programmany onuň resminamalaşdyrylan mysallaryn
 
 # Ýazga almak we gaýtadan işletmek
 
-`record` we `diff` bir birligi subut edýär; `app record` we `app replay` bolsa programmany subut edýär, alty diliň islendiginde CLI-ler we serwerler üçin. Programma gara guty hökmünde seredilýär.
+`record` we `diff` bir birligi subut edýär; `app record` we `app replay` bolsa programmany subut edýär, islendik dildäki CLI-ler we serwerler üçin: programma öz buýrugy bilen işledilýän gara guty hökmünde seredilýär.
 
 ```sh
 rust-anything app record . -- python3 cli.py          # asyl nusgany işledýän buýruk
@@ -18,7 +18,7 @@ rust-anything app replay . --build "target/release/mytool"
 `app record` asyl nusgany şularda işledýär:
 
 - programmanyň öz resminamalaşdyrylan mysallary: onuň Markdown we shell faýllaryndaky `$ mytool ...` setirleri, olaryň görkezýän faýllary bilen;
-- `--inputs` JSONL faýly, her setirde bir `{"name", "args", "stdin", "env", "files"}`;
+- `--inputs` JSONL faýly, her setirde bir `{"name", "args", "stdin", "env", "files", "remove"}`, bu ýerde `"remove"` ýagdaý işlemezden öň `--fresh` nusgasyndan ýollary pozýar;
 - şol ýagdaýlardan alnan semantik duzaklar: ASCII däl we emoji setirler, otrisatel bölmek we modul, doly geçme, uly we kiçijik float-lar, map tertibi, ýok faýllar.
 
 Her ýagdaý iki gezek işleýär; iki işletmäniň arasynda tapawutlanýan zat `[..]` wildcard bolýar. `--normalize timestamps|uuids|key-order` ýa-da `--normalize name=regex` ýagdaýlar bilen saklanýan normalizatorlary goşýar. `app record` nämäniň tapawutlanandygyny görnüşi boýunça habar berýär: bahalar (indi wildcard-lar), tertip (setirler islendik tertipde deňeşdirilýär) we setirler (islendik zada gabat gelýän `...`). Olaryň her birine serediň.
@@ -34,6 +34,8 @@ Her ýagdaý iki gezek işleýär; iki işletmäniň arasynda tapawutlanýan zat
 | `<case>.stdout`, `<case>.stderr` | asyl nusganyň çap eden zady |
 | `<case>.in/` | giriş faýllary |
 | `<case>.out/` | ýazylan faýllar |
+| `<case>.removed` | ýagdaýyň pozan ýollary, her setirde biri |
+| `<case>.effects` | `--effects` kabul edijilerine ýeten zat |
 
 Olary el bilen okaň we üýtgediň; portuň binar faýly bolandan soň Rust testi olary `trycmd` bilen işledip biler.
 

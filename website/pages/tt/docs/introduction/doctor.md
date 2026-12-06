@@ -16,7 +16,7 @@ Runtime, агент көйләнмәләре яки MCP сервер булма�
 
 ## Һәр телгә нәрсә кирәк
 
-`record`, `diff` һәм `bench` оригиналны аның үз runtime'ында җибәрә: TS өчен Node 22.6+ (ул `.ts` чыганакларын турыдан-туры җибәрә), Python һәм C өчен Python 3.9+ (ctypes), Go 1.21+, Ruby 3+, JDK 17+ (`javac` һәм `java`). Node'та `profile` өчен Node 24+ кирәк, ул `NODE_OPTIONS` эчендә `--cpu-prof` рөхсәт итә. C өчен тагын C компиляторы кирәк. wasm bridge'лар өчен шулай ук `rustup target add wasm32-unknown-unknown` һәм туры килгән `wasm-bindgen-cli` кирәк; төгәл версияне `build` әйтә.
+`record`, `diff` һәм `bench` оригиналны аның үз runtime'ында җибәрә: TS өчен Node 22.6+ (ул `.ts` чыганакларын турыдан-туры җибәрә), Python һәм C өчен Python 3.9+ (ctypes), Go 1.21+, Ruby 3+, JDK 17+ (`javac` һәм `java`), `kotlinc` (Kotlin), PHP 8+ (`ext-ffi`), .NET SDK (`dotnet`, C#), PowerShell 7.4+ (`pwsh`), Swift 5.9+ (`swiftc`). Node'та `profile` өчен Node 24+ кирәк, ул `NODE_OPTIONS` эчендә `--cpu-prof` рөхсәт итә. C өчен тагын C компиляторы кирәк. wasm bridge'лар өчен шулай ук `rustup target add wasm32-unknown-unknown` һәм туры килгән `wasm-bindgen-cli` кирәк; төгәл версияне `build` әйтә.
 
 ## Катнашучылар өчен
 

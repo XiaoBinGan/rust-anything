@@ -384,6 +384,48 @@ fn bridge_refuses_a_js_kind_for_a_unit_in_another_language() {
 }
 
 #[test]
+fn python_batches_that_name_a_missing_parameter_are_refused() {
+    let root = std::env::temp_dir().join(format!("rust-anything-pybatch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("calc.py"),
+        "def add(a: int, b: int) -> int:\n    return a + b\n",
+    )
+    .unwrap();
+    let options = |batch: Vec<String>| bridge::Options {
+        root: &root,
+        unit: "calc.py",
+        kind: None,
+        out: None,
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch,
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    };
+    let missing = "`add` has no parameter `zz` (parameters: a, b)";
+    let err = bridge::bridge(&options(vec!["add:zz".into()])).unwrap_err();
+    assert!(format!("{err:#}").contains(missing), "{err:#}");
+    assert!(!root.join("rust").exists(), "nothing is written");
+
+    let dir = bridge::bridge(&options(Vec::new())).unwrap().crate_dir;
+    let manifest = dir.join("rust-anything.json");
+    let lib = dir.join("src/lib.rs");
+    let before = std::fs::read_to_string(&manifest).unwrap();
+    let lib_before = std::fs::read_to_string(&lib).unwrap();
+    let err = bridge::add_batches(&dir, &["add:zz".into()]).unwrap_err();
+    assert!(format!("{err:#}").contains(missing), "{err:#}");
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+    assert!(Manifest::load(&dir).unwrap().batches.is_empty());
+    assert_eq!(std::fs::read_to_string(&lib).unwrap(), lib_before);
+    assert!(!lib_before.contains("compile_error!"), "{lib_before}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn diff_rejects_an_empty_recording() {
     if !common::have("node") {
         return;
@@ -427,6 +469,53 @@ fn record_rejects_a_device_on_host_before_saving_settings() {
         "{stderr}"
     );
     assert_eq!(before, after, "record changed the manifest");
+}
+
+#[test]
+fn record_generates_bigint_arguments_that_do_not_throw() {
+    if !common::have("node") {
+        return;
+    }
+    let root = common::Scratch::new(std::env::temp_dir().join(format!(
+        "rust-anything-record-bigint-{}",
+        std::process::id()
+    )));
+    std::fs::write(
+        root.join("big.ts"),
+        "export function double(x: bigint): bigint { return x * 2n }\n",
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_rust-anything");
+    let bridged = Command::new(bin)
+        .arg("bridge")
+        .arg(&*root)
+        .arg("big.ts")
+        .output()
+        .unwrap();
+    assert!(bridged.status.success(), "{bridged:?}");
+    let dir = root.join("rust/big-rs");
+    let recorded = Command::new(bin)
+        .arg("record")
+        .arg(&dir)
+        .args(["--count", "100"])
+        .output()
+        .unwrap();
+    assert!(recorded.status.success(), "{recorded:?}");
+    let text = std::fs::read_to_string(dir.join("cases.jsonl")).unwrap();
+    let cases: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(!cases.is_empty());
+    for case in cases {
+        assert!(case.get("error").is_none(), "{case}");
+        let n: i128 = case["args"][0]["$bigint"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(case["ok"]["$bigint"], (n * 2).to_string(), "{case}");
+    }
 }
 
 /// #1050: after its summary, `record` points functions that decode a parameter at real inputs.
@@ -575,6 +664,81 @@ fn record_and_diff_catch_a_behavior_change() {
     assert_eq!((fixed.passed, fixed.failed), (recorded.cases, 0));
     assert!(fixed.groups.is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A result the recorder's own codec cannot encode is a limit of the recorder, not something the
+/// original did. Recording the codec's error as the original's throw made `diff` require the port
+/// to throw where the original returned a value (a port that throws passed), and said "threw" for
+/// a function no caller ever saw throw. The case is now left out, as the other languages' drivers
+/// leave out a result they cannot encode, and `record` names it.
+#[test]
+fn a_result_the_recorder_cannot_encode_is_left_out_rather_than_recorded_as_a_throw() {
+    if !common::have("node") {
+        return;
+    }
+    let (_root, dir) = bridged_file(
+        "unencodable-result",
+        "lazy.ts",
+        r#"export function lazy(): unknown {
+  const out: Record<string, unknown> = { id: 1 }
+  Object.defineProperty(out, 'deep', { enumerable: true, get() { throw new Error('only the recorder fails') } })
+  return out
+}
+export function boom(): number {
+  throw new RangeError('the original throws')
+}
+"#,
+    );
+    let record = |allowed: usize| {
+        harness::record_allowing_dropped(
+            &RecordOptions {
+                crate_dir: &dir,
+                count: 1,
+                inputs: None,
+                module: None,
+                resolve_from: None,
+                node_args: &[],
+                sandbox: false,
+            },
+            allowed,
+        )
+    };
+    let cases = dir.join(harness::CASES);
+    let refused = record(0).unwrap_err().to_string();
+    let written = cases.exists();
+    // Accepted on purpose: the unencodable case is listed, and the case the original really threw
+    // on is still recorded with its class.
+    let allowed = record(1).unwrap();
+    let text = std::fs::read_to_string(&cases).unwrap_or_default();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert!(
+        refused.contains("could not be encoded as JSON"),
+        "the case must be named as not recorded, not as a throw: {refused}"
+    );
+    assert!(refused.contains("lazy"), "{refused}");
+    assert!(!written, "a refused record keeps the previous recording");
+    assert_eq!(allowed.dropped.len(), 1, "{allowed:?}");
+    assert_eq!(allowed.dropped[0].function, "lazy");
+    assert_eq!(
+        allowed.dropped[0].kind,
+        "not recorded: the driver skipped it (its result could not be encoded as JSON, or the \
+         arguments did not decode)"
+    );
+    assert_eq!(allowed.errors, 1, "only `boom` threw: {text}");
+    let recorded: Vec<serde_json::Value> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "`lazy` must not be in the recording: {text}"
+    );
+    assert_eq!(recorded[0]["fn"], "boom");
+    assert_eq!(recorded[0]["error"], "the original throws");
+    assert_eq!(recorded[0]["error_type"], "RangeError");
 }
 
 #[test]
@@ -1452,19 +1616,148 @@ fn module_is_refused_for_a_python_crate() {
         String::from_utf8_lossy(&bridged.stderr)
     );
     let crate_dir = root.join("rust/words-rs");
+    let missing_dir = root.join("no-such-folder");
+    let missing = missing_dir.to_string_lossy().into_owned();
 
-    for args in [
-        vec!["record", "--count", "2", "--module", "built.js"],
-        vec!["diff", "--module", "built.js"],
+    for (args, flag) in [
+        (
+            vec!["record", "--count", "2", "--module", "built.js"],
+            "--module",
+        ),
+        (vec!["diff", "--module", "built.js"], "--module"),
+        (
+            vec!["record", "--count", "2", "--node-arg=--x"],
+            "--node-arg",
+        ),
+        (
+            vec!["record", "--count", "2", "--resolve-from", "."],
+            "--resolve-from",
+        ),
+        (
+            vec![
+                "record",
+                "--count",
+                "2",
+                "--node-arg=--no-such-node-flag",
+                "--resolve-from",
+                &missing,
+            ],
+            "--node-arg",
+        ),
+        (vec!["diff", "--node-arg=--x"], "--node-arg"),
+        (vec!["fuzz", "--node-arg=--x"], "--node-arg"),
+        (vec!["fuzz", "--resolve-from", &missing], "--resolve-from"),
+        (vec!["bench", "--node-arg=--x"], "--node-arg"),
+        (vec!["bench", "--resolve-from", &missing], "--resolve-from"),
+        (vec!["report", "--node-arg=--x"], "--node-arg"),
+        (vec!["report", "--resolve-from", &missing], "--resolve-from"),
+        (vec!["gate", "--node-arg=--x"], "--node-arg"),
     ] {
         let mut cmd = common::cli();
         cmd.arg(args[0]).arg(&crate_dir).args(&args[1..]);
         let out = cmd.current_dir(&root).output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(!out.status.success(), "{stderr}");
-        assert!(stderr.contains("--module is for TS/JS crates"), "{stderr}");
-        assert!(stderr.contains("Python"), "{stderr}");
+        assert!(!out.status.success(), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("{flag} is for TS/JS crates")),
+            "{args:?}: {stderr}"
+        );
+        assert!(stderr.contains("Python"), "{args:?}: {stderr}");
     }
+    // `--from-tests` is refused before the test command runs.
+    let marker = root.join("ran");
+    let marker_arg = marker.to_string_lossy().into_owned();
+    let from_tests = common::cli()
+        .arg("record")
+        .arg(&crate_dir)
+        .args([
+            "--from-tests",
+            "--node-arg=--x",
+            "--",
+            "python3",
+            "-c",
+            "import sys; open(sys.argv[1], 'w').close()",
+            &marker_arg,
+        ])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&from_tests.stderr);
+    assert!(!from_tests.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("--node-arg is for TS/JS crates"),
+        "{stderr}"
+    );
+    assert!(!marker.exists(), "the test command ran before the refusal");
+
+    // Library entry points refuse `--node-arg` before reading cases or running the original.
+    let node_args = vec!["--x".to_string()];
+    let err = rust_anything::fuzz::held_out(&rust_anything::fuzz::HeldOutOptions {
+        crate_dir: &crate_dir,
+        cases: 2,
+        seed: Some(1),
+        node_args: &node_args,
+    })
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("--node-arg is for TS/JS crates"),
+        "{err:#}"
+    );
+    let err = rust_anything::harness::diff_full_with_counts(&rust_anything::harness::DiffOptions {
+        crate_dir: &crate_dir,
+        module: None,
+        ignore_key_order: false,
+        node_args: &node_args,
+        float_tolerance: None,
+    })
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("--node-arg is for TS/JS crates"),
+        "{err:#}"
+    );
+
+    // A lifted non-TS/JS crate still refuses `gate --node-arg` before running Cargo.
+    let app_dir = root.join("rust/app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::write(
+        app_dir.join("rust-anything.json"),
+        serde_json::json!({
+            "schema": "rust-anything/front-door@1",
+            "name": "words-app",
+            "commands": [],
+            "lifted": true,
+            "units": [{
+                "name": "words",
+                "crate": "words-rs",
+                "path": "../words-rs",
+                "switch": "WORDS"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let state = rust_anything::front_door::State::load(&root).unwrap();
+    assert!(
+        state.lifted && state.units.iter().any(|u| u.crate_name == "words-rs"),
+        "{state:?}"
+    );
+    let lifted_gate = common::cli()
+        .args(["gate", "--node-arg=--x"])
+        .arg(&crate_dir)
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&lifted_gate.stderr);
+    assert!(!lifted_gate.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("--node-arg is for TS/JS crates"),
+        "{stderr}"
+    );
+    assert!(
+        !crate_dir.join(".rust-anything/last-gate.json").exists(),
+        "lifted gate ran before refusing --node-arg"
+    );
+
     // Nothing ran: no recording was written for the refused `record`.
     assert!(!crate_dir.join("cases.jsonl").exists());
     std::fs::remove_dir_all(&root).unwrap();
@@ -2196,6 +2489,93 @@ fn java_record_reads_classpath_for_classes_outside_the_tree() {
     bridge::bridge(&bridge::Options {
         root: &repo,
         unit: "src/main/java/com/example/pad/",
+        kind: None,
+        out: Some(crate_dir.clone()),
+        name: Some("pad-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let inputs = tmp.join("inputs.jsonl");
+    std::fs::write(&inputs, "{\"fn\": \"pad\", \"args\": [\"ab\", 4]}\n").unwrap();
+    let record = |classpath: Option<&Path>| {
+        let mut cmd = common::cli();
+        cmd.arg("record")
+            .arg(&crate_dir)
+            .arg("--inputs")
+            .arg(&inputs)
+            .args(["--count", "0"])
+            .env_remove("CLASSPATH");
+        if let Some(cp) = classpath {
+            cmd.env("CLASSPATH", cp);
+        }
+        cmd.output().unwrap()
+    };
+
+    let without = record(None);
+    let stderr = String::from_utf8_lossy(&without.stderr);
+    assert!(!without.status.success(), "{stderr}");
+    assert!(stderr.contains("Set CLASSPATH"), "{stderr}");
+
+    let with = record(Some(&deps.join("classes")));
+    assert!(
+        with.status.success(),
+        "{}",
+        String::from_utf8_lossy(&with.stderr)
+    );
+    // `post` marks a line that also holds what the call changed and printed: nothing, here.
+    let cases = std::fs::read_to_string(crate_dir.join("cases.jsonl"))
+        .unwrap()
+        .replace(r#","post":true"#, "");
+    assert!(cases.contains("\"..ab\""), "{cases}");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// A Kotlin unit that imports a class from outside its source tree, as a Gradle module imports
+/// its dependencies, records with that class on CLASSPATH: `kotlinc` and the driver both read it.
+#[test]
+fn kotlin_record_reads_classpath_for_classes_outside_the_tree() {
+    if !common::have("kotlinc") || !common::have("javac") {
+        return;
+    }
+    let tmp = std::env::temp_dir().join(format!(
+        "rust-anything-kotlin-classpath-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let (repo, deps) = (tmp.join("repo"), tmp.join("deps"));
+    let pads = repo.join("src/main/kotlin/com/example/pad");
+    std::fs::create_dir_all(&pads).unwrap();
+    std::fs::create_dir_all(deps.join("dep")).unwrap();
+    std::fs::write(
+        deps.join("dep/Fill.java"),
+        "package dep;\n\npublic final class Fill {\n    \
+         public static String left(String s, int n) {\n        \
+         StringBuilder b = new StringBuilder();\n        \
+         for (int i = s.length(); i < n; i++) b.append('.');\n        \
+         return b.append(s).toString();\n    }\n}\n",
+    )
+    .unwrap();
+    let status = Command::new("javac")
+        .args(["-d", "classes", "dep/Fill.java"])
+        .current_dir(&deps)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::write(
+        pads.join("Pads.kt"),
+        "package com.example.pad\n\nimport dep.Fill\n\n\
+         fun pad(s: String, n: Int): String = Fill.left(s, n)\n",
+    )
+    .unwrap();
+    let crate_dir = tmp.join("pad-rs");
+    bridge::bridge(&bridge::Options {
+        root: &repo,
+        unit: "src/main/kotlin/com/example/pad/",
         kind: None,
         out: Some(crate_dir.clone()),
         name: Some("pad-rs".into()),
@@ -3975,6 +4355,65 @@ fn php_functions_bridge_record_and_diff() {
 }
 
 #[test]
+fn php_required_nullable_parameter_is_recorded_with_null() {
+    if !common::have("php") {
+        return;
+    }
+    let root = common::Scratch::new(
+        std::env::temp_dir().join(format!("rust-anything-php-nullable-{}", std::process::id())),
+    );
+    std::fs::write(
+        root.join("pick.php"),
+        "<?php\nfunction orZero(?int $x, int $add = 0): int\n{\n    return ($x ?? 0) + $add;\n}\n",
+    )
+    .unwrap();
+    let dir = root.join("rust/pick-rs");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "pick.php",
+        kind: None,
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let inputs = root.join("inputs.jsonl");
+    std::fs::write(
+        &inputs,
+        "{\"fn\": \"orZero\", \"args\": [{\"$undefined\": true}]}\n\
+         {\"fn\": \"orZero\", \"args\": [{\"$undefined\": true}, {\"$undefined\": true}]}\n\
+         {\"fn\": \"orZero\", \"args\": [{\"$undefined\": true}, 2]}\n",
+    )
+    .unwrap();
+    let recorded = harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 0,
+        inputs: Some(&inputs),
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .unwrap();
+    let cases = std::fs::read_to_string(dir.join("cases.jsonl"))
+        .unwrap()
+        .replace(r#","post":true"#, "");
+    assert_eq!((recorded.cases, recorded.errors), (3, 0), "{cases}");
+    for line in [
+        r#"{"fn":"orZero","args":[{"$undefined":true}],"ok":0}"#,
+        r#"{"fn":"orZero","args":[{"$undefined":true},{"$undefined":true}],"ok":0}"#,
+        r#"{"fn":"orZero","args":[{"$undefined":true},2],"ok":2}"#,
+    ] {
+        assert!(cases.contains(line), "{line}\n{cases}");
+    }
+}
+
+#[test]
 fn php_static_methods_bridge_record_and_diff() {
     if !common::have_with(
         "php",
@@ -4504,6 +4943,71 @@ fn csharp_static_methods_bridge_record_and_diff() {
         diff.mismatches
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn csharp_nullable_list_items_are_recorded_with_null() {
+    if !common::have("dotnet") {
+        return;
+    }
+    let root = common::Scratch::new(std::env::temp_dir().join(format!(
+        "rust-anything-csharp-nullable-items-{}",
+        std::process::id()
+    )));
+    std::fs::write(
+        root.join("Counts.csproj"),
+        "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("Counts.cs"),
+        "using System.Collections.Generic;\nusing System.Linq;\n\n\
+         public static class Counts\n{\n    \
+         public static int Filled(List<int?> xs) => xs.Count(x => x.HasValue);\n}\n",
+    )
+    .unwrap();
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "Counts.cs",
+        kind: None,
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let inputs = root.join("inputs.jsonl");
+    std::fs::write(
+        &inputs,
+        "{\"fn\": \"Filled\", \"args\": [[1, {\"$undefined\": true}, 3]]}\n\
+         {\"fn\": \"Filled\", \"args\": [[{\"$undefined\": true}]]}\n",
+    )
+    .unwrap();
+    let recorded = harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 0,
+        inputs: Some(&inputs),
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .unwrap();
+    let cases = std::fs::read_to_string(dir.join("cases.jsonl"))
+        .unwrap()
+        .replace(r#","post":true"#, "");
+    assert_eq!(recorded.cases, 2, "{recorded:?}\n{cases}");
+    for line in [
+        r#"{"fn":"Filled","args":[[1,{"$undefined":true},3]],"ok":2}"#,
+        r#"{"fn":"Filled","args":[[{"$undefined":true}]],"ok":0}"#,
+    ] {
+        assert!(cases.contains(line), "{line}\n{cases}");
+    }
 }
 
 #[test]

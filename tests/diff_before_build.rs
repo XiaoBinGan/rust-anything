@@ -540,3 +540,60 @@ fn a_fuzz_run_that_compared_nothing_is_not_reported_as_a_pass() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_csharp_crate_missing_its_wrapper_names_the_file_and_the_crate() {
+    if !common::have("dotnet") {
+        return;
+    }
+    let src = std::env::temp_dir().join(format!("rust-anything-cs-wrapper-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&src);
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("Calc.cs"),
+        "namespace Demo;\n\npublic static class Calc\n{\n    public static int Add(int a, int b) => a + b;\n}\n",
+    )
+    .unwrap();
+    let dir = src.join("rust").join("calc-rs");
+    bridge::bridge(&bridge::Options {
+        root: &src,
+        unit: "Calc.cs",
+        kind: None,
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    std::fs::write(
+        dir.join(harness::CASES),
+        "{\"fn\":\"Add\",\"args\":[1,2]}\n",
+    )
+    .unwrap();
+    std::fs::remove_file(dir.join("cs").join("CalcRs.cs")).unwrap();
+    // The library is checked before the wrapper; any file with the library's name passes that check.
+    std::fs::create_dir_all(dir.join("cs")).unwrap();
+    std::fs::write(dir.join("cs").join("libcalc_rs.so"), b"").unwrap();
+
+    let err = harness::diff(&DiffOptions {
+        crate_dir: &dir,
+        module: None,
+        ignore_key_order: false,
+        float_tolerance: None,
+        node_args: &[],
+    })
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        err,
+        format!(
+            "the C# wrapper cs/CalcRs.cs is missing (run `rust-anything refresh {}`)",
+            rust_anything::app::cli_path(&dir)
+        )
+    );
+    let _ = std::fs::remove_dir_all(&src);
+}

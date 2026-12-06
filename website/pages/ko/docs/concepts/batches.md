@@ -9,7 +9,7 @@ description: 항목마다 한 번씩 호출되는 포트는 JIT에 집니다. �
 rust-anything bridge <repo> <unit> --batch fn:param    # 또는: rust-anything refresh <crate> --batch fn:param
 ```
 
-`--batch`는 `param` 값들을 한 번 받아 Rust 안에 유지하는 클래스를 생성합니다: `new FnBatch(items)`(TS, Python, Java), `Mod::FnBatch.new(items)`(Ruby), `NewFnBatch(items)`(Go). 쿼리마다 `run(<other args>)`은 모든 결과를 하나의 배열로 반환하고, `rank(<other args>, min)`은 항목 인덱스를 좋은 순서로 반환합니다. 모든 코어에서 실행되며, 오류는 원본과 같습니다. C를 제외한 모든 언어가 배치를 지원합니다.
+`--batch`는 `param` 값들을 한 번 받아 Rust 안에 유지하는 클래스를 생성합니다: `new FnBatch(items)`(TS, Java), `FnBatch(items)`(Python, Kotlin), `Mod::FnBatch.new(items)`(Ruby), `NewFnBatch(items)`(Go). 쿼리마다 `run(<other args>)`은 모든 결과를 하나의 배열로 반환하고, `rank(<other args>, min)`은 항목 인덱스를 좋은 순서로 반환합니다. 모든 코어에서 실행되며, 오류는 원본과 같습니다. C를 제외한 모든 언어가 배치를 지원합니다.
 
 항목마다 한 번씩 호출되는 포트는 항목마다 브리지 비용을 치르고 JIT에 집니다. 이기는 방법은
 루프를 옮기는 것입니다: `profile`이 루프를 찾고, `--batch`는 항목을 한 번 받아

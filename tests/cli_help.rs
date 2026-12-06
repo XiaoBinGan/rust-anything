@@ -135,3 +135,51 @@ fn website_gate_page_names_all_checks() {
         );
     }
 }
+
+#[test]
+fn website_record_replay_page_names_every_case_file_and_input() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("website/pages/en/docs/whole-apps/record-replay.md");
+    let text = std::fs::read_to_string(&path).unwrap();
+    for needle in ["`<case>.removed`", "`<case>.effects`", "\"remove\""] {
+        assert!(
+            text.contains(needle),
+            "{} is missing {needle}",
+            path.display()
+        );
+    }
+    assert!(
+        !text.contains("six languages"),
+        "{} still says six languages",
+        path.display()
+    );
+}
+
+#[test]
+fn website_lift_page_names_the_obligation_blockers() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("website/pages/en/docs/whole-apps/lift.md");
+    let text = std::fs::read_to_string(&path).unwrap();
+    for needle in ["obligations waive", "obligations attest", "--check"] {
+        assert!(
+            text.contains(needle),
+            "{} is missing {needle}",
+            path.display()
+        );
+    }
+}
+
+#[test]
+fn unit_record_is_not_said_to_run_the_original_twice() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for page in [
+        "website/pages/en/docs/concepts/record.md",
+        "docs/how-it-works.md",
+    ] {
+        let text = std::fs::read_to_string(root.join(page)).unwrap();
+        assert!(
+            !text.contains("`record` runs the original twice"),
+            "{page} says unit `record` runs the original twice; only `app record` does"
+        );
+    }
+}

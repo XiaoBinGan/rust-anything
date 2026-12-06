@@ -5,7 +5,7 @@ description: app record butun ilovani uning hujjatlashtirilgan misollari, siznin
 
 # Yozib olish va qayta ijro
 
-`record` va `diff` bitta birlikni isbotlaydi; `app record` va `app replay` esa oltita tilning istalganidagi CLI'lar va serverlar uchun ilovani isbotlaydi. Ilova qora quti hisoblanadi.
+`record` va `diff` bitta birlikni isbotlaydi; `app record` va `app replay` esa istalgan tildagi CLI'lar va serverlar uchun ilovani isbotlaydi: ilova o'z buyrug'i bilan ishga tushiriladigan qora quti hisoblanadi.
 
 ```sh
 rust-anything app record . -- python3 cli.py          # asl nusxani ishga tushiradigan buyruq
@@ -18,7 +18,7 @@ rust-anything app replay . --build "target/release/mytool"
 `app record` asl nusxani quyidagilar ustida ishga tushiradi:
 
 - ilovaning o'z hujjatlashtirilgan misollari: uning Markdown va shell fayllaridagi `$ mytool ...` qatorlari, ular nomlagan fayllar bilan;
-- `--inputs` JSONL fayli, har qatorda bitta `{"name", "args", "stdin", "env", "files"}`;
+- `--inputs` JSONL fayli, har qatorda bitta `{"name", "args", "stdin", "env", "files", "remove"}`, bunda `"remove"` holat ishga tushishidan oldin `--fresh` nusxasidan yo'llarni o'chiradi;
 - shu holatlardan olingan semantik tuzoqlar: ASCII bo'lmagan va emoji'li string'lar, manfiy bo'lish va qoldiq, to'lib ketish, katta va juda kichik float'lar, map tartibi, yo'q fayllar.
 
 Har bir holat ikki marta ishga tushiriladi; ikki ishga tushirish orasida farq qilgan narsa `[..]` wildcard'iga aylanadi. `--normalize timestamps|uuids|key-order` yoki `--normalize name=regex` holatlar bilan birga saqlanadigan normalizatorlar qo'shadi. `app record` nima farq qilganini turi bo'yicha xabar qiladi: qiymatlar (endi wildcard'lar), tartib (qatorlar istalgan tartibda solishtiriladi) va qatorlar (istalgan narsaga mos keladigan `...`). Har birini ko'rib chiqing.
@@ -34,6 +34,8 @@ Holatlar `rust/app-cases/` dagi [trycmd](https://docs.rs/trycmd) fayllari:
 | `<case>.stdout`, `<case>.stderr` | asl nusxa chiqargan narsa |
 | `<case>.in/` | kiruvchi fayllar |
 | `<case>.out/` | yozilgan fayllar |
+| `<case>.removed` | holat o'chirgan yo'llar, har qatorda bittadan |
+| `<case>.effects` | `--effects` qabul qiluvchilariga yetib borgan narsa |
 
 Ularni qo'lda o'qing va tahrirlang; port'da binary paydo bo'lgach, Rust testi ularni `trycmd` bilan ishga tushirishi mumkin.
 

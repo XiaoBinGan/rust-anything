@@ -14,9 +14,15 @@ rust-anything diff <crate> --json
 `diff` `cases.jsonl` faýlyny gurlan Rust moduluna garşy, asyl nusganyň çagyryjylary nähili çagyrýan bolsa, şeýle gaýtadan işledýär we gabat gelmezlikleri sanaýar. Gabat gelmezlik özüni alyp barşdaky tapawutdyr: porty düzediň, hiç haçan ýazgyny däl.
 
 ```
-198/200 cases match
+comparison: exact
+199/200 cases match
+1 distinct difference in 1 case:
+     1  5c1f3a90  fuzzyScore: return $ (value)
 - fuzzyScore("b😀", "a😀b😀c"): expected {"ok":1997}, got {"ok":1998}
+  at return $ (value): expected 1997, got 1998
 ```
+
+`comparison:` setiri birinji gelýär we netijeleriň näderejede berk deňeşdirilendigini aýdýar. Her distinct difference ilki bir ýerde tapawutlanýan şowsuz ýagdaýlary toparlaýar, näçe ýagdaýy öz içine alýandygyny we gysga id-ni görkezýär, şonuň üçin bir düzediş köplenç köp ýagdaýy düzedýär; gabat gelmezligiň aşagyndaky `at` setiri netijäniň nirede ilki tapawutlanýandygyny aýdýar.
 
 ## Belli tapawutlar
 
@@ -31,7 +37,7 @@ Käwagt port bilkastlaýyn tapawutlanmaly: ulanyjy onuň asyl nusganyň ýalňy�
 
 ## Köne ýazgylar
 
-`record` asyl birligiň faýllarynyň barmak yzyny `recorded-from.json` içinde saklaýar. Asyl nusga soňra üýtgände, asyl nusganyň öň eden zadyna garşy geçmegiň ýerine, siz täzeden ýazga alýançaňyz `diff` duýduryş berýär we `gate` şowsuz bolýar. Eger `gate` ýazgynyň könedigini aýtsa, geçirmegi dowam etmezden öň täzeden ýazga alyň.
+`record` asyl birligiň faýllarynyň barmak yzyny `recorded-from.json` içinde saklaýar. Asyl nusga soňra üýtgände, asyl nusganyň öň eden zadyna garşy geçmegiň ýerine, siz täzeden ýazga alýançaňyz `diff` könelen ýazgy barada habar berýär we 1 kody bilen tamamlanýar (ähli ýagdaýlar gabat gelse-de), we `gate` şowsuz bolýar. Eger `gate` ýazgynyň könedigini aýtsa, geçirmegi dowam etmezden öň täzeden ýazga alyň.
 
 ## Port duranda
 

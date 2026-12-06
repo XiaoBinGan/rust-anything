@@ -5,7 +5,7 @@ description: app record 會以應用程式文件中的範例、你的輸入與�
 
 # 錄製與重播
 
-`record` 與 `diff` 證明單一單元；`app record` 與 `app replay` 證明整個應用程式，適用於六種語言中任一種的 CLI 與伺服器。應用程式被當成黑盒子。
+`record` 與 `diff` 證明單一單元；`app record` 與 `app replay` 證明整個應用程式，適用於任何語言的 CLI 與伺服器：應用程式被當成黑盒子，由它自己的命令執行。
 
 ```sh
 rust-anything app record . -- python3 cli.py          # 執行原始版本的指令
@@ -18,7 +18,7 @@ rust-anything app replay . --build "target/release/mytool"
 `app record` 會以下列內容執行原始版本：
 
 - 應用程式自己文件中的範例：Markdown 與 shell 檔案中的 `$ mytool ...` 行，以及它們提到的檔案；
-- 一個 `--inputs` JSONL 檔案，每行一個 `{"name", "args", "stdin", "env", "files"}`；
+- 一個 `--inputs` JSONL 檔案，每行一個 `{"name", "args", "stdin", "env", "files", "remove"}`，其中 `"remove"` 會在案例執行前從 `--fresh` 副本中刪除路徑；
 - 從這些案例衍生的語意陷阱：非 ASCII 與 emoji 字串、負數除法與取餘數、溢位、極大與極小的浮點數、map 順序、缺少的檔案。
 
 每個案例都會執行兩次；兩次執行之間的差異會變成 `[..]` 萬用字元。`--normalize timestamps|uuids|key-order` 或 `--normalize name=regex` 會加入正規化器，並與案例一起儲存。`app record` 會依類型回報差異：值（現在是萬用字元）、順序（以任意順序比較各行）與行數（可以符合任何內容的 `...`）。請逐一檢查。
@@ -34,6 +34,8 @@ rust-anything app replay . --build "target/release/mytool"
 | `<case>.stdout`、`<case>.stderr` | 原始版本印出的內容 |
 | `<case>.in/` | 輸入的檔案 |
 | `<case>.out/` | 寫出的檔案 |
+| `<case>.removed` | 案例刪除的路徑，每行一個 |
+| `<case>.effects` | 到達 `--effects` 接收端的內容 |
 
 你可以手動閱讀與編輯它們；一旦移植版本有了執行檔，Rust 測試就能用 `trycmd` 執行它們。
 

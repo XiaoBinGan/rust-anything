@@ -616,8 +616,9 @@ enum Cmd {
         /// lines or that cannot be opened, and an entry of rust/obligations-fallbacks.jsonl that no
         /// recorded case, no registry entry and no waiver covers. It is an error when rust/obligations-bindings.toml or
         /// rust/obligations-decisions.toml is invalid, and when the folder has no source of a
-        /// supported language, nothing listed and no recorded case. With `--json` it prints the standing
-        /// (schema `rust-anything/standing@1`).
+        /// supported language, nothing listed and nothing recorded (no case, no stored fallback
+        /// and no bindings file). With `--json` it prints the standing (schema
+        /// `rust-anything/standing@1`).
         #[arg(long, conflicts_with_all = ["write", "evidence"])]
         check: bool,
         /// Source language; rust/obligations-source.toml gives it when omitted, or it is detected
@@ -730,8 +731,9 @@ enum ObligationsCmd {
     /// or a pattern with `*`, expanded now into the ids that block today. It refuses (and writes
     /// nothing) an item that is not blocking, that is already waived, or that names a file that
     /// could not be opened, and a reason that is empty or on several lines. A folder with no
-    /// source of a supported language, nothing listed and no recorded case is refused the same
-    /// way.
+    /// source of a supported language, nothing listed and nothing recorded (no case, no stored
+    /// fallback and no bindings file) is refused the same way, though where
+    /// rust/.rust-anything/ is already there that refusal leaves its empty lock file.
     Waive {
         /// Obligation ids (`export:src/a.ts#f`) or patterns with `*` (`export:src/*`).
         #[arg(required = true)]
@@ -747,7 +749,9 @@ enum ObligationsCmd {
     /// entry that holds the state and a fingerprint of the family, so it stops holding when the
     /// ledger of that family changes. It refuses a family that is complete, one already attested
     /// with the current ledger, and an empty reason; and, without writing anything, a folder with
-    /// no source of a supported language, nothing listed and no recorded case.
+    /// no source of a supported language, nothing listed and nothing recorded (no case, no
+    /// stored fallback and no bindings file). Where rust/.rust-anything/ is already there, that
+    /// refusal leaves its empty lock file.
     Attest {
         /// Families: export, command, flag, route, env or error-path.
         #[arg(required = true)]
@@ -1251,10 +1255,14 @@ fn error_code(e: &anyhow::Error) -> &'static str {
     let text = format!("{e:#}");
     if text.contains("recorded cases match") && text.contains("switch it on once they all do") {
         "cases_mismatch"
-    } else if text.contains("run `rust-anything bridge` first") {
+    } else if text.contains("run `rust-anything bridge` first")
+        || text.contains(bridge::PASS_THE_CRATE)
+    {
         "not_bridged"
     } else if text.contains("run `rust-anything record` first") {
         "not_recorded"
+    } else if text.contains("is older than the crate's sources") {
+        "stale_build"
     } else if text.starts_with("no folder") || text.contains("No such file or directory") {
         "not_found"
     } else {
@@ -1373,12 +1381,21 @@ fn run() -> Result<ExitCode> {
             {
                 anyhow::bail!("no folder {}", root.display());
             }
+            // A crate folder made by `bridge` stands for its repository, as `analyze` plans it:
+            // the title and `--whole-app` describe the folder the plan is about, not the crate.
+            let root = rust_anything::rules::repo_of(&root);
             let mut report = analyze::analyze_opts(&root, lang)
                 .with_context(|| format!("analyzing {}", root.display()))?;
+            let mut nothing_to_port = false;
             if whole_app {
-                report.whole_app = Some(rust_anything::whole_app::whole_app(&root, &report));
+                let planned = rust_anything::whole_app::whole_app(&root, &report);
+                // An empty plan says so in one sentence (whole_app::NOTHING_TO_PORT) instead of
+                // an empty table under a heading with nothing below it. JSON keeps the plan, so
+                // a machine consumer still reads the shape the app was found to have.
+                nothing_to_port = planned.nothing_to_report() && !json;
+                report.whole_app = if nothing_to_port { None } else { Some(planned) };
             }
-            let text = if json {
+            let mut text = if json {
                 serde_json::to_string_pretty(&report)? + "\n"
             } else {
                 let title = root
@@ -1388,6 +1405,9 @@ fn run() -> Result<ExitCode> {
                     .unwrap_or_else(|| root.display().to_string());
                 report::markdown(&report, &title)
             };
+            if nothing_to_port {
+                text.push_str(rust_anything::whole_app::NOTHING_TO_PORT);
+            }
             match out {
                 Some(path) => std::fs::write(&path, text)
                     .with_context(|| format!("writing {}", path.display()))?,
@@ -1429,7 +1449,7 @@ fn run() -> Result<ExitCode> {
             say!(
                 "Created {} ({}) for {}",
                 outcome.crate_dir.display(),
-                outcome.kind.label(),
+                outcome.kind.label_for(outcome.language),
                 outcome.exports.join(", ")
             );
             for file in &outcome.files {
@@ -1467,7 +1487,7 @@ fn run() -> Result<ExitCode> {
             );
             anyhow::ensure!(
                 !sandbox || !from_tests,
-                rust_anything::from_tests::NOT_SANDBOXED
+                rust_anything::from_tests::not_sandboxed("--sandbox", "--from-tests")
             );
             anyhow::ensure!(
                 from_tests || test_command.is_empty(),
@@ -1484,6 +1504,17 @@ fn run() -> Result<ExitCode> {
             let mut _run_inputs = rust_anything::from_tests::RunInputsGuard::new(&crate_dir);
             let mut captured_inputs = None;
             let inputs = if from_tests {
+                if !test_command.is_empty()
+                    && (module.is_some() || resolve_from.is_some() || !node_args.is_empty())
+                    && let Ok(manifest) = bridge::Manifest::load(&crate_dir)
+                {
+                    harness::check_node_flags(
+                        module.as_deref(),
+                        resolve_from.as_deref(),
+                        &node_args,
+                        &manifest,
+                    )?;
+                }
                 let c = rust_anything::from_tests::capture(&crate_dir, &test_command)?;
                 _run_inputs.track(&c.inputs);
                 let total_calls = c.per_function.values().sum::<usize>();
@@ -1805,11 +1836,8 @@ fn run() -> Result<ExitCode> {
                 }
                 if d.accepted > 0 {
                     say!(
-                        "{}/{} cases match exactly, {} more accepted as known differences ({})",
-                        d.passed - d.accepted.min(d.passed),
-                        d.total,
-                        d.accepted,
-                        rust_anything::recording::KNOWN_DIFFS
+                        "{}",
+                        rust_anything::recording::accepted_line(d.passed, d.total, d.accepted)
                     );
                 } else {
                     say!("{}/{} cases match", d.passed, d.total);
@@ -2121,12 +2149,12 @@ fn run() -> Result<ExitCode> {
             if json {
                 say!("{}", serde_json::to_string_pretty(&on)?);
             } else {
-                say!(
-                    "{}",
-                    rust_anything::recording::Loosening::read(&crate_dir).line()
-                );
+                let comparison = rust_anything::recording::Loosening::read(&crate_dir).line();
+                say!("{comparison}");
                 for note in &on.notes {
-                    say!("note: {note}");
+                    if note != &comparison {
+                        say!("note: {note}");
+                    }
                 }
                 if on.files.is_empty() {
                     // As `disable` says for a unit that was not on: nothing was written.
@@ -2248,7 +2276,8 @@ fn run() -> Result<ExitCode> {
             );
             if outcome.path.extension().is_some_and(|e| e == "java") {
                 say!(
-                    "Call the <Class>Shadow classes in place of the originals; compile them with the originals and java/rust-anything. -Drust-anything.mode=old|shadow|new switches at runtime."
+                    "Call the <Class>Shadow classes in place of the originals; compile them with the originals and {}. -Drust-anything.mode=old|shadow|new switches at runtime.",
+                    rust_anything::app::cli_path(crate_dir.join("java").join("rustanything"))
                 );
             } else if outcome.path.extension().is_some_and(|e| e == "rb") {
                 say!(
@@ -3500,6 +3529,14 @@ mod tests {
             )),
             "not_bridged"
         );
+        // Issue #1590: the repository root names its crates instead of the bridge advice.
+        assert_eq!(
+            error_code(&anyhow::anyhow!(
+                "no rust-anything.json in /r; the crate here is rust/x-rs: {} `rust-anything gate rust/x-rs`",
+                rust_anything::bridge::PASS_THE_CRATE
+            )),
+            "not_bridged"
+        );
     }
 
     #[test]
@@ -3515,5 +3552,15 @@ mod tests {
             );
             assert_eq!(error_code(&e), "cases_mismatch", "{e}");
         }
+    }
+
+    #[test]
+    fn a_build_older_than_the_sources_is_a_stale_build_error_code() {
+        assert_eq!(
+            error_code(&anyhow::anyhow!(
+                "rust/x/python/x/_native.abi3.so is older than the crate's sources, so diff would test the previous port; run `rust-anything build rust/x` first"
+            )),
+            "stale_build"
+        );
     }
 }

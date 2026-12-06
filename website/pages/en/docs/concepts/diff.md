@@ -14,9 +14,15 @@ rust-anything diff <crate> --json
 `diff` replays `cases.jsonl` against the built Rust module, called the way the original's callers call it, and lists the mismatches. A mismatch is a behavior difference: fix the port, never the recording.
 
 ```
-198/200 cases match
+comparison: exact
+199/200 cases match
+1 distinct difference in 1 case:
+     1  5c1f3a90  fuzzyScore: return $ (value)
 - fuzzyScore("b😀", "a😀b😀c"): expected {"ok":1997}, got {"ok":1998}
+  at return $ (value): expected 1997, got 1998
 ```
+
+The `comparison:` line comes first and says how strictly the results were compared. Each distinct difference groups the failing cases that first differ at the same place, with how many cases it covers and a short id, so one fix often clears many cases; the `at` line under a mismatch says where in the result it first differs.
 
 ## Known diffs
 
@@ -31,7 +37,7 @@ Copy `fn`, `args` and `actual` from `diff --json`. That case then passes only wi
 
 ## Stale recordings
 
-`record` saves a fingerprint of the original unit's files in `recorded-from.json`. When the original changes later, `diff` warns and `gate` fails until you record again, instead of passing against what the original used to do. If `gate` says the recording is stale, record again before porting further.
+`record` saves a fingerprint of the original unit's files in `recorded-from.json`. When the original changes later, `diff` reports a stale recording (and exits 1, even when every case matches) and `gate` fails until you record again, instead of passing against what the original used to do. If `gate` says the recording is stale, record again before porting further.
 
 ## When the port stalls
 
@@ -39,7 +45,7 @@ Copy `fn`, `args` and `actual` from `diff --json`. That case then passes only wi
 
 ## Errors
 
-Both sides throwing counts as a match when the error classes agree; a Rust panic never matches a recorded error. The message is compared too only for a crate recorded with `--messages`, and otherwise `diff` says how many recorded errors were checked by class only. See [Record](/docs/concepts/record#error-messages).
+Both sides throwing counts as a match when the error classes agree; a Rust panic never matches a recorded error, except in a Swift crate, where a panic is a trap and matches a recorded trap (and only a trap). The message is compared too only for a crate recorded with `--messages`, and otherwise `diff` says how many recorded errors were checked by class only. See [Record](/docs/concepts/record#error-messages).
 
 ## Float tolerance
 

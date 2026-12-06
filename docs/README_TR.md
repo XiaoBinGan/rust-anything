@@ -21,8 +21,6 @@
 Uygulamanızı Rust ile yeniden yazın ve hâlâ aynı davrandığını kanıtlayın.
 </p>
 
-<p align="center">🚀 <b>Rust Anything bugün Product Hunt'ta.</b> Sizi bir yeniden yazımdan kurtardıysa, <a href="https://www.producthunt.com/products/rust-anything?launch=rust-anything">gelip merhaba deyin</a>.</p>
-
 <p align="center">
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/daily?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the day on Trendshift" width="250" height="55"/></a>
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/weekly?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the week on Trendshift" width="250" height="55"/></a>
@@ -117,7 +115,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 > [!WARNING]
 > Kayıt, orijinalin gerçek kodunu çalıştırır. Bir kopya üzerinde çalışın ve sunucuyu bir test veritabanına yönlendirin.
-> `record --sandbox` ve `app record --sandbox` onu ağ erişimi olmadan, repo salt okunur hâlde ve CPU ile bellek sınırlarıyla çalıştırır (Linux'ta bubblewrap, macOS'te sandbox-exec; `doctor` bunun olup olmadığını kontrol eder).
+> `record --sandbox` ve `app record --sandbox` onu ağ erişimi olmadan, repo salt okunur hâlde ve bir CPU sınırıyla çalıştırır (macOS'te sandbox-exec, Linux'ta bubblewrap; `doctor` bunun olup olmadığını kontrol eder). macOS'te bellek sınırı yoktur ve Linux yolu henüz çalıştırılmadı (bkz. [STATUS.md](STATUS.md)).
 
 > [!TIP]
 > **Ajanlar:** kurulum adımları, tüm komutlar ve port etme akışı için [rustanything.ai/llms.txt](https://rustanything.ai/llms.txt) dosyasını okuyun.
@@ -131,7 +129,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
   </picture>
 </p>
 
-**Ne zaman bitmiş sayılır.** Testleriniz değil, davranış. `record` orijinali üretilmiş ve verilmiş girdilerle çalıştırır ve her çağrının döndürdüğünü, fırlattığını ve yazdırdığını kaydeder. Bir port, `gate` geçtiğinde biter: kaydedilen her vaka eşleşir; fmt, clippy, `cargo test`, `unsafe` kontrolü, stub kontrolü ve porta yapıştırılmış kayıtlı cevap kontrolü de geçer. Kendi testleriniz de çalışır.
+**Ne zaman bitmiş sayılır.** Testleriniz değil, davranış. `record` orijinali üretilmiş ve verilmiş girdilerle çalıştırır ve her çağrının döndürdüğünü, fırlattığını ve yazdırdığını kaydeder. Bir port, `gate` geçtiğinde biter: kaydedilen her vaka eşleşir (hata türleri dahil); fmt, clippy, `cargo test`, `unsafe` kontrolü, stub kontrolü ve porta yapıştırılmış kayıtlı cevap kontrolü de geçer. Hata mesajları varsayılan olarak yok sayılır. `record --messages` onları sonraki her `diff` ve `gate` çalışmasında karşılaştırır. Go ve Swift, Swift trap'leri dışında, mesajları `--messages` olsa da olmasa da karşılaştırır. Kendi testleriniz de çalışır.
 
 **Testleriniz vakaya dönüşür.** `record --from-tests -- npx jest` (ya da `pytest`) orijinalin kendi test takımını çalıştırır ve birime yaptığı her çağrıyı kaydeder. `--pin-clock` iki tarafta da saati ve rastgele sayıları sabitler, böylece tarihe bağlı kod da eşleşebilir.
 
@@ -152,7 +150,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 **Kararları siz verirsiniz.** Portun davranışını düzelttiğinizde `rules --add "<rule>"` bunu saklar ve sonraki her ajan istemi onu içerir. rust-anything'in yazdığı her şey `<repo>/rust/` içinde durur.
 
-**Rapor mu, taşıma mı, siz seçin.** `analyze` ve `profile` yalnızca rapor verir: neyin port edileceğine dair sıralı bir plan ve gerçek bir iş yükü altında neyin sıcak olduğu. Bunlar düz komutlardır, bu yüzden rapor hiç token harcamaz. `go` bir birimi taşır: en sıcak fonksiyon için köprü kurar, onu kaydeder, portu ajanınıza verir, sonra derler, karşılaştırır ve `gate`'ten geçirir; yalnızca her şey eşleşirse devreye alır (TS/JS, Python ve PowerShell; `disable` yeniden kapatır).
+**Rapor mu, taşıma mı, siz seçin.** `analyze` ve `profile` yalnızca rapor verir: neyin port edileceğine dair sıralı bir plan ve gerçek bir iş yükü altında neyin sıcak olduğu. Bunlar düz komutlardır, bu yüzden rapor hiç token harcamaz. `go` bir birimi taşır: en sıcak fonksiyon için köprü kurar, onu kaydeder, portu ajanınıza verir, sonra derler, karşılaştırır ve `gate`'ten geçirir; yalnızca her şey eşleşirse devreye alır. `go` için `profile` gerekir, bu yüzden TS/JS, Python, Go, Ruby ve Java için çalışır; TS/JS ve Python'da birimi yerinde devreye alır (`disable` yeniden kapatır), diğerlerinde `gate` ve `bench`'ten sonra durur. PowerShell birimleri `bridge`, `record`, `diff`, `gate` ve `enable` adımlarından elle geçer: `profile` PowerShell çalıştırmaz.
 
 **Bir çalıştırma ne kadar sürer.** Bir `go` çalıştırması bir birimi port eder ve en fazla `--rounds` ajan turu kullanır (varsayılan 3): biri port için, sonra başarısız her diff ya da gate için bir tane. Bütün bir uygulama birim başına bir çalıştırmadır, yani herhangi birinden sonra durabilirsiniz.
 
@@ -172,7 +170,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | C | Doğrulandı | ffmpeg'in libavutil'i, glibc |
 | C# | Doğrulandı | Google.Protobuf (2,941/2,941) |
 | PHP | Doğrulandı | PEAR `XML_Util` (1,838/1,838) |
-| Kotlin | Test edildi | bu reponun fixture'ları, Android dahil |
+| Kotlin | Test edildi | bu reponun fixture'ları; bir TV'de Android, 291 vakanın 279'u eşleşti, 12'si henüz incelenmedi |
 | PowerShell | Test edildi | bu reponun fixture'ları |
 | Swift | Test edildi | bu reponun fixture'ları |
 
@@ -195,6 +193,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything enable` / `disable <crate>` | Çağıranları Rust'a geçirir ya da geri alır |
 | `rust-anything report <crate>` | `REPORT.md` ve bir pull request için kart |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Bütün bir CLI'ı ya da sunucuyu port eder |
+| `rust-anything obligations <repo>` | Orijinalin sundukları, `--check` ile de `app lift`'i hâlâ neyin engellediği |
 | `rust-anything rules <repo> --add "<rule>"` | Düzelttiğiniz davranış, sonraki her portta korunur |
 | `rust-anything map <repo>` | Her birim, crate'i, vakaları ve son diff'i |
 | `rust-anything log <repo>` | Her devreye alma ya da kapatma, her wire, lift ve gate sonucu, `rust/audit.jsonl` dosyasından |

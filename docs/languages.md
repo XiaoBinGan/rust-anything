@@ -23,17 +23,19 @@ a `.csproj`, `.sln` or `.slnx`, or `Directory.Build.props`, `pyproject.toml`, `s
 `composer.json`, `package.json`, `Package.swift`,
 else the most common source files); a Gradle module with `.kt` sources and no `.java` sources is Kotlin, mixed
 modules stay Java. `--lang` overrides it. Types come from the source: TS types, Python hints, C, Go,
-Java, Kotlin and C# signatures, Ruby YARD tags, PHP types and phpdoc; untyped parameters used as
-numbers are inferred as numbers. [Types](types.md) lists what each one becomes in the port,
+Java, Kotlin and C# signatures, Ruby YARD tags, PHP types and phpdoc. Only Python and Ruby infer an
+untyped parameter the body uses as a number (`f64`); in TS/JS it takes its JSDoc type or the type of a recognized default (boolean, number,
+string or template literal; `function f(xs = [])` stays unknown, so `Option<serde_json::Value>`), in PHP its phpdoc
+type, else its default's type (`/** @param float $n */ function f($n = 0)` is `f64`, not `i64`), else `serde_json::Value`. [Types](types.md) lists what each one becomes in the port,
 and which keep a function in its language.
 
-A Java unit is compiled with the rest of its source tree. When those sources import classes from
-outside it (the module's libraries, or another module), set `CLASSPATH` to the jars and class
-folders the project builds against before `record`, `diff` and `bench`; `javac` and the driver both
-use it. With Gradle, print it from the module's compile classpath
-(`configurations.compileClasspath.asPath`, or `<variant>CompileClasspath` on Android); with Maven,
-`mvn dependency:build-classpath`. Without it, `javac` fails on the missing types and the error says
-to set it.
+A Java unit is compiled with the rest of its source tree, and a Kotlin unit with `kotlinc`. When
+those sources import classes from outside it (the module's libraries, or another module), set
+`CLASSPATH` to the jars and class folders the project builds against before `record`, `diff` and
+`bench`; the compiler and the driver both use it. With Gradle, print it from the module's compile
+classpath (`configurations.compileClasspath.asPath`, or `<variant>CompileClasspath` on Android);
+with Maven, `mvn dependency:build-classpath`. Without it, `javac` or `kotlinc` fails on the missing
+types and the error says to set it.
 
 For Android, `rust-anything build <crate> --profile android` builds the same JNI library with the
 NDK for `arm64-v8a`, `armeabi-v7a` and `x86_64` (or the `--abi` values you pass) and installs it

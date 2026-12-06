@@ -35,13 +35,13 @@ JSON kann `undefined`, NaN, Infinity, -0 oder einzelne Surrogate nicht ausdrück
 
 C-Eingaben außerhalb des Vertrags einer Funktion können das Original abstürzen lassen. Der C-Treiber führt jeden Fall in einem geforkten Kindprozess aus und zeichnet `crash: SIGSEGV` auf; `diff` akzeptiert dort jedes Verhalten der Portierung, da das von C undefiniert ist.
 
-## Zwei Läufe und was sich unterscheidet
+## Ein Lauf pro Fall
 
-`record` führt das Original zweimal aus und sortiert, was sich zwischen den Läufen unterschied: Geänderte Werte (Zeiten, IDs) werden zu Platzhaltern; dieselben Zeilen in anderer Reihenfolge (Hash-Maps, Nebenläufigkeit) werden in beliebiger Reihenfolge verglichen; eine andere Anzahl von Zeilen wird zu `...`, das auf alles passt. `record` listet jede Art auf. Sieh dir jeden Fall an, denn ein Unterschied durch Hash-Reihenfolge oder Nebenläufigkeit ist genau das, was sich in einer Portierung tatsächlich ändern kann.
+`record` führt das Original einmal pro Fall aus und speichert den Wert, den es bekommen hat. Ein Ergebnis, das sich bei jedem Lauf ändert (die Uhr, Zufallszahlen), wird so gespeichert, wie es kam, und kein Port kann es treffen: Zeichne mit `record --pin-clock` auf (TS/JS mit der napi-Bridge, und Python), das die Zeit und die Zufallszahlen während record, diff und gate festlegt, oder gib die Zeit und den Seed als Parameter hinein. Jeden Fall zweimal ausführen und Unterschiede zu Platzhaltern machen tut `app record` für eine ganze App: siehe [Aufzeichnen und Abspielen](/docs/whole-apps/record-replay).
 
 ## Die Aufzeichnung merkt sich ihr Original
 
-`record` speichert einen Fingerabdruck der Dateien der Unit (`recorded-from.json`). Ändert sich das Original später, warnt `diff` und `gate` schlägt fehl, bis du erneut aufzeichnest, statt gegen das zu bestehen, was das Original früher tat. Siehe [Diff](/docs/concepts/diff#stale-recordings).
+`record` speichert einen Fingerabdruck der Dateien der Unit (`recorded-from.json`). Ändert sich das Original später, meldet `diff` die veraltete Aufzeichnung und endet mit Exit-Code 1 (auch wenn jeder Fall passt), und `gate` schlägt fehl, bis du erneut aufzeichnest, statt gegen das zu bestehen, was das Original früher tat. Siehe [Diff](/docs/concepts/diff#stale-recordings).
 
 ## Besonderheiten bei TypeScript
 

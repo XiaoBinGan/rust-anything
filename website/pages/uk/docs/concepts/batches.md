@@ -9,7 +9,7 @@ description: Порт, який викликають раз на елемент,
 rust-anything bridge <repo> <unit> --batch fn:param    # або: rust-anything refresh <crate> --batch fn:param
 ```
 
-`--batch` генерує клас, що приймає значення `param` один раз і тримає їх у Rust: `new FnBatch(items)` (TS, Python, Java), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)` (Go). На кожен запит `run(<other args>)` повертає всі результати одним масивом, а `rank(<other args>, min)` повертає індекси елементів, найкращі першими. Він працює на всіх ядрах, а помилки такі самі, як в оригіналу. Пакети отримує кожна мова, крім C.
+`--batch` генерує клас, що приймає значення `param` один раз і тримає їх у Rust: `new FnBatch(items)` (TS, Java), `FnBatch(items)` (Python, Kotlin), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)` (Go). На кожен запит `run(<other args>)` повертає всі результати одним масивом, а `rank(<other args>, min)` повертає індекси елементів, найкращі першими. Він працює на всіх ядрах, а помилки такі самі, як в оригіналу. Пакети отримує кожна мова, крім C.
 
 Порт, який викликають раз на елемент, платить за міст раз на елемент і програє JIT. Виграє
 перенесення циклу: `profile` знаходить його, а `--batch` генерує клас, що приймає елементи один раз

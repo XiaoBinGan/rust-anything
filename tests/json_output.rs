@@ -1,7 +1,7 @@
 //! What tools read from `--json`: results carry the time and the port version where applicable,
-//! `map` says which units are on, a failure under `--json` is JSON on stdout, and
-//! `--version --json` lists the schemas. The gate's saved result, its events and
-//! `report.json` need a recorded port; they are checked where one is built, in `tests/fuzz.rs`
+//! `map` says which units are on, `clean` says why it removed nothing, a failure under `--json` is
+//! JSON on stdout, and `--version --json` lists the schemas. The gate's saved result, its events
+//! and `report.json` need a recorded port; they are checked where one is built, in `tests/fuzz.rs`
 //! and `tests/report.rs`.
 
 mod common;
@@ -138,6 +138,30 @@ fn version_json_lists_the_schema_of_every_output() {
 }
 
 #[test]
+fn spec_approve_json_uses_its_advertised_schema() {
+    let root = common::Scratch::new(std::env::temp_dir().join(format!(
+        "rust-anything-json-spec-approve-{}",
+        std::process::id()
+    )));
+    let app = root.join("greet");
+    let new = run(&["new"], Some(&app));
+    assert!(new.status.success(), "{new:?}");
+
+    let out = run(&["spec", "approve", "--json"], Some(&app));
+    assert!(out.status.success(), "{out:?}");
+    let approval = json(&out);
+    let version = json(&run(&["--version", "--json"], None));
+    assert_eq!(approval["schema"], "rust-anything/spec-approve@1");
+    assert_eq!(approval["schema"], version["schemas"]["spec-approve"]);
+
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(app.join(rust_anything::spec::APPROVED)).unwrap())
+            .unwrap();
+    assert_eq!(saved["schema"], "rust-anything/spec-approved@1");
+    assert_eq!(saved["schema"], version["schemas"]["spec-approved"]);
+}
+
+#[test]
 fn map_says_which_units_are_on_and_which_port_version_it_saw() {
     let (repo, crate_dir) = bridged("map");
     let before = map(&repo);
@@ -240,4 +264,63 @@ fn a_failure_under_json_is_json_on_stdout() {
     }
     let plain = run(&["gate"], Some(Path::new("/no/such/rust-anything-crate")));
     assert!(plain.stdout.is_empty(), "without --json stdout stays empty");
+}
+
+/// `clean` leaves a folder `CARGO_TARGET_DIR` names alone and asks for `--force` in words. The
+/// JSON said `"removed": false` with nothing saying why, so a refused run and a `--dry-run`
+/// measurement came out byte for byte the same and both exited 0 (#1613).
+#[test]
+fn clean_json_says_why_it_removed_nothing() {
+    let scratch = common::Scratch::new(
+        std::env::temp_dir().join(format!("rust-anything-json-clean-{}", std::process::id())),
+    );
+    let shared = scratch.join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("file"), "x").unwrap();
+
+    // `CARGO_TARGET_DIR` in the child only: it decides the folder `clean` works on.
+    let clean = |flags: &[&str]| -> Output {
+        let mut cmd = common::cli();
+        cmd.arg("clean")
+            .args(flags)
+            .env("CARGO_TARGET_DIR", &shared);
+        cmd.output().unwrap()
+    };
+
+    let out = clean(&["--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let refused = json(&out);
+    assert_eq!(refused["removed"], false, "{refused}");
+    assert_eq!(refused["from_env"], true, "{refused}");
+    assert_eq!(refused["dry_run"], false, "{refused}");
+    assert_eq!(refused["next"], "rust-anything clean --force", "{refused}");
+    assert!(shared.join("file").is_file(), "the file was left alone");
+
+    let out = clean(&[]);
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let bytes = refused["bytes"].as_u64().unwrap();
+    assert_eq!(
+        text.trim_end_matches('\n'),
+        format!(
+            "{} ({}) is CARGO_TARGET_DIR, which other cargo projects may share; pass --force to remove it",
+            shared.display(),
+            rust_anything::cache::human(bytes)
+        ),
+        "the text names the reason the JSON now carries"
+    );
+
+    let measured = json(&clean(&["--dry-run", "--json"]));
+    assert_eq!(measured["dry_run"], true, "{measured}");
+    assert_ne!(measured, refused, "a measurement is not a refusal");
+    assert!(shared.join("file").is_file(), "a dry run removes nothing");
+
+    let forced = json(&clean(&["--force", "--json"]));
+    assert_eq!(forced["removed"], true, "{forced}");
+    assert!(forced.get("next").is_none(), "removed, so nothing is next");
+    assert!(!shared.join("file").exists(), "the file is gone");
 }
