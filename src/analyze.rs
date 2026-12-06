@@ -327,7 +327,10 @@ fn other_language_sources(root: &Path, lang: Lang) -> Vec<(Lang, usize)> {
 }
 
 pub fn analyze(root: &Path) -> Result<Report> {
-    analyze_opts(root, None)
+    // A crate folder made by `bridge` stands for the repository its manifest names, as it does for
+    // `map`, `rules` and `log` (#1743). `analyze_lang` is `bridge`'s entry point and does not
+    // resolve, because `bridge` builds the crate it was given (review of #1766).
+    analyze_opts(&crate::rules::repo_of(root), None)
 }
 
 pub fn analyze_lang(root: &Path, lang: Lang) -> Result<Report> {
@@ -335,12 +338,6 @@ pub fn analyze_lang(root: &Path, lang: Lang) -> Result<Report> {
 }
 
 pub fn analyze_opts(root: &Path, requested_lang: Option<Lang>) -> Result<Report> {
-    // A crate folder made by `bridge` stands for the repository its manifest names, as it does
-    // for `map`, `rules` and `log` (#1743): planning the folder itself listed the generated
-    // `index.cjs` wrapper as the plan's only unit and said nothing a bridge could carry, while
-    // `map` on the same path planned the repository. Any other folder stands for itself.
-    let root = crate::rules::repo_of(root);
-    let root = root.as_path();
     let lang = requested_lang.unwrap_or_else(|| Lang::detect(root));
     if !root
         .try_exists()
