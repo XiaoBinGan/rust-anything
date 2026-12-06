@@ -541,11 +541,8 @@ mod tests {
         append(&dir, &entry).unwrap();
         let after = read(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(
-            log.entries,
-            [entry.clone()],
-            "the entry before the cut is read"
-        );
+        assert_eq!(log.entries.len(), 1, "the entry before the cut is read");
+        assert_eq!(log.entries[0], entry, "the entry before the cut is read");
         assert_eq!(log.unreadable, 1, "the cut line is counted, not fatal");
         assert_eq!(
             after.entries,
