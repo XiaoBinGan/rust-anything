@@ -187,8 +187,16 @@ fn native(m: &Manifest, api_has_effects: bool) -> String {
 /// after them. It used to be `ret`, `after`, `text` and `failure`: a parameter the caller named
 /// `after` then was the changed-arguments list itself, so the write back replaced that list with its
 /// own first element and the caller's argument stayed as it was.
-fn answer(visible: usize, slot: usize) -> String {
-    format!("ra{}", visible + slot)
+fn answer(visible: usize, taken: &[&str], slot: usize) -> String {
+    // The response locals sit after the arguments, so a parameter declared later cannot take one of
+    // their names by accident — but one declared `ra2` still can. Growing the name until it is free
+    // asks the function's own parameter list, not a list that has to be kept in step (review of
+    // #1795).
+    let mut name = format!("ra{}", visible + slot);
+    while taken.contains(&name.as_str()) {
+        name.push('_');
+    }
+    name
 }
 
 fn module_functions(m: &Manifest, lib: &str, api: &crate::codegen::PortApi) -> String {
@@ -204,10 +212,10 @@ fn module_functions(m: &Manifest, lib: &str, api: &crate::codegen::PortApi) -> S
             // locals of the generator's own, past the caller's arguments: a parameter called
             // `after` cannot take the second.
             let (ret, after, text, failure) = (
-                answer(args.len(), 0),
-                answer(args.len(), 1),
-                answer(args.len(), 2),
-                answer(args.len(), 3),
+                answer(args.len(), &args, 0),
+                answer(args.len(), &args, 1),
+                answer(args.len(), &args, 2),
+                answer(args.len(), &args, 3),
             );
             let changed: Vec<usize> = port
                 .visible()
@@ -343,11 +351,12 @@ end
                 .collect();
             // The same answer, read into the generator's own locals here too: the arguments after
             // the call must not land in a parameter of the same name.
+            let taken: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
             let (ret, after, text, failure) = (
-                answer(f.params.len(), 0),
-                answer(f.params.len(), 1),
-                answer(f.params.len(), 2),
-                answer(f.params.len(), 3),
+                answer(f.params.len(), &taken, 0),
+                answer(f.params.len(), &taken, 1),
+                answer(f.params.len(), &taken, 2),
+                answer(f.params.len(), &taken, 3),
             );
             let writes: String = changed
                 .iter()
