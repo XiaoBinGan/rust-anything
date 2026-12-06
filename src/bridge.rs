@@ -782,6 +782,12 @@ impl Manifest {
         let path = crate_dir.join(MANIFEST);
         let mut manifest: Self =
             serde_json::from_str(text).with_context(|| format!("parsing {}", path.display()))?;
+        // The crate name names files inside the crate (`include/<lib>.h`, and
+        // `python/<lib>/__init__.py`): `bridge` refuses a `--name` that would put one of them
+        // outside the folder, so a manifest read from a repository is judged by the same rule.
+        validate_crate_name(&manifest.crate_name)
+            .map(|_| ())
+            .with_context(|| format!("parsing {}", path.display()))?;
         if manifest.root.is_relative() {
             let resolved = crate_dir.join(&manifest.root);
             let resolved = resolved.canonical().unwrap_or(resolved);
@@ -2992,6 +2998,37 @@ mod tests {
         let m = Manifest::load(&dir).unwrap();
         assert_eq!(m.end_state, Some(EndState::Scaffold));
         assert_eq!(m.float_tolerance, Some(0.001));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_manifest_whose_crate_name_leaves_the_folder_is_refused() {
+        let dir = crate::app::temp_dir("bridge-manifest-name").unwrap();
+        let write = |name: &str| {
+            std::fs::write(
+                dir.join(MANIFEST),
+                format!(
+                    r#"{{"schema":"{SCHEMA}","root":".","unit":"add.c","kind":"c-abi","crate_name":"{name}","exports":[]}}"#
+                ),
+            )
+            .unwrap();
+        };
+        // `refresh` writes `include/<lib>.h` and `python/<lib>/__init__.py` from this name, so
+        // `include/../../escaped.h` is a file three folders above the crate.
+        write("../../escaped");
+        let path = dir.join(MANIFEST);
+        let err = format!("{:#}", Manifest::load(&dir).unwrap_err());
+        assert!(
+            err.starts_with(&format!(
+                "parsing {}: invalid crate name `../../escaped`",
+                path.display()
+            )),
+            "{err}"
+        );
+        // A name `bridge` writes for a C unit still loads, and its kind with it.
+        write("add-rs");
+        let m = Manifest::load(&dir).unwrap();
+        assert_eq!((m.crate_name.as_str(), m.kind), ("add-rs", Kind::CAbi));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
