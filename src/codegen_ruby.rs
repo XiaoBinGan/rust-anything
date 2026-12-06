@@ -620,43 +620,70 @@ fn to_rb_expr(ty: &str, x: &str) -> String {
     }
 }
 
+/// The local an argument is read into: `ra0`, `ra1`, ... The name is the generator's, not the
+/// port's, so a parameter the caller named cannot take it. A port parameter called `after` used
+/// to be the local this binding hands back too, so the answer held the list of changed arguments
+/// inside itself; one called `ruby` repeated `&Ruby` and the crate did not compile.
+fn binder(index: usize) -> String {
+    format!("ra{index}")
+}
+
 /// The extension function of a port function that changes arguments or prints, and its
 /// registration. It answers `[result, [changed arguments], printed text, error or nil]`.
 fn effects_binding(f: &crate::codegen::PortFn) -> (String, String) {
     let visible = f.visible();
+    // The sink of what the port prints is the one binder past the caller's arguments.
+    let sink = binder(visible.len());
+    let mut next = 0;
+    let binders: Vec<String> = f
+        .params
+        .iter()
+        .map(|(n, t)| {
+            if n == "stdout" && t.trim() == "&mut String" {
+                sink.clone()
+            } else {
+                let name = binder(next);
+                next += 1;
+                name
+            }
+        })
+        .collect();
     let params: Vec<String> = visible
         .iter()
-        .map(|(n, t, _)| {
+        .enumerate()
+        .map(|(i, (_, t, _))| {
             if via_json(t) {
-                format!("{n}: magnus::Value")
+                format!("{}: magnus::Value", binder(i))
             } else {
-                format!("{n}: {t}")
+                format!("{}: {t}", binder(i))
             }
         })
         .collect();
     let mut body = String::new();
-    for (n, t, mutable) in &visible {
+    for (i, (_, t, mutable)) in visible.iter().enumerate() {
         let keyword = if *mutable { "mut " } else { "" };
         if via_json(t) {
             let _ = writeln!(
                 body,
-                "    let {keyword}{n}: {t} = rbconv::arg({n}).map_err(|m| error(ruby, m))?;"
+                "    let {keyword}{}: {t} = rbconv::arg({}).map_err(|m| error(ruby, m))?;",
+                binder(i),
+                binder(i)
             );
         } else if *mutable {
-            let _ = writeln!(body, "    let mut {n} = {n};");
+            let _ = writeln!(body, "    let mut {} = {};", binder(i), binder(i));
         }
     }
     if f.prints() {
-        body.push_str("    let mut stdout = String::new();\n");
+        let _ = writeln!(body, "    let mut {sink} = String::new();");
     }
-    let args: Vec<String> = f
-        .params
+    let args: Vec<String> = binders
         .iter()
-        .map(|(n, t)| {
+        .zip(&f.params)
+        .map(|(b, (_, t))| {
             if t.trim_start().starts_with("&mut ") {
-                format!("&mut {n}")
+                format!("&mut {b}")
             } else {
-                n.clone()
+                b.clone()
             }
         })
         .collect();
@@ -678,12 +705,13 @@ fn effects_binding(f: &crate::codegen::PortFn) -> (String, String) {
     // The arguments are kept to be handed back: a copy goes to Ruby.
     let after: Vec<String> = visible
         .iter()
-        .filter(|(_, _, m)| *m)
-        .map(|(n, t, _)| {
+        .enumerate()
+        .filter(|(_, (_, _, m))| *m)
+        .map(|(i, (_, t, _))| {
             if via_json(t) {
-                to_rb_expr(t, n)
+                to_rb_expr(t, &binder(i))
             } else {
-                to_rb_expr(t, &format!("{n}.clone()"))
+                to_rb_expr(t, &format!("{}.clone()", binder(i)))
             }
         })
         .collect();
@@ -691,7 +719,11 @@ fn effects_binding(f: &crate::codegen::PortFn) -> (String, String) {
     for expr in &after {
         let _ = writeln!(body, "    after.push({expr})?;");
     }
-    let printed = if f.prints() { "&stdout" } else { "\"\"" };
+    let printed = if f.prints() {
+        format!("&{sink}")
+    } else {
+        "\"\"".to_string()
+    };
     let _ = writeln!(
         body,
         "    let error = failure.map_or(ruby.qnil().as_value(), |e| ruby.str_new(&e).as_value());\n    \
@@ -813,25 +845,30 @@ pub fn lib_rs(m: &Manifest, api: &crate::codegen::PortApi) -> Result<String, Str
             defs.push(def);
             continue;
         }
+        let binders: Vec<String> = (0..f.params.len()).map(binder).collect();
         let params: Vec<String> = f
             .params
             .iter()
-            .map(|(n, t)| {
+            .zip(&binders)
+            .map(|((_, t), b)| {
                 if via_json(t) {
-                    format!("{n}: magnus::Value")
+                    format!("{b}: magnus::Value")
                 } else {
-                    format!("{n}: {t}")
+                    format!("{b}: {t}")
                 }
             })
             .collect();
         let mut body = String::new();
-        for (n, t) in f.params.iter().filter(|(_, t)| via_json(t)) {
-            let _ = writeln!(
-                body,
-                "    let {n}: {t} = rbconv::arg({n}).map_err(|m| error(ruby, m))?;"
-            );
+        for (i, (_, t)) in f.params.iter().enumerate() {
+            if via_json(t) {
+                let _ = writeln!(
+                    body,
+                    "    let {b}: {t} = rbconv::arg({b}).map_err(|m| error(ruby, m))?;",
+                    b = binder(i)
+                );
+            }
         }
-        let args: Vec<&str> = f.params.iter().map(|(n, _)| n.as_str()).collect();
+        let args: Vec<&str> = binders.iter().map(String::as_str).collect();
         let call = format!("port::{}({})", f.rust_name, args.join(", "));
         let guarded = if args.is_empty() && f.fallible {
             format!("guard(ruby, port::{})", f.rust_name)
@@ -1313,6 +1350,76 @@ end)";
         assert!(rs.contains("guard(ruby, port::pong)"), "{rs}");
         assert!(!rs.contains("guard(ruby, || port::pong())"), "{rs}");
         assert!(rs.contains("guard(ruby, || Ok(port::pure_pong()))"), "{rs}");
-        assert!(rs.contains("guard(ruby, || port::echo(s))"), "{rs}");
+        assert!(rs.contains("guard(ruby, || port::echo(ra0))"), "{rs}");
+    }
+
+    #[test]
+    fn an_argument_binder_never_takes_the_ports_own_parameter_name() {
+        // The binding used to read every argument into a local named after the port's parameter,
+        // so a parameter called `after` was also the list of changed arguments (the answer held
+        // itself) and one called `ruby` repeated `&Ruby`, so the crate did not compile.
+        let m = Manifest {
+            schema: String::new(),
+            root: std::path::PathBuf::new(),
+            root_written: None,
+            unit: "lib/shadowkit.rb".into(),
+            language: crate::lang::Lang::Ruby,
+            kind: crate::bridge::Kind::Ffi,
+            crate_name: "shadowkit-rs".into(),
+            exports: Vec::new(),
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let api = crate::codegen::parse_port(
+            "pub fn append(after: &mut Vec<String>, word: String) -> Result<i64, String> {\n\
+                 after.push(word);\n    Ok(after.len() as i64)\n}\n\
+             pub fn ruby(ruby: String, n: i64) -> Result<i64, String> { Ok(n) }\n\
+             pub fn result(result: serde_json::Value) -> Result<serde_json::Value, String> { Ok(result) }\n\
+             pub fn log(line: String, stdout: &mut String) -> Result<(), String> { Ok(()) }\n",
+        );
+        let rs = lib_rs(&m, &api).unwrap();
+        assert!(
+            rs.contains("fn rb_append(ruby: &Ruby, ra0: Vec<String>, ra1: String)"),
+            "{rs}"
+        );
+        assert!(rs.contains("let mut ra0 = ra0;"), "{rs}");
+        assert!(rs.contains("port::append(&mut ra0, ra1)"), "{rs}");
+        // The answer holds the argument the port changed, never the list it goes into.
+        assert!(
+            rs.contains("after.push(magnus::IntoValue::into_value_with(ra0.clone(), ruby))?;"),
+            "{rs}"
+        );
+        assert!(
+            rs.contains("fn rb_ruby(ruby: &Ruby, ra0: String, ra1: i64)"),
+            "{rs}"
+        );
+        assert!(
+            rs.contains("fn rb_result(ruby: &Ruby, ra0: magnus::Value)"),
+            "{rs}"
+        );
+        assert!(
+            rs.contains("let ra0: serde_json::Value = rbconv::arg(ra0)"),
+            "{rs}"
+        );
+        // The sink of what the port prints is a binder past the caller's arguments, filled here.
+        assert!(
+            rs.contains("fn rb_log(ruby: &Ruby, ra0: String) -> Result<magnus::Value, Error>"),
+            "{rs}"
+        );
+        assert!(rs.contains("let mut ra1 = String::new();"), "{rs}");
+        assert!(rs.contains("port::log(ra0, &mut ra1)"), "{rs}");
+        assert!(rs.contains("ruby.str_new(&ra1)"), "{rs}");
+        for name in ["after", "ruby", "result", "word", "line", "n"] {
+            assert!(!rs.contains(&format!("let mut {name} = {name};")), "{rs}");
+            assert!(!rs.contains(&format!("{name}: Vec<String>")), "{rs}");
+            assert!(!rs.contains(&format!("{name}: magnus::Value")), "{rs}");
+            assert!(!rs.contains(&format!("{name}: String, ")), "{rs}");
+        }
     }
 }
