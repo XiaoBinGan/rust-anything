@@ -402,6 +402,16 @@ extension Array: RACodable where Element: RACodable {
     fileprivate var raJSON: RAJSON { .array(map { $0.raJSON }) }
 }
 
+// `swift_to_ts` takes `ContiguousArray<T>` as `T[]`, so a unit taking one is exported like a unit
+// taking an array; without this conformance the wrapper it generates does not compile.
+extension ContiguousArray: RACodable where Element: RACodable {
+    fileprivate init(raJSON v: RAJSON) throws {
+        guard case .array(let items) = v else { throw RAJSONError("expected an array") }
+        self = ContiguousArray(try items.map { try Element(raJSON: $0) })
+    }
+    fileprivate var raJSON: RAJSON { .array(Array(map { $0.raJSON })) }
+}
+
 extension Dictionary: RACodable where Key == String, Value: RACodable {
     fileprivate init(raJSON v: RAJSON) throws {
         guard case .object(let pairs) = v else { throw RAJSONError("expected an object") }
@@ -775,6 +785,34 @@ mod tests {
             codec.contains("if let n = Int(text) { return .int(n) }"),
             "{codec}"
         );
+    }
+
+    #[test]
+    fn a_contiguous_array_crosses_as_an_array_too() {
+        // `lang::swift::swift_to_ts` takes `ContiguousArray<T>` as `T[]`, so a unit taking one is
+        // bridged like a unit taking an array; without the conformance the wrapper and the driver
+        // it generates do not compile (`ContiguousArray<Int>` has no member `raJSON`).
+        let codec = codec();
+        assert_eq!(
+            codec
+                .matches("extension ContiguousArray: RACodable where Element: RACodable")
+                .count(),
+            1,
+            "{codec}"
+        );
+        let m = manifest(&[(
+            "total",
+            "public func total(_ xs: ContiguousArray<Int>) -> ContiguousArray<Int>",
+        )]);
+        let w = wrapper(&m);
+        assert!(
+            w.contains("public func total(_ xs: ContiguousArray<Int>) -> ContiguousArray<Int> {"),
+            "{w}"
+        );
+        assert!(w.contains("[xs.raJSON]"), "{w}");
+        let d = driver(&m, true);
+        assert!(d.contains("let p0: ContiguousArray<Int>"), "{d}");
+        assert!(d.contains("return .ok(total(p0).raJSON)"), "{d}");
     }
 
     #[test]
