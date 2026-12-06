@@ -114,8 +114,9 @@ fn fix_for(check: &Check, crate_dir: &Path) -> Option<String> {
             crate::recording::KNOWN_DIFFS
         ),
         "tests" => format!(
-            "restore the removed tests or assertions; if the change is intended, delete \
-             `{c}/{TESTS_BASELINE}` and run gate again"
+            "restore the removed tests or assertions, or drop the `#[should_panic]` that makes a \
+             failing test pass; if the change is intended, delete `{c}/{TESTS_BASELINE}` and run \
+             gate again"
         ),
         "build" => format!("fix the compile error above, then `rust-anything build {q}`"),
         "recording" => format!("rust-anything record {q}"),
@@ -1499,8 +1500,8 @@ fn save_baseline(
     Ok(())
 }
 
-/// Fails when tests or assertions were removed, or tests ignored, since the last passing gate:
-/// weakening the tests is not a way to pass.
+/// Fails when tests or assertions were removed, tests ignored, or a test newly marked
+/// `#[should_panic]`, since the last passing gate: weakening the tests is not a way to pass.
 pub fn tests_check(crate_dir: &Path) -> Check {
     let now = test_counts(crate_dir);
     let counts = format!(
@@ -1525,6 +1526,14 @@ pub fn tests_check(crate_dir: &Path) -> Check {
     }
     if now.ignored > before.ignored {
         worse.push(format!("ignored {} -> {}", before.ignored, now.ignored));
+    }
+    // `cargo test` passes a test whose assertion fails once it is marked `#[should_panic]`, and
+    // neither the test nor the assertion count moves: only this count can see it.
+    if now.should_panic > before.should_panic {
+        worse.push(format!(
+            "tests marked `#[should_panic]` {} -> {}",
+            before.should_panic, now.should_panic
+        ));
     }
     Check {
         fix: None,
@@ -3286,8 +3295,8 @@ fn clippy_detail(stderr: &str, n: usize) -> String {
 mod tests {
     use super::{
         CASES, Check, GateOutcome, TESTS_BASELINE, behavior_detail, fix_for, known_diffs_added,
-        lifted_into, spawn_fix, spawn_sites, stubs, unexcused_spawns, unsafe_blocks,
-        unsafe_pass_detail,
+        lifted_into, save_tests_baseline, spawn_fix, spawn_sites, stubs, tests_check,
+        unexcused_spawns, unsafe_blocks, unsafe_pass_detail,
     };
     use std::path::{Path, PathBuf};
 
@@ -3556,6 +3565,33 @@ mod tests {
             compile_fix.starts_with("fix the compile error above"),
             "{compile_fix}"
         );
+    }
+
+    #[test]
+    fn a_test_marked_should_panic_since_the_last_passing_gate_fails_the_tests_check() {
+        let dir = crate::app::temp_dir("gate-should-panic").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let port = "pub fn halves(n: u32) -> u32 { n }\n\n#[cfg(test)]\nmod tests {\n    use super::halves;\n\n    #[test]\n    fn halves_two() {\n        assert_eq!(halves(2), 1);\n    }\n}\n";
+        std::fs::write(dir.join("src/port.rs"), port).unwrap();
+        save_tests_baseline(&dir).unwrap();
+        let before = tests_check(&dir);
+        assert!(before.passed, "{before:?}");
+        // `cargo test` passes a failing assertion once its test is `#[should_panic]`; the test
+        // and assertion counts do not move, so only the `#[should_panic]` count can see it.
+        let tricked = port.replace("#[test]", "#[test]\n    #[should_panic]");
+        std::fs::write(dir.join("src/port.rs"), tricked).unwrap();
+        let after = tests_check(&dir);
+        assert!(!after.passed, "{after:?}");
+        assert_eq!(
+            after.detail,
+            "tests marked `#[should_panic]` 0 -> 1 since the last passing gate"
+        );
+        // The other direction is not a weakening: dropping the mark makes the test panic again.
+        save_tests_baseline(&dir).unwrap();
+        std::fs::write(dir.join("src/port.rs"), port).unwrap();
+        let reverted = tests_check(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(reverted.passed, "{reverted:?}");
     }
 
     #[test]
