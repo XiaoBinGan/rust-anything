@@ -57,11 +57,26 @@ fn files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Classpath for a generated driver run: generated classes, plus the original Kotlin
-/// fat jar when recording (the Rust side needs no Kotlin sources).
+/// The `CLASSPATH` variable's entries: the classes a unit imports from outside its tree, which a
+/// Gradle or Maven module compiles against. Made absolute, since kotlinc, javac and java run in a
+/// scratch folder; a `lib/*` entry keeps its `*`.
+fn user_classpath() -> Vec<PathBuf> {
+    std::env::var_os("CLASSPATH")
+        .map(|v| {
+            std::env::split_paths(&v)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| std::path::absolute(&p).unwrap_or(p))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Classpath for a generated driver run: generated classes, the original Kotlin fat jar when
+/// recording (the Rust side needs no Kotlin sources), and the unit's own dependencies.
 struct Classpath {
     classes: PathBuf,
     original_jar: Option<PathBuf>,
+    user: Vec<PathBuf>,
 }
 
 impl Classpath {
@@ -70,6 +85,7 @@ impl Classpath {
         if let Some(jar) = &self.original_jar {
             parts.push(jar.as_path());
         }
+        parts.extend(self.user.iter().map(PathBuf::as_path));
         std::env::join_paths(parts).context("building Java classpath")
     }
 }
@@ -112,6 +128,7 @@ fn compile(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<Classpath> {
     }
     std::fs::create_dir_all(&classes)?;
 
+    let user = user_classpath();
     let mut original_jar = None;
     let mut cp = Vec::new();
     if !rust {
@@ -134,11 +151,26 @@ fn compile(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<Classpath> {
             .collect();
         let sources = if sources.is_empty() { all } else { sources };
         let mut cmd = Command::new("kotlinc");
-        cmd.arg("-include-runtime")
-            .arg("-d")
-            .arg(&jar)
-            .args(&sources);
-        run(&mut cmd, "kotlinc (original sources)")?;
+        cmd.arg("-include-runtime").arg("-d").arg(&jar);
+        // The classes the unit imports from outside its tree, as a Gradle module compiles
+        // against its dependencies.
+        if !user.is_empty() {
+            cmd.arg("-cp")
+                .arg(std::env::join_paths(&user).context("building Java classpath")?);
+        }
+        cmd.args(&sources);
+        run(&mut cmd, "kotlinc (original sources)").map_err(|e| {
+            let text = format!("{e:#}");
+            if missing_classes(&text) {
+                anyhow::anyhow!(
+                    "{text}\n\nThe sources use classes from outside their tree (a library or another \
+                     module). Set CLASSPATH to the jars and class folders the project builds against \
+                     and run again: kotlinc and the driver both read it."
+                )
+            } else {
+                e
+            }
+        })?;
         original_jar = Some(jar.clone());
         cp.push(jar);
     }
@@ -151,6 +183,7 @@ fn compile(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<Classpath> {
                 .filter(|p| !p.ends_with("rustanything/RustAnythingJson.java")),
         );
     }
+    cp.extend(user.iter().cloned());
     let mut javac = Command::new("javac");
     javac.arg("-encoding").arg("UTF-8").arg("-nowarn");
     if !cp.is_empty() {
@@ -170,7 +203,14 @@ fn compile(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<Classpath> {
     Ok(Classpath {
         classes,
         original_jar,
+        user,
     })
+}
+
+/// Whether kotlinc failed on types it could not find, as a Gradle or Maven module compiled
+/// without its dependencies does.
+fn missing_classes(kotlinc: &str) -> bool {
+    kotlinc.contains("error: unresolved reference")
 }
 
 /// Java class files for a dexed on-device run: the support driver plus either the original
