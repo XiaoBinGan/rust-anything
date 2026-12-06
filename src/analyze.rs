@@ -417,9 +417,12 @@ pub fn analyze_opts(root: &Path, requested_lang: Option<Lang>) -> Result<Report>
         } else {
             format!("{} {what}", not_utf8.len())
         };
+        // One file is one file, and a file is in no unit when it is a test or sits outside the
+        // folders `analyze` maps: the note says what holds for a unit that does hold one, rather
+        // than claiming each file has a unit (`report.rs` states its parse-error note this way).
         report.warnings.push(format!(
-            "{what} not valid UTF-8 and read with replacement characters (results for their \
-             units are partial): {}. Save {them} as UTF-8 to analyze {them}.",
+            "{what} not valid UTF-8 and read with replacement characters (units that hold one \
+             have partial results): {}. Save {them} as UTF-8 to analyze {them}.",
             not_utf8.join(", "),
         ));
     }
