@@ -62,31 +62,56 @@ fn json_of(ty: &str, x: &str) -> String {
     }
 }
 
+/// The local an argument is read into: `ra0`, `ra1`, ... The name is the generator's, not the
+/// port's, so a parameter the caller named cannot take it. A port parameter called `args` used to
+/// be the binder too, which hid the dispatcher's own argument slice for every argument read after
+/// it, and one called `arg` hid the helper that reads an argument: the crate did not compile.
+fn binder(index: usize) -> String {
+    format!("ra{index}")
+}
+
 /// The arm of a function whose port changes arguments or prints: it answers
 /// `{"ret", "after": [changed arguments], "error", "stdout"}` as one value, so the wrapper can
 /// hand each part back to its caller.
 fn effects_arm(f: &PortFn) -> String {
     let visible = f.visible();
+    // The sink of what the port prints is the one binder past the caller's arguments.
+    let sink = binder(visible.len());
+    let mut next = 0;
+    let binders: Vec<String> = f
+        .params
+        .iter()
+        .map(|(n, t)| {
+            if PortFn::is_stdout_sink(n, t) {
+                sink.clone()
+            } else {
+                let name = binder(next);
+                next += 1;
+                name
+            }
+        })
+        .collect();
     let mut body = String::new();
-    for (i, (n, t, mutable)) in visible.iter().enumerate() {
+    for (i, (_, t, mutable)) in visible.iter().enumerate() {
         let _ = writeln!(
             body,
-            "            let {}{n} = {};",
+            "            let {}{} = {};",
             if *mutable { "mut " } else { "" },
+            binder(i),
             arg_expr(t, i)
         );
     }
     if f.prints() {
-        body.push_str("            let mut stdout = String::new();\n");
+        let _ = writeln!(body, "            let mut {sink} = String::new();");
     }
-    let args: Vec<String> = f
-        .params
+    let args: Vec<String> = binders
         .iter()
-        .map(|(n, t)| {
+        .zip(&f.params)
+        .map(|(b, (_, t))| {
             if t.trim_start().starts_with("&mut ") {
-                format!("&mut {n}")
+                format!("&mut {b}")
             } else {
-                n.clone()
+                b.clone()
             }
         })
         .collect();
@@ -110,14 +135,15 @@ fn effects_arm(f: &PortFn) -> String {
     );
     let after: Vec<String> = visible
         .iter()
-        .filter(|(_, _, m)| *m)
-        .map(|(n, t, _)| json_of(t, n))
+        .enumerate()
+        .filter(|(_, (_, _, m))| *m)
+        .map(|(i, (_, t, _))| json_of(t, &binder(i)))
         .collect();
     let _ = writeln!(
         body,
         "            Ok(json!({{\"ret\": ret, \"after\": [{}], \"error\": error, \"stdout\": {}}}))",
         after.join(", "),
-        if f.prints() { "stdout" } else { "\"\"" }
+        if f.prints() { sink.as_str() } else { "\"\"" }
     );
     format!("        \"{}\" => {{\n{body}        }}\n", f.js_name)
 }
@@ -471,9 +497,56 @@ mod tests {
             "Option<Vec<f64>>",
         );
         let arm = effects_arm(&f);
-        assert!(arm.contains("let mut xs = num_vec(args, 0)?;"), "{arm}");
-        assert!(arm.contains("let k = opt_num(args, 1)?;"), "{arm}");
-        assert!(arm.contains("let mut o = opt_num(args, 2)?;"), "{arm}");
+        assert!(
+            arm.contains(&format!("let mut {} = num_vec(args, 0)?;", binder(0))),
+            "{arm}"
+        );
+        assert!(
+            arm.contains(&format!("let {} = opt_num(args, 1)?;", binder(1))),
+            "{arm}"
+        );
+        assert!(
+            arm.contains(&format!("let mut {} = opt_num(args, 2)?;", binder(2))),
+            "{arm}"
+        );
         assert!(!arm.contains("serde_json::to_value"), "{arm}");
+    }
+
+    #[test]
+    fn an_argument_binder_never_takes_the_ports_own_parameter_name() {
+        // Family of #1775: the binder used to be the port's parameter name. A port parameter
+        // named `args` hid the dispatcher's argument slice for every argument read after it, and
+        // one named `arg` (or `num`) hid the helper that reads it, so the crate did not compile:
+        // `let mut args = arg(args, 0)?; let sep = arg(args, 1)?;` passed the first argument
+        // where the list was expected.
+        for taken in ["args", "arg", "num", "out", "stdout"] {
+            let f = port_fn(
+                vec![(taken, "&mut Vec<String>"), ("sep", "String")],
+                "String",
+            );
+            let arm = effects_arm(&f);
+            for (name, _) in &f.params {
+                assert!(
+                    !arm.contains(&format!("let {name} = ")),
+                    "`{name}` is a binder again: {arm}"
+                );
+                assert!(
+                    !arm.contains(&format!("let mut {name} = ")),
+                    "`{name}` is a binder again: {arm}"
+                );
+            }
+            assert!(
+                arm.contains(&format!("let mut {} = arg(args, 0)?;", binder(0))),
+                "{arm}"
+            );
+            assert!(
+                arm.contains(&format!("let {} = arg(args, 1)?;", binder(1))),
+                "{arm}"
+            );
+            assert!(
+                arm.contains(&format!("port::test(&mut {}, {})", binder(0), binder(1))),
+                "{arm}"
+            );
+        }
     }
 }

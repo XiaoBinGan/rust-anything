@@ -63,11 +63,15 @@ impl PortFn {
             .any(|(_, t)| t.trim_start().starts_with("&mut "))
     }
 
+    /// Whether a `(name, type)` pair is the sink the port writes what the original prints to.
+    /// It is the port's parameter, not the caller's: the bindings fill it themselves.
+    pub fn is_stdout_sink(name: &str, ty: &str) -> bool {
+        name == "stdout" && ty.trim() == "&mut String"
+    }
+
     /// The port writes what the original prints to `stdout: &mut String`.
     pub fn prints(&self) -> bool {
-        self.params
-            .iter()
-            .any(|(n, t)| n == "stdout" && t.trim() == "&mut String")
+        self.params.iter().any(|(n, t)| Self::is_stdout_sink(n, t))
     }
 
     /// The parameters the caller passes, as `(name, type without `&mut`, changed in place)`:
@@ -75,7 +79,7 @@ impl PortFn {
     pub fn visible(&self) -> Vec<(&str, &str, bool)> {
         self.params
             .iter()
-            .filter(|(n, t)| !(n == "stdout" && t.trim() == "&mut String"))
+            .filter(|(n, t)| !Self::is_stdout_sink(n, t))
             .map(|(n, t)| match t.trim_start().strip_prefix("&mut ") {
                 Some(inner) => (n.as_str(), inner.trim(), true),
                 None => (n.as_str(), t.as_str(), false),
@@ -2352,6 +2356,28 @@ mod tests {
     }
 
     #[test]
+    fn a_wire_function_does_not_take_the_name_of_a_class() {
+        let exports = fn_manifest(Kind::Napi, &["area", "areaWire"]).exports;
+        let class = ExportedClass {
+            name: "areaWire_".into(),
+            file: "a.ts".into(),
+            line: 1,
+            constructor: Vec::new(),
+            methods: Vec::new(),
+            blocker: None,
+        };
+        let m = manifest(Kind::Napi, exports, vec![class]);
+        let api = parse_port(&port_rs(&m));
+        let modules = Modules {
+            utf16: false,
+            js: false,
+        };
+        let lib = lib_rs(&m, &api, &modules) + &crate::codegen_tswire::napi_rs(&m, &api);
+        assert_no_js_name_twice(&lib);
+        assert!(lib.contains("js_name = \"areaWire__\")]"), "{lib}");
+    }
+
+    #[test]
     fn a_wasm_binding_does_not_take_the_name_of_a_helper() {
         let lib = bindings(Kind::Wasm, &["area", "areaInner", "wireIo"]);
         assert_no_fn_defined_twice(&lib);
@@ -2406,6 +2432,7 @@ mod tests {
         ));
         assert!(none_is_null(Some("string | null"), &none));
         assert!(none_is_null(Some("null"), &none));
+        assert!(none_is_null(Some("Uint8Array | null"), &none));
         assert!(!none_is_null(Some("string | undefined"), &none));
         assert!(!none_is_null(Some("string | null | undefined"), &none));
         assert!(!none_is_null(Some("string"), &none));
