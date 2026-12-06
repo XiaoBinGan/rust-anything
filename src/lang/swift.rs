@@ -731,6 +731,28 @@ fn calls(function: Node, source: &str) -> Vec<String> {
     out
 }
 
+fn literal_default(d: &str) -> bool {
+    let number = d.strip_prefix(['-', '+']).unwrap_or(d);
+    let numeric = number.starts_with(|c: char| c.is_ascii_digit())
+        && number.chars().all(|c| {
+            c.is_ascii_hexdigit()
+                || matches!(c, 'x' | 'X' | 'o' | 'p' | 'P' | '_' | '.' | '+' | '-')
+        });
+    let string = d.len() >= 2
+        && d.starts_with('"')
+        && d.ends_with('"')
+        && !d.starts_with("\"\"\"")
+        && !d.contains("\\(");
+    numeric || string || matches!(d, "true" | "false" | "nil" | "[]" | "[:]")
+}
+
+fn is_name_path(d: &str) -> bool {
+    d.split('.').all(|part| {
+        part.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
 fn function_export(path: &str, function: Node, source: &str) -> Option<ExportedFn> {
     let vis = visibility(function, source);
     if matches!(vis.as_deref(), Some("private" | "fileprivate")) {
@@ -750,6 +772,14 @@ fn function_export(path: &str, function: Node, source: &str) -> Option<ExportedF
     if has_attribute(function, source, "@objc") {
         blocker.get_or_insert_with(|| "is `@objc`: Objective-C callers bind it by selector".into());
     }
+    // The driver that records a unit calls every function from a plain `fileprivate func`, which is
+    // nonisolated and synchronous: `swiftc` refuses to call a main-actor function from there, and the
+    // whole driver stops compiling, taking the unit's other functions with it.
+    if has_attribute(function, source, "@MainActor") {
+        blocker.get_or_insert_with(|| {
+            "is `@MainActor`: the driver calls a function from a synchronous, nonisolated context".into()
+        });
+    }
     let mut params = Vec::new();
     for p in &sig.params {
         if p.variadic {
@@ -759,6 +789,19 @@ fn function_export(path: &str, function: Node, source: &str) -> Option<ExportedF
             blocker.get_or_insert(reason);
             "unknown".into()
         });
+        if let Some(d) = p.default.as_deref().map(str::trim)
+            && !literal_default(d)
+        {
+            blocker.get_or_insert_with(|| {
+                if is_name_path(d) {
+                    format!("has a default that names `{d}`, which the wrapper cannot see")
+                } else {
+                    format!(
+                        "has a default (`{d}`) that is not a literal, which the wrapper cannot copy"
+                    )
+                }
+            });
+        }
         params.push(Param {
             name: p.name.clone(),
             ts_type,
@@ -939,6 +982,13 @@ func twice(_ x: Double) -> Double { x }
 @objc public func legacy() -> Int { 0 }
 struct S { func method() {} }
 extension S { func more() {} }
+let defaultWidth = 8
+public enum Fill { public static let dash = "-" }
+public func pad(_ s: String, width: Int = defaultWidth, fill: String = Fill.dash) -> String { s }
+func fill(_ s: String, fill: String = Fill.dash) -> String { s }
+func join(_ xs: [String], sep: String = ", ", width: Int = 8, neg: Int = -1, big: Int = 0x1_F, on: Bool = true, tag: String? = nil, more: [Int] = [], seen: [String: Int] = [:], k: Double = 1.5e3) -> String { sep }
+func scaled(by k: Double = Double.pi * 2) -> Double { k }
+func greet(_ name: String, note: String = "hi \(defaultWidth)") -> String { note }
 "#;
         let out = exports("Sources/Lib/Text.swift", src);
         let got: Vec<(&str, Option<&str>)> = out
@@ -960,6 +1010,27 @@ extension S { func more() {} }
                     "legacy",
                     Some("is `@objc`: Objective-C callers bind it by selector")
                 ),
+                (
+                    "pad",
+                    Some("has a default that names `defaultWidth`, which the wrapper cannot see")
+                ),
+                (
+                    "fill",
+                    Some("has a default that names `Fill.dash`, which the wrapper cannot see")
+                ),
+                ("join", None),
+                (
+                    "scaled",
+                    Some(
+                        "has a default (`Double.pi * 2`) that is not a literal, which the wrapper cannot copy"
+                    )
+                ),
+                (
+                    "greet",
+                    Some(
+                        "has a default (`\"hi \\(defaultWidth)\"`) that is not a literal, which the wrapper cannot copy"
+                    )
+                ),
             ]
         );
         assert_eq!(
@@ -973,6 +1044,46 @@ extension S { func more() {} }
             Some("func shout(word w: String) -> String")
         );
         assert_eq!(out[1].params[0].name, "w");
+    }
+
+    #[test]
+    fn a_main_actor_function_stays_in_swift() {
+        // The driver that records a unit calls each function from a `fileprivate func` of its own,
+        // which is nonisolated and synchronous. `swiftc` refuses to call a main-actor function from
+        // there, so a unit holding one did not record at all: the driver failed to compile and took
+        // the unit's other functions with it.
+        let src = "@MainActor\npublic func bump() -> Int { 1 }\n\n\
+                   @MainActor public func reset(_ to: Int) -> Int { to }\n\n\
+                   public func plain(_ x: Int) -> Int { x }\n";
+        let out = exports("Sources/Cache/Cache.swift", src);
+        let got: Vec<(&str, Option<&str>)> = out
+            .iter()
+            .map(|f| (f.name.as_str(), f.blocker.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "bump",
+                    Some(
+                        "is `@MainActor`: the driver calls a function from a synchronous, nonisolated context"
+                    )
+                ),
+                (
+                    "reset",
+                    Some(
+                        "is `@MainActor`: the driver calls a function from a synchronous, nonisolated context"
+                    )
+                ),
+                ("plain", None),
+            ]
+        );
+        // The attribute is on its own line above one function and on the same line as the other, as
+        // both are written in the wild.
+        assert_eq!(
+            out[2].prototype.as_deref(),
+            Some("public func plain(_ x: Int) -> Int")
+        );
     }
 
     #[test]
