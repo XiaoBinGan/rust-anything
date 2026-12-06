@@ -145,6 +145,17 @@ fn codec(class: &str, visibility: &str) -> String {
         .replace("__VISIBILITY__", visibility)
 }
 
+/// A local of the effects body that no parameter of `f` takes. `var error = fx.GetProperty("error")`
+/// would otherwise collide with a parameter named `error` (C# rejects the redeclaration), so the
+/// name grows a leading underscore until it is free, as the PHP wrapper's `$__response` does.
+fn local(f: &ExportedFn, base: &str) -> String {
+    let mut name = base.to_string();
+    while f.params.iter().any(|p| p.name == name) {
+        name.insert(0, '_');
+    }
+    name
+}
+
 pub fn wrapper(m: &Manifest, api: &crate::codegen::PortApi) -> String {
     let native = native_class(m);
     let codec_name = codec_class(m);
@@ -235,27 +246,30 @@ pub fn wrapper(m: &Manifest, api: &crate::codegen::PortApi) -> String {
             // back into the caller's own collection, the text goes to Console, then the result is
             // returned or the error thrown.
             let n = format!("global::RustAnything.{native}");
+            let fx = local(f, "fx");
+            let after = local(f, "after");
+            let error = local(f, "error");
             let mut body = format!(
-                "var fx = {n}.Effects(\"{}\", {array});\n    var after = fx.GetProperty(\"after\");\n",
-                f.name
+                "var {fx} = {n}.Effects(\"{name}\", {array});\n    var {after} = {fx}.GetProperty(\"after\");\n",
+                name = f.name
             );
             for (i, p) in crate::codegen::changed_params(f, api) {
                 let ty = p.native_type.as_deref().unwrap_or("object");
                 let _ = writeln!(
                     body,
-                    "    {n}.WriteBack({name}, {n}.Convert<{ty}>(after[{i}]));",
+                    "    {n}.WriteBack({name}, {n}.Convert<{ty}>({after}[{i}]));",
                     name = p.name
                 );
             }
             body.push_str(&format!(
-                "    global::System.Console.Out.Write(fx.GetProperty(\"stdout\").GetString());\n    \
-                 var error = fx.GetProperty(\"error\");\n    \
-                 if (error.ValueKind != global::System.Text.Json.JsonValueKind.Null)\n    {{\n        throw {n}.Failure(error.GetString() ?? \"\");\n    }}"
+                "    global::System.Console.Out.Write({fx}.GetProperty(\"stdout\").GetString());\n    \
+                 var {error} = {fx}.GetProperty(\"error\");\n    \
+                 if ({error}.ValueKind != global::System.Text.Json.JsonValueKind.Null)\n    {{\n        throw {n}.Failure({error}.GetString() ?? \"\");\n    }}"
             ));
             if ret != "void" {
                 let _ = write!(
                     body,
-                    "\n    return {n}.Convert<{ret}>(fx.GetProperty(\"ret\"));"
+                    "\n    return {n}.Convert<{ret}>({fx}.GetProperty(\"ret\"));"
                 );
             }
             format!(
@@ -1295,5 +1309,68 @@ mod tests {
             g_hdr.contains("using GlobalTool = Rust.GlobalTool;"),
             "{g_hdr}"
         );
+    }
+
+    #[test]
+    fn effects_locals_take_no_parameter_name() {
+        // `var error = fx.GetProperty("error")` under a parameter named `error` does not compile
+        // (CS0136), and the same goes for `fx` and `after`.
+        let param = |name: &str, ty: &str| crate::ts::exports::Param {
+            name: name.into(),
+            native_type: Some(ty.into()),
+            ..Default::default()
+        };
+        let m = Manifest {
+            schema: String::new(),
+            root: std::path::PathBuf::new(),
+            root_written: None,
+            unit: "Fill.cs".into(),
+            language: crate::lang::Lang::Csharp,
+            kind: crate::bridge::Kind::Ffi,
+            crate_name: "fill-rs".into(),
+            exports: vec![ExportedFn {
+                name: "Fill".into(),
+                prototype: Some("Acme.Fill(List<int> fx, List<int> after, string error)".into()),
+                params: vec![
+                    param("fx", "List<int>"),
+                    param("after", "List<int>"),
+                    param("error", "string"),
+                ],
+                mutates: vec!["fx".into()],
+                ..Default::default()
+            }],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let cs = wrapper(&m, &Default::default());
+        // Every parameter keeps its name; the three locals move out of their way.
+        assert!(
+            cs.contains("public static void Fill(List<int> fx, List<int> after, string error)"),
+            "{cs}"
+        );
+        assert!(
+            cs.contains("var _fx = global::RustAnything.FillRsNative.Effects(\"Fill\""),
+            "{cs}"
+        );
+        assert!(
+            cs.contains("var _after = _fx.GetProperty(\"after\");"),
+            "{cs}"
+        );
+        assert!(cs.contains("Convert<List<int>>(_after[0])"), "{cs}");
+        assert!(
+            cs.contains("var _error = _fx.GetProperty(\"error\");"),
+            "{cs}"
+        );
+        assert!(
+            cs.contains("if (_error.ValueKind != global::System.Text.Json.JsonValueKind.Null)"),
+            "{cs}"
+        );
+        assert!(cs.contains("Failure(_error.GetString() ?? \"\")"), "{cs}");
     }
 }
