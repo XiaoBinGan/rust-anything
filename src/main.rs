@@ -1373,6 +1373,9 @@ fn run() -> Result<ExitCode> {
             {
                 anyhow::bail!("no folder {}", root.display());
             }
+            // A crate folder made by `bridge` stands for its repository, as `analyze` plans it:
+            // the title and `--whole-app` describe the folder the plan is about, not the crate.
+            let root = rust_anything::rules::repo_of(&root);
             let mut report = analyze::analyze_opts(&root, lang)
                 .with_context(|| format!("analyzing {}", root.display()))?;
             if whole_app {

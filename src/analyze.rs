@@ -335,6 +335,12 @@ pub fn analyze_lang(root: &Path, lang: Lang) -> Result<Report> {
 }
 
 pub fn analyze_opts(root: &Path, requested_lang: Option<Lang>) -> Result<Report> {
+    // A crate folder made by `bridge` stands for the repository its manifest names, as it does
+    // for `map`, `rules` and `log` (#1743): planning the folder itself listed the generated
+    // `index.cjs` wrapper as the plan's only unit and said nothing a bridge could carry, while
+    // `map` on the same path planned the repository. Any other folder stands for itself.
+    let root = crate::rules::repo_of(root);
+    let root = root.as_path();
     let lang = requested_lang.unwrap_or_else(|| Lang::detect(root));
     if !root
         .try_exists()
@@ -2012,5 +2018,60 @@ mod tests {
             .find(|u| u.files.iter().any(|f| f.ends_with("Shapes.cs")))
             .unwrap();
         assert_eq!((geo.exports, geo.bridgeable), (1, 1), "{geo:?}");
+    }
+
+    #[test]
+    fn a_crate_folder_plans_the_repository_its_manifest_names() {
+        // `map`, `rules` and `log` take a crate folder made by `bridge` for its repository
+        // (#1743); `analyze` planned the crate, so its plan's only unit was the generated
+        // `index.cjs` wrapper and its note was about a folder nobody ports.
+        let repo = crate::app::temp_dir("analyze-crate-folder").unwrap();
+        std::fs::write(repo.join("package.json"), "{\"name\": \"demo\"}\n").unwrap();
+        std::fs::write(
+            repo.join("util.js"),
+            "export function pad(s, n) {\n  let out = String(s);\n  while (out.length < n) out = \" \" + out;\n  return out;\n}\n",
+        )
+        .unwrap();
+        let crate_dir = repo.join("rust/util-rs");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("index.cjs"),
+            "exports.pad = (s, n) => {\n  let out = String(s);\n  while (out.length < n) out = \" \" + out;\n  return out;\n};\n",
+        )
+        .unwrap();
+        std::fs::write(
+            crate_dir.join(crate::bridge::MANIFEST),
+            "{\n  \"schema\": \"rust-anything/bridge@1\",\n  \"root\": \"../..\",\n  \"unit\": \"util.js\",\n  \"language\": \"ts\",\n  \"kind\": \"wasm\",\n  \"crate_name\": \"util-rs\",\n  \"exports\": []\n}\n",
+        )
+        .unwrap();
+        // A folder with no manifest is nobody's crate: it still stands for itself.
+        let plain = crate::app::temp_dir("analyze-plain-folder").unwrap();
+        std::fs::write(
+            plain.join("pad.js"),
+            "export const pad = (s) => String(s);\n",
+        )
+        .unwrap();
+        let from_crate = analyze(&crate_dir).unwrap();
+        let from_plain = analyze(&plain).unwrap();
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&plain);
+        let files = |r: &Report| {
+            r.units
+                .iter()
+                .flat_map(|u| u.files.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            files(&from_crate),
+            vec!["util.js".to_string()],
+            "{:?}",
+            from_crate.units
+        );
+        assert_eq!(
+            files(&from_plain),
+            vec!["pad.js".to_string()],
+            "{:?}",
+            from_plain.units
+        );
     }
 }

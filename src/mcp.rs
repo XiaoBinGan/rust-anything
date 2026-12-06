@@ -633,9 +633,10 @@ const FAILURES: &[FailureKind] = &[
         // step where the CLI has said `not_recorded` all along. Matching the hint covers every site
         // that writes it, the three above included.
         matches: |t| {
-            // The hint is parenthesised in the message, so a crate path that happens to contain
-            // the sentence is not mistaken for it (review of #1645).
-            t.contains("no recorded cases") || t.contains("(run `rust-anything record` first)")
+            // The hint ends the message, so a crate path that happens to read like it is not
+            // mistaken for it (reviews of #1645 and #1766).
+            t.contains("no recorded cases")
+                || t.trim_end().ends_with("(run `rust-anything record` first)")
         },
         next: Some("rust-anything record {path}"),
         next_for_repo: None,
@@ -1519,7 +1520,9 @@ fn call(name: &str, args: &Value) -> Result<Value> {
     };
     Ok(match name {
         "analyze" => {
-            let root = path("root")?;
+            // The folder `analyze` plans: a crate folder stands for its repository, as it does
+            // for the plan itself, the CLI title and `map` (#1743).
+            let root = crate::rules::repo_of(&path("root")?);
             let lang = lang_arg(args)?;
             let whole_app = opt_bool(args, "whole_app")?.unwrap_or(false);
             let mut report = analyze::analyze_opts(&root, lang)?;
@@ -3511,6 +3514,13 @@ mod tests {
             &json!({ "crate": "rust/slug" }),
         );
         assert_ne!(odd["code"], "no_recording", "{odd}");
+        // A path that reads like the hint inside its own parentheses is the harder shape: the
+        // message ends with the bridge hint there (review of #1766).
+        let harder = failure(
+            "no folder /tmp/(run `rust-anything record` first (run `rust-anything bridge` first)",
+            &json!({ "crate": "rust/slug" }),
+        );
+        assert_ne!(harder["code"], "no_recording", "{harder}");
         let plain = failure(
             "no cases.jsonl in rust/slug (run `rust-anything record` first)",
             &json!({ "crate": "rust/slug" }),
