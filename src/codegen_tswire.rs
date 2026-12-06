@@ -28,10 +28,13 @@ fn shape_ty(s: &Shape, types: &[LocalType], depth: usize) -> Ty {
         Shape::Null
         | Shape::Undefined
         | Shape::Any
+        | Shape::BigInt
         | Shape::Bytes
         | Shape::Path
+        | Shape::Date
+        | Shape::Map(..)
         | Shape::Tuple(_) => Ty::Dyn,
-        Shape::Array(item) => Ty::List {
+        Shape::Array(item) | Shape::Set(item) => Ty::List {
             item: Box::new(shape_ty(item, types, depth + 1)),
             native: "ts".into(),
             array: false,
@@ -595,18 +598,45 @@ fn wire_fns<'m>(m: &'m Manifest, api: &'m PortApi) -> Vec<WireFn<'m>> {
             })
             .collect();
         let result = (f.ret != "()").then(|| shape_ty(&shape::parse(&e.returns), types, 0));
-        let named: Vec<(String, Ty)> = f
-            .params
+        // `wire::rust_read` reads through `r` and `rust_write` writes through `w`. The reader
+        // is bound when the call has arguments and the writer when it has a result, so an
+        // unused one stays `_r`/`_w` and does not warn. A port parameter named the same would
+        // hide the reader or the writer for the rest of the body (`let w: f64 = r.f64()?;`
+        // followed by `w.f64(*out)`), so such a parameter is bound as `<name>_` and the call
+        // passes it under that name; a name another parameter already has pushes it on.
+        let (reader, writer) = (
+            if f.params.is_empty() { "_r" } else { "r" },
+            if result.is_some() { "w" } else { "_w" },
+        );
+        // Rust reads `r#_w_` and `_w_` as the same binding, so the comparison strips the raw
+        // prefix: otherwise a parameter declared `r#_w_` would collide with a local another
+        // parameter pushed out to `_w_` (review of #1831).
+        let bare = |t: &str| t.strip_prefix("r#").unwrap_or(t).to_string();
+        let mut locals: Vec<String> = Vec::with_capacity(f.params.len());
+        for (name, _) in &f.params {
+            let mut local = name.clone();
+            while bare(&local) == bare(reader)
+                || bare(&local) == bare(writer)
+                || f.params
+                    .iter()
+                    .any(|(other, _)| bare(other) == bare(&local) && bare(other) != bare(name))
+            {
+                local.push('_');
+            }
+            locals.push(local);
+        }
+        let named: Vec<(String, Ty)> = locals.iter().cloned().zip(params.iter().cloned()).collect();
+        let bound: Vec<(String, String)> = locals
             .iter()
-            .map(|(n, _)| n.clone())
-            .zip(params.iter().cloned())
+            .cloned()
+            .zip(f.params.iter().map(|(_, t)| t.clone()))
             .collect();
         let mut statics = String::new();
         let prefix = format!("S_{}", crate::bridge::snake_case(&f.js_name).to_uppercase());
-        let Some(reads) = rust_read_args(&named, &f.params, &prefix, &mut statics) else {
+        let Some(reads) = rust_read_args(&named, &bound, &prefix, &mut statics) else {
             continue;
         };
-        let args: Vec<&str> = f.params.iter().map(|(n, _)| n.as_str()).collect();
+        let args: Vec<&str> = locals.iter().map(String::as_str).collect();
         let call = format!("port::{}({})", f.rust_name, args.join(", "));
         let call = if f.fallible { format!("{call}?") } else { call };
         let write = match &result {
@@ -631,16 +661,6 @@ fn wire_fns<'m>(m: &'m Manifest, api: &'m PortApi) -> Vec<WireFn<'m>> {
         } else {
             ("wasm_bindgen", "Result<u32, JsError>", "len: u32", "len, ")
         };
-        let r = if reads.contains("r.") || reads.contains("(r") {
-            "r"
-        } else {
-            "_r"
-        };
-        let w = if write.contains("w.") || write.contains("(w") {
-            "w"
-        } else {
-            "_w"
-        };
         let mut wire_js = format!("{}Wire", f.js_name);
         while api.functions.iter().any(|g| g.js_name == wire_js)
             || api.classes.iter().any(|c| c.js_name == wire_js)
@@ -649,7 +669,7 @@ fn wire_fns<'m>(m: &'m Manifest, api: &'m PortApi) -> Vec<WireFn<'m>> {
         }
         let rust = format!(
             "\n{statics}\n/// `{js}` over the binary wire.\n#[{attr}(js_name = \"{wire_js}\")]\npub fn {name}_wire({len}) -> {ret} {{\n    \
-             wire_io({len_arg}|{r}, {w}| {{\n{reads}{write}        Ok(())\n    }})\n}}\n",
+             wire_io({len_arg}|{reader}, {writer}| {{\n{reads}{write}        Ok(())\n    }})\n}}\n",
             js = f.js_name,
             name = f.rust_name.trim_start_matches("r#"),
         );
@@ -740,18 +760,28 @@ pub fn index_cjs(m: &Manifest, api: &PortApi) -> String {
                 )
             })
             .collect();
+        // The wrapper takes its name from the property it is assigned to, not from a binding of
+        // its own: named after its export (`function call (a0)`), that binding is the only one in
+        // the body's own scope and it hid the block's `json`, `call`, `encode` and `decode` and
+        // the runtime's `busy`, `wireCall`, `illFormed` and `jsError` for the whole body.
+        // `call(n)` generated `wireCall(call)` with `call` the wrapper itself, so every call threw
+        // `Failed to convert napi value Undefined into rust type f64`, and `illFormed(s)` threw
+        // `Maximum call stack size exceeded` for every string, because its own lone-surrogate
+        // guard called the wrapper. A computed key keeps `Function#name` (and quotes
+        // `__proto__`, which a literal key would not make a property).
         let _ = write!(
             out,
             "\n// `{js}`: binary wire; the JSON version handles inputs of other shapes.\n{{\n\
              const json = module.exports.{js}\nconst call = native.{wire_js}\n\
              const encode = ({args}) => {{\nat = 0\n{enc}return true\n}}\n\
              const decode = () => {{\nlet t\n{dec}return t\n}}\n\
-             module.exports.{js} = function {js} ({args}) {{\n{checks}  try {{\n    \
+             module.exports.{js} = {{ [{key}]: function ({args}) {{\n{checks}  try {{\n    \
              if (arguments.length <= {n} && !busy) {{\n      busy = true\n      try {{\n        \
              if (encode({args}) && wireCall(call)) return decode()\n      }} finally {{\n        \
              busy = false\n      }}\n    }}\n    \
-             return json(...arguments)\n  }} catch (e) {{\n    throw jsError(e)\n  }}\n}}\n}}\n",
+             return json(...arguments)\n  }} catch (e) {{\n    throw jsError(e)\n  }}\n}} }}[{key}]\n}}\n",
             args = names.join(", "),
+            key = js_key(js),
         );
         let _ = f.export;
     }
@@ -790,6 +820,148 @@ mod tests {
         assert!(matches!(shape_ty(&shape(255), &[], 0), Ty::Obj(fields) if fields.len() == 255));
         assert_eq!(shape_ty(&shape(256), &[], 0), Ty::Dyn);
         assert_eq!(shape_ty(&shape(257), &[], 0), Ty::Dyn);
+    }
+
+    /// `wire::rust_read` reads through `r` and `rust_write` through `w`. A port parameter of
+    /// either name hid them for the rest of the body: `area(w: number, h: number)` generated
+    /// `let w: f64 = r.f64()?;` and then `w.f64(*out)`, which `cargo check` refused with
+    /// `E0599: no method named f64 found for type f64`, and a parameter after one named `r`
+    /// read from that `f64`.
+    #[test]
+    fn a_parameter_named_like_the_reader_or_writer_gets_another_binding() {
+        let fun = |name: &str, params: &[&str]| ExportedFn {
+            name: name.into(),
+            file: "a.ts".into(),
+            line: 1,
+            params: params
+                .iter()
+                .map(|n| crate::ts::exports::Param {
+                    name: (*n).into(),
+                    ts_type: "number".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            returns: "number".into(),
+            ..Default::default()
+        };
+        let m = Manifest {
+            schema: "1".into(),
+            root: std::path::PathBuf::from("/nonexistent-rust-anything"),
+            root_written: None,
+            unit: "a.ts".into(),
+            language: crate::lang::Lang::Ts,
+            kind: crate::bridge::Kind::Napi,
+            crate_name: "a-rs".into(),
+            exports: vec![
+                fun("area", &["w", "h"]),
+                fun("spread", &["r", "n"]),
+                // A parameter that already has the pushed-on name moves it on again.
+                fun("pick", &["w", "w_"]),
+            ],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let api = crate::codegen::parse_port(&crate::codegen::port_rs(&m));
+        let lib = napi_rs(&m, &api);
+        // The whole binding and the call, indentation included: a `w_` anywhere else (the
+        // JSON binding keeps `w: f64`) does not satisfy this.
+        for body in [
+            "        let w_: f64 = r.f64()?;\n        let h: f64 = r.f64()?;\n        let out = &port::area(w_, h)?;\n",
+            "        let r_: f64 = r.f64()?;\n        let n: f64 = r.f64()?;\n        let out = &port::spread(r_, n)?;\n",
+            "        let w__: f64 = r.f64()?;\n        let w_: f64 = r.f64()?;\n        let out = &port::pick(w__, w_)?;\n",
+        ] {
+            assert!(lib.contains(body), "{lib}");
+        }
+        for hidden in ["\n        let w: f64", "\n        let r: f64"] {
+            assert!(!lib.contains(hidden), "{lib}");
+        }
+    }
+
+    /// `index.cjs` writes one wrapper per wire function, and the runtime it reads from is made of
+    /// the block's `json`, `call`, `encode` and `decode` and the module's `busy`, `wireCall`,
+    /// `illFormed` and `jsError`. A wrapper named after its export put that name in the body's own
+    /// scope, over all of them: `call(n)` generated `wireCall(call)` with `call` the wrapper
+    /// itself (every call threw `Failed to convert napi value Undefined into rust type f64`),
+    /// `illFormed(s)` threw `Maximum call stack size exceeded` for every string through its own
+    /// guard, and `json(v)` recursed in `return json(...arguments)` whenever the wire could not
+    /// encode `v`. The wrapper is defined under a computed key instead — `{ ['call']: function
+    /// (a0) { ... } }['call']`, the shape a batch constructor already uses — so it keeps its name
+    /// for `Function#name` without a binding that could hide those.
+    #[test]
+    fn a_wrapper_is_not_named_after_its_export() {
+        let fun = |name: &str, params: &[(&str, &str)]| ExportedFn {
+            name: name.into(),
+            file: "a.ts".into(),
+            line: 1,
+            params: params
+                .iter()
+                .map(|(n, t)| crate::ts::exports::Param {
+                    name: (*n).into(),
+                    ts_type: (*t).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            returns: "number".into(),
+            ..Default::default()
+        };
+        let m = Manifest {
+            schema: "1".into(),
+            root: std::path::PathBuf::from("/nonexistent-rust-anything"),
+            root_written: None,
+            unit: "a.ts".into(),
+            language: crate::lang::Lang::Ts,
+            kind: crate::bridge::Kind::Napi,
+            crate_name: "a-rs".into(),
+            exports: vec![
+                fun("call", &[("n", "number")]),
+                fun("decode", &[("n", "number")]),
+                fun("wireCall", &[("n", "number")]),
+                fun("json", &[("n", "number")]),
+                // A string argument puts `illFormed` in the body; `s` is the port's `String`.
+                fun("illFormed", &[("s", "string")]),
+                fun("plain", &[("n", "number")]),
+            ],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let api = crate::codegen::parse_port(&crate::codegen::port_rs(&m));
+        let js = index_cjs(&m, &api);
+        // The whole assignment, indentation included: nothing else in `index.cjs` names a
+        // function, so a name here is this wrapper's.
+        for name in ["call", "decode", "wireCall", "json", "illFormed", "plain"] {
+            assert!(
+                js.contains(&format!(
+                    "\nmodule.exports.{name} = {{ [\"{name}\"]: function (a0) {{\n"
+                )),
+                "{name}: {js}"
+            );
+            assert!(
+                !js.contains(&format!("function {name} (")),
+                "{name} still binds its own name: {js}"
+            );
+        }
+        // The names the body reads are still the runtime's, not the export's.
+        assert!(js.contains("\nconst call = native.callWire\n"), "{js}");
+        assert!(
+            js.contains("if (encode(a0) && wireCall(call)) return decode()"),
+            "{js}"
+        );
+        assert!(
+            js.contains("  if (illFormed(a0)) throw new TypeError("),
+            "{js}"
+        );
     }
 
     #[test]
