@@ -181,6 +181,16 @@ fn native(m: &Manifest, api_has_effects: bool) -> String {
     )
 }
 
+/// One of the four locals the wrapper and the shadow read a magnus answer into — the result, the
+/// changed arguments, what was printed and the port's error — named past the caller's arguments the
+/// way the extension's own binders are named: `ra0`, `ra1`, ... for the arguments, so these start
+/// after them. It used to be `ret`, `after`, `text` and `failure`: a parameter the caller named
+/// `after` then was the changed-arguments list itself, so the write back replaced that list with its
+/// own first element and the caller's argument stayed as it was.
+fn answer(visible: usize, slot: usize) -> String {
+    format!("ra{}", visible + slot)
+}
+
 fn module_functions(m: &Manifest, lib: &str, api: &crate::codegen::PortApi) -> String {
     let mut out = String::new();
     let mut by_module: Vec<(String, Vec<String>)> = Vec::new();
@@ -190,27 +200,35 @@ fn module_functions(m: &Manifest, lib: &str, api: &crate::codegen::PortApi) -> S
         let args: Vec<&str> = f.params.iter().map(|p| p.name.as_str()).collect();
         let port = api.functions.iter().find(|p| p.js_name == f.name);
         let def = if let Some(port) = port.filter(|p| p.has_effects()) {
-            // The extension answers `[result, changed arguments, printed text, error]`.
-            let changed: Vec<String> = port
+            // The extension answers `[result, changed arguments, printed text, error]`, read into
+            // locals of the generator's own, past the caller's arguments: a parameter called
+            // `after` cannot take the second.
+            let (ret, after, text, failure) = (
+                answer(args.len(), 0),
+                answer(args.len(), 1),
+                answer(args.len(), 2),
+                answer(args.len(), 3),
+            );
+            let changed: Vec<usize> = port
                 .visible()
                 .iter()
                 .enumerate()
                 .filter(|(_, (_, _, mutable))| *mutable)
-                .map(|(i, _)| i.to_string())
+                .map(|(i, _)| i)
                 .collect();
             let writes: String = changed
                 .iter()
                 .enumerate()
                 .map(|(n, i)| {
                     format!(
-                        "  RustAnythingEffects.write_back({}, after[{n}])\n",
-                        args.get(i.parse::<usize>().unwrap_or(0)).unwrap_or(&"nil")
+                        "  RustAnythingEffects.write_back({}, {after}[{n}])\n",
+                        args.get(*i).unwrap_or(&"nil")
                     )
                 })
                 .collect();
             format!(
-                "def {name}({sig})\n  ret, after, text, failure = RustAnythingNative{}.{}({})\n{writes}  \
-                 RustAnythingEffects.finish(text, failure)\n  ret\nend",
+                "def {name}({sig})\n  {ret}, {after}, {text}, {failure} = RustAnythingNative{}.{}({})\n\
+                 {writes}  RustAnythingEffects.finish({text}, {failure})\n  {ret}\nend",
                 camel(lib),
                 f.name,
                 args.join(", ")
@@ -323,27 +341,37 @@ end
                 .filter(|(_, p)| f.mutates.contains(&p.name))
                 .map(|(i, _)| i)
                 .collect();
+            // The same answer, read into the generator's own locals here too: the arguments after
+            // the call must not land in a parameter of the same name.
+            let (ret, after, text, failure) = (
+                answer(f.params.len(), 0),
+                answer(f.params.len(), 1),
+                answer(f.params.len(), 2),
+                answer(f.params.len(), 3),
+            );
             let writes: String = changed
                 .iter()
                 .enumerate()
                 .map(|(n, i)| {
                     format!(
-                        "      RustAnythingEffects.write_back({}, after[{n}])\n",
+                        "      RustAnythingEffects.write_back({}, {after}[{n}])\n",
                         f.params[*i].name
                     )
                 })
                 .collect();
             let wanted: Vec<String> = changed.iter().map(|i| f.params[*i].name.clone()).collect();
-            let got: Vec<String> = (0..changed.len()).map(|n| format!("after[{n}]")).collect();
+            let got: Vec<String> = (0..changed.len())
+                .map(|n| format!("{after}[{n}]"))
+                .collect();
             let _ = write!(
                 out,
                 "
 {recv}.singleton_class.prepend(Module.new do
   def {name}({sig})
     if RustAnythingShadow::MODE == \"new\"
-      ret, after, text, failure = {call}.{fname}({args})
-{writes}      RustAnythingEffects.finish(text, failure)
-      return ret
+      {ret}, {after}, {text}, {failure} = {call}.{fname}({args})
+{writes}      RustAnythingEffects.finish({text}, {failure})
+      return {ret}
     end
 
     copies = begin
@@ -360,13 +388,13 @@ end
       raised = e
     end
     if copies && RustAnythingShadow::MODE != \"old\"
-      ret, after, text, failure = begin
+      {ret}, {after}, {text}, {failure} = begin
         {call}.{fname}(*copies)
       rescue StandardError => e
         [nil, [], \"\", e.message]
       end
       want = [raised ? {{ \"error\" => true }} : {{ \"ok\" => expected }}, [{wanted}], printed.string]
-      got = [failure ? {{ \"error\" => true }} : {{ \"ok\" => ret }}, [{got}], text]
+      got = [{failure} ? {{ \"error\" => true }} : {{ \"ok\" => {ret} }}, [{got}], {text}]
       RustAnythingShadow.compare(\"{recv}.{name}\", want, got)
     end
     raise raised if raised
@@ -1230,6 +1258,125 @@ end)";
             .arg("--version")
             .output()
             .is_ok_and(|o| o.status.success())
+    }
+
+    /// A port that changes its first argument, called once `after` and once `xs`: the wrapper and
+    /// the shadow must reach the caller's own array through both names.
+    #[test]
+    fn a_mutable_argument_called_after_still_reaches_the_caller() {
+        if !have_ruby() {
+            return;
+        }
+        let changed = |name: &str, arg: &str, prototype: &str| crate::ts::exports::ExportedFn {
+            name: name.into(),
+            prototype: Some(prototype.into()),
+            params: vec![
+                crate::ts::exports::Param {
+                    name: arg.into(),
+                    ..Default::default()
+                },
+                crate::ts::exports::Param {
+                    name: "word".into(),
+                    ..Default::default()
+                },
+            ],
+            mutates: vec![arg.into()],
+            ..Default::default()
+        };
+        let m = Manifest {
+            schema: String::new(),
+            root: std::path::PathBuf::new(),
+            root_written: None,
+            unit: "lib/raft/".into(),
+            language: crate::lang::Lang::Ruby,
+            kind: crate::bridge::Kind::Ffi,
+            crate_name: "raft-rs".into(),
+            exports: vec![
+                changed("append", "after", "Raft::Words.append(after, word)"),
+                changed("push_word", "xs", "Raft::Words.push_word(xs, word)"),
+            ],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let api = crate::codegen::parse_port(
+            "/// Port of `Raft::Words.append`.\npub fn append(after: &mut Vec<String>, word: String) -> \
+             Result<Vec<String>, String> {\n    Ok(after.clone())\n}\n\n\
+             /// Port of `Raft::Words.push_word`.\npub fn push_word(xs: &mut Vec<String>, word: String) -> \
+             Result<Vec<String>, String> {\n    Ok(xs.clone())\n}\n",
+        );
+        let dir = crate::app::temp_dir("ruby-mutable-argument").unwrap();
+        // The extension's answer, `[result, [changed arguments], printed text, error]`, with the
+        // result and the changed argument two objects, as magnus hands them over.
+        std::fs::write(
+            dir.join("raft_rs_native.rb"),
+            "module RustAnythingNativeRaftRs\n  module_function\n\n  \
+             def append(after, word)\n    fresh = after + [word]\n    [fresh, [fresh.dup], \"\", nil]\n  end\n\n  \
+             def push_word(xs, word)\n    fresh = xs + [word]\n    [fresh, [fresh.dup], \"\", nil]\n  end\nend\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("words.rb"),
+            "module Raft\n  module Words\n    module_function\n\n    \
+             def append(after, word)\n      after << word\n    end\n\n    \
+             def push_word(xs, word)\n      xs << word\n    end\n  end\nend\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("raft_rs.rb"), wrapper(&m, &api).unwrap()).unwrap();
+        std::fs::write(dir.join("raft_rs_shadow.rb"), shadow(&m, "raft_rs_native")).unwrap();
+        let run = |script: &str, files: &[&str]| {
+            let out = std::process::Command::new("ruby")
+                .args(["-W0", "-e", script])
+                .args(files.iter().map(|f| dir.join(f)))
+                .env_remove("RUST_ANYTHING_MODE")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_str::<serde_json::Value>(String::from_utf8_lossy(&out.stdout).trim())
+                .unwrap()
+        };
+        // Both calls, on a fresh array each: the original and the extension change the array the
+        // caller passed, not a copy of the answer.
+        let body = "a = [\"a\"]\nret = Raft::Words.append(a, \"b\")\n\
+                    x = [\"a\"]\nret2 = Raft::Words.push_word(x, \"b\")\n\
+                    out = {\"append\" => ret, \"after\" => a, \"push_word\" => ret2, \"xs\" => x}\n";
+        // The wrapper over the extension: the caller's own array holds the change.
+        assert_eq!(
+            run(
+                &format!("require \"json\"\nrequire ARGV[0]\n{body}puts JSON.generate(out)\n"),
+                &["raft_rs.rb"],
+            ),
+            serde_json::json!({
+                "append": ["a", "b"], "after": ["a", "b"],
+                "push_word": ["a", "b"], "xs": ["a", "b"],
+            })
+        );
+        // The shadow runs the original and the port side by side: they agree on both.
+        assert_eq!(
+            run(
+                &format!(
+                    "require \"json\"\nrequire ARGV[0]\nrequire ARGV[1]\n{body}\
+                     puts JSON.generate(out.merge(\"calls\" => RustAnythingShadow.calls, \
+                     \"mismatches\" => RustAnythingShadow.mismatches))\n"
+                ),
+                &["words.rb", "raft_rs_shadow.rb"],
+            ),
+            serde_json::json!({
+                "append": ["a", "b"], "after": ["a", "b"],
+                "push_word": ["a", "b"], "xs": ["a", "b"],
+                "calls": 2, "mismatches": 0,
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
