@@ -473,7 +473,7 @@ fn record_and_diff(
             "running the port on {} inputs not in the recording (a port that loops on one is \
              stopped after {}s)",
             cases.len(),
-            limit.as_secs()
+            crate::process::seconds_text(limit)
         )
     })?;
     let d = harness::settle(diff_opts, exact)?;
