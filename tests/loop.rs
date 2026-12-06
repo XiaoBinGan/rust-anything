@@ -577,6 +577,81 @@ fn record_and_diff_catch_a_behavior_change() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A result the recorder's own codec cannot encode is a limit of the recorder, not something the
+/// original did. Recording the codec's error as the original's throw made `diff` require the port
+/// to throw where the original returned a value (a port that throws passed), and said "threw" for
+/// a function no caller ever saw throw. The case is now left out, as the other languages' drivers
+/// leave out a result they cannot encode, and `record` names it.
+#[test]
+fn a_result_the_recorder_cannot_encode_is_left_out_rather_than_recorded_as_a_throw() {
+    if !common::have("node") {
+        return;
+    }
+    let (_root, dir) = bridged_file(
+        "unencodable-result",
+        "lazy.ts",
+        r#"export function lazy(): unknown {
+  const out: Record<string, unknown> = { id: 1 }
+  Object.defineProperty(out, 'deep', { enumerable: true, get() { throw new Error('only the recorder fails') } })
+  return out
+}
+export function boom(): number {
+  throw new RangeError('the original throws')
+}
+"#,
+    );
+    let record = |allowed: usize| {
+        harness::record_allowing_dropped(
+            &RecordOptions {
+                crate_dir: &dir,
+                count: 1,
+                inputs: None,
+                module: None,
+                resolve_from: None,
+                node_args: &[],
+                sandbox: false,
+            },
+            allowed,
+        )
+    };
+    let cases = dir.join(harness::CASES);
+    let refused = record(0).unwrap_err().to_string();
+    let written = cases.exists();
+    // Accepted on purpose: the unencodable case is listed, and the case the original really threw
+    // on is still recorded with its class.
+    let allowed = record(1).unwrap();
+    let text = std::fs::read_to_string(&cases).unwrap_or_default();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    assert!(
+        refused.contains("could not be encoded as JSON"),
+        "the case must be named as not recorded, not as a throw: {refused}"
+    );
+    assert!(refused.contains("lazy"), "{refused}");
+    assert!(!written, "a refused record keeps the previous recording");
+    assert_eq!(allowed.dropped.len(), 1, "{allowed:?}");
+    assert_eq!(allowed.dropped[0].function, "lazy");
+    assert_eq!(
+        allowed.dropped[0].kind,
+        "not recorded: the driver skipped it (its result could not be encoded as JSON, or the \
+         arguments did not decode)"
+    );
+    assert_eq!(allowed.errors, 1, "only `boom` threw: {text}");
+    let recorded: Vec<serde_json::Value> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "`lazy` must not be in the recording: {text}"
+    );
+    assert_eq!(recorded[0]["fn"], "boom");
+    assert_eq!(recorded[0]["error"], "the original throws");
+    assert_eq!(recorded[0]["error_type"], "RangeError");
+}
+
 #[test]
 fn diff_replays_large_strings_with_lone_surrogates() {
     if !common::have("node") {

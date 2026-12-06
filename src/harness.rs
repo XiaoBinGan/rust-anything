@@ -3907,6 +3907,26 @@ const modules = new Map()
 const progress = process.env.RUST_ANYTHING_PROGRESS
 writeFileSync(outPath, '')
 const lines = { push: line => appendFileSync(outPath, `${line}\n`) }
+// What one call did, as a recorded step: `{ ok }` or `{ error }`. `undefined` means `enc` could not
+// encode the result: that is a limit of this recorder, not something the original did, so the case
+// is left out and `record` lists it as one it could not record (`NOT_ENCODED`), as the Go, Java,
+// Kotlin, PHP and C# drivers do. Recording the codec's own error would make the port throw where
+// the original returned a value.
+const callRecord = async (call) => {
+  let value
+  try {
+    value = await call()
+  }
+  catch (error) {
+    return { error: String(error?.message ?? error), error_type: errorType(error) }
+  }
+  try {
+    return { ok: enc(value) }
+  }
+  catch {
+    return undefined
+  }
+}
 // A class scenario: construct, then call each method in turn; every step's result is recorded.
 const runScenario = async (Class, c) => {
   const results = []
@@ -3920,12 +3940,9 @@ const runScenario = async (Class, c) => {
     return results
   }
   for (const call of c.calls) {
-    try {
-      results.push({ ok: enc(await instance[call.method](...call.args.map(dec))) })
-    }
-    catch (error) {
-      results.push({ error: String(error?.message ?? error), error_type: errorType(error) })
-    }
+    const step = await callRecord(() => instance[call.method](...call.args.map(dec)))
+    if (step === undefined) return undefined
+    results.push(step)
   }
   return results
 }
@@ -3943,7 +3960,9 @@ for (const [index, c] of inputs.entries()) {
       process.exit(2)
     }
     pinCase(index)
-    lines.push(JSON.stringify({ class: c.class, ctor: c.ctor, calls: c.calls, results: await runScenario(Class, c) }))
+    const results = await runScenario(Class, c)
+    if (results === undefined) continue
+    lines.push(JSON.stringify({ class: c.class, ctor: c.ctor, calls: c.calls, results }))
     continue
   }
   const fn = mod[c.fn] ?? mod.default?.[c.fn]
@@ -3955,14 +3974,9 @@ for (const [index, c] of inputs.entries()) {
   const args = c.args.map(dec)
   const before = JSON.stringify(encodeArgs(args))
   const stop = captureStdout()
-  let result
-  try {
-    result = { ok: enc(await fn(...args)) }
-  }
-  catch (error) {
-    result = { error: String(error?.message ?? error), error_type: errorType(error) }
-  }
+  const result = await callRecord(() => fn(...args))
   const printed = stop()
+  if (result === undefined) continue
   const after = changedArgs(before, args)
   // `post`: this line holds what the call changed and printed (`args_after` when an argument
   // changed, `stdout` when it printed), so the port is compared on both.
