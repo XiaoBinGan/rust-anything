@@ -21,8 +21,6 @@
 Tulis ulang aplikasi Anda dalam Rust, dan buktikan perilakunya tetap sama.
 </p>
 
-<p align="center">🚀 <b>Rust Anything hari ini tayang di Product Hunt.</b> Kalau alat ini menyelamatkan Anda dari menulis ulang, <a href="https://www.producthunt.com/products/rust-anything?launch=rust-anything">mampir dan sapa kami</a>.</p>
-
 <p align="center">
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/daily?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the day on Trendshift" width="250" height="55"/></a>
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/weekly?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the week on Trendshift" width="250" height="55"/></a>
@@ -119,7 +117,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 > [!WARNING]
 > Perekaman menjalankan kode sungguhan dari versi asli. Bekerjalah pada salinan, dan arahkan server ke basis data uji.
-> `record --sandbox` dan `app record --sandbox` menjalankannya tanpa jaringan, dengan repositori hanya-baca dan batas CPU serta memori (bubblewrap di Linux, sandbox-exec di macOS; `doctor` memeriksa keberadaannya).
+> `record --sandbox` dan `app record --sandbox` menjalankannya tanpa jaringan, dengan repositori hanya-baca dan batas CPU (sandbox-exec di macOS, bubblewrap di Linux; `doctor` memeriksa keberadaannya). Tidak ada batas memori di macOS, dan jalur Linux belum pernah dijalankan (lihat [STATUS.md](STATUS.md)).
 
 > [!TIP]
 > **Agen:** baca [rustanything.ai/llms.txt](https://rustanything.ai/llms.txt) untuk langkah instalasi, semua perintah, dan alur porting.
@@ -133,7 +131,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
   </picture>
 </p>
 
-**Apa yang dianggap selesai.** Perilaku, bukan tes Anda. `record` menjalankan versi asli dengan input yang dihasilkan dan yang diberikan, lalu menyimpan apa yang dikembalikan, dilempar, dan dicetak setiap panggilan. Port selesai saat `gate` lolos: setiap kasus yang direkam cocok, dan fmt, clippy, `cargo test`, pemeriksaan `unsafe`, pemeriksaan stub, serta pemeriksaan jawaban rekaman yang ditempel ke port semuanya lolos. Tes Anda sendiri juga dijalankan.
+**Apa yang dianggap selesai.** Perilaku, bukan tes Anda. `record` menjalankan versi asli dengan input yang dihasilkan dan yang diberikan, lalu menyimpan apa yang dikembalikan, dilempar, dan dicetak setiap panggilan. Port selesai saat `gate` lolos: setiap kasus yang direkam cocok (termasuk tipe error), dan fmt, clippy, `cargo test`, pemeriksaan `unsafe`, pemeriksaan stub, serta pemeriksaan jawaban rekaman yang ditempel ke port semuanya lolos. Pesan error diabaikan secara default. `record --messages` membandingkannya di setiap `diff` dan `gate` berikutnya. Go dan Swift membandingkan pesan dengan atau tanpa `--messages`, kecuali untuk trap Swift. Tes Anda sendiri juga dijalankan.
 
 **Tes Anda menjadi kasus.** `record --from-tests -- npx jest` (atau `pytest`) menjalankan suite tes milik versi asli dan merekam setiap panggilan yang dibuatnya ke unit. `--pin-clock` mengunci jam dan angka acak di kedua sisi, sehingga kode yang bergantung pada tanggal bisa cocok.
 
@@ -154,7 +152,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 **Anda yang memutuskan.** Saat Anda mengoreksi perilaku port, `rules --add "<rule>"` menyimpannya, dan setiap prompt agen berikutnya menyertakannya. Semua yang ditulis rust-anything ada di `<repo>/rust/`.
 
-**Laporan atau migrasi, Anda yang pilih.** `analyze` dan `profile` hanya melapor: rencana berperingkat tentang apa yang perlu di-port, dan bagian mana yang panas di bawah beban kerja nyata. Keduanya perintah biasa, jadi laporannya tidak memakan token. `go` memigrasikan satu unit: membuat jembatan untuk fungsi terpanas, merekamnya, menyerahkan port ke agen Anda, lalu mem-build, membandingkan, dan menjalankan `gate` padanya, dan baru mengaktifkannya saat semuanya cocok (TS/JS, Python, dan PowerShell; `disable` mematikannya kembali).
+**Laporan atau migrasi, Anda yang pilih.** `analyze` dan `profile` hanya melapor: rencana berperingkat tentang apa yang perlu di-port, dan bagian mana yang panas di bawah beban kerja nyata. Keduanya perintah biasa, jadi laporannya tidak memakan token. `go` memigrasikan satu unit: membuat jembatan untuk fungsi terpanas, merekamnya, menyerahkan port ke agen Anda, lalu mem-build, membandingkan, dan menjalankan `gate` padanya, dan baru mengaktifkannya saat semuanya cocok. `go` membutuhkan `profile`, jadi ia berjalan untuk TS/JS, Python, Go, Ruby, dan Java; untuk TS/JS dan Python ia mengaktifkan unit di tempat (`disable` mematikannya kembali), dan untuk yang lain ia berhenti setelah `gate` dan `bench`. Unit PowerShell melewati `bridge`, `record`, `diff`, `gate`, dan `enable` secara manual: `profile` tidak menjalankan PowerShell.
 
 **Berapa lama satu run.** Satu run `go` mem-port satu unit, dengan paling banyak `--rounds` giliran agen (default 3): satu untuk port, lalu satu per diff atau gate yang gagal. Seluruh aplikasi berarti satu run per unit, jadi Anda bisa berhenti setelah yang mana pun.
 
@@ -174,7 +172,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | C | Terverifikasi | libavutil milik ffmpeg, glibc |
 | C# | Terverifikasi | Google.Protobuf (2,941/2,941) |
 | PHP | Terverifikasi | PEAR `XML_Util` (1,838/1,838) |
-| Kotlin | Teruji | fixture repositori ini, termasuk Android |
+| Kotlin | Teruji | fixture repositori ini; Android di satu TV, 279 dari 291 kasus cocok, 12 belum diselidiki |
 | PowerShell | Teruji | fixture repositori ini |
 | Swift | Teruji | fixture repositori ini |
 
@@ -197,6 +195,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything enable` / `disable <crate>` | Mengalihkan pemanggil ke Rust, atau kembali |
 | `rust-anything report <crate>` | `REPORT.md` dan kartu untuk pull request |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Mem-port seluruh CLI atau server |
+| `rust-anything obligations <repo>` | Apa yang ditawarkan versi asli, dan dengan `--check` apa yang masih memblokir `app lift` |
 | `rust-anything rules <repo> --add "<rule>"` | Perilaku yang Anda koreksi, dipertahankan oleh setiap port berikutnya |
 | `rust-anything map <repo>` | Setiap unit, crate-nya, kasusnya, dan diff terakhirnya |
 | `rust-anything log <repo>` | Setiap pengaktifan atau penonaktifan, serta setiap hasil wire, lift, dan gate, dari `rust/audit.jsonl` |

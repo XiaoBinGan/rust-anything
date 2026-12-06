@@ -147,6 +147,27 @@ fn doctor_reports_whether_php_has_the_ffi_extension() {
 }
 
 #[test]
+fn the_doctor_page_names_every_runtime_the_install_guide_does() {
+    let install = include_str!("../docs/install.md");
+    let page = include_str!("../website/pages/en/docs/introduction/doctor.md");
+    let runtimes = install
+        .split("\n\n")
+        .find(|p| p.starts_with("`record`, `diff` and `bench` run the original"))
+        .expect("docs/install.md says what each language needs")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for name in ["kotlinc", "FFI", "dotnet", "pwsh", "swiftc"] {
+        assert!(runtimes.contains(name), "docs/install.md: {runtimes}");
+        assert!(page.contains(name), "the Doctor page does not name {name}");
+    }
+    assert!(
+        page.contains(&runtimes),
+        "the Doctor page's runtime paragraph differs from docs/install.md: {runtimes}"
+    );
+}
+
+#[test]
 fn the_faq_covers_swift_in_its_runtime_and_error_tables() {
     let faq = include_str!("../docs/faq.md");
     let row = |prefix: &str| {

@@ -29,8 +29,13 @@ Options:
 | Go | typed cgo calls and a generated binary wire, in a package with the original API |
 | Ruby | a magnus extension under the original modules |
 | Java | typed JNI and a generated binary wire, in wrapper classes with the original methods |
+| [Kotlin](/docs/languages/kotlin) | the Java bridge: typed JNI in Java wrapper classes calling the compiled Kotlin statics |
+| [PHP](/docs/languages/php) | a JSON dispatcher over `ext-ffi` |
+| [C#](/docs/languages/csharp) | a JSON dispatcher over P/Invoke |
+| [PowerShell](/docs/languages/powershell) | a JSON dispatcher over P/Invoke, in a `.ps1` that redeclares each function |
+| [Swift](/docs/languages/swift) | a JSON dispatcher over the C ABI, in a `.swift` wrapper with a generated C module map |
 
-PHP and C# units are bridged through a JSON dispatcher over `ext-ffi` and P/Invoke; Kotlin goes through the Java bridge and PowerShell and Swift through their own dispatchers. See [PHP](/docs/languages/php), [C#](/docs/languages/csharp) and [the status table](https://github.com/erkamyaman/rust-anything/blob/main/docs/STATUS.md).
+See [the status table](https://github.com/erkamyaman/rust-anything/blob/main/docs/STATUS.md) for what is verified in each language.
 
 ## What bridge decides
 

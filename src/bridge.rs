@@ -20,6 +20,31 @@ use crate::ts::exports::{
 
 pub const MANIFEST: &str = "rust-anything.json";
 pub const SCHEMA: &str = "rust-anything/bridge@1";
+/// Ends the "no manifest" error that names the crates under `rust/`; the CLI's `--json` error code
+/// and the MCP classifier look for it to call that error `not_bridged` too.
+pub const PASS_THE_CRATE: &str = "pass the crate folder, as in";
+
+/// The crate folders under `<dir>/rust` (each with a manifest), sorted and shown relative to the
+/// current folder when they are inside it.
+fn crates_under_rust(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir.join("rust")) else {
+        return Vec::new();
+    };
+    let here = std::env::current_dir().ok();
+    let mut crates: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join(MANIFEST).is_file())
+        .map(
+            |p| match here.as_deref().and_then(|h| p.strip_prefix(h).ok()) {
+                Some(rel) => rel.to_path_buf(),
+                None => p,
+            },
+        )
+        .collect();
+    crates.sort();
+    crates
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -42,6 +67,16 @@ impl Kind {
             Kind::Pyo3 => "PyO3",
             Kind::CAbi => "the C ABI",
             Kind::Ffi => "a JSON dispatcher",
+        }
+    }
+
+    /// The label naming the language's bridge when it is more specific than the kind.
+    pub fn label_for(self, lang: crate::lang::Lang) -> &'static str {
+        match (self, Bridge::for_lang(lang)) {
+            (Kind::Ffi, Bridge::Cgo) => "cgo, a JSON dispatcher",
+            (Kind::Ffi, Bridge::Magnus) => "magnus, a JSON dispatcher",
+            (Kind::Ffi, Bridge::Jni) => "JNI, a JSON dispatcher",
+            _ => self.label(),
         }
     }
 }
@@ -281,6 +316,60 @@ impl<'a> TypesByName<'a> {
         self.walk(name, &mut std::collections::HashSet::new())
     }
 
+    fn has_symbols(&self, name: &str) -> bool {
+        self.walk_symbols(name, &mut std::collections::HashSet::new())
+    }
+
+    fn walk_symbols<'s>(
+        &'s self,
+        name: &'s str,
+        seen: &mut std::collections::HashSet<&'s str>,
+    ) -> bool {
+        if !seen.insert(name) {
+            return false;
+        }
+        let Some(t) = self.by_name.get(name) else {
+            return false;
+        };
+        let params = interface_type_params(&t.text);
+        let body = local_type_rhs(&t.text);
+        let mut keys = property_key_counts(body);
+        let clean = without_literals(body);
+        let mut after_typeof = false;
+        for word in clean
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .filter(|w| !w.is_empty())
+        {
+            let is_key = keys.get_mut(word).is_some_and(|n| {
+                let key = *n > 0;
+                *n = n.saturating_sub(1);
+                key
+            });
+            if is_key {
+                after_typeof = false;
+                continue;
+            }
+            if word == "typeof" {
+                after_typeof = true;
+                continue;
+            }
+            if std::mem::take(&mut after_typeof) {
+                continue;
+            }
+            if matches!(word, "symbol" | "Symbol") {
+                return true;
+            }
+            if word != name
+                && !params.contains(&word)
+                && let Some((&next, _)) = self.by_name.get_key_value(word)
+                && self.walk_symbols(next, seen)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn walk<'s>(&'s self, name: &'s str, seen: &mut std::collections::HashSet<&'s str>) -> bool {
         if !seen.insert(name) {
             return false;
@@ -332,6 +421,24 @@ impl<'a> TypesByName<'a> {
 /// The exported functions of a TS/JS `file` with the types `bridge` judges them by: a sibling
 /// `.d.ts` applied, aliases resolved and generic constraints substituted. `analyze` counts
 /// bridgeable exports from the same list.
+/// Original 1-based declaration line of every exported function and class method in `text`.
+pub(crate) fn export_lines(lang: crate::lang::Lang, file: &str, text: &str) -> Vec<(String, u32)> {
+    let (functions, classes) = if lang == crate::lang::Lang::Ts {
+        (exported_functions(file, text), exported_classes(file, text))
+    } else {
+        crate::lang::exports(lang, file, text)
+    };
+    let mut out: Vec<(String, u32)> = functions.into_iter().map(|f| (f.name, f.line)).collect();
+    for class in classes {
+        out.push((class.name.clone(), class.line));
+        for m in class.methods {
+            out.push((format!("{}.{}", class.name, m.name), m.line));
+            out.push((m.name, m.line));
+        }
+    }
+    out
+}
+
 pub fn ts_functions(root: &Path, file: &str, text: &str, types: &[LocalType]) -> Vec<ExportedFn> {
     let mut functions = exported_functions(file, text);
     crate::ts::jsdoc::apply_declarations(root, file, &mut functions);
@@ -443,8 +550,25 @@ fn signature_reason(f: &ExportedFn, local_types: &[LocalType]) -> Option<String>
         .any(|e| f.file.ends_with(&format!(".{e}")));
     let mut by_name: Option<TypesByName> = None;
     for t in &types {
-        let mut keys = property_key_counts(t);
-        for word in words(t) {
+        let scan = type_for_scan(t);
+        let mut keys = property_key_counts(scan);
+        let mut after_typeof = false;
+        for word in words(scan) {
+            // A property key (`{ Name: string }`) names no type: use up one key occurrence.
+            let is_key = keys.get_mut(&word).is_some_and(|n| {
+                let key = *n > 0;
+                *n = n.saturating_sub(1);
+                key
+            });
+            if is_key {
+                after_typeof = false;
+                continue;
+            }
+            if word == "typeof" {
+                after_typeof = true;
+                continue;
+            }
+            let is_typeof_operand = std::mem::take(&mut after_typeof);
             match word.as_str() {
                 "RegExp" => return Some("takes or returns a RegExp".into()),
                 "Generator" | "Iterator" | "IterableIterator" | "AsyncGenerator"
@@ -452,6 +576,12 @@ fn signature_reason(f: &ExportedFn, local_types: &[LocalType]) -> Option<String>
                     return Some(format!("uses `{word}`, a lazy iterator"));
                 }
                 "Function" => return Some("takes or returns a function".into()),
+                "symbol" | "Symbol" if !is_typeof_operand => {
+                    return Some(
+                        "takes or returns a symbol: its identity does not survive the bridge"
+                            .into(),
+                    );
+                }
                 _ => {}
             }
             if f.type_params.contains(&word) {
@@ -465,14 +595,17 @@ fn signature_reason(f: &ExportedFn, local_types: &[LocalType]) -> Option<String>
             {
                 return Some(format!("uses `{word}`, which has function members"));
             }
-            // A property key (`{ Name: string }`) names no type: use up one key occurrence.
-            let is_key = keys.get_mut(&word).is_some_and(|n| {
-                let key = *n > 0;
-                *n = n.saturating_sub(1);
-                key
-            });
             if ts
-                && !is_key
+                && !is_typeof_operand
+                && by_name
+                    .get_or_insert_with(|| TypesByName::new(local_types))
+                    .has_symbols(&word)
+            {
+                return Some(format!(
+                    "uses `{word}`, which contains a symbol: its identity does not survive the bridge"
+                ));
+            }
+            if ts
                 && let Some(why) = by_name
                     .get_or_insert_with(|| TypesByName::new(local_types))
                     .opaque(&word)
@@ -488,35 +621,190 @@ fn after_name(rest: &str, end: usize) -> &str {
     &rest[end..]
 }
 
+/// Strip the `interface Name` declaration header from an interface's `LocalType.text` so `Name`
+/// itself is not scanned while `extends ...` and `{ ... }` remain intact. Type-alias `LocalType`
+/// texts already store only the alias right-hand side and are returned unchanged.
+fn local_type_rhs(text: &str) -> &str {
+    let mut rest = text.trim_start();
+    for kw in ["export", "declare"] {
+        if let Some(after) = rest.strip_prefix(kw)
+            && after.starts_with(char::is_whitespace)
+        {
+            rest = after.trim_start();
+        }
+    }
+    let Some(after_iface) = rest
+        .strip_prefix("interface")
+        .filter(|s| s.starts_with(char::is_whitespace))
+    else {
+        return text;
+    };
+    after_iface
+        .trim_start()
+        .trim_start_matches(|c: char| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Locally bound type parameter names declared on an interface (`interface Box<T, U = string>`).
+fn interface_type_params(text: &str) -> Vec<&str> {
+    let rhs = local_type_rhs(text);
+    if std::ptr::eq(rhs, text) {
+        return Vec::new();
+    }
+    let Some(after_lt) = rhs.trim_start().strip_prefix('<') else {
+        return Vec::new();
+    };
+    let mut depth = 1usize;
+    let mut end = None;
+    for (i, c) in after_lt.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
+        return Vec::new();
+    };
+    let inside = &after_lt[..end];
+    let mut params = Vec::new();
+    let mut nested = 0usize;
+    let mut start = 0usize;
+    for (i, c) in inside.char_indices() {
+        match c {
+            '<' | '(' | '[' | '{' => nested += 1,
+            '>' | ')' | ']' | '}' => nested = nested.saturating_sub(1),
+            ',' if nested == 0 => {
+                if let Some(p) = inside[start..i]
+                    .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
+                    .find(|w| !w.is_empty())
+                {
+                    params.push(p);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if let Some(p) = inside[start..]
+        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
+        .find(|w| !w.is_empty())
+    {
+        params.push(p);
+    }
+    params
+}
+
+/// Drop the parameter subject of a TS type predicate (`symbol is string` -> `string`,
+/// `asserts symbol is string` -> `string`) so the parameter name is not read as a type name.
+fn type_for_scan(t: &str) -> &str {
+    let trimmed = t.trim();
+    let is_ident = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+    };
+    if let Some(after_asserts) = trimmed.strip_prefix("asserts ") {
+        let rest = after_asserts.trim_start();
+        if let Some((subject, target)) = rest.split_once(" is ")
+            && is_ident(subject.trim())
+        {
+            return target;
+        }
+        if is_ident(rest) {
+            return "";
+        }
+    } else if let Some((subject, target)) = trimmed.split_once(" is ")
+        && is_ident(subject.trim())
+    {
+        return target;
+    }
+    t
+}
+
+/// Whether `prefix` ends in a position where a TS property key or labeled member can start
+/// (`{`, `;`, `,`, `(`, `[`, newline, or `readonly` after one of those) — never after `?`, `|`,
+/// or `&` in conditional/union/intersection types.
+fn is_property_key_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end_matches([' ', '\t', '\r']);
+    if trimmed.is_empty() || trimmed.ends_with(['{', ';', ',', '(', '[', '\n']) {
+        return true;
+    }
+    if let Some(before) = trimmed.strip_suffix("readonly") {
+        let boundary = before
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || c == '_' || c == '$'));
+        return boundary && is_property_key_prefix(before);
+    }
+    false
+}
+
 /// How many times each name in `t` is a property key (`{ Name: string }`, `Name?: number`) and so
 /// names no type there.
 fn property_key_counts(t: &str) -> std::collections::HashMap<String, usize> {
     static KEY: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let key =
         KEY.get_or_init(|| regex::Regex::new(r"([A-Za-z_$][A-Za-z0-9_$]*)\s*\??\s*:").unwrap());
+    let clean = without_literals(t);
     let mut counts = std::collections::HashMap::new();
-    for found in key.captures_iter(&without_literals(t)) {
+    for found in key.captures_iter(&clean) {
+        let start = found.get(1).unwrap().start();
+        if !is_property_key_prefix(&clean[..start]) {
+            continue;
+        }
         *counts.entry(found[1].to_string()).or_insert(0) += 1;
     }
     counts
 }
 
-/// `t` with the insides of string literals blanked (`'A' | 'B'` names no type `A`).
+/// `t` with the insides of string literals and comments blanked (`'A' | 'B'` and `/* symbol */`
+/// name no types), preserving newlines.
 fn without_literals(t: &str) -> String {
     let mut out = String::with_capacity(t.len());
     let mut quote = None;
-    for c in t.chars() {
-        match (quote, c) {
-            (None, '\'' | '"' | '`') => {
-                quote = Some(c);
+    let mut chars = t.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' && chars.peek().is_some() {
+                let next = chars.next().unwrap();
+                out.push(' ');
+                out.push(if next == '\n' { '\n' } else { ' ' });
+                continue;
+            }
+            quote = (c != q).then_some(q);
+            out.push(if c == '\n' { '\n' } else { ' ' });
+        } else if matches!(c, '\'' | '"' | '`') {
+            quote = Some(c);
+            out.push(' ');
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            out.push_str("  ");
+            let mut prev = '\0';
+            for d in chars.by_ref() {
+                out.push(if d == '\n' { '\n' } else { ' ' });
+                if prev == '*' && d == '/' {
+                    break;
+                }
+                prev = d;
+            }
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            chars.next();
+            out.push_str("  ");
+            for d in chars.by_ref() {
+                if d == '\n' {
+                    out.push('\n');
+                    break;
+                }
                 out.push(' ');
             }
-            (Some(q), c) if c == q => {
-                quote = None;
-                out.push(' ');
-            }
-            (Some(_), _) => out.push(' '),
-            (None, c) => out.push(c),
+        } else {
+            out.push(c);
         }
     }
     out
@@ -769,11 +1057,34 @@ impl Manifest {
 
     fn missing(crate_dir: &Path) -> anyhow::Error {
         let dir = crate_dir.display();
-        if crate_dir.is_dir() {
-            anyhow::anyhow!("no {MANIFEST} in {dir} (run `rust-anything bridge` first)")
-        } else {
-            anyhow::anyhow!("no folder {dir} (run `rust-anything bridge` first)")
+        if !crate_dir.is_dir() {
+            return anyhow::anyhow!("no folder {dir} (run `rust-anything bridge` first)");
         }
+        // Run in the repository root, where `bridge` ran, the crate is one folder down: name it
+        // rather than advise a second `bridge` (issue #1590).
+        let crates = crates_under_rust(crate_dir);
+        let Some(first) = crates.first() else {
+            return anyhow::anyhow!("no {MANIFEST} in {dir} (run `rust-anything bridge` first)");
+        };
+        const SHOWN: usize = 3;
+        let mut list = crates
+            .iter()
+            .take(SHOWN)
+            .map(crate::app::cli_path)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if crates.len() > SHOWN {
+            list.push_str(&format!(" and {} more", crates.len() - SHOWN));
+        }
+        let crates_here = if crates.len() == 1 {
+            "the crate here is"
+        } else {
+            "the crates here are"
+        };
+        anyhow::anyhow!(
+            "no {MANIFEST} in {dir}; {crates_here} {list}: {PASS_THE_CRATE} `rust-anything gate {}`",
+            crate::app::cli_path(first)
+        )
     }
 
     /// The manifest written in `text`, as found in `crate_dir`: `load` without the reading, for a
@@ -782,6 +1093,12 @@ impl Manifest {
         let path = crate_dir.join(MANIFEST);
         let mut manifest: Self =
             serde_json::from_str(text).with_context(|| format!("parsing {}", path.display()))?;
+        // The crate name names files inside the crate (`include/<lib>.h`, and
+        // `python/<lib>/__init__.py`): `bridge` refuses a `--name` that would put one of them
+        // outside the folder, so a manifest read from a repository is judged by the same rule.
+        validate_crate_name(&manifest.crate_name)
+            .map(|_| ())
+            .with_context(|| format!("parsing {}", path.display()))?;
         if manifest.root.is_relative() {
             let resolved = crate_dir.join(&manifest.root);
             let resolved = resolved.canonical().unwrap_or(resolved);
@@ -832,6 +1149,7 @@ pub struct Options<'a> {
 pub struct Outcome {
     pub crate_dir: PathBuf,
     pub kind: Kind,
+    pub language: crate::lang::Lang,
     pub files: Vec<String>,
     pub exports: Vec<String>,
     pub notes: Vec<String>,
@@ -951,7 +1269,8 @@ fn is_string_literal(ts: &str) -> bool {
     let ts = ts.trim();
     ts.len() >= 2
         && ((ts.starts_with('\'') && ts.ends_with('\''))
-            || (ts.starts_with('"') && ts.ends_with('"')))
+            || (ts.starts_with('"') && ts.ends_with('"'))
+            || (ts.starts_with('`') && ts.ends_with('`')))
 }
 
 fn balanced(ts: &str) -> bool {
@@ -1115,7 +1434,7 @@ impl TypeCache {
         let text = match text {
             Some(text) => text,
             None => {
-                read = std::fs::read_to_string(root.join(file)).ok()?;
+                read = crate::recording::original_text(&root.join(file))?;
                 &read
             }
         };
@@ -1522,7 +1841,12 @@ fn format_wrapper(crate_dir: &Path) {
 
 /// `lib.rs` of a JS crate: the bindings, and the binary wire when functions use it.
 fn js_lib_rs(m: &Manifest, api: &codegen::PortApi, modules: &codegen::Modules) -> Result<String> {
-    let mut lib = with_allocator(m, codegen::lib_rs(m, api, modules));
+    let lib = if m.kind == Kind::Pyo3 {
+        crate::codegen_py::lib_rs(m, api, modules).map_err(anyhow::Error::msg)?
+    } else {
+        codegen::lib_rs(m, api, modules)
+    };
+    let mut lib = with_allocator(m, lib);
     if m.kind != Kind::Pyo3 && !m.batches.is_empty() {
         lib.push_str(&crate::codegen_batch::js_rs(m, api).map_err(anyhow::Error::msg)?);
     }
@@ -1536,19 +1860,19 @@ fn js_lib_rs(m: &Manifest, api: &codegen::PortApi, modules: &codegen::Modules) -
     ) + &crate::codegen_tswire::napi_rs(m, api))
 }
 
-fn parse_batches(specs: &[String]) -> Result<Vec<crate::codegen_batch::Batch>> {
+fn parse_batches(specs: &[String], flag: &str) -> Result<Vec<crate::codegen_batch::Batch>> {
     specs
         .iter()
         .map(|s| {
             crate::codegen_batch::Batch::parse(s)
-                .with_context(|| format!("`--batch {s}`: write it as function:param"))
+                .with_context(|| format!("`{flag}` `{s}` must be written as function:param"))
         })
         .collect()
 }
 
 /// Fails when `lang` or `kind` has no batch generator yet, so `bridge` and `refresh --batch`
-/// refuse `--batch` in one place with the same message.
-fn ensure_batch_support(lang: crate::lang::Lang, kind: Kind) -> Result<()> {
+/// refuse `--batch` in one place with the same message, naming it `flag`.
+fn ensure_batch_support(lang: crate::lang::Lang, kind: Kind, flag: &str) -> Result<()> {
     use crate::lang::Lang;
     let unsupported = match lang {
         Lang::C | Lang::Php | Lang::Csharp | Lang::Powershell | Lang::Swift => Some(lang.name()),
@@ -1556,20 +1880,26 @@ fn ensure_batch_support(lang: crate::lang::Lang, kind: Kind) -> Result<()> {
         _ => None,
     };
     if let Some(name) = unsupported {
-        bail!("`--batch` is not available for {name} units yet");
+        bail!("`{flag}` is not available for {name} units yet");
     }
     Ok(())
 }
 
 /// Adds batch classes to a bridged crate, then regenerates its bindings.
 pub fn add_batches(crate_dir: &Path, specs: &[String]) -> Result<Refreshed> {
+    add_batches_as(crate_dir, specs, "--batch")
+}
+
+/// `add_batches`, naming the option as the caller spells it: `--batch` on the command line,
+/// `batch` for the MCP tool.
+pub fn add_batches_as(crate_dir: &Path, specs: &[String], flag: &str) -> Result<Refreshed> {
     let path = crate_dir.join(MANIFEST);
     let before = std::fs::read_to_string(&path).with_context(|| format!("{}", path.display()))?;
     let mut manifest = Manifest::load(crate_dir)?;
     if !specs.is_empty() {
-        ensure_batch_support(manifest.language, manifest.kind)?;
+        ensure_batch_support(manifest.language, manifest.kind, flag)?;
     }
-    for b in parse_batches(specs)? {
+    for b in parse_batches(specs, flag)? {
         if !manifest.batches.contains(&b) {
             manifest.batches.push(b);
         }
@@ -1894,6 +2224,23 @@ fn validate_crate_name(name: &str) -> Result<&str> {
     Ok(name)
 }
 
+/// The crate folder `bridge` creates for a unit when `--out` and `--name` are not given.
+pub(crate) fn default_crate_dir(root: &Path, unit_id: &str) -> PathBuf {
+    root.join("rust").join(default_unit_crate_name(unit_id))
+}
+
+fn default_unit_crate_name(unit_id: &str) -> String {
+    let stem = unit_id
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("unit")
+        .split('.')
+        .next()
+        .unwrap_or("unit");
+    default_crate_name(stem)
+}
+
 /// Derives a valid Cargo crate name from a unit's file/folder stem.
 fn default_crate_name(stem: &str) -> String {
     let clean: String = stem
@@ -1917,6 +2264,12 @@ fn default_crate_name(stem: &str) -> String {
 }
 
 pub fn bridge(opts: &Options) -> Result<Outcome> {
+    bridge_as(opts, "--batch")
+}
+
+/// `bridge`, naming `batch` as the caller spells it: `--batch` on the command line, `batch` for
+/// the MCP tool.
+pub fn bridge_as(opts: &Options, batch_flag: &str) -> Result<Outcome> {
     let explicit_name = opts.name.as_deref().map(validate_crate_name).transpose()?;
     let root = crate::walk::resolve_root(opts.root)?;
     let lang = opts
@@ -1994,7 +2347,7 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
         _ => Kind::Napi,
     });
     if !opts.batch.is_empty() {
-        ensure_batch_support(lang, kind)?;
+        ensure_batch_support(lang, kind, batch_flag)?;
     }
 
     let mut exports = Vec::new();
@@ -2018,8 +2371,9 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
         if file.ends_with(".vue") || file.ends_with(".svelte") || file.ends_with(".astro") {
             continue;
         }
-        let text =
-            std::fs::read_to_string(root.join(file)).with_context(|| format!("reading {file}"))?;
+        let text = crate::recording::strip_enable_blocks(
+            std::fs::read_to_string(root.join(file)).with_context(|| format!("reading {file}"))?,
+        );
         if lang != crate::lang::Lang::Ts {
             let (functions, foreign_classes) = crate::lang::exports(lang, file, &text);
             if lang == crate::lang::Lang::Php {
@@ -2226,23 +2580,19 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
         );
     }
 
-    let stem = unit
-        .id
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .unwrap_or("unit")
-        .split('.')
-        .next()
-        .unwrap_or("unit");
     let crate_name = explicit_name
         .map(str::to_string)
-        .unwrap_or_else(|| default_crate_name(stem));
+        .unwrap_or_else(|| default_unit_crate_name(&unit.id));
     let crate_dir = opts
         .out
         .clone()
         .unwrap_or_else(|| root.join("rust").join(&crate_name));
-    if crate_dir.exists() && std::fs::read_dir(&crate_dir)?.next().is_some() {
+    if crate_dir.exists()
+        && std::fs::read_dir(&crate_dir)
+            .with_context(|| format!("reading {}", crate_dir.display()))?
+            .next()
+            .is_some()
+    {
         bail!(
             "{dir} already exists and is not empty; rust-anything never overwrites a port in \
              progress. Run `rust-anything refresh {arg}` to regenerate the bindings, pass --out or \
@@ -2266,7 +2616,7 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
         exports: exports.clone(),
         classes: classes.clone(),
         js_only: js_only.clone(),
-        batches: parse_batches(&opts.batch)?,
+        batches: parse_batches(&opts.batch, batch_flag)?,
         allocator: opts.allocator,
         float_tolerance: None,
         ignore_key_order: false,
@@ -2369,6 +2719,7 @@ pub fn bridge(opts: &Options) -> Result<Outcome> {
     Ok(Outcome {
         crate_dir,
         kind,
+        language: lang,
         files: files.into_iter().map(|(p, _)| p).collect(),
         exports: exports
             .iter()
@@ -2383,7 +2734,8 @@ fn write_files(crate_dir: &Path, files: &[(String, String)]) -> Result<()> {
     for (path, text) in files {
         let target = crate_dir.join(path);
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
         }
         write_atomic(&target, text).with_context(|| format!("writing {}", target.display()))?;
     }
@@ -2599,6 +2951,7 @@ fn bridge_ffi(
     Ok(Outcome {
         crate_dir: crate_dir.to_path_buf(),
         kind: Kind::Ffi,
+        language: manifest.language,
         files: files.into_iter().map(|(p, _)| p).collect(),
         exports: manifest.exports.iter().map(|f| f.name.clone()).collect(),
         notes,
@@ -2702,6 +3055,7 @@ fn bridge_c(
     Ok(Outcome {
         crate_dir: crate_dir.to_path_buf(),
         kind: Kind::CAbi,
+        language: manifest.language,
         files: files.into_iter().map(|(p, _)| p).collect(),
         exports: manifest.exports.iter().map(|f| f.name.clone()).collect(),
         notes,
@@ -2865,7 +3219,7 @@ fn readme(m: &Manifest) -> String {
          rust-anything gate .     # fmt, clippy, tests, unsafe, API, diff\n```\n{switch}",
         name = m.crate_name,
         unit = m.unit,
-        kind = m.kind.label(),
+        kind = m.kind.label_for(m.language),
     )
 }
 
@@ -2957,6 +3311,51 @@ mod tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_folder_with_a_crate_under_rust_names_it_instead_of_advising_bridge() {
+        // Issue #1590: run in the repository root, the crate commands said "run `rust-anything
+        // bridge` first" with the crate already under `rust/`.
+        let root = std::env::temp_dir().join(format!("ra-crates-here-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("rust")).unwrap();
+        let message = || format!("{:#}", Manifest::load(&root).unwrap_err());
+        assert_eq!(
+            message(),
+            format!(
+                "no {MANIFEST} in {} (run `rust-anything bridge` first)",
+                root.display()
+            ),
+            "with no crate under rust/, the advice stays"
+        );
+
+        let add = |name: &str| {
+            let dir = root.join("rust").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(MANIFEST), "{}").unwrap();
+            crate::app::cli_path(dir)
+        };
+        let tally = add("tally-rs");
+        std::fs::create_dir_all(root.join("rust/app-without-manifest")).unwrap();
+        assert_eq!(
+            message(),
+            format!(
+                "no {MANIFEST} in {}; the crate here is {tally}: {PASS_THE_CRATE} `rust-anything gate {tally}`",
+                root.display()
+            )
+        );
+
+        let others: Vec<String> = ["a-rs", "b-rs", "c-rs", "d-rs"].map(add).into();
+        let shown = format!("{}, {}, {}", others[0], others[1], others[2]);
+        assert_eq!(
+            message(),
+            format!(
+                "no {MANIFEST} in {}; the crates here are {shown} and 2 more: {PASS_THE_CRATE} `rust-anything gate {}`",
+                root.display(),
+                others[0]
+            )
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
     fn manifest_json(extra: &str) -> String {
         format!(
             r#"{{"schema":"{SCHEMA}","root":".","unit":"u","kind":"napi","crate_name":"u-rs","exports":[]{extra}}}"#
@@ -2996,12 +3395,61 @@ mod tests {
     }
 
     #[test]
+    fn a_manifest_whose_crate_name_leaves_the_folder_is_refused() {
+        let dir = crate::app::temp_dir("bridge-manifest-name").unwrap();
+        let write = |name: &str| {
+            std::fs::write(
+                dir.join(MANIFEST),
+                format!(
+                    r#"{{"schema":"{SCHEMA}","root":".","unit":"add.c","kind":"c-abi","crate_name":"{name}","exports":[]}}"#
+                ),
+            )
+            .unwrap();
+        };
+        // `refresh` writes `include/<lib>.h` and `python/<lib>/__init__.py` from this name, so
+        // `include/../../escaped.h` is a file three folders above the crate.
+        write("../../escaped");
+        let path = dir.join(MANIFEST);
+        let err = format!("{:#}", Manifest::load(&dir).unwrap_err());
+        assert!(
+            err.starts_with(&format!(
+                "parsing {}: invalid crate name `../../escaped`",
+                path.display()
+            )),
+            "{err}"
+        );
+        // A name `bridge` writes for a C unit still loads, and its kind with it.
+        write("add-rs");
+        let m = Manifest::load(&dir).unwrap();
+        assert_eq!((m.crate_name.as_str(), m.kind), ("add-rs", Kind::CAbi));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn kind_labels_match_documentation() {
         assert_eq!(Kind::Napi.label(), "napi-rs");
         assert_eq!(Kind::Wasm.label(), "wasm-bindgen");
         assert_eq!(Kind::Pyo3.label(), "PyO3");
         assert_eq!(Kind::CAbi.label(), "the C ABI");
         assert_eq!(Kind::Ffi.label(), "a JSON dispatcher");
+    }
+
+    #[test]
+    fn bridge_labels_name_the_language_bridge() {
+        use crate::lang::Lang;
+        assert_eq!(Kind::Ffi.label_for(Lang::Ruby), "magnus, a JSON dispatcher");
+        assert_eq!(Kind::Ffi.label_for(Lang::Go), "cgo, a JSON dispatcher");
+        assert_eq!(Kind::Ffi.label_for(Lang::Kotlin), "JNI, a JSON dispatcher");
+        assert_eq!(Kind::Ffi.label_for(Lang::Php), "a JSON dispatcher");
+        for lang in [Lang::Ruby, Lang::Go, Lang::Java, Lang::Kotlin] {
+            assert!(
+                Kind::Ffi
+                    .label_for(lang)
+                    .contains(Bridge::for_lang(lang).label()),
+                "{lang:?}: {}",
+                Kind::Ffi.label_for(lang)
+            );
+        }
     }
 
     #[test]
@@ -3076,6 +3524,51 @@ mod tests {
         );
         assert!(!out.exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bridge_names_an_output_path_blocked_by_a_file() {
+        let dir = crate::app::temp_dir("bridge-blocked-output").unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"demo"}"#).unwrap();
+        std::fs::create_dir(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/add.ts"),
+            "export function add(a: number, b: number): number { return a + b; }\n",
+        )
+        .unwrap();
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "notes\n").unwrap();
+        let child = file.join("add-rs");
+        let run = |out: &Path| {
+            bridge(&Options {
+                root: &dir,
+                unit: "src/add.ts",
+                kind: Some(Kind::Napi),
+                out: Some(out.to_path_buf()),
+                name: None,
+                force: false,
+                lang: None,
+                keep: vec![],
+                batch: vec![],
+                allocator: Allocator::default(),
+                as_json: vec![],
+            })
+            .unwrap_err()
+        };
+        let read = run(&file);
+        let create = run(&child);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            read.to_string()
+                .contains(&format!("reading {}", file.display())),
+            "{read:#}"
+        );
+        assert!(
+            create
+                .to_string()
+                .contains(&format!("creating {}", child.display())),
+            "{create:#}"
+        );
     }
 
     #[test]
@@ -3456,6 +3949,8 @@ mod tests {
             "Option<String>"
         );
         assert_eq!(RType::from_ts("'a' | 'b'").rust(), "String");
+        assert_eq!(RType::from_ts("`user-${number}`").rust(), "String");
+        assert_eq!(RType::from_ts("`a` | `b`").rust(), "String");
         assert_eq!(RType::from_ts("Promise<boolean>").rust(), "bool");
         assert_eq!(
             RType::from_ts("Map<string, number>").rust(),
@@ -3535,6 +4030,10 @@ mod tests {
             export function createLineIndex(text: string): LineIndex { return null! }\n\
             export function* walk(tree: object) {}\n\
             export function sortTree(tree: object, compare: (a: string, b: string) => number) {}\n\
+            export function tag(name: string): symbol { return Symbol(name) }\n\
+            export function label(s: symbol): string { return s.description ?? '' }\n\
+            export function uniqueTag(): unique symbol { return Symbol('u') as any }\n\
+            export function ticker(q: { symbol: string }): string { return q.symbol }\n\
             export function contains(range: Range, offset: number): boolean { return true }\n";
         let types = local_types("a.ts", source);
         let reasons: Vec<(String, Option<String>)> = exported_functions("a.ts", source)
@@ -3553,7 +4052,64 @@ mod tests {
                 "globToRegExp",
                 "createLineIndex",
                 "walk",
-                "sortTree"
+                "sortTree",
+                "tag",
+                "label",
+                "uniqueTag"
+            ]
+        );
+    }
+
+    #[test]
+    fn symbol_and_property_key_edge_cases() {
+        let source = "\
+            export interface Payload { id: symbol }\n\
+            export interface Nested { inner: Payload }\n\
+            export interface SafeKey { symbol: string; Function: string }\n\
+            export type Token = symbol\n\
+            export type Wrapper<T> = Payload\n\
+            export interface Box<Payload> { value: Payload }\n\
+            export interface Commented { /* symbol */ x: number }\n\
+            export interface TypeofSym { id: typeof symbol }\n\
+            export function echoDirect(p: Payload): Payload { return p }\n\
+            export function echoNested(p: Nested): Nested { return p }\n\
+            export function echoWrapped(p: { Function: Payload }): { Function: Payload } { return p }\n\
+            export function takeToken(t: Token): string { return String(t) }\n\
+            export function takeWrappedAlias(w: Wrapper<string>): string { return String(w) }\n\
+            export function echoBoxString(p: Box<string>): Box<string> { return p }\n\
+            export function echoBoxPayload(p: Box<Payload>): Box<Payload> { return p }\n\
+            export function keepCommentedProp(p: { /* metadata */ symbol: string }): string { return p.symbol }\n\
+            export function keepCommentedInterface(p: Commented): number { return p.x }\n\
+            export function keepTypeofSym(p: TypeofSym): number { return p.id }\n\
+            export function keepDirectTypeof(x: typeof symbol): number { return x }\n\
+            export function blockTypeofKey(p: { typeof: symbol }): string { return String(p) }\n\
+            export function keepPropNames(p: { Function: string; symbol: string }): string { return p.symbol }\n\
+            export function keepSafeInterface(p: SafeKey): string { return p.symbol }\n\
+            export function condRegExp(): number extends number ? RegExp : string { return /x/ }\n\
+            export function isText(symbol: unknown): symbol is string { return typeof symbol === 'string' }\n\
+            export function isSym(x: unknown): x is symbol { return typeof x === 'symbol' }\n";
+        let types = local_types("a.ts", source);
+        let reasons: Vec<(String, Option<String>)> = exported_functions("a.ts", source)
+            .iter()
+            .map(|f| (f.name.clone(), js_only_reason(f, &types)))
+            .collect();
+        let js_only: Vec<&str> = reasons
+            .iter()
+            .filter(|(_, r)| r.is_some())
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert_eq!(
+            js_only,
+            [
+                "echoDirect",
+                "echoNested",
+                "echoWrapped",
+                "takeToken",
+                "takeWrappedAlias",
+                "echoBoxPayload",
+                "blockTypeofKey",
+                "condRegExp",
+                "isSym"
             ]
         );
     }
@@ -3724,6 +4280,21 @@ mod tests {
         assert!(!cs.contains("rust-anything shadow") && cs.contains("C# has no shadow module"));
         let php = readme(&manifest("php", "ffi"));
         assert!(!php.contains("rust-anything shadow") && php.contains("PHP has no shadow module"));
+    }
+
+    #[test]
+    fn readme_names_the_language_bridge() {
+        let readme = |language: &str| -> String {
+            let manifest: Manifest = serde_json::from_str(&format!(
+                r#"{{"schema": "rust-anything/bridge@1", "root": ".", "unit": "src/X", "language": "{language}", "kind": "ffi", "crate_name": "x-rs", "exports": []}}"#
+            ))
+            .unwrap();
+            readme(&manifest)
+        };
+        assert!(readme("ruby").contains("bridged with magnus, a JSON dispatcher"));
+        assert!(readme("go").contains("bridged with cgo, a JSON dispatcher"));
+        assert!(readme("kotlin").contains("bridged with JNI, a JSON dispatcher"));
+        assert!(readme("php").contains("bridged with a JSON dispatcher"));
     }
 
     #[test]

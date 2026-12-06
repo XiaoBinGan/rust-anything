@@ -319,6 +319,20 @@ fn app_record_and_front_door_help_name_servers_and_libraries_like_the_mcp_tools(
     for named in ["a CLI, server or library", "axum", "library gets a crate"] {
         assert!(door.contains(named), "`{named}` missing: {door}");
     }
+    let tools = tools();
+    let front_door = tools
+        .iter()
+        .find(|t| t["name"] == "app_front_door")
+        .unwrap();
+    let description = front_door["description"].as_str().unwrap();
+    assert!(
+        description.contains("A CLI or server needs app_record first; a library does not"),
+        "{description}"
+    );
+    assert!(
+        !description.contains("Needs app_record first"),
+        "{description}"
+    );
 }
 
 #[test]
@@ -359,6 +373,22 @@ fn bridge_as_json_scope_agrees_in_help_and_for_a_c_source_file() {
     assert!(error.contains("--as-json is for TS/JS units"), "{error}");
     assert!(error.contains("C ABI"), "{error}");
     assert!(!dir.0.join("rust").exists());
+}
+
+#[test]
+fn shadow_out_says_it_is_the_module_file_in_help_and_in_the_tool() {
+    let out = common::cli().args(["shadow", "--help"]).output().unwrap();
+    let help = String::from_utf8(out.stdout).unwrap();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    let tools = tools();
+    let shadow = tools.iter().find(|t| t["name"] == "shadow").unwrap();
+    let mcp = shadow["inputSchema"]["properties"]["out"]["description"]
+        .as_str()
+        .unwrap();
+    for named in ["<name>_shadow.py", "a folder, `<crate>/java/`"] {
+        assert!(help.contains(named), "`{named}` missing: {help}");
+        assert!(mcp.contains(named), "`{named}` missing: {mcp}");
+    }
 }
 
 #[test]

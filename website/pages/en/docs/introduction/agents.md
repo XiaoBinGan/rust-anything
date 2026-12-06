@@ -39,7 +39,7 @@ To add the MCP server to one project by hand instead:
 
 ## The skill
 
-The workflow skill ([`skills/rust-anything/SKILL.md`](https://github.com/erkamyaman/rust-anything/blob/main/skills/rust-anything/SKILL.md)) tells the agent how to run the loop: profile, plan and stop for approval, port one unit, prove it, ship it behind a shadow, and call it done only when `gate` passes. For a whole app it follows [`whole-app.md`](https://github.com/erkamyaman/rust-anything/blob/main/skills/rust-anything/whole-app.md); see [Port a whole app](/docs/whole-apps/overview).
+The workflow skill ([`skills/rust-anything/SKILL.md`](https://github.com/erkamyaman/rust-anything/blob/main/skills/rust-anything/SKILL.md)) tells the agent how to run the loop: profile, plan and stop for approval, port one unit, prove it, ship it behind a shadow, and call it done only when `gate` passes. For a whole app it follows [`whole-app.md`](https://github.com/erkamyaman/rust-anything/blob/main/skills/rust-anything/whole-app.md); see [Port a whole app](/docs/whole-apps/overview). For a new app, with nothing to port, it follows [`new-app.md`](https://github.com/erkamyaman/rust-anything/blob/main/skills/rust-anything/new-app.md): `rust-anything new` starts the app with a spec, the user approves its cases with `spec approve`, and `spec check` decides when it is done.
 
 ## Claude Code plugin
 

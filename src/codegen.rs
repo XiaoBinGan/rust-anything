@@ -63,11 +63,15 @@ impl PortFn {
             .any(|(_, t)| t.trim_start().starts_with("&mut "))
     }
 
+    /// Whether a `(name, type)` pair is the sink the port writes what the original prints to.
+    /// It is the port's parameter, not the caller's: the bindings fill it themselves.
+    pub fn is_stdout_sink(name: &str, ty: &str) -> bool {
+        name == "stdout" && ty.trim() == "&mut String"
+    }
+
     /// The port writes what the original prints to `stdout: &mut String`.
     pub fn prints(&self) -> bool {
-        self.params
-            .iter()
-            .any(|(n, t)| n == "stdout" && t.trim() == "&mut String")
+        self.params.iter().any(|(n, t)| Self::is_stdout_sink(n, t))
     }
 
     /// The parameters the caller passes, as `(name, type without `&mut`, changed in place)`:
@@ -75,7 +79,7 @@ impl PortFn {
     pub fn visible(&self) -> Vec<(&str, &str, bool)> {
         self.params
             .iter()
-            .filter(|(n, t)| !(n == "stdout" && t.trim() == "&mut String"))
+            .filter(|(n, t)| !Self::is_stdout_sink(n, t))
             .map(|(n, t)| match t.trim_start().strip_prefix("&mut ") {
                 Some(inner) => (n.as_str(), inner.trim(), true),
                 None => (n.as_str(), t.as_str(), false),
@@ -728,9 +732,6 @@ pub struct Modules {
 }
 
 pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
-    if m.kind == Kind::Pyo3 {
-        return crate::codegen_py::lib_rs(m, api, modules);
-    }
     let mut out = format!(
         "//! JS bindings for `{}`: generated from the signatures in `port.rs` by rust-anything.\n\
          //! Regenerate with `rust-anything refresh` after changing them.\n\n",

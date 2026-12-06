@@ -35,13 +35,13 @@ JSON-ஆல `undefined`, NaN, Infinity, -0 அல்லது lone surrogates-�
 
 ஒரு function-ஓட contract-க்கு வெளிய இருக்கிற C inputs original-ஐ crash பண்ணலாம். C driver ஒவ்வொரு case-ஐயும் ஒரு forked child-ல run பண்ணி `crash: SIGSEGV`-ன்னு record பண்ணும்; அங்க C-ஓட behavior undefined என்பதால `diff` எந்த port behavior-ஐயும் ஏத்துக்கும்.
 
-## ரெண்டு runs, அதுல எது மாறுது
+## ஒவ்வொரு case-க்கும் ஒரு run
 
-`record` original-ஐ ரெண்டு தடவை run பண்ணி, ரெண்டுக்கும் இடையில என்ன மாறுச்சுன்னு பிரிச்சு எடுக்கும்: மாறிய values (times, ids) wildcards ஆகும்; வேற வரிசையில இருக்கிற அதே lines (hash maps, concurrency) எந்த வரிசையில இருந்தாலும் ஒப்பிடப்படும், அதனால ஒரு port சரியா அந்த lines-ஐ உருவாக்கியே ஆகணும்; வித்தியாசமான எண்ணிக்கையில இருக்கிற lines `...` ஆகும், அது எதையுமே match பண்ணும். `record` ஒவ்வொரு வகையையும் list பண்ணும். எல்லாத்தையும் பாருங்க, ஏன்னா ஒரு hash-order அல்லது concurrency வித்தியாசம் தான் ஒரு port-ல நிஜமாவே மாறக்கூடியது.
+`record` ஒவ்வொரு case-க்கும் original-ஐ ஒரு தடவை run பண்ணி கிடைச்ச value-ஐ save பண்ணும். ஒவ்வொரு run-லயும் மாறுற result (clock, random numbers) வந்தபடியே save ஆகும், எந்த port-உம் அதோட match ஆக முடியாது: `record --pin-clock` வச்சு record பண்ணுங்க (napi bridge உள்ள TS/JS, மற்றும் Python), அது record, diff மற்றும் gate நேரத்துல time-ஐயும் random numbers-ஐயும் fix பண்ணும்; இல்லன்னா time-ஐயும் seed-ஐயும் parameters-ஆ pass பண்ணுங்க. ஒவ்வொரு case-ஐயும் ரெண்டு தடவை run பண்ணி, மாறுனதை wildcards ஆக்குறது முழு app-க்கு `app record` பண்ற வேலை: [Record மற்றும் replay](/docs/whole-apps/record-replay) பாருங்க.
 
 ## Original code-ஐ recording நினைவில் வச்சுக்கும்
 
-`record` unit-ஓட files-க்கான ஒரு fingerprint-ஐ (`recorded-from.json`) save பண்ணும். அப்புறம் original மாறுனா, பழையபடி original என்ன செஞ்சுதோ அதை வச்சு pass ஆகுறதுக்குப் பதிலா, நீங்க திரும்ப record பண்ற வரைக்கும் `diff` warn பண்ணும், `gate` fail ஆகும். பார்க்க: [Diff](/docs/concepts/diff#stale-recordings).
+`record` unit-ஓட files-க்கான ஒரு fingerprint-ஐ (`recorded-from.json`) save பண்ணும். அப்புறம் original மாறுனா, பழையபடி original என்ன செஞ்சுதோ அதை வச்சு pass ஆகுறதுக்குப் பதிலா, நீங்க திரும்ப record பண்ற வரைக்கும் `diff` stale recording-ஐ report பண்ணி exit code 1-ஓட முடியும் (எல்லா cases-உம் match ஆனாலும்), `gate` fail ஆகும். பார்க்க: [Diff](/docs/concepts/diff#stale-recordings).
 
 ## TypeScript-க்கான சிறப்பு விஷயங்கள்
 

@@ -29,7 +29,7 @@ pub fn schema(command: &str) -> String {
 }
 
 /// The commands whose JSON carries a `schema`, for `--version --json`.
-pub const SCHEMAS: [&str; 16] = [
+pub const SCHEMAS: [&str; 17] = [
     "map",
     "gate",
     "diff",
@@ -39,6 +39,7 @@ pub const SCHEMAS: [&str; 16] = [
     "selftest",
     "error",
     "spec-check",
+    "spec-approve",
     "spec-approved",
     "analyze",
     "profile",
@@ -163,10 +164,30 @@ pub fn save<T: Serialize>(crate_dir: &Path, rel: &str, value: &T) {
         .map_or(Ok(()), std::fs::create_dir_all)
         .map_err(anyhow::Error::from)
         .and_then(|()| Ok(serde_json::to_string_pretty(value)? + "\n"))
-        .and_then(|text| Ok(std::fs::write(&path, text)?));
+        .and_then(|text| Ok(write_whole(&path, &text)?));
     if let Err(e) = written {
         eprintln!("warning: {} was not written: {e:#}", path.display());
     }
+}
+
+/// `path` holding all of `text`, or still holding what it had.
+///
+/// Writing in place empties the file first: a `gate` or `diff` stopped between that and the write
+/// (Ctrl-C, a CI timeout, a full disk) leaves `last-gate.json` empty, and [`load`] reads an empty
+/// file as no record at all, so `map --json` drops the `last_gate` it reported for that unit
+/// before, and nothing says the record is gone. The copy is renamed over `path` instead, as
+/// `bridge` writes the files of a generated crate.
+fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 pub fn load<T: DeserializeOwned>(crate_dir: &Path, rel: &str) -> Option<T> {
@@ -264,6 +285,62 @@ mod tests {
         let after = port_version(&dir);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_ne!(before, after, "the port changed through its symlink");
+    }
+
+    /// A run stopped between emptying `last-gate.json` and writing it (Ctrl-C, a CI timeout, a
+    /// full disk) must not take the gate `map` already reported with it. `ulimit -f 0` stops the
+    /// write the way a killed run does: the file is emptied first, then nothing can be written.
+    #[cfg(unix)]
+    #[test]
+    fn a_gate_stopped_mid_write_keeps_the_record_it_had() {
+        // The other half: this test, run by the shell below with the folder to write into.
+        if let Some(dir) = std::env::var_os("RA_STATE_WRITE_INTO") {
+            save(Path::new(&dir), LAST_GATE, &gate_record());
+            return;
+        }
+        let dir = crate::app::temp_dir("state-stopped").unwrap();
+        save(&dir, LAST_GATE, &gate_record());
+        let path = dir.join(LAST_GATE);
+        let before = std::fs::read_to_string(&path).unwrap();
+        let stopped = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "ulimit -f 0; exec \"$0\" --exact \
+                 state::tests::a_gate_stopped_mid_write_keeps_the_record_it_had",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .env("RA_STATE_WRITE_INTO", &dir)
+            .output()
+            .unwrap();
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let still: Option<serde_json::Value> = load(&dir, LAST_GATE);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !stopped.status.success(),
+            "the shell did not stop the run (ulimit -f 0): {stopped:?}"
+        );
+        assert_eq!(
+            after, before,
+            "the record was left half written (stopped run: {stopped:?})"
+        );
+        assert_eq!(
+            still.as_ref().map(|r| r["passed"].clone()),
+            Some(serde_json::json!(false)),
+            "the record still reads"
+        );
+    }
+
+    /// The gate `gate` saves: the fields `map` reports for it.
+    #[cfg(unix)]
+    fn gate_record() -> serde_json::Value {
+        serde_json::json!({
+            "schema": "rust-anything/gate@1",
+            "at": "2026-12-06T00:00:00Z",
+            "port": "0123456789abcdef",
+            "passed": false,
+            "failed": ["behavior"],
+            "behavior": {"matched": 0, "total": 1},
+        })
     }
 
     #[test]

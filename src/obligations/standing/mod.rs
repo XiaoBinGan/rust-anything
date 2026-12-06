@@ -194,15 +194,9 @@ impl World {
         Self::assemble(root, decisions, ledger, sources)
     }
 
-    /// What `listed` read. Under the lock of `waive` and `attest` the decisions are read again,
-    /// since the ones read before it may be stale.
-    pub(super) fn from_listed(listed: Listed, reread: bool) -> Result<Self> {
-        let decisions = if reread {
-            decisions::read(&listed.root)?
-        } else {
-            listed.decisions
-        };
-        Self::assemble(listed.root, decisions, listed.ledger, listed.sources)
+    /// What `listed` read.
+    pub(super) fn from_listed(listed: Listed) -> Result<Self> {
+        Self::assemble(listed.root, listed.decisions, listed.ledger, listed.sources)
     }
 
     fn assemble(
@@ -497,7 +491,9 @@ pub(super) fn listed(repo: &Path, verb: &str) -> Result<Listed> {
     if let Some(refusal) = ledger.nothing_to(verb, repo)
         && !decided_here
     {
-        anyhow::bail!("{refusal}, and no recorded case");
+        anyhow::bail!(
+            "{refusal}, and nothing recorded: no case, no stored fallback and no bindings file"
+        );
     }
     Ok(Listed {
         root,
@@ -514,7 +510,7 @@ pub(crate) fn standing_and_bound(repo: &Path) -> Result<(Standing, Vec<String>)>
 /// `obligations --check` and the MCP `obligations_check`: the standing and the obligations bound
 /// by hand, refused in a folder with nothing to decide (see `listed`).
 pub(crate) fn check_and_bound(repo: &Path) -> Result<(Standing, Vec<String>)> {
-    Ok(World::from_listed(listed(repo, "check")?, false)?.standing_and_bound())
+    Ok(World::from_listed(listed(repo, "check")?)?.standing_and_bound())
 }
 
 /// `obligations --check`: the standing, refused in a folder with nothing to decide.
@@ -599,16 +595,10 @@ pub fn lift_blockers(standing: &Standing, repo: &str) -> Vec<String> {
     }
     if !b.families.is_empty() {
         let names: Vec<&str> = b.families.iter().map(|f| f.family.label()).collect();
-        let stale = b.families.iter().filter(|f| f.stale.is_some()).count();
-        let why = if stale > 0 {
-            format!(", {stale} with an attestation that no longer matches")
-        } else {
-            String::new()
-        };
         out.push(format!(
-            "{} the ledger cannot prove complete {}{why}: `rust-anything obligations attest {} --reason \"<why>\" --repo {repo}`; {look}",
+            "{} the ledger cannot prove complete{}: `rust-anything obligations attest {} --reason \"<why>\" --repo {repo}`; {look}",
             plural(b.families.len(), "family"),
-            "and nobody attested",
+            why_unproven(&b.families),
             names.join(" ")
         ));
     }
@@ -656,6 +646,20 @@ pub fn lift_blockers(standing: &Standing, repo: &str) -> Vec<String> {
 
 fn is_unreadable_kind(kind: &str) -> bool {
     matches!(kind, "skipped" | "truncated")
+}
+
+/// The two ways a family of `blocking.families` blocks, said apart: `DECISIONS.md` O25 has them
+/// as two, so the sentence of `lift_blockers` never says "nobody attested" over a family whose
+/// attestation is there and merely no longer matches the ledger. `families` is never empty.
+fn why_unproven(families: &[UnattestedFamily]) -> String {
+    let stale = families.iter().filter(|f| f.stale.is_some()).count();
+    match (families.len() - stale, stale) {
+        (_, 0) => " and nobody attested".to_string(),
+        (0, _) => ", with an attestation that no longer matches".to_string(),
+        (nobody, stale) => format!(
+            ", {nobody} with no attestation and {stale} with an attestation that no longer matches"
+        ),
+    }
 }
 
 fn plural(n: usize, noun: &str) -> String {
@@ -729,7 +733,13 @@ fn render(out: &mut String, s: &Standing, repo: &str) -> std::fmt::Result {
         )?;
     }
     if !b.families.is_empty() {
-        writeln!(out, "Families nobody has attested: {}", b.families.len())?;
+        // The same words as the sentence of `lift_blockers`: the group holds the families nobody
+        // attested and those whose attestation no longer matches, and each line below says which.
+        writeln!(
+            out,
+            "Families the ledger cannot prove complete: {}",
+            b.families.len()
+        )?;
         for f in &b.families {
             let mut line = format!(
                 "  {:<10}  {:<10}  {} listed, {} not listed",
@@ -969,7 +979,13 @@ mod tests {
             lines[1]
                 .contains("rust-anything obligations attest command --reason \"<why>\" --repo app")
         );
-        assert!(lines[1].contains("1 with an attestation that no longer matches"));
+        assert!(
+            lines[1].starts_with(
+                "1 family the ledger cannot prove complete, with an attestation that no longer matches:"
+            ),
+            "{}",
+            lines[1]
+        );
         assert!(
             lines[2].contains("1 of them could not be opened: fix the file, they cannot be waived")
         );
@@ -1021,5 +1037,53 @@ mod tests {
         assert!(!s.blocks());
         assert!(standing_text(&s, ".").contains("nothing blocks `app lift`"));
         assert!(lift_blockers(&s, ".").is_empty());
+    }
+
+    #[test]
+    fn a_family_whose_attestation_went_stale_is_not_said_to_have_none() {
+        // `sample()` carries one family, attested under ADR-004 when it had one obligation less:
+        // it blocks because the attestation no longer matches, not because nobody signed.
+        let stale = sample();
+        let text = standing_text(&stale, ".");
+        assert!(
+            text.contains("Families the ledger cannot prove complete: 1"),
+            "{text}"
+        );
+        assert!(!text.contains("nobody has attested"), "{text}");
+        let line = &lift_blockers(&stale, "app")[1];
+        assert!(
+            line.starts_with(
+                "1 family the ledger cannot prove complete, with an attestation that no longer matches:"
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("nobody attested"), "{line}");
+
+        // The two reasons are told apart, not merged: one family nobody attested, one stale.
+        let mut mixed = sample();
+        mixed.blocking.families.push(UnattestedFamily {
+            family: Family::Route,
+            state: Completeness::Partial,
+            obligations: 0,
+            unlisted: 2,
+            reason: None,
+            stale: None,
+        });
+        let line = &lift_blockers(&mixed, "app")[1];
+        assert!(
+            line.starts_with(
+                "2 families the ledger cannot prove complete, 1 with no attestation and 1 with an attestation that no longer matches:"
+            ),
+            "{line}"
+        );
+
+        // A family nobody attested at all still says so.
+        let mut fresh = sample();
+        fresh.blocking.families[0].stale = None;
+        let line = &lift_blockers(&fresh, "app")[1];
+        assert!(
+            line.starts_with("1 family the ledger cannot prove complete and nobody attested:"),
+            "{line}"
+        );
     }
 }

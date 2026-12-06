@@ -5,7 +5,7 @@ description: app record runs the whole app on its documented examples, your inpu
 
 # Record and replay
 
-`record` and `diff` prove one unit; `app record` and `app replay` prove the app, for CLIs and servers in any of the six languages. The app is a black box.
+`record` and `diff` prove one unit; `app record` and `app replay` prove the app, for CLIs and servers in any language: the app is a black box, run by its command.
 
 ```sh
 rust-anything app record . -- python3 cli.py          # the command that runs the original
@@ -18,7 +18,7 @@ rust-anything app replay . --build "target/release/mytool"
 `app record` runs the original on:
 
 - the app's own documented examples: `$ mytool ...` lines in its Markdown and shell files, with the files they name;
-- an `--inputs` JSONL file, one `{"name", "args", "stdin", "env", "files"}` per line;
+- an `--inputs` JSONL file, one `{"name", "args", "stdin", "env", "files", "remove"}` per line, where `"remove"` deletes paths from the `--fresh` copy before the case runs;
 - semantic traps derived from those cases: non-ASCII and emoji strings, negative division and modulo, overflow, large and tiny floats, map order, missing files.
 
 Each case runs twice; what differs between the two runs becomes a `[..]` wildcard. `--normalize timestamps|uuids|key-order` or `--normalize name=regex` adds normalizers, saved with the cases. `app record` reports what differed by kind: values (now wildcards), order (lines compared in any order) and lines (a `...` that matches anything). Look at every one.
@@ -34,6 +34,8 @@ Cases are [trycmd](https://docs.rs/trycmd) files in `rust/app-cases/`:
 | `<case>.stdout`, `<case>.stderr` | what the original printed |
 | `<case>.in/` | files in |
 | `<case>.out/` | files written |
+| `<case>.removed` | paths the case deleted, one per line |
+| `<case>.effects` | what reached the `--effects` sinks |
 
 Read and edit them by hand; a Rust test can run them with `trycmd` once the port has a binary.
 

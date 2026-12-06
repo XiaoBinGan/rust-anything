@@ -21,8 +21,6 @@
 Кушымтагызны Rust телендә яңадан языгыз һәм аның элеккечә эшләвен исбатлагыз.
 </p>
 
-<p align="center">🚀 <b>Rust Anything бүген Product Hunt'та.</b> Әгәр ул сезне яңадан язудан коткарса, <a href="https://www.producthunt.com/products/rust-anything?launch=rust-anything">килеп сәлам бирегез</a>.</p>
-
 <p align="center">
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/daily?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the day on Trendshift" width="250" height="55"/></a>
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/weekly?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the week on Trendshift" width="250" height="55"/></a>
@@ -117,7 +115,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 > [!WARNING]
 > Язу оригиналның чын кодын эшләтә. Күчермә белән эшләгез һәм серверны тест мәгълүмат базасына юнәлтегез.
-> `record --sandbox` һәм `app record --sandbox` аны челтәрсез, репозиторийны укыр өчен генә хәлдә һәм CPU белән хәтер чикләүләре белән эшләтә (Linux'та bubblewrap, macOS'та sandbox-exec; `doctor` аның барлыгын тикшерә).
+> `record --sandbox` һәм `app record --sandbox` аны челтәрсез, репозиторийны укыр өчен генә хәлдә һәм CPU чикләве белән эшләтә (macOS'та sandbox-exec, Linux'та bubblewrap; `doctor` аның барлыгын тикшерә). macOS'та хәтер чикләве юк, ә Linux юлы әле эшләтелмәде (карагыз: [STATUS.md](STATUS.md)).
 
 > [!TIP]
 > **Агентларга:** урнаштыру адымнары, барлык боерыклар һәм портлау тәртибе өчен [rustanything.ai/llms.txt](https://rustanything.ai/llms.txt) укыгыз.
@@ -131,7 +129,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
   </picture>
 </p>
 
-**Нәрсә әзер дип санала.** Тестларыгыз түгел, программаның үз-үзен тотышы. `record` оригиналны ясалган һәм бирелгән кертү мәгълүматлары белән эшләтә һәм һәр чакыру нәрсә кайтарганын, нәрсә ыргытканын һәм нәрсә чыгарганын саклый. Порт `gate` үткәч әзер: язылган һәр очрак туры килә, шулай ук fmt, clippy, `cargo test`, `unsafe` тикшерүе, stub тикшерүе һәм портка куелган язылган җавапларны тикшерү дә үтә. Үз тестларыгыз да эшли.
+**Нәрсә әзер дип санала.** Тестларыгыз түгел, программаның үз-үзен тотышы. `record` оригиналны ясалган һәм бирелгән кертү мәгълүматлары белән эшләтә һәм һәр чакыру нәрсә кайтарганын, нәрсә ыргытканын һәм нәрсә чыгарганын саклый. Порт `gate` үткәч әзер: язылган һәр очрак туры килә (хата төрләре дә), шулай ук fmt, clippy, `cargo test`, `unsafe` тикшерүе, stub тикшерүе һәм портка куелган язылган җавапларны тикшерү дә үтә. Хата хәбәрләре гадәттә исәпкә алынмый. `record --messages` аларны алдагы һәр `diff` һәм `gate` вакытында чагыштыра. Go һәм Swift хәбәрләрне `--messages` белән дә, аннан башка да чагыштыра, Swift trap'лары моңа керми. Үз тестларыгыз да эшли.
 
 **Тестларыгыз очракларга әйләнә.** `record --from-tests -- npx jest` (яки `pytest`) оригиналның үз тест җыелмасын эшләтә һәм аның берәмлеккә ясаган һәр чакыруын яза. `--pin-clock` ике якта да сәгатьне һәм очраклы саннарны беркетә, шуңа күрә датага бәйле код та туры килә ала.
 
@@ -152,7 +150,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 **Карарны сез кабул итәсез.** Портның тотышын төзәткәндә, `rules --add "<rule>"` аны саклый, һәм киләсе һәр агент промпты аны үз эченә ала. rust-anything язган бар нәрсә `<repo>/rust/` эчендә.
 
-**Хисап яки күчерү, үзегез сайлыйсыз.** `analyze` һәм `profile` хисап кына бирә: нәрсәне портларга кирәклекнең тәртипкә салынган планы һәм чын йөкләнештә нәрсә иң күп вакыт алуы. Болар гади боерыклар, шуңа күрә хисап бер токен да тотмый. `go` бер берәмлекне күчерә: иң кайнар функциягә күпер кора, аны яза, портны агентыгызга тапшыра, аннары җыя, чагыштыра һәм `gate` аша үткәрә, барысы да туры килгәндә генә кабыза (TS/JS, Python һәм PowerShell; `disable` кире сүндерә).
+**Хисап яки күчерү, үзегез сайлыйсыз.** `analyze` һәм `profile` хисап кына бирә: нәрсәне портларга кирәклекнең тәртипкә салынган планы һәм чын йөкләнештә нәрсә иң күп вакыт алуы. Болар гади боерыклар, шуңа күрә хисап бер токен да тотмый. `go` бер берәмлекне күчерә: иң кайнар функциягә күпер кора, аны яза, портны агентыгызга тапшыра, аннары җыя, чагыштыра һәм `gate` аша үткәрә, барысы да туры килгәндә генә кабыза. `go` өчен `profile` кирәк, шуңа күрә ул TS/JS, Python, Go, Ruby һәм Java өчен эшли; TS/JS һәм Python'да берәмлекне урынында кабыза (`disable` кире сүндерә), калганнарында `gate` һәм `bench`'тан соң туктый. PowerShell берәмлекләре `bridge`, `record`, `diff`, `gate` һәм `enable` адымнарын кул белән уза: `profile` PowerShell'ны эшләтми.
 
 **Бер эшләтү күпме вакыт ала.** Бер `go` эшләтүе бер берәмлекне портлый, иң күбе `--rounds` агент әйләнеше белән (килешү буенча 3): берсе порт өчен, аннары һәр уңышсыз diff яки gate өчен берәр. Бөтен кушымта һәр берәмлеккә бер эшләтүдән тора, шуңа күрә теләсә кайсысыннан соң туктый аласыз.
 
@@ -172,7 +170,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | C | Расланган | ffmpeg'ның libavutil'ы, glibc |
 | C# | Расланган | Google.Protobuf (2,941/2,941) |
 | PHP | Расланган | PEAR `XML_Util` (1,838/1,838) |
-| Kotlin | Сыналган | бу репозиторийның fixture'лары, Android та кертеп |
+| Kotlin | Сыналган | бу репозиторийның fixture'лары; бер телевизордагы Android, 291 очракның 279ы туры килде, 12се әле тикшерелмәде |
 | PowerShell | Сыналган | бу репозиторийның fixture'лары |
 | Swift | Сыналган | бу репозиторийның fixture'лары |
 
@@ -195,6 +193,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything enable` / `disable <crate>` | Чакыручыларны Rust'ка күчерә яки кире кайтара |
 | `rust-anything report <crate>` | `REPORT.md` һәм pull request өчен карта |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Бөтен CLI'ны яки серверны портлый |
+| `rust-anything obligations <repo>` | Оригинал тәкъдим иткән нәрсәләр, `--check` белән `app lift` алдында әле нәрсә киртә булып торганы |
 | `rust-anything rules <repo> --add "<rule>"` | Сез төзәткән тотыш, киләсе һәр порт саклый |
 | `rust-anything map <repo>` | Һәр берәмлек, аның crate'ы, очраклары һәм соңгы diff |
 | `rust-anything log <repo>` | Һәр кабызу яки сүндерү, һәр wire, lift һәм gate нәтиҗәсе, `rust/audit.jsonl` эченнән |

@@ -82,7 +82,8 @@ they also compare what it did besides returning:
   `kwargs_after`). `diff` does the same to the port's arguments and compares the two. It is done
   whether the call returned or threw, since a function can change its argument before it fails.
 - **What it printed to standard output**, as `stdout`: `console.log`, `console.info`,
-  `console.debug` and `process.stdout.write` in TS/JS, `print` and `sys.stdout.write` in Python, `puts`, `print`, `pp` and
+  `console.debug`, `console.dir`, `console.dirxml` and
+  `process.stdout.write` in TS/JS, `print` and `sys.stdout.write` in Python, `puts`, `print`, `pp` and
   `$stdout` in Ruby (the `STDOUT` constant is not swapped, so a function that writes there stays
   in the original), `fmt.Print*` in Go (`os.Stdout` is swapped for a pipe), `System.out` in Java and
   Kotlin (`println` too), `echo`, `print`, `printf`, `var_dump` and `print_r` in PHP and
@@ -181,7 +182,7 @@ Every way to switch, in one place:
 | What | On | Off |
 | --- | --- | --- |
 | A TS/JS, Python or PowerShell unit, in place | `rust-anything enable <crate>`: one marked block in each original file rebinds the ported functions to the Rust module, so every caller gets Rust and no import changes. It refuses while a recorded case differs (`--force` skips that check); `go` runs it only after diff and gate pass | `rust-anything disable <crate>`: removes exactly the lines `enable` added, so the files are byte for byte what they were |
-| That unit, for one run | (on by default once enabled) | `RUST_ANYTHING_UNIT_<NAME>=original` (`<NAME>` is the crate name without `-rs`, upper case: `RUST_ANYTHING_UNIT_DEDUPE`), or `RUST_ANYTHING_MODE=old` for every unit |
+| That unit, for one run | (on by default once enabled) | `RUST_ANYTHING_UNIT_<NAME>=original` (`<NAME>` is the crate name without `-rs`, upper case, with `-` and any other character that is not a letter or digit written as `_`: `dedupe-rs` gives `RUST_ANYTHING_UNIT_DEDUPE`, `fast-slug-rs` gives `RUST_ANYTHING_UNIT_FAST_SLUG`), or `RUST_ANYTHING_MODE=old` for every unit |
 | A unit with a shadow module (TS, Python, Go, Ruby, Java, Kotlin) | Import it where the app imported the original (Java and Kotlin: call the generated `<Class>Shadow` classes in place of the originals); `RUST_ANYTHING_MODE=new` runs only Rust (Java and Kotlin: `-Drust-anything.mode=new`) | `RUST_ANYTHING_MODE=old` (Java and Kotlin: `-Drust-anything.mode=old`); the default, `shadow`, returns the original's result and compares Rust |
 | A C shadow | Compile the original with the `-D` flags in `shadow/flags.txt`, build the crate with `--features shadow`, and link the shadow and the library: it has no switch and always runs both, returning the original's result | Rebuild the original without the `-D` flags and drop the generated `shadow/<stem>_shadow.c` from the build |
 | A unit wired into a front door (`app wire`) | Wired units answer in Rust | `RUST_ANYTHING_UNIT_<NAME>=original` sends that unit's commands to the original |
@@ -209,7 +210,9 @@ Ports and bridges build into one cargo target folder: `CARGO_TARGET_DIR` when it
 `~/.cache` on Linux, `%LOCALAPPDATA%` on Windows). napi-rs, PyO3, serde and the rest compile once
 for every crate instead of once per crate. `rust-anything clean` removes the folder
 (`--dry-run` prints its size; a folder named by `CARGO_TARGET_DIR` needs `--force`, since other
-projects may build there).
+projects may build there). `--json` carries the same answer: `removed`, `dry_run` for a
+measurement, and `next` (`rust-anything clean --force`) when `CARGO_TARGET_DIR` names the folder
+and `--force` was not passed.
 
 Cargo names a crate's library after its package name alone, so two crates with one name would
 replace each other's library in a shared folder (see `docs/pitfalls.md`). Each package name, and
@@ -547,20 +550,24 @@ usually lives outside the recording, so know where the edges are:
   after its summary. Record real payloads with `--inputs`. TS/JS only; Python's `json.loads`
   and `base64.b64decode` are not checked yet.
 - **An original that moved on.** `record` saves a fingerprint of the unit's files
-  (`recorded-from.json`); when the original changes later, `diff` warns and `gate` fails until you
-  record again, instead of passing against what the original used to do.
+  (`recorded-from.json`); when the original changes later, `diff` reports a stale recording (and
+  exits 1, even when every case matches) and `gate` fails until you record again, instead of
+  passing against what the original used to do.
 - **Regexes.** The `regex` crate has no lookaround or backreferences, and even a pattern that
   compiles can treat `\w`, `\b`, `\d` and case-insensitive matching on non-ASCII text differently
   from JS, Python or Java. Swapping in `fancy-regex` or rewriting the pattern can pass every
   recorded case and still differ on a Turkish dotless `ı` or a zero-width joiner. `record` adds
   regex traps (those, the Kelvin sign, long s, Arabic-Indic digits, line separators, final sigma)
   to every function in a file that uses regexes, but fuzz your real patterns against real text too.
-- **What changes between runs.** `record` runs the original twice and sorts out what differed:
-  changed values (times, ids) become wildcards; the same lines in another order (hash maps,
-  concurrency) are compared in any order, so a port still has to produce exactly those lines; a
-  different number of lines becomes `...`, which matches anything. `record` lists each kind:
-  look at every one, since a hash-order or concurrency difference is exactly what can change for
-  real in a port.
+- **What changes between runs.** Unit `record` runs each case once and saves the value it got,
+  so a result that depends on the clock or on random numbers can never match: record with
+  `record --pin-clock` (TS/JS with the napi bridge, and Python), or pass the time and the seed in
+  as parameters. `app record` runs the original twice and sorts out what differed: changed values
+  (times, ids) become wildcards; the same lines in another order (hash maps, concurrency) are
+  compared in any order, so a port still has to produce exactly those lines; a different number
+  of lines becomes `...`, which matches anything. `app record` lists each kind: look at every
+  one, since a hash-order or concurrency difference is exactly what can change for real in a
+  port.
 - **Floats.** Number-to-text formatting differs between languages (`1e21`, `-0`, digit counts).
   The traps include those values, and they must match exactly; `--float-tolerance` forgives
   rounding only, never formatting.

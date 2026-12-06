@@ -16,7 +16,7 @@ Bir runtime, ajan kurulumu ya da MCP sunucusu eksik veya güncel olmadığı iç
 
 ## Her dilin ihtiyaçları
 
-`record`, `diff` ve `bench` orijinali kendi runtime'ında çalıştırır: TS için Node 22.6+ (`.ts` kaynaklarını doğrudan çalıştırır), Python ve C için Python 3.9+ (ctypes), Go 1.21+, Ruby 3+, JDK 17+ (`javac` ve `java`). Node üzerinde `profile` için Node 24+ gerekir; bu sürüm `NODE_OPTIONS` içinde `--cpu-prof`'a izin verir. C için ayrıca bir C derleyicisi gerekir. wasm köprüleri ayrıca `rustup target add wasm32-unknown-unknown` ve buna uyan `wasm-bindgen-cli` ister; tam sürümü `build` söyler.
+`record`, `diff` ve `bench` orijinali kendi runtime'ında çalıştırır: TS için Node 22.6+ (`.ts` kaynaklarını doğrudan çalıştırır), Python ve C için Python 3.9+ (ctypes), Go 1.21+, Ruby 3+, JDK 17+ (`javac` ve `java`), `kotlinc` (Kotlin), PHP 8+ (`ext-ffi`), .NET SDK (`dotnet`, C#), PowerShell 7.4+ (`pwsh`), Swift 5.9+ (`swiftc`). Node üzerinde `profile` için Node 24+ gerekir; bu sürüm `NODE_OPTIONS` içinde `--cpu-prof`'a izin verir. C için ayrıca bir C derleyicisi gerekir. wasm köprüleri ayrıca `rustup target add wasm32-unknown-unknown` ve buna uyan `wasm-bindgen-cli` ister; tam sürümü `build` söyler.
 
 ## Katkıda bulunanlar için
 

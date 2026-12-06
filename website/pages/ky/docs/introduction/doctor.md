@@ -16,7 +16,7 @@ Runtime, агенттин жөндөөлөрү же MCP сервер жок же
 
 ## Ар бир тилге эмне керек
 
-`record`, `diff` жана `bench` түп нусканы өзүнүн runtime'ында иштетет: TS үчүн Node 22.6+ (ал `.ts` баштапкы файлдарын түз иштетет), Python жана C үчүн Python 3.9+ (ctypes), Go 1.21+, Ruby 3+, JDK 17+ (`javac` жана `java`). Node'догу `profile` үчүн Node 24+ керек, анткени ал `NODE_OPTIONS` ичинде `--cpu-prof` колдонууга уруксат берет. C үчүн C компилятору да керек. wasm bridge'дерине `rustup target add wasm32-unknown-unknown` жана ага туура келген `wasm-bindgen-cli` да керек; так версиясын `build` айтат.
+`record`, `diff` жана `bench` түп нусканы өзүнүн runtime'ында иштетет: TS үчүн Node 22.6+ (ал `.ts` баштапкы файлдарын түз иштетет), Python жана C үчүн Python 3.9+ (ctypes), Go 1.21+, Ruby 3+, JDK 17+ (`javac` жана `java`), `kotlinc` (Kotlin), PHP 8+ (`ext-ffi`), .NET SDK (`dotnet`, C#), PowerShell 7.4+ (`pwsh`), Swift 5.9+ (`swiftc`). Node'догу `profile` үчүн Node 24+ керек, анткени ал `NODE_OPTIONS` ичинде `--cpu-prof` колдонууга уруксат берет. C үчүн C компилятору да керек. wasm bridge'дерине `rustup target add wasm32-unknown-unknown` жана ага туура келген `wasm-bindgen-cli` да керек; так версиясын `build` айтат.
 
 ## Салым кошуучулар үчүн
 

@@ -84,6 +84,7 @@ fn type_error(message: impl std::fmt::Display) -> String {
 }
 
 /// `checkOptions` and the defaults of `BitapSearch` and `relevance`.
+#[hotpath::measure]
 fn parse_options(options: &Value) -> Result<Options, String> {
     let not_object = || type_error("options must be an object");
     let entries = match options {
@@ -395,6 +396,7 @@ fn strip_diacritics(s: &str) -> String {
 }
 
 /// What `BitapSearch` does to a string before comparing it.
+#[hotpath::measure]
 fn prepare(s: &str, o: &Options) -> Vec<u16> {
     let lowered;
     let s = if o.is_case_sensitive {
@@ -455,6 +457,7 @@ struct Searcher {
 }
 
 impl Searcher {
+    #[hotpath::measure]
     fn new(pattern: &str, options: &Options) -> Self {
         let pattern = prepare(pattern, options);
         let mut chunks = Vec::new();
@@ -722,6 +725,7 @@ struct Item {
 }
 
 impl Item {
+    #[hotpath::measure]
     fn new(text: String) -> Self {
         let units: Vec<u16> = text.encode_utf16().collect();
         Self {
@@ -774,6 +778,7 @@ pub struct RelevanceIndex {
 }
 
 impl RelevanceIndex {
+    #[hotpath::measure]
     pub fn new(items: Vec<String>) -> Self {
         Self {
             items: items.into_par_iter().map(Item::new).collect(),
@@ -781,6 +786,7 @@ impl RelevanceIndex {
         }
     }
 
+    #[hotpath::measure]
     pub fn run(&self, pattern: String, options: Value) -> Result<Vec<f64>, String> {
         if self.items.is_empty() {
             return Ok(Vec::new());

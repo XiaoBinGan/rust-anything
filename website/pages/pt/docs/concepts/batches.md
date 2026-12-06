@@ -9,7 +9,7 @@ description: Uma migração chamada uma vez por item perde para um JIT. Os lotes
 rust-anything bridge <repo> <unit> --batch fn:param    # ou: rust-anything refresh <crate> --batch fn:param
 ```
 
-O `--batch` gera uma classe que recebe os valores de `param` uma vez e os mantém no Rust: `new FnBatch(items)` (TS, Python, Java), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)` (Go). Por consulta, `run(<other args>)` devolve todos os resultados como um único array, e `rank(<other args>, min)` devolve os índices dos itens, os melhores primeiro. Corre em todos os núcleos, e os erros são os do original. Todas as linguagens exceto C têm lotes.
+O `--batch` gera uma classe que recebe os valores de `param` uma vez e os mantém no Rust: `new FnBatch(items)` (TS, Java), `FnBatch(items)` (Python, Kotlin), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)` (Go). Por consulta, `run(<other args>)` devolve todos os resultados como um único array, e `rank(<other args>, min)` devolve os índices dos itens, os melhores primeiro. Corre em todos os núcleos, e os erros são os do original. Todas as linguagens exceto C têm lotes.
 
 Uma migração chamada uma vez por item paga a bridge uma vez por item e perde para um JIT. O que ganha é
 mover o ciclo: o `profile` encontra-o, e o `--batch` gera uma classe que recebe os itens uma vez

@@ -35,13 +35,13 @@ JSON cannot express `undefined`, NaN, Infinity, -0 or lone surrogates. Structure
 
 C inputs outside a function's contract can crash the original. The C driver runs each case in a forked child and records `crash: SIGSEGV`; `diff` accepts any port behavior there, since C's is undefined.
 
-## Two runs, and what differs
+## One run per case
 
-`record` runs the original twice and sorts out what differed between the runs: changed values (times, ids) become wildcards; the same lines in another order (hash maps, concurrency) are compared in any order; a different number of lines becomes `...`, which matches anything. `record` lists each kind. Look at every one, since a hash-order or concurrency difference is exactly what can change for real in a port.
+`record` runs the original once per case and saves the value it got. A result that changes on every run (the clock, random numbers) is saved as it came out, and no port can match it: record with `record --pin-clock` (TS/JS with the napi bridge, and Python), which fixes the time and the random numbers during record, diff and gate, or pass the time and the seed in as parameters. Running each case twice and turning what differs into wildcards is what `app record` does for a whole app: see [Record and replay](/docs/whole-apps/record-replay).
 
 ## The recording remembers its original
 
-`record` saves a fingerprint of the unit's files (`recorded-from.json`). When the original changes later, `diff` warns and `gate` fails until you record again, instead of passing against what the original used to do. See [Diff](/docs/concepts/diff#stale-recordings).
+`record` saves a fingerprint of the unit's files (`recorded-from.json`). When the original changes later, `diff` reports a stale recording (and exits 1, even when every case matches) and `gate` fails until you record again, instead of passing against what the original used to do. See [Diff](/docs/concepts/diff#stale-recordings).
 
 ## TypeScript specifics
 

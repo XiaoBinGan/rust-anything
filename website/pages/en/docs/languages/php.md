@@ -24,7 +24,9 @@ rust-anything app front-door .
 ```
 
 Top-level functions with scalar, string, list and assoc-array parameters bridge through PHP's FFI.
-Supported `final` classes can also bridge their public static methods. Functions using objects,
-references, variadics, callables or generators stay in PHP with the reason.
+Supported `final` classes can also bridge their public static methods. A parameter taken by
+reference (`int &$n`) is bridged too: the port takes it as `&mut`, and `diff` compares its value
+after the call. Functions using objects, variadics, callables or generators stay in PHP with the
+reason.
 
 CI installs PHP only on macOS, so the PHP tests run in CI there and skip on Linux and Windows.

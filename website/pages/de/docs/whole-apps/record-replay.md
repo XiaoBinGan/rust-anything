@@ -5,7 +5,7 @@ description: app record führt die ganze App mit ihren dokumentierten Beispielen
 
 # Aufzeichnen und abspielen
 
-`record` und `diff` beweisen eine Unit; `app record` und `app replay` beweisen die App, für CLIs und Server in jeder der sechs Sprachen. Die App ist eine Blackbox.
+`record` und `diff` beweisen eine Unit; `app record` und `app replay` beweisen die App, für CLIs und Server in jeder Sprache: Die App ist eine Blackbox, die über ihren Befehl läuft.
 
 ```sh
 rust-anything app record . -- python3 cli.py          # der Befehl, der das Original ausführt
@@ -18,7 +18,7 @@ rust-anything app replay . --build "target/release/mytool"
 `app record` führt das Original aus mit:
 
 - den eigenen dokumentierten Beispielen der App: `$ mytool ...`-Zeilen in ihren Markdown- und Shell-Dateien, mit den Dateien, die sie nennen;
-- einer `--inputs`-JSONL-Datei, ein `{"name", "args", "stdin", "env", "files"}` pro Zeile;
+- einer `--inputs`-JSONL-Datei, ein `{"name", "args", "stdin", "env", "files", "remove"}` pro Zeile, wobei `"remove"` Pfade aus der `--fresh`-Kopie löscht, bevor der Fall läuft;
 - semantischen Fallen, die aus diesen Fällen abgeleitet werden: Nicht-ASCII- und Emoji-Strings, negative Division und Modulo, Überlauf, große und winzige Floats, Map-Reihenfolge, fehlende Dateien.
 
 Jeder Fall läuft zweimal; was sich zwischen den beiden Läufen unterscheidet, wird zu einem `[..]`-Platzhalter. `--normalize timestamps|uuids|key-order` oder `--normalize name=regex` fügt Normalisierer hinzu, die mit den Fällen gespeichert werden. `app record` meldet, was sich unterschied, nach Art: Werte (jetzt Platzhalter), Reihenfolge (Zeilen in beliebiger Reihenfolge verglichen) und Zeilen (ein `...`, das auf alles passt). Sieh dir jeden einzelnen an.
@@ -34,6 +34,8 @@ Fälle sind [trycmd](https://docs.rs/trycmd)-Dateien in `rust/app-cases/`:
 | `<case>.stdout`, `<case>.stderr` | was das Original ausgegeben hat |
 | `<case>.in/` | Eingabedateien |
 | `<case>.out/` | geschriebene Dateien |
+| `<case>.removed` | gelöschte Pfade, einer pro Zeile |
+| `<case>.effects` | was die `--effects`-Senken erreicht hat |
 
 Lies und bearbeite sie von Hand; ein Rust-Test kann sie mit `trycmd` ausführen, sobald die Portierung eine Binary hat.
 

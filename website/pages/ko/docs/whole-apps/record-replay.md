@@ -5,7 +5,7 @@ description: app record는 문서화된 예제, 사용자 입력, 함정 케이�
 
 # 기록과 재생
 
-`record`와 `diff`는 유닛 하나를 증명하고, `app record`와 `app replay`는 앱을 증명합니다. 여섯 가지 언어 모두의 CLI와 서버를 지원합니다. 앱은 블랙박스로 다룹니다.
+`record`와 `diff`는 유닛 하나를 증명하고, `app record`와 `app replay`는 앱을 증명합니다. 어떤 언어의 CLI와 서버든 지원합니다. 앱은 그 명령으로 실행되는 블랙박스로 다룹니다.
 
 ```sh
 rust-anything app record . -- python3 cli.py          # 원본을 실행하는 명령
@@ -18,7 +18,7 @@ rust-anything app replay . --build "target/release/mytool"
 `app record`는 다음으로 원본을 실행합니다:
 
 - 앱 자체의 문서화된 예제: Markdown과 셸 파일의 `$ mytool ...` 줄, 그리고 그 줄이 가리키는 파일
-- 한 줄에 `{"name", "args", "stdin", "env", "files"}` 하나씩 담긴 `--inputs` JSONL 파일
+- 한 줄에 `{"name", "args", "stdin", "env", "files", "remove"}` 하나씩 담긴 `--inputs` JSONL 파일. `"remove"`는 케이스가 실행되기 전에 `--fresh` 복사본에서 경로를 지웁니다
 - 위 케이스에서 파생한 의미상의 함정: ASCII가 아닌 문자열과 이모지, 음수 나눗셈과 나머지, 오버플로, 아주 크거나 작은 부동소수점, 맵 순서, 없는 파일
 
 각 케이스는 두 번 실행되며, 두 실행 사이에 달라진 부분은 `[..]` 와일드카드가 됩니다. `--normalize timestamps|uuids|key-order` 또는 `--normalize name=regex`로 정규화 규칙을 추가할 수 있으며, 케이스와 함께 저장됩니다. `app record`는 달라진 부분을 종류별로 보고합니다: 값(이제 와일드카드), 순서(줄을 순서 무관하게 비교), 줄(무엇이든 일치하는 `...`). 하나하나 모두 확인하세요.
@@ -34,6 +34,8 @@ rust-anything app replay . --build "target/release/mytool"
 | `<case>.stdout`, `<case>.stderr` | 원본이 출력한 내용 |
 | `<case>.in/` | 입력 파일 |
 | `<case>.out/` | 쓰인 파일 |
+| `<case>.removed` | 케이스가 지운 경로, 한 줄에 하나 |
+| `<case>.effects` | `--effects` 싱크에 도달한 것 |
 
 직접 읽고 편집할 수 있으며, 포트에 바이너리가 생기면 Rust 테스트에서 `trycmd`로 실행할 수 있습니다.
 
