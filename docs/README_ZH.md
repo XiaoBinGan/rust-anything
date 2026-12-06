@@ -54,6 +54,15 @@ Rust Anything 免费且开源。如果它对你的工作有帮助，你的赞助
 </p>
 
 <p align="center">
+  <a href="https://contextmode.ai">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/partner-dark.svg">
+      <img src="assets/sponsors/partner-light.svg" width="800" alt="Partner: Context Mode">
+    </picture>
+  </a>
+</p>
+
+<p align="center">
   <a href="https://www.atakdomain.com/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/domain-dark.svg">

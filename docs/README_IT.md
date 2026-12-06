@@ -54,6 +54,15 @@ Rust Anything è gratuito e open source. Se ti aiuta nel lavoro, la tua sponsori
 </p>
 
 <p align="center">
+  <a href="https://contextmode.ai">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/partner-dark.svg">
+      <img src="assets/sponsors/partner-light.svg" width="800" alt="Partner: Context Mode">
+    </picture>
+  </a>
+</p>
+
+<p align="center">
   <a href="https://www.atakdomain.com/">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/domain-dark.svg">
