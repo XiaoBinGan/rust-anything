@@ -190,8 +190,29 @@ impl World {
         let root = crate::walk::resolve_root(repo)?;
         let decisions = decisions::read(&root)?;
         let ledger = super::ledger(&root, None)?;
-        let evidence = evidence::evidence(&root, &ledger)?;
         let sources = Sources::read(&root)?;
+        Self::assemble(root, decisions, ledger, sources)
+    }
+
+    /// What `listed` read. Under the lock of `waive` and `attest` the decisions are read again,
+    /// since the ones read before it may be stale.
+    pub(super) fn from_listed(listed: Listed, reread: bool) -> Result<Self> {
+        let decisions = if reread {
+            decisions::read(&listed.root)?
+        } else {
+            listed.decisions
+        };
+        Self::assemble(listed.root, decisions, listed.ledger, listed.sources)
+    }
+
+    fn assemble(
+        root: PathBuf,
+        mut decisions: Decisions,
+        ledger: Ledger,
+        sources: Sources,
+    ) -> Result<Self> {
+        decisions.resolve_class_aliases(&ledger);
+        let evidence = evidence::evidence(&root, &ledger)?;
         let wildcards = wildcard::scan(&root, &sources);
         // The stored file is read strictly: a fault is an error, never "nothing blocks".
         let stored = fallbacks::stored(&root)?;
@@ -447,16 +468,71 @@ pub(super) fn fnv16(bytes: &[u8]) -> String {
     fallbacks::entry::writer::fnv(bytes)
 }
 
+/// What `World::load` reads before the evidence, for `listed`.
+pub(super) struct Listed {
+    root: PathBuf,
+    decisions: Decisions,
+    ledger: Ledger,
+    sources: Sources,
+}
+
+/// What the repository `repo` holds for `verb` (attest, waive, check), refused when there is
+/// nothing to decide: no source to list and no recorded case, as in an empty folder or a mistyped
+/// path. Every family but `export` would then ask a person to sign for code that does not exist.
+/// An original with no source but with recorded cases (a binary) is not refused: its families can
+/// only be attested. Nor is a folder with a case that could not be read, stored fallbacks or
+/// bindings: the reads that follow report them. The decisions are read first, as `World::load`
+/// does, and nothing is written.
+pub(super) fn listed(repo: &Path, verb: &str) -> Result<Listed> {
+    let root = crate::walk::resolve_root(repo)?;
+    let decisions = decisions::read(&root)?;
+    let ledger = super::ledger(&root, None)?;
+    let sources = Sources::read(&root)?;
+    let decided_here = !sources.cli.is_empty()
+        || !sources.http.is_empty()
+        || !sources.refused.is_empty()
+        || [fallbacks::STORED_FILE, evidence::BINDINGS_FILE]
+            .iter()
+            .any(|file| root.join(file).symlink_metadata().is_ok());
+    if let Some(refusal) = ledger.nothing_to(verb, repo)
+        && !decided_here
+    {
+        anyhow::bail!("{refusal}, and no recorded case");
+    }
+    Ok(Listed {
+        root,
+        decisions,
+        ledger,
+        sources,
+    })
+}
+
 pub(crate) fn standing_and_bound(repo: &Path) -> Result<(Standing, Vec<String>)> {
-    let world = World::load(repo)?;
-    let bound = world
-        .evidence
-        .entries
-        .iter()
-        .filter(|e| e.state == crate::obligations::evidence::Link::Declared)
-        .map(|e| e.id.clone())
-        .collect();
-    Ok((world.standing(), bound))
+    Ok(World::load(repo)?.standing_and_bound())
+}
+
+/// `obligations --check` and the MCP `obligations_check`: the standing and the obligations bound
+/// by hand, refused in a folder with nothing to decide (see `listed`).
+pub(crate) fn check_and_bound(repo: &Path) -> Result<(Standing, Vec<String>)> {
+    Ok(World::from_listed(listed(repo, "check")?, false)?.standing_and_bound())
+}
+
+/// `obligations --check`: the standing, refused in a folder with nothing to decide.
+pub fn check(repo: &Path) -> Result<Standing> {
+    Ok(check_and_bound(repo)?.0)
+}
+
+impl World {
+    fn standing_and_bound(&self) -> (Standing, Vec<String>) {
+        let bound = self
+            .evidence
+            .entries
+            .iter()
+            .filter(|e| e.state == crate::obligations::evidence::Link::Declared)
+            .map(|e| e.id.clone())
+            .collect();
+        (self.standing(), bound)
+    }
 }
 
 pub(crate) fn write_in_repo(root: &Path, rel: &str, text: &str) -> Result<()> {
@@ -472,9 +548,19 @@ pub fn standing(repo: &Path) -> Result<Standing> {
 
 /// The ids waived by `rust/obligations-decisions.toml` of the repository `repo`, for `gate`. A
 /// missing file waives nothing; a bad file is an error.
-pub(crate) fn waived_ids(repo: &Path) -> Result<BTreeSet<String>> {
+pub(crate) fn waived_ids(repo: &Path, language: Lang) -> Result<BTreeSet<String>> {
     let root = crate::walk::resolve_root(repo)?;
-    Ok(decisions::read(&root)?
+    let mut decisions = decisions::read(&root)?;
+    if language == Lang::Python
+        && decisions.waives.iter().flat_map(|w| &w.items).any(|id| {
+            id.strip_prefix("export:")
+                .and_then(|rest| rest.rsplit_once('#'))
+                .is_some_and(|(file, _)| file.rsplit('/').next() == Some("__init__.py"))
+        })
+    {
+        decisions.resolve_class_aliases(&super::ledger(&root, Some(language))?);
+    }
+    Ok(decisions
         .waived()
         .keys()
         .map(|id| (*id).to_string())
@@ -513,16 +599,10 @@ pub fn lift_blockers(standing: &Standing, repo: &str) -> Vec<String> {
     }
     if !b.families.is_empty() {
         let names: Vec<&str> = b.families.iter().map(|f| f.family.label()).collect();
-        let stale = b.families.iter().filter(|f| f.stale.is_some()).count();
-        let why = if stale > 0 {
-            format!(", {stale} with an attestation that no longer matches")
-        } else {
-            String::new()
-        };
         out.push(format!(
-            "{} the ledger cannot prove complete {}{why}: `rust-anything obligations attest {} --reason \"<why>\" --repo {repo}`; {look}",
+            "{} the ledger cannot prove complete{}: `rust-anything obligations attest {} --reason \"<why>\" --repo {repo}`; {look}",
             plural(b.families.len(), "family"),
-            "and nobody attested",
+            why_unproven(&b.families),
             names.join(" ")
         ));
     }
@@ -572,6 +652,20 @@ fn is_unreadable_kind(kind: &str) -> bool {
     matches!(kind, "skipped" | "truncated")
 }
 
+/// The two ways a family of `blocking.families` blocks, said apart: `DECISIONS.md` O25 has them
+/// as two, so the sentence of `lift_blockers` never says "nobody attested" over a family whose
+/// attestation is there and merely no longer matches the ledger. `families` is never empty.
+fn why_unproven(families: &[UnattestedFamily]) -> String {
+    let stale = families.iter().filter(|f| f.stale.is_some()).count();
+    match (families.len() - stale, stale) {
+        (_, 0) => " and nobody attested".to_string(),
+        (0, _) => ", with an attestation that no longer matches".to_string(),
+        (nobody, stale) => format!(
+            ", {nobody} with no attestation and {stale} with an attestation that no longer matches"
+        ),
+    }
+}
+
 fn plural(n: usize, noun: &str) -> String {
     if n == 1 {
         format!("1 {noun}")
@@ -596,14 +690,15 @@ fn by_family(families: impl Iterator<Item = Family>) -> String {
 }
 
 /// The standing for a human: per group the count per family and the first items, the command
-/// that unblocks, then what is waived and attested.
-pub fn standing_text(s: &Standing) -> String {
+/// that unblocks, then what is waived and attested. Use the repository path as the caller
+/// supplied it, or `"."` for the current directory.
+pub fn standing_text(s: &Standing, repo: impl AsRef<Path>) -> String {
     let mut out = String::new();
-    let _ = render(&mut out, s);
+    let _ = render(&mut out, s, &crate::app::cli_path(repo));
     out
 }
 
-fn render(out: &mut String, s: &Standing) -> std::fmt::Result {
+fn render(out: &mut String, s: &Standing, repo: &str) -> std::fmt::Result {
     let b = &s.blocking;
     if s.blocks() {
         writeln!(
@@ -638,11 +733,17 @@ fn render(out: &mut String, s: &Standing) -> std::fmt::Result {
         more_line(out, b.uncovered.len())?;
         writeln!(
             out,
-            "  Record a case for each, name the case that exercises it in rust/obligations-bindings.toml\n  (`[[bind]]` with `obligation`, `cases` and `reason`), or decide it is not worth one\n  (an id or a pattern such as 'flag:*'):\n    rust-anything obligations waive <id>... --reason \"<why>\"\n"
+            "  Record a case for each, name the case that exercises it in rust/obligations-bindings.toml\n  (`[[bind]]` with `obligation`, `cases` and `reason`), or decide it is not worth one\n  (an id or a pattern such as 'flag:*'):\n    rust-anything obligations waive <id>... --reason \"<why>\" --repo {repo}\n"
         )?;
     }
     if !b.families.is_empty() {
-        writeln!(out, "Families nobody has attested: {}", b.families.len())?;
+        // The same words as the sentence of `lift_blockers`: the group holds the families nobody
+        // attested and those whose attestation no longer matches, and each line below says which.
+        writeln!(
+            out,
+            "Families the ledger cannot prove complete: {}",
+            b.families.len()
+        )?;
         for f in &b.families {
             let mut line = format!(
                 "  {:<10}  {:<10}  {} listed, {} not listed",
@@ -668,7 +769,7 @@ fn render(out: &mut String, s: &Standing) -> std::fmt::Result {
         let names: Vec<&str> = b.families.iter().map(|f| f.family.label()).collect();
         writeln!(
             out,
-            "  A person signs what the ledger cannot see:\n    rust-anything obligations attest {} --reason \"<why>\"\n",
+            "  A person signs what the ledger cannot see:\n    rust-anything obligations attest {} --reason \"<why>\" --repo {repo}\n",
             names.join(" ")
         )?;
     }
@@ -687,7 +788,7 @@ fn render(out: &mut String, s: &Standing) -> std::fmt::Result {
         more_line(out, b.wildcards.len())?;
         writeln!(
             out,
-            "  A `...` line makes the file accept any output between its neighbours:\n    rust-anything obligations waive <id>... --reason \"<why>\"\n  A file that could not be opened is fixed, not waived.\n"
+            "  A `...` line makes the file accept any output between its neighbours:\n    rust-anything obligations waive <id>... --reason \"<why>\" --repo {repo}\n  A file that could not be opened is fixed, not waived.\n"
         )?;
     }
     if !b.fallbacks.is_empty() {
@@ -705,10 +806,10 @@ fn render(out: &mut String, s: &Standing) -> std::fmt::Result {
         writeln!(
             out,
             "  Record each as a case, then record it:
-    rust-anything obligations fallbacks <journal>... --inputs <file>
-    rust-anything app record --inputs <file>
+    rust-anything obligations fallbacks <journal>... --repo {repo} --inputs <file>
+    rust-anything app record {repo} --inputs <file>
   or decide it is not worth one:
-    rust-anything obligations waive <id>... --reason \"<why>\"
+    rust-anything obligations waive <id>... --reason \"<why>\" --repo {repo}
 "
         )?;
         if b.fallbacks.iter().any(|f| is_unreadable_kind(&f.kind)) {
@@ -824,23 +925,38 @@ mod tests {
 
     #[test]
     fn the_text_names_each_group_and_the_command_that_unblocks_it() {
-        let text = standing_text(&sample());
+        let text = standing_text(&sample(), "../my app");
         assert!(text.contains("5 block `app lift`"), "{text}");
         assert!(
             text.contains("Obligations with no recorded case: 2 (export 1, flag 1)"),
             "{text}"
         );
         assert!(text.contains("to record it: {\"fn\":\"f\"}"), "{text}");
-        assert!(
-            text.contains("rust-anything obligations waive <id>... --reason \"<why>\""),
-            "{text}"
+        let repo = crate::app::cli_path("../my app");
+        let waive =
+            format!(r#"rust-anything obligations waive <id>... --reason "<why>" --repo {repo}"#);
+        let commands: Vec<_> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("rust-anything "))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                waive.clone(),
+                format!(
+                    r#"rust-anything obligations attest command --reason "<why>" --repo {repo}"#
+                ),
+                waive.clone(),
+                format!(
+                    "rust-anything obligations fallbacks <journal>... --repo {repo} --inputs <file>"
+                ),
+                format!("rust-anything app record {repo} --inputs <file>"),
+                waive,
+            ]
         );
         assert!(
             text.contains("attested under ADR-004 when it had 5 listed"),
-            "{text}"
-        );
-        assert!(
-            text.contains("rust-anything obligations attest command --reason \"<why>\""),
             "{text}"
         );
         assert!(
@@ -867,7 +983,13 @@ mod tests {
             lines[1]
                 .contains("rust-anything obligations attest command --reason \"<why>\" --repo app")
         );
-        assert!(lines[1].contains("1 with an attestation that no longer matches"));
+        assert!(
+            lines[1].starts_with(
+                "1 family the ledger cannot prove complete, with an attestation that no longer matches:"
+            ),
+            "{}",
+            lines[1]
+        );
         assert!(
             lines[2].contains("1 of them could not be opened: fix the file, they cannot be waived")
         );
@@ -904,7 +1026,7 @@ mod tests {
                 candidate: None,
             })
             .collect();
-        let text = standing_text(&s);
+        let text = standing_text(&s, ".");
         assert!(text.contains("... and 10 more (see --json)"), "{text}");
         assert!(text.contains("export:a.ts#f49"));
         assert!(!text.contains("export:a.ts#f50"));
@@ -917,7 +1039,55 @@ mod tests {
         let mut s = sample();
         s.blocking = Blocking::default();
         assert!(!s.blocks());
-        assert!(standing_text(&s).contains("nothing blocks `app lift`"));
+        assert!(standing_text(&s, ".").contains("nothing blocks `app lift`"));
         assert!(lift_blockers(&s, ".").is_empty());
+    }
+
+    #[test]
+    fn a_family_whose_attestation_went_stale_is_not_said_to_have_none() {
+        // `sample()` carries one family, attested under ADR-004 when it had one obligation less:
+        // it blocks because the attestation no longer matches, not because nobody signed.
+        let stale = sample();
+        let text = standing_text(&stale, ".");
+        assert!(
+            text.contains("Families the ledger cannot prove complete: 1"),
+            "{text}"
+        );
+        assert!(!text.contains("nobody has attested"), "{text}");
+        let line = &lift_blockers(&stale, "app")[1];
+        assert!(
+            line.starts_with(
+                "1 family the ledger cannot prove complete, with an attestation that no longer matches:"
+            ),
+            "{line}"
+        );
+        assert!(!line.contains("nobody attested"), "{line}");
+
+        // The two reasons are told apart, not merged: one family nobody attested, one stale.
+        let mut mixed = sample();
+        mixed.blocking.families.push(UnattestedFamily {
+            family: Family::Route,
+            state: Completeness::Partial,
+            obligations: 0,
+            unlisted: 2,
+            reason: None,
+            stale: None,
+        });
+        let line = &lift_blockers(&mixed, "app")[1];
+        assert!(
+            line.starts_with(
+                "2 families the ledger cannot prove complete, 1 with no attestation and 1 with an attestation that no longer matches:"
+            ),
+            "{line}"
+        );
+
+        // A family nobody attested at all still says so.
+        let mut fresh = sample();
+        fresh.blocking.families[0].stale = None;
+        let line = &lift_blockers(&fresh, "app")[1];
+        assert!(
+            line.starts_with("1 family the ledger cannot prove complete and nobody attested:"),
+            "{line}"
+        );
     }
 }
