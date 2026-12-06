@@ -605,14 +605,18 @@ fn wire_fns<'m>(m: &'m Manifest, api: &'m PortApi) -> Vec<WireFn<'m>> {
             if f.params.is_empty() { "_r" } else { "r" },
             if result.is_some() { "w" } else { "_w" },
         );
+        // Rust reads `r#_w_` and `_w_` as the same binding, so the comparison strips the raw
+        // prefix: otherwise a parameter declared `r#_w_` would collide with a local another
+        // parameter pushed out to `_w_` (review of #1831).
+        let bare = |t: &str| t.strip_prefix("r#").unwrap_or(t).to_string();
         let mut locals: Vec<String> = Vec::with_capacity(f.params.len());
         for (name, _) in &f.params {
             let mut local = name.clone();
-            while local == reader
-                || local == writer
+            while bare(&local) == bare(reader)
+                || bare(&local) == bare(writer)
                 || f.params
                     .iter()
-                    .any(|(other, _)| other == &local && other != name)
+                    .any(|(other, _)| bare(other) == bare(&local) && bare(other) != bare(name))
             {
                 local.push('_');
             }
