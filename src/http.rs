@@ -2676,7 +2676,15 @@ pub(crate) fn replay(
     timeout: Duration,
 ) -> Result<ReplayOutcome> {
     let dir = app::cases_dir(repo);
-    let mut specs = load_specs(&dir.join(HTTP_DIR))?;
+    // A recording whose every `.toml` is gone has no specs at all, and `load_specs` refuses an
+    // empty folder before the recorded-name check below can count them; with names on record the
+    // empty list is what it should be, and each name is counted as a case that did not pass
+    // (review of #1848).
+    let mut specs = match load_specs(&dir.join(HTTP_DIR)) {
+        Ok(specs) => specs,
+        Err(error) if config.recorded.is_empty() => return Err(error),
+        Err(_) => Vec::new(),
+    };
     if let Some(name) = case
         && let Some(index) = specs
             .iter()
