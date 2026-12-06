@@ -146,9 +146,16 @@ pub fn rust_read(t: &Ty, rust: &str, schema: &str) -> Option<String> {
         // A JS number into a scalar float port reads the bits: `read_dyn` makes NaN, the
         // infinities and -0 into `{"$num": ...}`, which `from_value` refuses as an object, so
         // the port could not be called with a value the writer sends as a number.
+        // The standard float and its two canonical paths — not any type whose last segment
+        // happens to read `f64`: `my_mod::f64` is a different type, and reading the bits into it
+        // would not compile (review of #1846).
         let spelled = rust.trim();
-        let scalar = spelled.rsplit("::").next().unwrap_or(spelled);
-        if matches!(scalar, "f64" | "f32") {
+        let scalar = match spelled {
+            "f64" | "std::primitive::f64" | "core::primitive::f64" => Some("f64"),
+            "f32" | "std::primitive::f32" | "core::primitive::f32" => Some("f32"),
+            _ => None,
+        };
+        if let Some(scalar) = scalar {
             let read = if scalar == "f32" {
                 "wire::read_dyn_f32(r)?"
             } else {
@@ -1060,7 +1067,11 @@ mod tests {
             ("std::primitive::f64", "wire::read_dyn_f64(r)?"),
             ("core::primitive::f32", "wire::read_dyn_f32(r)?"),
         ] {
-            assert_eq!(rust_read(&Ty::Dyn, spelled, "S").unwrap(), read, "{spelled}");
+            assert_eq!(
+                rust_read(&Ty::Dyn, spelled, "S").unwrap(),
+                read,
+                "{spelled}"
+            );
         }
         // Each helper reads tag 4's bits; any other value keeps serde's own message.
         for helper in [
@@ -1074,7 +1085,11 @@ mod tests {
             rust_read(&Ty::Dyn, "Value", "S").unwrap(),
             "wire::read_value(r, &S)?"
         );
-        assert!(rust_read(&Ty::Dyn, "String", "S").unwrap().contains("from_value"));
+        assert!(
+            rust_read(&Ty::Dyn, "String", "S")
+                .unwrap()
+                .contains("from_value")
+        );
     }
 
     #[test]
