@@ -1169,8 +1169,10 @@ pub fn text(r: &Report) -> String {
     if r.ok() {
         out.push_str("\nEverything required is in place. Language runtimes and wasm are optional: each matters only for the languages you port.\n");
     } else {
+        // A required check that is `outdated` or `foreign` is not missing: the row above says
+        // which it is, and the verdict has to read as true for all three statuses.
         out.push_str(&format!(
-            "\nSomething required is missing: {}. Run the fix commands above.\n",
+            "\nSomething required is not in place: {}. Run the fix commands above.\n",
             r.missing_required().join(", ")
         ));
     }
@@ -1462,7 +1464,7 @@ mod tests {
         let text = text(&report);
         assert!(
             text.ends_with(
-                "Something required is missing: Claude Code mcp, Claude Code skill. Run the fix commands above.\n"
+                "Something required is not in place: Claude Code mcp, Claude Code skill. Run the fix commands above.\n"
             ),
             "{text}"
         );
@@ -1474,6 +1476,41 @@ mod tests {
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["ok"], false);
         assert_eq!(json["checks"].as_array().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn an_outdated_or_foreign_required_check_is_not_called_missing() {
+        let check = |name: &str, status| Check {
+            name: name.into(),
+            status,
+            required: true,
+            detail: String::new(),
+            fix: Some("run the fix".into()),
+        };
+        let report = Report {
+            checks: vec![
+                check("cargo", Status::Ok),
+                check("Cursor mcp", Status::Outdated),
+                check("Gemini CLI mcp", Status::Foreign),
+            ],
+        };
+        let human = text(&report);
+        // The rows above say `outdated` and `foreign`, as `--json` does: the verdict cannot say
+        // these checks are missing, or it sends the reader to install what is already there.
+        let verdict = human.lines().last().unwrap();
+        assert!(!verdict.contains("is missing"), "{human}");
+        assert_eq!(
+            verdict,
+            "Something required is not in place: Cursor mcp, Gemini CLI mcp. Run the fix commands above."
+        );
+        // A required check that really is missing reads the same way.
+        let one = Report {
+            checks: vec![check("cargo", Status::Missing)],
+        };
+        assert_eq!(
+            text(&one).lines().last().unwrap(),
+            "Something required is not in place: cargo. Run the fix commands above."
+        );
     }
 
     fn runtime_named(name: &str) -> &'static Runtime {
