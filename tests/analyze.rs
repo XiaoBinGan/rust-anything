@@ -1797,3 +1797,43 @@ fn the_port_folder_is_not_part_of_the_original() {
         report.units.iter().map(|u| &u.id).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn a_whole_app_with_nothing_in_it_says_so_in_one_sentence() {
+    let run = |dir: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+            .args(["analyze", "--whole-app"])
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures")
+                    .join(dir),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // No package, no main, no server: the section is its one sentence, not an empty table, a
+    // "Pieces" heading with nothing under it and a decision with no entry point in it.
+    let empty = run("python-reqs");
+    assert!(
+        empty.contains(rust_anything::whole_app::NOTHING_TO_PORT),
+        "{empty}"
+    );
+    assert!(!empty.contains("### Pieces, in port order"), "{empty}");
+    assert!(!empty.contains("entered through ."), "{empty}");
+
+    // A package is a library's entry point, so an app any code was read from keeps the plan.
+    let filled = run("python");
+    assert!(!filled.contains(rust_anything::whole_app::NOTHING_TO_PORT));
+    assert!(filled.contains("### Pieces, in port order"), "{filled}");
+    assert!(
+        filled.contains("| Entry point | Kind | Found from |"),
+        "{filled}"
+    );
+}

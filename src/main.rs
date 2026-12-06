@@ -1375,10 +1375,16 @@ fn run() -> Result<ExitCode> {
             }
             let mut report = analyze::analyze_opts(&root, lang)
                 .with_context(|| format!("analyzing {}", root.display()))?;
+            let mut nothing_to_port = false;
             if whole_app {
-                report.whole_app = Some(rust_anything::whole_app::whole_app(&root, &report));
+                let planned = rust_anything::whole_app::whole_app(&root, &report);
+                // An empty plan says so in one sentence (whole_app::NOTHING_TO_PORT) instead of
+                // an empty table under a heading with nothing below it. JSON keeps the plan, so
+                // a machine consumer still reads the shape the app was found to have.
+                nothing_to_port = planned.nothing_to_report() && !json;
+                report.whole_app = if nothing_to_port { None } else { Some(planned) };
             }
-            let text = if json {
+            let mut text = if json {
                 serde_json::to_string_pretty(&report)? + "\n"
             } else {
                 let title = root
@@ -1388,6 +1394,9 @@ fn run() -> Result<ExitCode> {
                     .unwrap_or_else(|| root.display().to_string());
                 report::markdown(&report, &title)
             };
+            if nothing_to_port {
+                text.push_str(rust_anything::whole_app::NOTHING_TO_PORT);
+            }
             match out {
                 Some(path) => std::fs::write(&path, text)
                     .with_context(|| format!("writing {}", path.display()))?,
