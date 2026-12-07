@@ -13,17 +13,17 @@ adatça ýazgynyň daşynda bolýar, şonuň üçin çäkleriň nirededigini bil
   nusgalary, ýalňyşlyk hasabatlary); prod-y döwýän ulanyjy girişi generatoryň pikir edýän girişi seýrek bolýar.
 - **Öňe giden asyl nusga.** `record` birligiň faýllarynyň barmak yzyny saklaýar
   (`recorded-from.json`); asyl nusga soňra üýtgände, asyl nusganyň öň eden zadyna garşy geçmegiň ýerine, siz
-  täzeden ýazga alýançaňyz `diff` duýduryş berýär we `gate` şowsuz bolýar.
+  täzeden ýazga alýançaňyz `diff` könelen ýazgy barada habar berýär we 1 kody bilen tamamlanýar (ähli ýagdaýlar gabat gelse-de), we `gate` şowsuz bolýar.
 - **Regex-ler.** `regex` crate-inde lookaround ýa-da backreference ýok, hatda kompilirlenýän nusga hem
   ASCII däl tekstde `\w`, `\b`, `\d` we registre duýgur däl gabat gelmegi JS, Python ýa-da Java-dan
   başgaça işläp biler. `fancy-regex` goýmak ýa-da nusgany täzeden ýazmak ýazga alnan her
   ýagdaýdan geçip, şonda-da türk nokatsyz `ı` ýa-da zero-width joiner-de tapawutlanyp biler. `record`
   regex ulanýan faýldaky her funksiýa regex duzaklaryny (şolar, Kelvin belgisi, uzyn s, arap-hindi sifrleri, setir aýyryjylar, soňky sigma)
   goşýar, ýöne hakyky nusgalaryňyzy hakyky tekstde hem fuzz ediň.
-- **Işletmeleriň arasynda üýtgeýän zatlar.** `record` asyl nusgany iki gezek işledýär we tapawutlanan zatlary saýlaýar:
+- **Işletmeleriň arasynda üýtgeýän zatlar.** `app record` asyl nusgany iki gezek işledýär we tapawutlanan zatlary saýlaýar:
   üýtgän bahalar (wagtlar, id-ler) wildcard bolýar; başga tertipdäki şol bir setirler (hash map-ler,
   bäsdeşlik) islendik tertipde deňeşdirilýär, şonuň üçin port henizem edil şol setirleri öndürmeli;
-  setirleriň başga sany `...` bolýar, ol islendik zada gabat gelýär. `record` her görnüşi sanaýar:
+  setirleriň başga sany `...` bolýar, ol islendik zada gabat gelýär. `app record` her görnüşi sanaýar:
   olaryň her birine serediň, sebäbi hash tertibi ýa-da bäsdeşlik tapawudy portda hakykatdan
   üýtgäp bilýän zatdyr.
 - **Float-lar.** Sanlary tekste öwürmek diller arasynda tapawutlanýar (`1e21`, `-0`, sifrleriň sany).

@@ -182,6 +182,7 @@ pub fn map(root: &Path, extra: &[PathBuf]) -> Result<PortMap> {
         std::fs::canonicalize(&root).with_context(|| format!("mapping {}", root.display()))?;
     let mut crate_dirs = manifests(&root);
     for dir in extra {
+        crate::walk::require_existing_path(dir, " (`--crates` takes folders)")?;
         let dir =
             std::fs::canonicalize(dir).with_context(|| format!("mapping {}", dir.display()))?;
         if !dir.is_dir() {
@@ -347,11 +348,12 @@ fn port(root: &Path, dir: &Path, m: &Manifest, log: &[crate::audit::Entry]) -> P
             recording::VerifyOptions {
                 per_export: false,
                 accept_dropped: crate::gate::tests_baseline(dir).and_then(|b| b.dropped_accepted),
+                runtime: false,
             },
         )
         .problems
         .into_iter()
-        .filter(|p| !p.contains("changed since it was recorded"))
+        .filter(|p| !recording::is_stale_problem(p))
         .collect(),
     }
 }
@@ -619,8 +621,10 @@ fn render(out: &mut String, map: &PortMap, repo: &Path, written: bool) -> std::f
                 out,
                 "{} of these {} no port on purpose ({} blocked, {} kept in the original), so {} {} left to port:\n",
                 stays.len(),
+                // "of these units" keeps its plural noun however many stayed, so only the verb
+                // agrees with the count: "1 of these units has", "2 of these units have".
                 if stays.len() == 1 {
-                    "unit has"
+                    "units has"
                 } else {
                     "units have"
                 },
@@ -756,6 +760,31 @@ mod tests {
     }
 
     #[test]
+    fn one_unit_that_stays_reads_as_english() {
+        // Issue #1836: a single unit printed "1 of these unit has", mixing the plural noun after
+        // "these" with a singular verb. Only the verb agrees with the count, and both numbers on
+        // the line are checked: one stays, none is left to port.
+        let mut map = empty_map();
+        map.not_ported = vec![Unported {
+            unit: "src/view/".into(),
+            loc: 1,
+            readiness: 100,
+            exports: 0,
+            status: crate::analyze::Status::Keep,
+            reasons: vec!["UI code: keep in the original language.".into()],
+        }];
+        let text = markdown(&map);
+        assert!(
+            text.contains(
+                "1 of these units has no port on purpose (0 blocked, 1 kept in the original), \
+                 so 0 units are left to port:"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("1 of these unit has"), "{text}");
+    }
+
+    #[test]
     fn dropped_cases_a_passing_gate_accepted_do_not_make_the_recording_a_problem() {
         let dir = crate::app::temp_dir("map-accepted-dropped").unwrap();
         std::fs::write(
@@ -773,7 +802,7 @@ mod tests {
             "exports": [{"name": "f", "file": "lib.ts", "line": 1, "params": [], "returns": "number", "is_async": false}],
         }))
         .unwrap();
-        let fingerprint = recording::fingerprint(&m).unwrap();
+        let fingerprint = recording::snapshot(&m).unwrap();
         recording::save_recorded_from(
             &dir,
             &m,

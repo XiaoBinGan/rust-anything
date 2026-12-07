@@ -57,6 +57,9 @@ export const docsNav: NavGroup[] = [
       { title: 'Java', path: '/docs/languages/java' },
       { title: 'PHP', path: '/docs/languages/php' },
       { title: 'C#', path: '/docs/languages/csharp' },
+      { title: 'Kotlin', path: '/docs/languages/kotlin' },
+      { title: 'PowerShell', path: '/docs/languages/powershell' },
+      { title: 'Swift', path: '/docs/languages/swift' },
     ],
   },
   {

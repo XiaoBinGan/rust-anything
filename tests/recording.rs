@@ -40,6 +40,20 @@ fn a_changed_original_makes_the_recording_stale() {
     run(&["record".as_ref(), crate_dir.as_os_str()]);
     let manifest = Manifest::load(&crate_dir).unwrap();
     assert!(crate_dir.join(recording::RECORDED_FROM).is_file());
+    // The recording says what it ran under, so a later diff on another Python can say so.
+    let saved: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(crate_dir.join(recording::RECORDED_FROM)).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            saved["runtime"]["program"].as_str(),
+            Some("python3" | "python")
+        ) && saved["runtime"]["version"]
+            .as_str()
+            .is_some_and(|v| v.starts_with("Python 3")),
+        "{saved}"
+    );
     let fresh = recording::stale(&crate_dir, &manifest);
     std::fs::write(
         root.join("twice.py"),
@@ -50,6 +64,65 @@ fn a_changed_original_makes_the_recording_stale() {
     std::fs::remove_dir_all(&root).unwrap();
     assert_eq!(fresh, None);
     assert!(changed.is_some_and(|why| why.contains("twice.py changed")));
+}
+
+#[test]
+fn diff_on_a_stale_recording_exits_1_even_when_every_case_matches() {
+    if !common::have("python3") {
+        return;
+    }
+    let root =
+        std::env::temp_dir().join(format!("rust-anything-stale-diff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname = \"twice\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let source = "def twice(n: int) -> int:\n    return n * 2\n";
+    std::fs::write(root.join("twice.py"), source).unwrap();
+    let crate_dir = root.join("port");
+    let run = |args: &[&std::ffi::OsStr]| common::cli().args(args).output().unwrap();
+    let bridged = run(&[
+        "bridge".as_ref(),
+        root.as_os_str(),
+        "twice.py".as_ref(),
+        "--out".as_ref(),
+        crate_dir.as_os_str(),
+    ]);
+    assert!(bridged.status.success(), "{bridged:?}");
+    let recorded = run(&["record".as_ref(), crate_dir.as_os_str()]);
+    assert!(recorded.status.success(), "{recorded:?}");
+    common::mark_built(&crate_dir);
+    let lib = Manifest::load(&crate_dir).unwrap().lib_name();
+    std::fs::write(
+        crate_dir.join("python").join(lib).join("__init__.py"),
+        "def twice(n):\n    return n * 2\n",
+    )
+    .unwrap();
+    let fresh = run(&["diff".as_ref(), crate_dir.as_os_str()]);
+    std::fs::write(root.join("twice.py"), format!("# doubles\n{source}")).unwrap();
+    let stale = run(&["diff".as_ref(), crate_dir.as_os_str()]);
+    std::fs::remove_dir_all(&root).unwrap();
+    let fresh_out = String::from_utf8_lossy(&fresh.stdout);
+    let stale_out = String::from_utf8_lossy(&stale.stdout);
+    assert_eq!(fresh.status.code(), Some(0), "{fresh:?}");
+    assert!(!fresh_out.contains("Recording problem:"), "{fresh_out}");
+    let matched = stale_out
+        .lines()
+        .find(|l| l.ends_with("cases match"))
+        .unwrap_or_else(|| panic!("{stale:?}"));
+    let (passed, total) = matched
+        .trim_end_matches(" cases match")
+        .split_once('/')
+        .unwrap();
+    assert_eq!(passed, total, "{stale_out}");
+    assert!(
+        stale_out.contains("Recording problem:") && stale_out.contains("twice.py changed"),
+        "{stale:?}"
+    );
+    assert_eq!(stale.status.code(), Some(1), "{stale:?}");
 }
 
 fn project(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
@@ -1335,6 +1408,74 @@ fn a_changed_helper_makes_the_recording_stale() {
             changed.is_some(),
             "{name}: a changed helper left the recording fresh"
         );
+    }
+}
+
+/// Review of the Maskito port: the fingerprint's import walk tried other files than `record`'s
+/// resolve hook, so a `.mts` file the recording loaded through `./double.js` or `./inc.mjs` was
+/// not covered, and editing it left the recording fresh.
+#[test]
+fn a_changed_file_that_record_resolved_by_its_js_name_makes_the_recording_stale() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "helper-mts",
+        &[
+            (
+                "package.json",
+                "{\"name\": \"calc\", \"version\": \"0.1.0\", \"type\": \"module\"}\n",
+            ),
+            (
+                "calc.ts",
+                "import { double } from './double.js'\nimport { inc } from './inc.mjs'\n\n\
+                 export function calc(n: number): number {\n  return inc(double(n))\n}\n",
+            ),
+            (
+                "double.mts",
+                "export function double(n: number): number {\n  return n * 2\n}\n",
+            ),
+            (
+                "inc.mts",
+                "export function inc(n: number): number {\n  return n + 1\n}\n",
+            ),
+        ],
+    );
+    let crate_dir = root.join("port");
+    let run = |args: &[&std::ffi::OsStr]| {
+        let out = common::cli().args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    run(&[
+        "bridge".as_ref(),
+        root.as_os_str(),
+        "calc.ts".as_ref(),
+        "--out".as_ref(),
+        crate_dir.as_os_str(),
+    ]);
+    run(&["record".as_ref(), crate_dir.as_os_str()]);
+    let manifest = Manifest::load(&crate_dir).unwrap();
+    let fresh = recording::stale(&crate_dir, &manifest);
+    let mut changed = Vec::new();
+    for (file, edited) in [
+        (
+            "double.mts",
+            "export function double(n: number): number {\n  return n * 3\n}\n",
+        ),
+        (
+            "inc.mts",
+            "export function inc(n: number): number {\n  return n + 2\n}\n",
+        ),
+    ] {
+        let before = std::fs::read_to_string(root.join(file)).unwrap();
+        std::fs::write(root.join(file), edited).unwrap();
+        changed.push((file, recording::stale(&crate_dir, &manifest)));
+        std::fs::write(root.join(file), before).unwrap();
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(fresh, None);
+    for (file, stale) in changed {
+        assert!(stale.is_some(), "a changed {file} left the recording fresh");
     }
 }
 

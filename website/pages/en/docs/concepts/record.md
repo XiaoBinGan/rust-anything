@@ -23,6 +23,29 @@ rust-anything record <crate> --inputs extra.jsonl
 
 Python callers pass `1` as often as `1.0`, so recording passes integral numbers as ints in every fourth Python case.
 
+## Classes: every state
+
+A class (TS/JS or Python) is a state machine: what `get` answers depends on the calls before it. Random call sequences reach few of its states, and a port can answer every recorded call right and still keep the wrong state. So `record` explores each class the way a model checker does:
+
+- From each constructor it calls every method, on small shared arguments (`"a"`, `"b"`, `"c"`; `0`, `1`, `2`; every literal of a union), in every state found, breadth first, so each state is reached by its shortest call sequence.
+- A state is the instance's own fields plus what each call answers there; two runs that end in the same state are explored once.
+- Every transition is recorded, followed by the calls that tell the state it reaches from every other state found. A port of an LRU cache whose `get` forgets to mark the key as recently used answers that `get` right, and then evicts the wrong key: the calls after it show the difference.
+- The search stops at `--explore-states` states (default 100) or `--explore-depth` calls (default 8), and says which bound stopped it. `--explore-states 0` turns it off.
+- Every `fuzz` round and `gate`'s held-out check explore each class again with argument values drawn from their seed, and run what the recording does not hold through the original and the port, so a state only other values reach is checked too.
+
+```sh
+rust-anything explore <crate>                    # list each state by its shortest call sequence, with its fields
+rust-anything explore <crate> --dot states.dot   # the state graph for Graphviz
+```
+
+`record` prints a line per class (`Lru: 37 states, 370 transitions, reached by up to 2 calls; 1143 scenarios take every transition and check the state each one reaches`), and `gate` and the `report` card repeat it. `explore.json` in the crate chooses the constructor and call arguments, fields to leave out of a state, and bounds per class:
+
+```json
+{ "Lru": { "ctor": [[2]], "calls": { "get": [["a"], ["b"]] }, "ignore": ["hits"], "states": 200 } }
+```
+
+The idea, the breadth-first search over every reachable state with a fingerprint per state and the shortest trace to each, comes from model checkers such as [everystate](https://github.com/mattzcarey/everystate) (a TLA+ checker in Rust). Here the original class is the spec.
+
 ## Markers in cases.jsonl
 
 JSON cannot express `undefined`, NaN, Infinity, -0 or lone surrogates. Structured values carry markers that the generated `index.cjs` translates, with helpers in the crate's `js.rs`:
@@ -35,13 +58,13 @@ JSON cannot express `undefined`, NaN, Infinity, -0 or lone surrogates. Structure
 
 C inputs outside a function's contract can crash the original. The C driver runs each case in a forked child and records `crash: SIGSEGV`; `diff` accepts any port behavior there, since C's is undefined.
 
-## Two runs, and what differs
+## One run per case
 
-`record` runs the original twice and sorts out what differed between the runs: changed values (times, ids) become wildcards; the same lines in another order (hash maps, concurrency) are compared in any order; a different number of lines becomes `...`, which matches anything. `record` lists each kind. Look at every one, since a hash-order or concurrency difference is exactly what can change for real in a port.
+`record` runs the original once per case and saves the value it got. A result that changes on every run (the clock, random numbers) is saved as it came out, and no port can match it: record with `record --pin-clock` (TS/JS with the napi bridge, and Python), which fixes the time and the random numbers during record, diff and gate, or pass the time and the seed in as parameters. Running each case twice and turning what differs into wildcards is what `app record` does for a whole app: see [Record and replay](/docs/whole-apps/record-replay).
 
 ## The recording remembers its original
 
-`record` saves a fingerprint of the unit's files (`recorded-from.json`). When the original changes later, `diff` warns and `gate` fails until you record again, instead of passing against what the original used to do. See [Diff](/docs/concepts/diff#stale-recordings).
+`record` saves a fingerprint of the unit's files (`recorded-from.json`). When the original changes later, `diff` reports a stale recording (and exits 1, even when every case matches) and `gate` fails until you record again, instead of passing against what the original used to do. See [Diff](/docs/concepts/diff#stale-recordings).
 
 ## TypeScript specifics
 

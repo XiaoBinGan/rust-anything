@@ -1,0 +1,30 @@
+name: upstream
+
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/upstreams.json"
+      - ".github/workflows/upstream.yml"
+      - "scripts/upstream.sh"
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: upstream-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: sh scripts/upstream.sh .github/upstreams.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_WRITE: ${{ github.event_name == 'pull_request' && '0' || '1' }}

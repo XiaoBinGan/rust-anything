@@ -77,6 +77,8 @@ paths in what you commit. CI runs it on every file.
   - `tests/mime.rs`: mail headers and parts decoded for recording, in windows-1252, Latin-1 and
     the common charsets, with an unknown label kept as its bytes.
   - `tests/fuzz.rs`: `fuzz` and `record --pin-clock`.
+  - `tests/explore.rs`: `record`'s state exploration of TS and Python classes, a port that keeps
+    the wrong state failing `diff`, and `explore`'s text, JSON and DOT output.
   - `tests/audit.rs`: the audit log (`rust/audit.jsonl`) that `enable`/`disable` append to, and
     what `log` and the MCP `log` tool read back from it.
   - `tests/sandbox.rs`: `record --sandbox` and `app record --sandbox` (no network, read-only
@@ -96,6 +98,8 @@ paths in what you commit. CI runs it on every file.
     fallback).
   - `tests/tools.rs`: the MCP tools and the CLI expose the same options, and `docs/tools.md`
     matches the tool list.
+  - `tests/delivery.rs`: answers over the delivery budget come as a summary with `delivery` facts,
+    and `result` reads the kept rest by pointer, `--match` and pages.
   - `tests/cli_help.rs`: `website/content/cli-help.json` (the site's CLI reference) matches every
     command's `--help`. `UPDATE_CLI_HELP=1 cargo test --test cli_help` rewrites it.
   - `tests/types_doc.rs`: every row of `docs/types.md` matches what the type mappings give. Update
@@ -119,6 +123,7 @@ paths in what you commit. CI runs it on every file.
   - `tests/java_lone_surrogate.rs`: Java strings holding a lone UTF-16 surrogate, recorded and
     replayed as `{"$utf16": [...]}`.
   - `tests/ruby_recording.rs`: Ruby results that cannot be encoded.
+  - `tests/php_record_autoload.rs`: a PHP unit whose functions use the project's other classes is recorded with the same class map `diff` uses;
   - `tests/powershell.rs`: a PowerShell module bridged, recorded, diffed, gated and enabled;
     skipped without `pwsh` 7.4+.
   - `tests/swift.rs`: a SwiftPM target bridged, recorded (an overflow trap and thrown errors
@@ -140,7 +145,8 @@ paths in what you commit. CI runs it on every file.
   - `tests/obligations.rs`: the obligation ledger built from the original's source, and
     `--write` in a folder with nothing to list.
   - `tests/obligations_blocking.rs`: open obligations, attestations and waivers that control lift,
-    and a folder with no source and no case that cannot be attested, waived or checked.
+    a folder with no source and no case that cannot be attested, waived or checked, and a
+    decision that waits for the lock while the source changes.
   - `tests/obligations_core_closure.rs`: import resolution, aliases and package closure.
   - `tests/obligations_core_packages.rs`: unclassified packages and linked source files.
   - `tests/obligations_core_stack.rs`: deep source trees and their diagnostic messages.
@@ -217,6 +223,16 @@ Translations are welcome and community-maintained. Say which language you are ta
 4. Goes at the **end** of the language line, in `README.md` and in every translation. The line
    always starts English, Türkçe, Українська; the order of the languages already listed does not
    change.
+
+## Ideas from other projects
+
+`.github/upstreams.json` lists the projects whose ideas rust-anything rebuilt, each with the commit
+that was read. Every Monday the `upstream` workflow compares each one with its latest commit and,
+when it has moved, opens or updates an issue "Upstream changed: <repo>": features, fixes and other
+changes first (60 at most), then a count of the refactor, test, docs and chore commits (`sh
+scripts/upstream.sh` prints the same without opening anything). Today it watches everystate and
+REA. Bring over what applies, then
+set `commit` to the one the issue names. Add an entry when a change rebuilds another project's idea.
 
 ## Open the pull request
 

@@ -165,6 +165,65 @@ fn app_spec_map_and_obligations_name_a_missing_folder_once() {
 }
 
 #[test]
+fn app_wire_and_lift_name_a_folder_with_no_front_door_once() {
+    // The folder is there, `app front-door` has not run: say so with the folder in the command,
+    // no operating system error, and not the `not_found` code a missing folder gets.
+    let dir = missing("no-front-door");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Recorded, so the front door is the step that comes next: with nothing recorded `app lift`
+    // names `app record` first (`a_lift_with_nothing_to_lift_names_the_step_that_comes_first`).
+    let cases = rust_anything::app::cases_dir(&dir);
+    std::fs::create_dir_all(&cases).unwrap();
+    std::fs::write(
+        cases.join(rust_anything::app::CONFIG_FILE),
+        serde_json::to_vec(&rust_anything::app::Config::new("tool")).unwrap(),
+    )
+    .unwrap();
+    let path = dir.display().to_string();
+    // The commands canonicalize the folder (macOS's temp folder sits behind a symlink).
+    let real = rust_anything::walk::Canonical::canonical(dir.as_path()).unwrap();
+    let hint = format!(
+        "no front door in {}: run `rust-anything app front-door {}` first",
+        rust_anything::app::cli_path(real.join("rust/app")),
+        rust_anything::app::cli_path(&real),
+    );
+    for args in [
+        vec!["app", "wire", &path, "some-unit"],
+        vec!["app", "lift", &path],
+    ] {
+        let out = common::cli().args(&args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert_eq!(err.trim(), format!("error: {hint}"), "{args:?}");
+        assert!(!err.contains("os error"), "{args:?}: {err}");
+        let out = common::cli().args(&args).arg("--json").output().unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["error"]["code"], "failed", "{args:?}: {json}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn map_names_a_missing_extra_crates_folder() {
+    let root = common::Scratch::new(missing("map-extra-crates"));
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let out = common::cli()
+        .current_dir(repo)
+        .args(["map", ".", "--crates", "../ports", "--json"])
+        .output()
+        .unwrap();
+    let message = "no folder ../ports (`--crates` takes folders)";
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["error"]["code"], "not_found");
+    assert_eq!(json["error"]["message"], message);
+    assert_eq!(stderr.trim(), format!("error: {message}"));
+}
+
+#[test]
 fn crate_commands_name_a_missing_or_empty_folder_once() {
     // A folder that is not there, and one with no manifest: one line each, no operating system
     // error, and the `bridge` hint that `--json` keys `not_bridged` on.

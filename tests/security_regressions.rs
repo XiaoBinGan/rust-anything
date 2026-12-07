@@ -341,7 +341,8 @@ fn generated_go_java_python_templates_include_safety_guards() {
             utf16: false,
             js: false,
         },
-    );
+    )
+    .unwrap();
     assert!(
         py_lib.contains("getattr(\"modules\")")
             && py_lib.matches("py.import(module)").count() == 1

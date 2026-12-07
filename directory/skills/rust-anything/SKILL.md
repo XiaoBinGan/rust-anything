@@ -118,6 +118,17 @@ rust-anything record <crate>                   # the original's behavior on edge
   A string argument there that holds JSON or base64 JSON gets cases with its inner values changed
   (dates in other shapes, numbers, strings), and `fuzz` varies them further.
 - If the original has no tests, `record` is the characterization suite: keep `cases.jsonl`.
+- A class (TS/JS, Python) is explored: `record` calls every method in every state the class
+  reaches (up to `--explore-states`, default 100) and records each transition followed by the calls
+  that tell the state it reaches from every other state, so a port that answers right but keeps the
+  wrong state fails `diff` within those bounds: transitions past `--explore-depth` or the state
+  bound, and checks past 10,000 scenarios a class, are not made. Read the line `record` prints for
+  each class (the bound that stopped it, how many transitions were checked) before relying on it.
+  Before porting a class, read its states with `rust-anything explore
+  <crate>` (each by its shortest call sequence, with its fields): the port must keep what tells them
+  apart. When the small default arguments cannot reach the states that matter, set them in
+  `explore.json` in the crate (`{"Class": {"ctor": [[..]], "calls": {"method": [[..]]}}}`).
+  `fuzz` and `gate`'s held-out check explore each class again with values drawn from their seed.
 
 **A port keeps behavior, bugs included.** Port a known bug as it is, and fix it in its own change
 once the port's `gate` passes, with each case the fix changes listed in `known-diffs.jsonl` and its
@@ -159,9 +170,10 @@ rust-anything bridge <repo> <unit> --batch fn:param    # or: rust-anything refre
 ```
 
 This generates a class that takes the `param` values once and keeps them in Rust:
-`new FnBatch(items)` (TS, Python, Java), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)`
-(Go). Per query, `run(<other args>)` returns every result as one array, and `rank(<other args>,
-min)` returns the item indexes, best first. It runs on all cores, and errors are the original's.
+`new FnBatch(items)` (TS, Java), `FnBatch(items)` (Python, Kotlin), `Mod::FnBatch.new(items)`
+(Ruby), `NewFnBatch(items)` (Go). Per query, `run(<other args>)` returns every result as one
+array, and `rank(<other args>, min)` returns the item indexes, best first. It runs on all cores,
+and errors are the original's.
 Close the batch when done in Go and Java (finalizers are only a fallback).
 
 - Make the caller build the batch once, not per query. Map returned indexes back to items with a
@@ -251,7 +263,8 @@ state the original also treats as impossible, a `// INFALLIBLE: <why>` comment),
 matching the original needs more, such as a parser no crate reproduces, tell the user instead of
 dropping behavior: only they can allow the unit more, with a `[[size]]` decision), the
 module builds, every export present, every recorded case matches. A Rust panic never matches a
-recorded error: return `Err` where the original throws. Gate also fails a port that writes
+recorded error: return `Err` where the original throws. In a Swift crate a panic is a trap and
+matches a recorded trap, and only a trap: see [swift.md](languages/swift.md). Gate also fails a port that writes
 recorded results into its code, has fewer tests or assertions than at its last passing gate, or
 runs on an edited `cases.jsonl`: compute every result, and never weaken a test or the recording.
 

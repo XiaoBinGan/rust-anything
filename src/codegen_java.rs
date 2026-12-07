@@ -1801,7 +1801,7 @@ fn java_ty_inner(t: &str, in_param: bool) -> Option<Ty> {
                 });
             }
             let (head, args) = split_generic(t)?;
-            match head.rsplit('.').next().unwrap_or(head) {
+            match type_name(head) {
                 "List" | "ArrayList" | "Collection" | "Iterable" | "LinkedList" | "SortedSet"
                 | "NavigableSet" | "TreeSet" | "LinkedHashSet" => Ty::List {
                     item: Box::new(java_ty_inner(args.first()?, in_param)?),
@@ -1826,6 +1826,19 @@ fn java_ty_inner(t: &str, in_param: bool) -> Option<Ty> {
     })
 }
 
+/// The name a type is read by: its head without the package, so that `java.util.Optional<String>`
+/// and `Optional<String>` are the one type `Optional`. Every reader of a native type goes through
+/// here, or a signature that names the package means a different type in one place than another.
+fn type_name(t: &str) -> &str {
+    let head = split_generic(t).map_or(t, |(head, _)| head);
+    head.rsplit('.').next().unwrap_or(head)
+}
+
+/// Whether `native` is `java.util.Optional`.
+fn java_optional(native: &str) -> bool {
+    type_name(native) == "Optional"
+}
+
 /// Java statements writing `expr` of type `t` to writer `w`.
 fn java_enc(expr: &str, t: &Ty, depth: usize) -> String {
     let d = depth;
@@ -1834,7 +1847,7 @@ fn java_enc(expr: &str, t: &Ty, depth: usize) -> String {
         Ty::F64(_) => format!("w.f64({expr});"),
         Ty::Bool => format!("w.bool({expr});"),
         Ty::Str => format!("w.str({expr});"),
-        Ty::Opt { inner, native } if native.starts_with("Optional") => format!(
+        Ty::Opt { inner, native } if java_optional(native) => format!(
             "{{ var o{d} = {expr}; if (o{d} == null || o{d}.isEmpty()) {{ w.tag(0); }} else {{ w.tag(1); {} }} }}",
             java_enc(&format!("o{d}.get()"), inner, d + 1)
         ),
@@ -1897,7 +1910,7 @@ fn java_dec(t: &Ty, used: &mut BTreeSet<String>) -> Option<String> {
         },
         Ty::Bool => "r.bool()".into(),
         Ty::Str => "r.str()".into(),
-        Ty::Opt { inner, native } if native.starts_with("Optional") => {
+        Ty::Opt { inner, native } if java_optional(native) => {
             let arg = split_generic(native)?.1.first()?.clone();
             format!(
                 "(r.tag() == 0 ? java.util.Optional.<{arg}>empty() : java.util.Optional.of({}))",
@@ -1928,10 +1941,7 @@ fn java_dec(t: &Ty, used: &mut BTreeSet<String>) -> Option<String> {
             }
         }
         Ty::List { item, native, .. } => {
-            let head = split_generic(native)
-                .map(|(h, _)| h.rsplit('.').next().unwrap_or(h))
-                .unwrap_or("");
-            let method = match head {
+            let method = match type_name(native) {
                 "SortedSet" | "NavigableSet" | "TreeSet" => "treeSet",
                 "LinkedHashSet" => "linkedHashSet",
                 _ => "list",
@@ -2170,12 +2180,12 @@ public final class RustAnythingWire {
             return s;
         }
 
-        public <T> List<T> list(Supplier<T> item) {
+        public <T> ArrayList<T> list(Supplier<T> item) {
             if (tag() == 0) {
                 return null;
             }
             int n = len();
-            List<T> out = new ArrayList<>(n);
+            ArrayList<T> out = new ArrayList<>(n);
             for (int k = 0; k < n; k++) {
                 out.add(item.get());
             }
@@ -2222,12 +2232,12 @@ public final class RustAnythingWire {
             return items == null ? null : items.toArray(make.apply(items.size()));
         }
 
-        public <T> Map<String, T> map(Supplier<T> item) {
+        public <T> LinkedHashMap<String, T> map(Supplier<T> item) {
             if (tag() == 0) {
                 return null;
             }
             int n = len();
-            Map<String, T> out = new LinkedHashMap<>();
+            LinkedHashMap<String, T> out = new LinkedHashMap<>();
             for (int k = 0; k < n; k++) {
                 String key = str();
                 out.put(key, item.get());
@@ -2733,6 +2743,77 @@ public class Sets {
             f.native_return = Some("int".into());
         }
         assert_eq!(imports_of(&only_list), "import java.util.List;\n\n");
+    }
+
+    #[test]
+    fn kotlin_concrete_collections_compile_in_the_native_class() {
+        let src = "package calc\n\nfun total(xs: ArrayList<Int>): Int = xs.sum()\n\n\
+                   fun counts(words: List<String>): HashMap<String, Int> = HashMap()\n\n\
+                   fun uniq(words: List<String>): LinkedHashSet<String> = LinkedHashSet(words)\n\n\
+                   fun evens(xs: List<Int>): ArrayList<Int> = ArrayList(xs)\n";
+        let exports = crate::lang::kotlin::exports("src/main/kotlin/Calc.kt", src);
+        assert!(exports.iter().all(|f| f.blocker.is_none()), "{exports:?}");
+        let manifest = Manifest {
+            schema: String::new(),
+            root: std::path::PathBuf::new(),
+            root_written: None,
+            unit: "src/main/kotlin/Calc.kt".into(),
+            language: crate::lang::Lang::Kotlin,
+            kind: crate::bridge::Kind::Ffi,
+            crate_name: "calc-rs".into(),
+            exports,
+            classes: vec![],
+            js_only: vec![],
+            batches: vec![],
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let mut api = crate::codegen::parse_port(&crate::codegen::port_rs(&manifest));
+        crate::bridge::match_export_names(&manifest, &mut api);
+        let native = native_class(&manifest, &api);
+        assert!(
+            native
+                .contains("public static HashMap<String, Integer> call_counts(List<String> arg0)"),
+            "{native}"
+        );
+        if !std::process::Command::new("javac")
+            .arg("-version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "rust-anything-kotlin-collections-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pkg = dir.join("rustanything");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("CalcRsNative.java"), &native).unwrap();
+        std::fs::write(pkg.join("RustAnythingWire.java"), WIRE_JAVA).unwrap();
+        std::fs::write(pkg.join("RustAnythingError.java"), ERROR_JAVA).unwrap();
+        std::fs::write(pkg.join("RustAnythingJson.java"), JSON_JAVA).unwrap();
+        let out = std::process::Command::new("javac")
+            .current_dir(&dir)
+            .args(["-d", "out"])
+            .args([
+                "rustanything/CalcRsNative.java",
+                "rustanything/RustAnythingWire.java",
+                "rustanything/RustAnythingError.java",
+                "rustanything/RustAnythingJson.java",
+            ])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]

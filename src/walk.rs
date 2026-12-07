@@ -82,14 +82,20 @@ impl Canonical for Path {
 /// the words `analyze`, `log` and `rules` use, instead of the operating system's error.
 pub fn resolve_root(root: &Path) -> anyhow::Result<PathBuf> {
     use anyhow::Context;
-    if !root
-        .try_exists()
-        .with_context(|| format!("reading {}", root.display()))?
-    {
-        anyhow::bail!("no folder {}", root.display());
-    }
+    require_existing_path(root, "")?;
     root.canonical()
         .with_context(|| format!("resolving {}", root.display()))
+}
+
+pub(crate) fn require_existing_path(path: &Path, hint: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    if !path
+        .try_exists()
+        .with_context(|| format!("reading {}", path.display()))?
+    {
+        anyhow::bail!("no folder {}{hint}", path.display());
+    }
+    Ok(())
 }
 
 /// [`resolve_root`] for a command that runs a workload in the folder: a file as the root would

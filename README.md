@@ -19,7 +19,7 @@
 <a href="https://www.npmjs.com/package/rust-anything"><img src="https://img.shields.io/npm/d18m/rust-anything?style=flat&colorA=111111&colorB=b34a1a&label=npm%20downloads" alt="npm downloads"></a>
 </p>
 
-**13.8K GitHub stars · 1.1K forks · 86 contributors** (read 2026-12-04) · #1 Rust repository of the day and the week on Trendshift · live on [Product Hunt](https://www.producthunt.com/products/rust-anything?launch=rust-anything) today
+**14.6K GitHub stars · 1.2K forks · 108 contributors** · #1 Rust repository of the day and the week on Trendshift
 
 > Rust Anything has no translator inside. Your coding agent writes the Rust. Rust Anything records what the original code does, replays every recorded case against the port, and only calls the port done when every case matches. [Docs](https://rustanything.ai/)
 
@@ -98,12 +98,13 @@ Real code someone else wrote, run through Rust Anything. Every row links to the 
 | [json-server](docs/real-world.md#json-server) | the whole server, lifted to a 5.3 MB Rust binary | 514/514 recorded requests | `GET /posts`, 50 connections: 19.7k to 115.0k requests/s |
 | [Fuse.js](docs/real-world.md#fusejs) | fuzzy search | 3,414/3,414 | 50,000 strings: **32x** on all cores, 5.3x on one |
 | [vercel/ms](docs/real-world.md#vercelms) | `parse`, `format` | 975/975, including 340 calls from its own Jest tests | `parse` x100,000 in a batch: **18x** |
+| [Maskito](docs/real-world.md#maskito) | input masks (`@maskito/core`, `@maskito/kit`), with a JS regex engine checked against V8 | 16,256/16,256, and 976 inputs it was not recorded on | number mask: **8x** per call; 1,000 to 10,000 numbers: **30x** on all cores, 9x to 13x on one; slower per call: a phone pattern (0.54x) and `parseDate` (0.59x) |
 
 Rust is not automatically faster. A small function called across a bridge one call at a time is often slower than the JIT, and `bench` shows it. Port what is hot, or batch it.
 
 ## How it works
 
-**What counts as done.** Behavior, not your tests. `record` runs the original on generated and given inputs and saves what each call returns, throws and prints. A port is done when `gate` passes: every recorded case matches (an error must have the original's type; its message text is not compared), and fmt, clippy, `cargo test`, the `unsafe` check, the stub check and the check for recorded answers pasted into the port all pass. Your own tests run too.
+**What counts as done.** Behavior, not your tests. `record` runs the original on generated and given inputs and saves what each call returns, throws and prints. A port is done when `gate` passes: every recorded case matches (including error types), and fmt, clippy, `cargo test`, the `unsafe` check, the stub check and the check for recorded answers pasted into the port all pass. Error messages are ignored by default. `record --messages` compares them in every later `diff` and `gate`. Go and Swift compare messages with or without `--messages`, except for Swift traps. Your own tests run too.
 
 **Your tests become cases.** `record --from-tests -- npx jest` (or `pytest`) runs the original's own suite and records the calls it makes to the unit. `--pin-clock` fixes the clock and random numbers on both sides (TS/JS with the napi bridge, and Python), so date-dependent code can match. Calls whose arguments include a function, a symbol, a cycle, a RegExp or an Error are left out of what `--from-tests` records.
 
@@ -136,7 +137,7 @@ Rust is not automatically faster. A small function called across a bridge one ca
 
 | Language | Status | Checked on |
 | --- | --- | --- |
-| TypeScript/JavaScript | Verified | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Verified | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Verified | CPython's `colorsys` (2,400/2,400 cases) |
 | Go | Verified | Go's `path` (2,642/2,642) |
 | Ruby | Verified | `shellwords` from Ruby 3.3 (1,617/1,617) |
@@ -159,6 +160,7 @@ Rust is not automatically faster. A small function called across a bridge one ca
 | `rust-anything profile <repo> -- <workload>` | What is hot under a real workload, and what to port or batch |
 | `rust-anything bridge <repo> <unit>` | Rust crate with bindings for one unit, stubs in `src/port.rs` |
 | `rust-anything record <crate>` | Record what the original returns, throws and prints (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | Every state a class reaches, each by its shortest call sequence (`--dot` draws the graph) |
 | `rust-anything diff <crate>` | Replay every recorded case against the Rust module |
 | `rust-anything bench <crate>` | Time the original and Rust on the recorded cases, bridge included |
 | `rust-anything fuzz <crate>` | Fresh inputs through both sides: what the recording did not cover |
@@ -167,6 +169,8 @@ Rust is not automatically faster. A small function called across a bridge one ca
 | `rust-anything enable` / `disable <crate>` | Switch callers to Rust, or back |
 | `rust-anything report <crate>` | `REPORT.md` and a card for a pull request |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Port a whole CLI or server |
+| `rust-anything obligations <repo>` | What the original offers, and with `--check` what still blocks `app lift` |
+| `rust-anything result <id>` | Read part of a result too large to give whole (`--detail summary` or `auto` keeps it), by JSON pointer, `--match` and pages |
 | `rust-anything rules <repo> --add "<rule>"` | Behavior you corrected, kept by every later port |
 | `rust-anything map <repo>` | Every unit, its crate, cases and last diff |
 | `rust-anything log <repo>` | Every switch on or off, wire, lift and gate result, from `rust/audit.jsonl` |
@@ -248,6 +252,6 @@ Unless you explicitly state otherwise, any contribution you intentionally submit
 
 ## Community
 
-Questions and ideas on [Discord](https://discord.gg/FXhUEA8eBR). Bugs and requests in [issues](https://github.com/erkamyaman/rust-anything/issues); new to the repo? Start with a [good first issue](https://github.com/erkamyaman/rust-anything/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
+Questions and ideas on [Discord](https://discord.gg/FXhUEA8eBR). Bugs and requests in [issues](https://github.com/erkamyaman/rust-anything/issues).
 
 Every contributor gets a badge and share cards in their own language: [find yours](https://github.com/erkamyaman/rust-anything/discussions/1508).

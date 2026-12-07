@@ -24,7 +24,7 @@ fn doctor_json_lists_every_check_with_a_fix_for_each_problem() {
     for c in checks {
         let status = c["status"].as_str().expect("a status");
         assert!(
-            ["ok", "missing", "outdated", "foreign"].contains(&status),
+            ["ok", "missing", "outdated", "foreign", "unknown"].contains(&status),
             "{c}"
         );
         assert!(c["name"].is_string() && c["detail"].is_string(), "{c}");
@@ -144,6 +144,27 @@ fn doctor_reports_whether_php_has_the_ffi_extension() {
     assert!(check["fix"].is_null(), "{check}");
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_doctor_page_names_every_runtime_the_install_guide_does() {
+    let install = include_str!("../docs/install.md");
+    let page = include_str!("../website/pages/en/docs/introduction/doctor.md");
+    let runtimes = install
+        .split("\n\n")
+        .find(|p| p.starts_with("`record`, `diff` and `bench` run the original"))
+        .expect("docs/install.md says what each language needs")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    for name in ["kotlinc", "FFI", "dotnet", "pwsh", "swiftc"] {
+        assert!(runtimes.contains(name), "docs/install.md: {runtimes}");
+        assert!(page.contains(name), "the Doctor page does not name {name}");
+    }
+    assert!(
+        page.contains(&runtimes),
+        "the Doctor page's runtime paragraph differs from docs/install.md: {runtimes}"
+    );
 }
 
 #[test]

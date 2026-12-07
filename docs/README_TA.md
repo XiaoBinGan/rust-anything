@@ -21,8 +21,6 @@
 உங்க app-ஐ Rust-ல மாற்றி எழுதுங்க, அது பழைய மாதிரியே வேலை செய்யுதுன்னு நிரூபிங்க.
 </p>
 
-<p align="center">🚀 <b>Rust Anything இன்று Product Hunt-இல் உள்ளது.</b> இது உங்களை மீண்டும் எழுதுவதிலிருந்து காப்பாற்றியிருந்தால், <a href="https://www.producthunt.com/products/rust-anything?launch=rust-anything">வந்து வணக்கம் சொல்லுங்கள்</a>.</p>
-
 <p align="center">
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/daily?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the day on Trendshift" width="250" height="55"/></a>
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/weekly?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the week on Trendshift" width="250" height="55"/></a>
@@ -121,7 +119,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 > [!WARNING]
 > Recording உங்க original-ஓட real code-ஐ run பண்ணும். ஒரு copy-ல வேலை செய்யுங்க, server-ஐ test database கூட connect பண்ணுங்க.
-> `record --sandbox` மற்றும் `app record --sandbox` internet இல்லாம, repo-வை read-only-ஆ வச்சு, CPU மற்றும் memory limits-ஓட run ஆகும் (Linux-ல bubblewrap, macOS-ல sandbox-exec; `doctor` இதை check பண்ணும்).
+> `record --sandbox` மற்றும் `app record --sandbox` internet இல்லாம, repo-வை read-only-ஆ வச்சு, CPU limit-ஓட run ஆகும் (macOS-ல sandbox-exec, Linux-ல bubblewrap; `doctor` இதை check பண்ணும்). macOS-ல memory limit இல்ல, Linux path இன்னும் run பண்ணிப் பார்க்கல (பாருங்க [STATUS.md](STATUS.md)).
 
 > [!TIP]
 > **Agents:** install steps, எல்லா commands மற்றும் porting workflow-க்கு [rustanything.ai/llms.txt](https://rustanything.ai/llms.txt) படிங்க.
@@ -135,7 +133,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
   </picture>
 </p>
 
-**எப்போ முடிஞ்சதா கணக்கு.** உங்க tests இல்ல, behavior தான். `record` generated மற்றும் கொடுத்த inputs-ல original code-ஐ run பண்ணி, ஒவ்வொரு call-உம் என்ன return பண்ணுது, throw பண்ணுது, print பண்ணுதுன்னு save பண்ணும். `gate` pass ஆகும்போது தான் ஒரு port முடியும்: record ஆன எல்லா case-உம் match ஆகணும், கூடவே fmt, clippy, `cargo test`, `unsafe` check, stub check மற்றும் recorded answers-ஐ port-ல copy அடிச்சு வச்சிருக்காங்களான்னு பாக்குற check எல்லாம் pass ஆகணும். உங்க சொந்த tests-உம் run ஆகும்.
+**எப்போ முடிஞ்சதா கணக்கு.** உங்க tests இல்ல, behavior தான். `record` generated மற்றும் கொடுத்த inputs-ல original code-ஐ run பண்ணி, ஒவ்வொரு call-உம் என்ன return பண்ணுது, throw பண்ணுது, print பண்ணுதுன்னு save பண்ணும். `gate` pass ஆகும்போது தான் ஒரு port முடியும்: record ஆன எல்லா case-உம் match ஆகணும் (error types-உம் சேர்த்து), கூடவே fmt, clippy, `cargo test`, `unsafe` check, stub check மற்றும் recorded answers-ஐ port-ல copy அடிச்சு வச்சிருக்காங்களான்னு பாக்குற check எல்லாம் pass ஆகணும். Default-ஆ error messages-ஐ ignore பண்ணும். `record --messages` கொடுத்தா அதுக்கப்புறம் வர்ற எல்லா `diff`, `gate`-லயும் messages compare ஆகும். Go, Swift ரெண்டும் `--messages` இருந்தாலும் இல்லாட்டியும் messages-ஐ compare பண்ணும், Swift traps மட்டும் விதிவிலக்கு. உங்க சொந்த tests-உம் run ஆகும்.
 
 **உங்க tests cases-ஆ மாறும்.** `record --from-tests -- npx jest` (இல்ல `pytest`) original-ஓட சொந்த test suite-ஐ run பண்ணி, அது unit-க்கு பண்ற ஒவ்வொரு call-ஐயும் record பண்ணும். `--pin-clock` ரெண்டு பக்கமும் clock-ஐயும் random numbers-ஐயும் fix பண்ணும், அதனால date-dependent code-உம் match ஆகும்.
 
@@ -156,7 +154,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 **நீங்க தான் முடிவு பண்றீங்க.** நீங்க port-ஓட behavior-ஐ திருத்தும்போது `rules --add "<rule>"` அதை save பண்ணி வச்சுக்கும், அதுக்கு அப்புறம் வர்ற ஒவ்வொரு agent prompt-லயும் அது சேர்ந்துக்கும். rust-anything எழுதுற எல்லாமே `<repo>/rust/`-ல இருக்கும்.
 
-**Report இல்ல migration, நீங்க choose பண்ணுங்க.** `analyze` மற்றும் `profile` report மட்டும் தான் கொடுக்கும்: எதை port பண்ணணும்ங்கிற ranked plan, மற்றும் real workload-ல எங்க நேரம் போகுதுன்னு காட்டும். இவை normal commands, அதனால report-க்கு எந்த token-உம் செலவாகாது. `go` ஒரு unit-ஐ migrate பண்ணும்: ரொம்ப slow-ஆ இருக்கிற function-க்கு bridge போட்டு, record பண்ணி, port-ஐ உங்க agent கிட்ட கொடுத்து, அப்புறம் build, diff, gate எல்லாம் பண்ணி, எல்லாம் match ஆனா மட்டும் அதை on பண்ணும் (TS/JS, Python மற்றும் PowerShell; `disable` அதைத் திருப்பி off பண்ணும்).
+**Report இல்ல migration, நீங்க choose பண்ணுங்க.** `analyze` மற்றும் `profile` report மட்டும் தான் கொடுக்கும்: எதை port பண்ணணும்ங்கிற ranked plan, மற்றும் real workload-ல எங்க நேரம் போகுதுன்னு காட்டும். இவை normal commands, அதனால report-க்கு எந்த token-உம் செலவாகாது. `go` ஒரு unit-ஐ migrate பண்ணும்: ரொம்ப slow-ஆ இருக்கிற function-க்கு bridge போட்டு, record பண்ணி, port-ஐ உங்க agent கிட்ட கொடுத்து, அப்புறம் build, diff, gate எல்லாம் பண்ணி, எல்லாம் match ஆனா மட்டும் அதை on பண்ணும். `go`-க்கு `profile` வேணும், அதனால TS/JS, Python, Go, Ruby, Java-க்கு மட்டும் run ஆகும்; TS/JS, Python-ல unit-ஐ அங்கேயே on பண்ணும் (`disable` அதைத் திருப்பி off பண்ணும்), மத்ததுக்கு `gate`, `bench` முடிஞ்சதும் நின்னுடும். PowerShell units `bridge`, `record`, `diff`, `gate`, `enable` எல்லாத்தையும் கையால தான் போகணும்: `profile` PowerShell-ஐ run பண்ணாது.
 
 **ஒரு run எவ்வளவு நேரம் எடுக்கும்.** ஒரு `go` run ஒரு unit-ஐ port பண்ணும், அதிகபட்சமா `--rounds` agent turns-ல (default 3): port-க்கு ஒண்ணு, அப்புறம் fail ஆகுற ஒவ்வொரு diff இல்ல gate-க்கும் ஒண்ணு. ஒரு முழு app-ங்கிறது ஒவ்வொரு unit-க்கும் ஒரு run, அதனால எதுக்கு அப்புறம் வேணாலும் நீங்க நிறுத்திக்கலாம்.
 
@@ -168,7 +166,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | மொழி | Status | எதுல check பண்ணோம் |
 | --- | --- | --- |
-| TypeScript/JavaScript | Verified | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Verified | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Verified | CPython-ஓட `colorsys` (2,400/2,400 cases) |
 | Go | Verified | Go-ஓட `path` (2,642/2,642) |
 | Ruby | Verified | Ruby 3.3-ல இருந்து `shellwords` (1,617/1,617) |
@@ -176,7 +174,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | C | Verified | ffmpeg-ஓட libavutil, glibc |
 | C# | Verified | Google.Protobuf (2,941/2,941) |
 | PHP | Verified | PEAR `XML_Util` (1,838/1,838) |
-| Kotlin | Tested | Android உட்பட இந்த repo-வோட fixtures |
+| Kotlin | Tested | இந்த repo-வோட fixtures; ஒரு TV-ல Android, 291 cases-ல 279 match ஆச்சு, 12 இன்னும் investigate பண்ணல |
 | PowerShell | Tested | இந்த repo-வோட fixtures |
 | Swift | Tested | இந்த repo-வோட fixtures |
 
@@ -191,6 +189,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | Real workload-ல எங்க slow ஆகுது, எதை port இல்ல batch பண்ணணும் |
 | `rust-anything bridge <repo> <unit>` | ஒரு unit-க்கான bindings கொண்ட Rust crate, `src/port.rs`-ல stubs |
 | `rust-anything record <crate>` | Original என்ன return, throw மற்றும் print பண்ணுதுன்னு record பண்ணும் (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | ஒரு class அடையும் ஒவ்வொரு நிலையும், ஒவ்வொன்றும் அதன் மிகச் சிறிய அழைப்பு வரிசையால் (`--dot` வரைபடத்தை வரைகிறது) |
 | `rust-anything diff <crate>` | Record ஆன ஒவ்வொரு case-ஐயும் Rust module மேல replay பண்ணும் |
 | `rust-anything bench <crate>` | Record ஆன cases-ல original மற்றும் Rust நேரத்தை அளக்கும், bridge உட்பட |
 | `rust-anything fuzz <crate>` | ரெண்டு பக்கமும் fresh inputs: recording பிடிக்காத cases |
@@ -199,6 +198,8 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything enable` / `disable <crate>` | Callers-ஐ Rust-க்கு மாத்தும், இல்ல திருப்பிப் பழையபடி ஆக்கும் |
 | `rust-anything report <crate>` | `REPORT.md` மற்றும் pull request-க்கான ஒரு card |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | ஒரு முழு CLI இல்ல server-ஐ port பண்ணும் |
+| `rust-anything obligations <repo>` | original என்னென்ன கொடுக்குது, `--check` கூட இன்னும் `app lift`-ஐ எது block பண்ணுது |
+| `rust-anything result <id>` | முழுதாகத் தர முடியாத அளவு பெரிய முடிவின் ஒரு பகுதியைப் படிக்கிறது (`--detail summary` அல்லது `auto` அதை வைத்திருக்கும்), JSON pointer, `--match` மற்றும் பக்கங்களாக |
 | `rust-anything rules <repo> --add "<rule>"` | நீங்க திருத்துன behavior, அப்புறம் வர்ற எல்லா ports-லயும் இருக்கும் |
 | `rust-anything map <repo>` | ஒவ்வொரு unit, அதோட crate, cases மற்றும் கடைசி diff |
 | `rust-anything log <repo>` | `rust/audit.jsonl`-ல இருந்து ஒவ்வொரு on/off, wire, lift மற்றும் gate result |

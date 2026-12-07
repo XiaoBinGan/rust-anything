@@ -35,13 +35,13 @@ JSON 无法表达 `undefined`、NaN、Infinity、-0 或孤立代理项。结构�
 
 超出函数约定范围的 C 输入可能让原实现崩溃。C 驱动会在 fork 出的子进程中运行每条用例，并记录 `crash: SIGSEGV`；对这类用例，`diff` 接受移植版的任何行为，因为 C 的行为本身就是未定义的。
 
-## 两次运行，以及不同之处
+## 每个用例运行一次
 
-`record` 会运行原实现两次，并归类出两次运行之间的不同之处：变化的值（时间、ID）会变成通配符；行相同但顺序不同的（哈希表、并发）会按任意顺序比较；行数不同的会变成 `...`，可以匹配任何内容。`record` 会列出每一类。请逐一查看，因为哈希顺序或并发上的差异，恰恰是移植版在真实场景中可能发生变化的地方。
+`record` 对每个用例只运行一次原实现，并保存得到的值。每次运行都会变的结果（时钟、随机数）会按原样保存，任何移植都无法匹配它：用 `record --pin-clock` 录制（使用 napi bridge 的 TS/JS，以及 Python），它会在 record、diff 和 gate 期间固定时间和随机数；或者把时间和种子作为参数传入。把每个用例运行两次、把不同之处变成通配符，是 `app record` 针对整个应用做的事：见 [录制与回放](/docs/whole-apps/record-replay)。
 
 ## 录制结果会记住它的原实现
 
-`record` 会保存单元文件的指纹（`recorded-from.json`）。如果原实现之后发生变化，`diff` 会发出警告，`gate` 会失败，直到你重新录制，而不是对照原实现过去的行为通过。见 [Diff](/docs/concepts/diff#stale-recordings)。
+`record` 会保存单元文件的指纹（`recorded-from.json`）。如果原实现之后发生变化，`diff` 会报告录制已过期并以退出码 1 结束（即使每个用例都匹配），`gate` 会失败，直到你重新录制，而不是对照原实现过去的行为通过。见 [Diff](/docs/concepts/diff#stale-recordings)。
 
 ## TypeScript 的特殊之处
 

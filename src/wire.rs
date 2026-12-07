@@ -143,7 +143,27 @@ pub fn rust_read(t: &Ty, rust: &str, schema: &str) -> Option<String> {
         return Some("wire::read_dyn_opt(r)?".into());
     }
     if *t == Ty::Dyn {
-        // Any JS value into a typed port parameter: through a tagged value and serde.
+        // A JS number into a scalar float port reads the bits: `read_dyn` makes NaN, the
+        // infinities and -0 into `{"$num": ...}`, which `from_value` refuses as an object, so
+        // the port could not be called with a value the writer sends as a number.
+        // The standard float and its two canonical paths — not any type whose last segment
+        // happens to read `f64`: `my_mod::f64` is a different type, and reading the bits into it
+        // would not compile (review of #1846).
+        let spelled = rust.trim();
+        let scalar = match spelled {
+            "f64" | "std::primitive::f64" | "core::primitive::f64" => Some("f64"),
+            "f32" | "std::primitive::f32" | "core::primitive::f32" => Some("f32"),
+            _ => None,
+        };
+        if let Some(scalar) = scalar {
+            let read = if scalar == "f32" {
+                "wire::read_dyn_f32(r)?"
+            } else {
+                "wire::read_dyn_f64(r)?"
+            };
+            return Some(read.into());
+        }
+        // Any other JS value into a typed port parameter: through a tagged value and serde.
         return Some(
             "serde_json::from_value(wire::read_dyn(r)?).map_err(|e| format!(\"TypeError: {e}\"))?"
                 .into(),
@@ -687,6 +707,25 @@ fn js_string(units: Vec<u16>) -> Value {
     }
 }
 
+/// A JS number for a scalar float port: tag 4's bits as they are, so NaN, the infinities and
+/// -0 reach the port. Any other value goes through a `Value`, for serde's own message.
+pub fn read_dyn_f64(r: &mut Reader) -> Result<f64, String> {
+    if matches!(r.bytes.get(r.at), Some(4)) {
+        r.at += 1;
+        return r.f64();
+    }
+    serde_json::from_value(read_dyn(r)?).map_err(|e| format!("TypeError: {e}"))
+}
+
+/// The same for an `f32` port: tag 4's bits are cast, so its message still names `f32`.
+pub fn read_dyn_f32(r: &mut Reader) -> Result<f32, String> {
+    if matches!(r.bytes.get(r.at), Some(4)) {
+        r.at += 1;
+        return Ok(r.f64()? as f32);
+    }
+    serde_json::from_value(read_dyn(r)?).map_err(|e| format!("TypeError: {e}"))
+}
+
 /// Any JS value, tagged: 0 undefined, 1 null, 2 false, 3 true, 4 number, 5 string, 6 array,
 /// 7 object.
 /// An optional JS value: `undefined` and `null` are `None`, as JSON gives for an `Option`.
@@ -728,9 +767,16 @@ pub fn read_dyn(r: &mut Reader) -> Result<Value, String> {
             }
             Value::Object(out)
         }
+        // A bigint, Date, Map, Set or bytes: the JSON text, markers included, that the JSON path
+        // would have sent for it (JS only; see `JSON_TEXT`).
+        8 => json_text(&units(r)?)?,
         t => return Err(format!("TypeError: unknown value tag {t}")),
     })
 }
+
+/// The markers `write_dyn` sends as JSON text (tag 8) for the JS codec's `revive`, where the
+/// language's side of the wire reads that tag (`JSON_TEXT`).
+const REVIVED: [&str; 7] = ["$bigint", "$date", "$bytes", "$buffer", "$map", "$set", "$object"];
 
 fn marker<'v>(v: &'v Value, key: &str) -> Option<&'v Value> {
     v.as_object().filter(|o| o.len() == 1).and_then(|o| o.get(key))
@@ -786,6 +832,11 @@ pub fn write_dyn(w: &mut Writer, v: &Value) {
                 for u in units {
                     w.0.extend_from_slice(&u16::try_from(u.as_u64().unwrap_or(0xFFFD)).unwrap_or(0xFFFD).to_le_bytes());
                 }
+            } else if JSON_TEXT && o.len() == 1 && o.keys().any(|k| REVIVED.contains(&k.as_str())) {
+                // A bigint, a Date, a Map, a Set, bytes or an escaped plain object has no tag of
+                // its own: it goes as JSON text, which JS revives as the JSON path does.
+                w.tag(8);
+                w.string16(&serde_json::to_string(v).unwrap_or_default());
             } else {
                 w.tag(7);
                 w.count(o.len());
@@ -799,6 +850,34 @@ pub fn write_dyn(w: &mut Writer, v: &Value) {
                 }
             }
         }
+    }
+}
+
+/// Writes a typed result's JSON value as a tagged JS value, as `to_plain_json` sends it on the JSON
+/// path: a typed value holds no markers, so an object shaped like one (`{"$date": "x"}` from a
+/// map) stays a plain object instead of becoming what the marker stands for.
+pub fn write_dyn_plain(w: &mut Writer, v: &Value) {
+    match v {
+        Value::Array(items) => {
+            w.tag(6);
+            w.count(items.len());
+            for x in items {
+                write_dyn_plain(w, x);
+            }
+        }
+        Value::Object(o) => {
+            w.tag(7);
+            w.count(o.len());
+            for (k, x) in o {
+                let units: Vec<u16> = k.encode_utf16().collect();
+                w.count(units.len());
+                for u in units {
+                    w.0.extend_from_slice(&u.to_le_bytes());
+                }
+                write_dyn_plain(w, x);
+            }
+        }
+        _ => write_dyn(w, v),
     }
 }
 
@@ -930,6 +1009,46 @@ pub fn write_value(w: &mut Writer, v: &Value, schema: &Schema) -> Result<(), Str
 }
 "#;
 
+/// The end of `wire.rs` for a JS crate: the JS side of the wire sends what it has no tag for (a
+/// bigint, a `Date`, a `Map`, a `Set`, bytes, an escaped plain object) as the JSON text the JSON
+/// path would send (tag 8), and reads it back. Its crate's `serde_json` has `unbounded_depth`.
+const WIRE_JSON_TEXT_RS: &str = r#"
+/// What the wire has no tag for goes as JSON text with its markers (tag 8).
+const JSON_TEXT: bool = true;
+
+fn json_text(units: &[u16]) -> Result<Value, String> {
+    let text = String::from_utf16(units)
+        .map_err(|_| "TypeError: a value sent as JSON is not well-formed".to_string())?;
+    let mut de = serde_json::Deserializer::from_str(&text);
+    de.disable_recursion_limit();
+    de.into_iter::<Value>()
+        .next()
+        .ok_or(SHORT)?
+        .map_err(|e| format!("TypeError: {e}"))
+}
+"#;
+
+/// The end of `wire.rs` for the other languages: their side of the wire reads no tag 8, and their
+/// crates' `serde_json` has no `unbounded_depth`.
+const WIRE_NO_JSON_TEXT_RS: &str = r#"
+/// This language's side of the wire has no JSON text tag: every value goes by its own tags.
+const JSON_TEXT: bool = false;
+
+fn json_text(_: &[u16]) -> Result<Value, String> {
+    Err("TypeError: unknown value tag 8".to_string())
+}
+"#;
+
+/// `src/wire.rs` of a crate: with the JSON text tag only where the other side is JS.
+pub fn wire_rs(js: bool) -> String {
+    let tail = if js {
+        WIRE_JSON_TEXT_RS
+    } else {
+        WIRE_NO_JSON_TEXT_RS
+    };
+    format!("{WIRE_RS}{tail}")
+}
+
 /// Rust statements that read every argument of a port function from `r`; `None` when one does
 /// not fit.
 pub fn rust_read_args(
@@ -957,6 +1076,19 @@ pub fn rust_read_args(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the JS side of the wire reads JSON text (tag 8), and only JS crates have
+    /// `serde_json`'s `unbounded_depth`: a Go or Java crate given the JS ending did not build.
+    #[test]
+    fn only_js_crates_get_the_json_text_tag() {
+        let js = wire_rs(true);
+        let other = wire_rs(false);
+        assert!(js.contains("const JSON_TEXT: bool = true;"));
+        assert!(js.contains("disable_recursion_limit"));
+        assert!(other.contains("const JSON_TEXT: bool = false;"));
+        assert!(!other.contains("disable_recursion_limit"));
+        assert!(!WIRE_RS.contains("disable_recursion_limit"));
+    }
 
     fn list(item: Ty) -> Ty {
         Ty::List {
@@ -1008,6 +1140,49 @@ mod tests {
             assert!(qualified.contains("w.f64("), "{spelled}: {qualified}");
             assert!(!qualified.contains("to_value"), "{spelled}: {qualified}");
         }
+    }
+
+    #[test]
+    fn a_scalar_float_under_an_untyped_declaration_reads_nan_and_minus_zero() {
+        // `read_dyn` makes NaN, the infinities and -0 into `{"$num": ...}`, and `from_value`
+        // refused that object: a port typed `f64` whose declaration says only `unknown` threw
+        // `TypeError: invalid type: map, expected f64` for a number the writer sends as is.
+        assert_eq!(
+            rust_read(&Ty::Dyn, "f64", "S").unwrap(),
+            "wire::read_dyn_f64(r)?"
+        );
+        assert_eq!(
+            rust_read(&Ty::Dyn, "f32", "S").unwrap(),
+            "wire::read_dyn_f32(r)?"
+        );
+        // A qualified spelling is the same type.
+        for (spelled, read) in [
+            ("std::primitive::f64", "wire::read_dyn_f64(r)?"),
+            ("core::primitive::f32", "wire::read_dyn_f32(r)?"),
+        ] {
+            assert_eq!(
+                rust_read(&Ty::Dyn, spelled, "S").unwrap(),
+                read,
+                "{spelled}"
+            );
+        }
+        // Each helper reads tag 4's bits; any other value keeps serde's own message.
+        for helper in [
+            "pub fn read_dyn_f64(r: &mut Reader) -> Result<f64, String> {",
+            "pub fn read_dyn_f32(r: &mut Reader) -> Result<f32, String> {",
+        ] {
+            assert!(WIRE_RS.contains(helper), "wire::WIRE_RS lost {helper}");
+        }
+        // A `Value` port still reads the tagged value, and a string port still cannot take one.
+        assert_eq!(
+            rust_read(&Ty::Dyn, "Value", "S").unwrap(),
+            "wire::read_value(r, &S)?"
+        );
+        assert!(
+            rust_read(&Ty::Dyn, "String", "S")
+                .unwrap()
+                .contains("from_value")
+        );
     }
 
     #[test]

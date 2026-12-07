@@ -22,6 +22,17 @@ use super::{World, adr};
 
 const LOCK_FILE: &str = "rust/.rust-anything/obligations.lock";
 
+/// The refusal of `listed`, made before `lock` creates its folder: in a folder with no source
+/// that would create `rust/`. Once the folder is there, `waive` and `attest` read the repository
+/// under the lock alone, where the source and the decisions are as they are after the wait.
+fn refuse_before_lock(repo: &Path, verb: &str) -> Result<()> {
+    let root = crate::walk::resolve_root(repo)?;
+    if !root.join(LOCK_FILE).parent().is_some_and(Path::is_dir) {
+        super::listed(repo, verb)?;
+    }
+    Ok(())
+}
+
 pub(super) fn lock(repo: &Path) -> Result<fs::File> {
     let root = crate::walk::resolve_root(repo)?;
     check_target(&root, LOCK_FILE)?;
@@ -80,10 +91,9 @@ pub fn waive(repo: &Path, items: &[String], reason: &str) -> Result<Waived> {
     if items.is_empty() {
         bail!("nothing to waive: name at least one obligation");
     }
-    // Refused before the lock, which would create `rust/` in a folder with no source.
-    let listed = super::listed(repo, "waive")?;
+    refuse_before_lock(repo, "waive")?;
     let _turn = lock(repo)?;
-    let world = World::from_listed(listed, true)?;
+    let world = World::from_listed(super::listed(repo, "waive")?)?;
     let decided = world.decisions.waived();
     let blocking: BTreeSet<&str> = world
         .waivable()
@@ -163,7 +173,11 @@ pub fn waive(repo: &Path, items: &[String], reason: &str) -> Result<Waived> {
             )
         },
         decision: &format!("waived, because {}", reason.trim()),
-        consequences: "`app lift` no longer stops on them, and nothing proves the lifted program reproduces them; delete the entry from the decisions file to make them block again",
+        consequences: if ids.len() == 1 {
+            "`app lift` no longer stops on it, and nothing proves the lifted program reproduces it; delete the entry from the decisions file to make it block again"
+        } else {
+            "`app lift` no longer stops on them, and nothing proves the lifted program reproduces them; delete the entry from the decisions file to make them block again"
+        },
     };
     let section = adr::with_section(existing.as_deref(), &id, &date, &record);
     adr::verify(existing.as_deref(), &section, &id, &[ids[0].as_str()])?;
@@ -197,9 +211,9 @@ pub fn attest(repo: &Path, families: &[Family], reason: &str) -> Result<Attested
     if families.is_empty() {
         bail!("nothing to attest: name at least one family");
     }
-    let listed = super::listed(repo, "attest")?;
+    refuse_before_lock(repo, "attest")?;
     let _turn = lock(repo)?;
-    let world = World::from_listed(listed, true)?;
+    let world = World::from_listed(super::listed(repo, "attest")?)?;
     let mut seen: BTreeSet<Family> = BTreeSet::new();
     let mut snapshots = Vec::new();
     let mut refusals: Vec<String> = Vec::new();
@@ -257,9 +271,20 @@ pub fn attest(repo: &Path, families: &[Family], reason: &str) -> Result<Attested
             count(names.len(), "family"),
             names.join(", ")
         ),
-        context: &format!("the ledger cannot prove these families complete ({context})"),
+        context: &format!(
+            "the ledger cannot prove {} complete ({context})",
+            if names.len() == 1 {
+                "this family"
+            } else {
+                "these families"
+            }
+        ),
         decision: &format!("attested by a person, because {}", reason.trim()),
-        consequences: "`app lift` accepts the family as it is listed today; the attestation stops holding as soon as the ledger of the family changes, and a new one is then needed",
+        consequences: if names.len() == 1 {
+            "`app lift` accepts the family as it is listed today; the attestation stops holding as soon as the ledger of the family changes, and a new one is then needed"
+        } else {
+            "`app lift` accepts the families as they are listed today; the attestation stops holding as soon as the ledger of any of them changes, and a new one is then needed"
+        },
     };
     let section = adr::with_section(existing.as_deref(), &id, &date, &record);
     adr::verify(existing.as_deref(), &section, &id, &names)?;

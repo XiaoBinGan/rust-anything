@@ -381,6 +381,14 @@ function RustAnythingInvoke($Command, $Splat) {
     } catch {
         $result['error'] = & $codec.String $_.Exception.Message
         $result['error_type'] = & $codec.String $_.Exception.GetType().FullName
+        # The engine fills `CommandName` when it looks a command up and finds none; a unit that
+        # throws `CommandNotFoundException` itself leaves it empty, so that one is behavior. A
+        # unit that fills it by hand fails closed too: the message names the command it claims.
+        if ($_.Exception.GetType().FullName -ceq 'System.Management.Automation.CommandNotFoundException' -and
+            $_.CategoryInfo.Category -eq [System.Management.Automation.ErrorCategory]::ObjectNotFound -and
+            -not [string]::IsNullOrEmpty($_.Exception.CommandName)) {
+            $result['unloaded_command'] = & $codec.String $_.Exception.CommandName
+        }
     }
     if ($text.Length -gt 0) { $result['output'] = & $codec.String $text.ToString() }
     $result
@@ -430,6 +438,12 @@ switch ($Mode) {
             $arguments = @()
             if ($c.Contains('args')) { $arguments = $c['args'] }
             $got = RustAnythingInvoke $commands[$name] (RustAnythingSplat $targets[$name] $arguments)
+            if ($got.Contains('unloaded_command')) {
+                $unloaded = & $codec.Parse $got['unloaded_command']
+                [Console]::Error.WriteLine("error: the unit called ``$unloaded``, which the recording did not load: recording it would write a function that is missing from the harness into cases.jsonl as behavior of $name.")
+                [Console]::Error.WriteLine("  Load the file that defines ``$unloaded`` for this run (bridge a unit that contains both files) and record again.")
+                exit 1
+            }
             $line = [ordered]@{ fn = & $codec.String $name; args = & $codec.Json $arguments }
             foreach ($k in $got.Keys) { $line[$k] = $got[$k] }
             $writer.WriteLine((RustAnythingFields $line))

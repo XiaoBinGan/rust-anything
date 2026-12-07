@@ -14,9 +14,15 @@ rust-anything diff <crate> --json
 `diff` `cases.jsonl` ni build qilingan Rust moduliga qarshi, uni asl nusxa chaqiruvchilari chaqirgandek chaqirib, qayta ijro etadi va nomuvofiqliklarni ro'yxatlaydi. Nomuvofiqlik xatti-harakatdagi farqdir: portni tuzating, hech qachon yozuvni emas.
 
 ```
-198/200 cases match
+comparison: exact
+199/200 cases match
+1 distinct difference in 1 case:
+     1  5c1f3a90  fuzzyScore: return $ (value)
 - fuzzyScore("b😀", "a😀b😀c"): expected {"ok":1997}, got {"ok":1998}
+  at return $ (value): expected 1997, got 1998
 ```
+
+`comparison:` qatori birinchi keladi va natijalar qanchalik qat'iy solishtirilganini aytadi. Har bir distinct difference bir joyda birinchi farq qiladigan muvaffaqiyatsiz holatlarni guruhlaydi, nechta holatni qamrashini va qisqa id'ni ko'rsatadi, shuning uchun bitta tuzatish ko'pincha ko'p holatni hal qiladi; nomuvofiqlik ostidagi `at` qatori natijaning qayerida birinchi farq qilishini aytadi.
 
 ## Ma'lum farqlar
 
@@ -31,7 +37,7 @@ Ba'zan port ataylab farq qilishi kerak: foydalanuvchi u asl nusxadagi xatoni tuz
 
 ## Eskirgan yozuvlar
 
-`record` asl birlik fayllarining barmoq izini `recorded-from.json` ga saqlaydi. Asl nusxa keyinroq o'zgarsa, asl nusxa avval nima qilganiga qarshi o'tib ketish o'rniga, siz qayta yozib olmaguningizcha `diff` ogohlantiradi va `gate` muvaffaqiyatsiz bo'ladi. Agar `gate` yozuv eskirganini aytsa, port qilishni davom ettirishdan oldin qayta yozib oling.
+`record` asl birlik fayllarining barmoq izini `recorded-from.json` ga saqlaydi. Asl nusxa keyinroq o'zgarsa, asl nusxa avval nima qilganiga qarshi o'tib ketish o'rniga, siz qayta yozib olmaguningizcha `diff` eskirgan yozuv haqida xabar beradi va 1 kodi bilan tugaydi (barcha holatlar mos kelsa ham), va `gate` muvaffaqiyatsiz bo'ladi. Agar `gate` yozuv eskirganini aytsa, port qilishni davom ettirishdan oldin qayta yozib oling.
 
 ## Port to'xtab qolganda
 

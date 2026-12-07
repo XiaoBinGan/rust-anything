@@ -1371,6 +1371,34 @@ fn one_off(name: &str, files: &[(&str, &str)]) -> PathBuf {
     repo
 }
 
+#[test]
+fn app_replay_and_drift_on_an_unrecorded_folder_name_it_and_the_command() {
+    let repo = one_off("unrecorded", &[]);
+    let hint = format!(
+        "run `rust-anything app record {} -- <command>` first",
+        app::cli_path(&repo)
+    );
+    let replay = app::replay(&ReplayOptions {
+        repo: &repo,
+        build: None,
+        timeout_secs: None,
+        port: None,
+        case: None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(replay.ends_with(&hint), "{replay}");
+    let drift = drift::drift(&DriftOptions {
+        repo: &repo,
+        build: None,
+        timeout_secs: None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(drift.ends_with(&hint), "{drift}");
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
 /// Plants one difference at a time in a build of a small original and checks that `app replay`
 /// fails on each: the newline and wildcard leniencies, an extra file, and a case edited,
 /// skipped or removed after it was recorded.

@@ -455,6 +455,11 @@ pub fn go(opts: &Options) -> Result<Outcome> {
                 crate::from_tests::publish_test_inputs(&crate_dir, &c.inputs)?;
                 captured_calls = c.per_function.values().sum();
                 say(&mut steps, captured_line(captured_calls));
+                if captured_calls == 0
+                    && let Some(why) = compiled_from(&report, &pick.file)
+                {
+                    say(&mut steps, why);
+                }
                 if let Some(notice) = c.capped_notice() {
                     say(&mut steps, notice);
                 }
@@ -479,7 +484,13 @@ pub fn go(opts: &Options) -> Result<Outcome> {
             resolve_from: None,
             node_args: &[],
             sandbox: false,
-        })?;
+        })
+        .map_err(
+            |e| match record_from_compiled(&report, &pick.file, &crate_dir, &e) {
+                Some(hint) => e.context(hint),
+                None => e,
+            },
+        )?;
         facts = RecordingFacts {
             cases: recorded.cases,
             generated: Some(recorded.cases.saturating_sub(captured_calls)),
@@ -735,6 +746,7 @@ pub fn slower_advice(pick: &Pick, speedup: f64) -> String {
         || "its caller".to_string(),
         |(n, at)| format!("`{n}` ({at})"),
     );
+    let name = pick.caller.as_ref().map_or("<name>", |(n, _)| n.as_str());
     let lost = times(speedup);
     match &pick.batch {
         Some(spec) => {
@@ -751,7 +763,7 @@ pub fn slower_advice(pick: &Pick, speedup: f64) -> String {
         None => format!(
             "Every case matches, but the port is {lost} than the original as {caller} calls it: \
              each call into Rust costs more than its work. It stays off. Port {caller} with it \
-             (`rust-anything go --function <name>`), or keep it in the original."
+             (run the same `rust-anything go` with `--function {name}`), or keep it in the original."
         ),
     }
 }
@@ -851,16 +863,12 @@ fn check(crate_dir: &Path, steps: &mut Vec<String>) -> Result<CheckResult> {
         return Ok(CheckResult {
             cases: diff.total,
             matched: diff.passed - diff.accepted.min(diff.passed),
-            problems: vec![format!(
-                "{} of {} cases are accepted as known differences ({}{batch_note}), not matches: \
-                 `go` does not switch a unit on over them. Make the port match, or read the \
-                 entries and run `rust-anything gate` with `--accept-known-diffs {}` and \
-                 `enable` yourself. Do not create or edit {}.",
+            problems: vec![known_diffs_stop(
                 diff.accepted,
                 diff.total,
-                crate::recording::KNOWN_DIFFS,
+                &batch_note,
                 diff.accepted.max(batch_known),
-                crate::recording::KNOWN_DIFFS
+                crate_dir,
             )],
             failed_stage: Some(Stage::Mismatch),
             next: None,
@@ -884,6 +892,67 @@ fn check(crate_dir: &Path, steps: &mut Vec<String>) -> Result<CheckResult> {
         next: None,
         stop: false,
     })
+}
+
+/// Why no call was captured when the workload runs a script compiled from the picked file: the
+/// capture is added to the source, which that run never loads.
+fn compiled_from(report: &crate::profile::Report, file: &str) -> Option<String> {
+    let scripts: Vec<&str> = report
+        .source_maps
+        .iter()
+        .filter(|m| m.sources.iter().any(|s| s == file))
+        .map(|m| m.script.as_str())
+        .collect();
+    (!scripts.is_empty()).then(|| {
+        format!(
+            "the workload runs `{}`, compiled from `{file}`, and calls are captured in `{file}` \
+             itself, so none were seen: to record real calls, run the workload from the source \
+             (for example through `npx tsx`)",
+            scripts.join("`, `")
+        )
+    })
+}
+
+/// What to run when Node could not load the picked TypeScript source (a CommonJS package with
+/// `export` in its `.ts` files) while the workload ran a script compiled from it: record that
+/// script, as the workload runs it.
+fn record_from_compiled(
+    report: &crate::profile::Report,
+    file: &str,
+    crate_dir: &Path,
+    error: &anyhow::Error,
+) -> Option<String> {
+    let text = format!("{error:#}");
+    if !(text.contains("Failed to load the ES module")
+        || text.contains("Unexpected token 'export'")
+        || text.contains("Cannot use import statement outside a module"))
+    {
+        return None;
+    }
+    let scripts: Vec<&str> = report
+        .source_maps
+        .iter()
+        .filter(|m| m.sources.iter().any(|s| s == file))
+        .map(|m| m.script.as_str())
+        .collect();
+    let [script] = scripts.as_slice() else {
+        return None;
+    };
+    Some(format!(
+        "Node could not load `{file}` as it is: the workload runs `{script}`, compiled from it. \
+         Record from that script, then run `go` again (it keeps the recording): `rust-anything \
+         record {} --module {}`",
+        crate::app::cli_path(crate_dir),
+        crate::app::cli_path(report_root_join(crate_dir, script))
+    ))
+}
+
+/// `script` (from the repository root) as a path: the crate is `<root>/rust/<name>`.
+fn report_root_join(crate_dir: &Path, script: &str) -> PathBuf {
+    crate_dir
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| PathBuf::from(script), |root| root.join(script))
 }
 
 fn captured_line(calls: usize) -> String {
@@ -931,11 +1000,40 @@ fn recording_facts(crate_dir: &Path) -> RecordingFacts {
     }
 }
 
+/// The stop message for a diff that leaned on `known-diffs.jsonl`, with the commands to run.
+fn known_diffs_stop(
+    accepted: usize,
+    total: usize,
+    batch_note: &str,
+    accept: usize,
+    crate_dir: &Path,
+) -> String {
+    let (are, a_known) = if accepted == 1 {
+        ("is", "a known difference")
+    } else {
+        ("are", "known differences")
+    };
+    let krate = crate::app::cli_path(crate_dir);
+    format!(
+        "{accepted} of {total} cases {are} accepted as {a_known} ({}{batch_note}), not matches: \
+         `go` does not switch a unit on over them. Make the port match, or read the entries and \
+         run `rust-anything gate {krate} --accept-known-diffs {accept}` and \
+         `rust-anything enable {krate}` yourself. Do not create or edit {}.",
+        crate::recording::KNOWN_DIFFS,
+        crate::recording::KNOWN_DIFFS
+    )
+}
+
 /// The diff's own line: accepted cases are counted apart from the cases that match.
 fn diff_line(diff: &crate::harness::DiffOutcome) -> String {
     if diff.accepted > 0 {
+        let known = if diff.accepted == 1 {
+            "a known difference"
+        } else {
+            "known differences"
+        };
         format!(
-            "diff: {}/{} cases match exactly, {} accepted as known differences ({})",
+            "diff: {}/{} cases match exactly, {} accepted as {known} ({})",
             diff.passed - diff.accepted.min(diff.passed),
             diff.total,
             diff.accepted,
@@ -1258,7 +1356,56 @@ mod tests {
             compiled: Vec::new(),
             child_pct: 0.0,
             child_processes: Vec::new(),
+            source_maps: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_source_node_cannot_load_is_recorded_from_the_script_the_workload_ran() {
+        let mut r = report(Vec::new());
+        r.source_maps = vec![crate::profile::ScriptMap {
+            script: "dist/score.js".into(),
+            sources: vec!["src/score.ts".into()],
+            ..Default::default()
+        }];
+        let crate_dir = Path::new("/repo/rust/score-all-rs");
+        let failed = anyhow::anyhow!(
+            "node failed (exit status: 1):\nWarning: Failed to load the ES module: /repo/src/score.ts"
+        );
+        let hint = record_from_compiled(&r, "src/score.ts", crate_dir, &failed).unwrap();
+        assert!(
+            hint.ends_with(
+                "`rust-anything record /repo/rust/score-all-rs --module /repo/dist/score.js`"
+            ),
+            "{hint}"
+        );
+        let other = anyhow::anyhow!("node failed: TypeError: x is not a function");
+        assert_eq!(
+            record_from_compiled(&r, "src/score.ts", crate_dir, &other),
+            None
+        );
+        assert_eq!(
+            record_from_compiled(&report(Vec::new()), "src/score.ts", crate_dir, &failed),
+            None,
+            "no compiled script: nothing to suggest"
+        );
+    }
+
+    #[test]
+    fn a_workload_that_runs_compiled_code_says_why_it_captured_nothing() {
+        let mut r = report(Vec::new());
+        assert_eq!(compiled_from(&r, "src/score.ts"), None);
+        r.source_maps = vec![crate::profile::ScriptMap {
+            script: "dist/score.js".into(),
+            sources: vec!["src/score.ts".into()],
+            ..Default::default()
+        }];
+        let why = compiled_from(&r, "src/score.ts").unwrap();
+        assert!(
+            why.starts_with("the workload runs `dist/score.js`, compiled from `src/score.ts`"),
+            "{why}"
+        );
+        assert_eq!(compiled_from(&r, "src/other.ts"), None);
     }
 
     #[test]
@@ -1465,8 +1612,18 @@ mod tests {
         let r = report(vec![hot("dedupe", 85.0, true, &["names"], None)]);
         let plain = slower_advice(&pick(&r, None).unwrap(), 0.5);
         assert!(
-            plain.contains("2.0x slower") && plain.contains("--function"),
+            plain.contains("2.0x slower")
+                && plain.contains("`rust-anything go` with `--function main`")
+                && !plain.contains("<name>"),
             "{plain}"
+        );
+        // Without a known caller the placeholder stays, and the workload is still not dropped.
+        let mut lone = pick(&r, None).unwrap();
+        lone.caller = None;
+        let lone = slower_advice(&lone, 0.5);
+        assert!(
+            lone.contains("`rust-anything go` with `--function <name>`"),
+            "{lone}"
         );
         assert_eq!(times(31.42), "31.4x faster");
         // Near parity, on both sides: `1.0x` would read as "no change".
@@ -1550,8 +1707,36 @@ mod tests {
             diff_line(&diff),
             "diff: 5/13 cases match exactly, 8 accepted as known differences (known-diffs.jsonl)"
         );
+        diff.accepted = 1;
+        assert_eq!(
+            diff_line(&diff),
+            "diff: 12/13 cases match exactly, 1 accepted as a known difference (known-diffs.jsonl)"
+        );
         diff.accepted = 0;
         assert_eq!(diff_line(&diff), "diff: 13/13 cases match");
+    }
+
+    #[test]
+    fn the_known_difference_stop_names_the_crate_and_the_singular() {
+        let dir = Path::new("rust/score-rs");
+        let one = known_diffs_stop(1, 225, "", 1, dir);
+        assert!(
+            one.starts_with("1 of 225 cases is accepted as a known difference ("),
+            "{one}"
+        );
+        assert!(
+            one.contains("`rust-anything gate rust/score-rs --accept-known-diffs 1`"),
+            "{one}"
+        );
+        assert!(
+            one.contains("`rust-anything enable rust/score-rs` yourself"),
+            "{one}"
+        );
+        let two = known_diffs_stop(2, 225, "", 2, dir);
+        assert!(
+            two.starts_with("2 of 225 cases are accepted as known differences ("),
+            "{two}"
+        );
     }
 
     #[test]

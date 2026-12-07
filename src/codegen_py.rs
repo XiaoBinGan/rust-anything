@@ -63,7 +63,11 @@ pub fn rust_literal(default: &str) -> Option<String> {
         return Some(digits);
     }
     if (digits.contains('.') || digits.contains('e')) && digits.parse::<f64>().is_ok() {
-        return Some(if digits.contains('.') {
+        return Some(if digits.starts_with('.') {
+            format!("0{digits}")
+        } else if let Some(fraction) = digits.strip_prefix("-.") {
+            format!("-0.{fraction}")
+        } else if digits.contains('.') {
             digits
         } else {
             format!("{digits}_f64")
@@ -327,12 +331,28 @@ fn py_ret(f: &PortFn) -> String {
     }
 }
 
-/// How the `#[pyfunction]` hands back the `_inner` result.
-fn py_out(f: &PortFn) -> &'static str {
+/// How the `#[pyfunction]` hands back the `_inner` result. The error constructor is a path, so a
+/// parameter called `error` cannot stand in for it.
+fn py_out(f: &PortFn, token: &str) -> String {
     match wire(&f.ret) {
-        Wire::Json => ".map_err(error).and_then(|v| crate::pyconv::ToPy::into_py(v, py))",
-        _ => ".map_err(error)",
+        Wire::Json => {
+            format!(".map_err(crate::error).and_then(|v| crate::pyconv::ToPy::into_py(v, {token}))")
+        }
+        _ => ".map_err(crate::error)".into(),
     }
+}
+
+/// A name the binding gives itself — the Python token, the receiver of a method — grown past the
+/// function's own parameters: a parameter called `py` used to repeat `Python<'_>` and one called
+/// `inner` the receiver, so the crate did not compile. Asking the function's parameter list keeps
+/// the two in step; a list of reserved names would not. The name of an argument is PyO3's, from
+/// `signature`, so only the binding's own locals move (review of #1795).
+fn local(f: &PortFn, want: &str) -> String {
+    let mut name = want.to_string();
+    while f.params.iter().any(|(n, _)| n == &name) {
+        name.push('_');
+    }
+    name
 }
 
 /// A port's `Err("KeyError: missing")` raises that built-in exception type with the message, and
@@ -471,7 +491,7 @@ def make(rebuild):
     let text = text.to_string();
     match kind {
         "TypeError" => e::PyTypeError::new_err(text),
-        "KeyError" => e::PyKeyError::new_err(text),
+        "KeyError" => key_error(text),
         "IndexError" => e::PyIndexError::new_err(text),
         "OverflowError" => e::PyOverflowError::new_err(text),
         "ZeroDivisionError" => e::PyZeroDivisionError::new_err(text),
@@ -483,6 +503,50 @@ def make(rebuild):
         "UnicodeError" => e::PyUnicodeError::new_err(text),
         "ValueError" => e::PyValueError::new_err(text),
         _ => named_error(kind, &text).unwrap_or_else(|| e::PyValueError::new_err(message)),
+    }
+}
+
+fn key_error(text: String) -> PyErr {
+    if text.is_empty() {
+        return pyo3::exceptions::PyKeyError::new_err(());
+    }
+    let key = Python::attach(|py| {
+        let literal = py
+            .import("ast")
+            .ok()?
+            .call_method1("literal_eval", (&text,))
+            .ok()
+            .filter(|key| {
+                key.repr()
+                    .and_then(|r| r.extract::<String>())
+                    .is_ok_and(|r| r == text)
+            });
+        if let Some(key) = literal {
+            return Some(key.unbind());
+        }
+        static PRINTED: pyo3::sync::PyOnceLock<Option<Py<PyAny>>> = pyo3::sync::PyOnceLock::new();
+        let printed = PRINTED.get_or_init(py, || {
+            let globals = pyo3::types::PyDict::new(py);
+            py.run(
+                cr"
+class KeyText(str):
+    __slots__ = ()
+    def __repr__(self):
+        return str.__str__(self)
+    def __reduce__(self):
+        return (str, (str.__str__(self),))
+",
+                Some(&globals),
+                None,
+            )
+            .ok()?;
+            Some(globals.get_item("KeyText").ok()??.unbind())
+        });
+        Some(printed.as_ref()?.bind(py).call1((&text,)).ok()?.unbind())
+    });
+    match key {
+        Some(key) => pyo3::exceptions::PyKeyError::new_err((key,)),
+        None => pyo3::exceptions::PyKeyError::new_err(text),
     }
 }
 
@@ -500,15 +564,15 @@ fn unpickled_error(py: Python<'_>, kind: &str, text: &str) -> Py<PyAny> {
 
 /// A Rust value as a Python object, for the result and the arguments handed back: directly when
 /// `pyconv` covers the type, else through a `serde_json::Value`.
-fn to_py_expr(ty: &str, x: &str) -> String {
+fn to_py_expr(ty: &str, x: &str, token: &str) -> String {
     if ty.trim() == "()" {
-        return "Ok(py.None())".into();
+        return format!("Ok({token}.None())");
     }
     if wire(ty) != Wire::Json || direct(ty) {
-        format!("crate::pyconv::ToPy::into_py({x}, py).map_err(|e| e.to_string())")
+        format!("crate::pyconv::ToPy::into_py({x}, {token}).map_err(|e| e.to_string())")
     } else {
         format!(
-            "serde_json::to_value(&{x}).map_err(|e| e.to_string()).and_then(|v| crate::pyconv::into_py(py, v).map_err(|e| e.to_string()))"
+            "serde_json::to_value(&{x}).map_err(|e| e.to_string()).and_then(|v| crate::pyconv::into_py({token}, v).map_err(|e| e.to_string()))"
         )
     }
 }
@@ -532,6 +596,7 @@ fn effects_binding(m: &Manifest, f: &PortFn) -> String {
         .iter()
         .map(|(n, t)| format!("{n}: {}", binding_type(t)))
         .collect();
+    let token = local(&view, "py");
     let inner = format!("{}_inner", f.rust_name.trim_start_matches("r#"));
     let mut body = String::new();
     for (n, t, mutable) in &visible {
@@ -560,18 +625,18 @@ fn effects_binding(m: &Manifest, f: &PortFn) -> String {
     let ret = f.ret.trim();
     let _ = writeln!(
         body,
-        "    let (ret, failure): (Py<PyAny>, Option<String>) = match {call} {{\n        Ok({}) => ({}, None),\n        Err(e) => (py.None(), Some(e)),\n    }};",
+        "    let (ret, failure): (Py<PyAny>, Option<String>) = match {call} {{\n        Ok({}) => ({}, None),\n        Err(e) => ({token}.None(), Some(e)),\n    }};",
         if ret == "()" { "_" } else { "out" },
         if ret == "()" {
-            "py.None()".to_string()
+            format!("{token}.None()")
         } else {
-            format!("{}?", to_py_expr(ret, "out"))
+            format!("{}?", to_py_expr(ret, "out", &token))
         }
     );
     let after: Vec<String> = visible
         .iter()
         .filter(|(_, _, mutable)| *mutable)
-        .map(|(n, t, _)| format!("{}?", to_py_expr(t, n)))
+        .map(|(n, t, _)| format!("{}?", to_py_expr(t, n, &token)))
         .collect();
     let _ = writeln!(
         body,
@@ -580,16 +645,16 @@ fn effects_binding(m: &Manifest, f: &PortFn) -> String {
     );
     let printed = if f.prints() { "&stdout" } else { "\"\"" };
     body.push_str(&format!(
-        "    let exception: Py<PyAny> = match failure {{\n        Some(e) => error(e).into_value(py).into_any(),\n        None => py.None(),\n    }};\n    \
-         let items = [\n        ret,\n        pyo3::types::PyList::new(py, after).map_err(|e| e.to_string())?.into_any().unbind(),\n        \
-         pyo3::types::PyString::new(py, {printed}).into_any().unbind(),\n        exception,\n    ];\n    \
-         pyo3::types::PyTuple::new(py, items).map(|t| t.into_any().unbind()).map_err(|e| e.to_string())\n"
+        "    let exception: Py<PyAny> = match failure {{\n        Some(e) => crate::error(e).into_value({token}).into_any(),\n        None => {token}.None(),\n    }};\n    \
+         let items = [\n        ret,\n        pyo3::types::PyList::new({token}, after).map_err(|e| e.to_string())?.into_any().unbind(),\n        \
+         pyo3::types::PyString::new({token}, {printed}).into_any().unbind(),\n        exception,\n    ];\n    \
+         pyo3::types::PyTuple::new({token}, items).map(|t| t.into_any().unbind()).map_err(|e| e.to_string())\n"
     ));
     let names: Vec<&str> = view.params.iter().map(|(n, _)| n.as_str()).collect();
     format!(
-        "\nfn {inner}(py: Python<'_>, {}) -> Result<Py<PyAny>, String> {{\n{body}}}\n\n\
+        "\nfn {inner}({token}: Python<'_>, {}) -> Result<Py<PyAny>, String> {{\n{body}}}\n\n\
          /// `{js}`.\n#[pyfunction]\n#[pyo3(name = \"{js}\", signature = ({sig}))]\n\
-         fn {name}_py(py: Python<'_>, {}) -> PyResult<Py<PyAny>> {{\n    {inner}(py, {}).map_err(error)\n}}\n",
+         fn {name}_py({token}: Python<'_>, {}) -> PyResult<Py<PyAny>> {{\n    {inner}({token}, {}).map_err(crate::error)\n}}\n",
         params.join(", "),
         py_params(m, &view, params_of(m, &view, None)).join(", "),
         names.join(", "),
@@ -655,7 +720,7 @@ fn original_packages(m: &Manifest) -> Vec<String> {
     packages.into_iter().collect()
 }
 
-pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
+pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> Result<String, String> {
     let mut out = format!(
         "//! Python bindings for `{}`: generated from the signatures in `port.rs` by rust-anything.\n\
          //! Regenerate with `rust-anything refresh` after changing them.\n\n\
@@ -722,9 +787,9 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
             signature(f, params_of(m, f, None))
         );
         let py_param = if wire(&f.ret) == Wire::Json {
-            "py: Python<'_>, "
+            format!("{}: Python<'_>, ", local(f, "py"))
         } else {
-            ""
+            String::new()
         };
         let _ = writeln!(
             out,
@@ -732,7 +797,12 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
             py_params(m, f, params_of(m, f, None)).join(", "),
             py_ret(f)
         );
-        let _ = writeln!(out, "    {inner}({}){}\n}}", args.join(", "), py_out(f));
+        let _ = writeln!(
+            out,
+            "    {inner}({}){}\n}}",
+            args.join(", "),
+            py_out(f, &local(f, "py"))
+        );
         registrations.push(format!(
             "    m.add_function(wrap_pyfunction!(crate::{}, m)?)?;",
             wrapper
@@ -764,10 +834,11 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
             indent(&body(&c.constructor, &format!("port::{name}::new"), true))
         );
         for (method, mutable) in &c.methods {
+            let receiver_name = local(method, "inner");
             let receiver = if *mutable {
-                format!("inner: &mut port::{name}")
+                format!("{receiver_name}: &mut port::{name}")
             } else {
-                format!("inner: &port::{name}")
+                format!("{receiver_name}: &port::{name}")
             };
             let params: Vec<String> = std::iter::once(receiver)
                 .chain(
@@ -783,7 +854,11 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
                 "\n    fn {method_base}_inner({}) -> Result<{}, String> {{\n{}    }}",
                 params.join(", "),
                 ret(method),
-                indent(&body(method, &format!("inner.{}", method.rust_name), false))
+                indent(&body(
+                    method,
+                    &format!("{receiver_name}.{}", method.rust_name),
+                    false
+                ))
             );
         }
         out.push_str("}\n\n");
@@ -791,7 +866,7 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
         let _ = writeln!(
             out,
             "    #[new]\n    #[pyo3(signature = ({}))]\n    fn new({}) -> PyResult<Self> {{\n        \
-             Self::new_ctor({}).map(|inner| Self {{ inner }}).map_err(error)\n    }}",
+             Self::new_ctor({}).map(|inner| Self {{ inner }}).map_err(crate::error)\n    }}",
             signature(&c.constructor, params_of(m, &c.constructor, Some(js))),
             py_params(m, &c.constructor, params_of(m, &c.constructor, Some(js))).join(", "),
             ctor_args.join(", ")
@@ -812,7 +887,8 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
                 .chain(method.params.iter().map(|(n, _)| n.as_str()))
                 .collect::<Vec<_>>();
             let sig = if wire(&method.ret) == Wire::Json {
-                sig.replacen("self", "self, py: Python<'_>", 1)
+                let token = local(method, "py");
+                sig.replacen("self", &format!("self, {token}: Python<'_>"), 1)
             } else {
                 sig
             };
@@ -826,23 +902,17 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
                 signature(method, params_of(m, method, Some(js))),
                 py_ret(method),
                 args.join(", "),
-                py_out(method)
+                py_out(method, &local(method, "py"))
             );
         }
         out.push_str("}\n");
         registrations.push(format!("    m.add_class::<crate::{name}>()?;"));
     }
     if !m.batches.is_empty() {
-        match crate::codegen_batch::py_rs(m, api) {
-            Ok((code, classes)) => {
-                out.push_str(&code);
-                for c in classes {
-                    registrations.push(format!("    m.add_class::<crate::{c}>()?;"));
-                }
-            }
-            Err(e) => {
-                let _ = writeln!(out, "\ncompile_error!({e:?});");
-            }
+        let (code, classes) = crate::codegen_batch::py_rs(m, api)?;
+        out.push_str(&code);
+        for c in classes {
+            registrations.push(format!("    m.add_class::<crate::{c}>()?;"));
         }
     }
     let _ = writeln!(
@@ -850,7 +920,7 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
         "\n#[cfg(feature = \"python-module\")]\n#[pymodule]\n#[pyo3(name = \"_native\")]\nfn native_module(m: &Bound<'_, PyModule>) -> PyResult<()> {{\n{}\n    Ok(())\n}}",
         registrations.join("\n")
     );
-    out
+    Ok(out)
 }
 
 /// Passes keyword arguments named as in the original (`maxLen=5`) under the binding's
@@ -2072,7 +2142,7 @@ mod tests {
             utf16: false,
             js: false,
         };
-        let lib = lib_rs(&verdict_manifest(), &api, &modules);
+        let lib = lib_rs(&verdict_manifest(), &api, &modules).unwrap();
         assert!(
             lib.contains("#[cfg(feature = \"python-module\")]\n#[pymodule]"),
             "{lib}"
@@ -2086,6 +2156,8 @@ mod tests {
         assert_eq!(rust_literal("8").as_deref(), Some("8"));
         assert_eq!(rust_literal("1_000").as_deref(), Some("1000"));
         assert_eq!(rust_literal("0.5").as_deref(), Some("0.5"));
+        assert_eq!(rust_literal(".5").as_deref(), Some("0.5"));
+        assert_eq!(rust_literal("-.5").as_deref(), Some("-0.5"));
         assert_eq!(rust_literal("True").as_deref(), Some("true"));
         assert_eq!(rust_literal("None"), None);
         assert_eq!(rust_literal("[]"), None);
@@ -2144,6 +2216,138 @@ mod tests {
             },
         ];
         assert_eq!(signature(&f, &source), "r#type, r#ref=None");
+    }
+
+    #[test]
+    fn the_bindings_own_names_give_way_to_the_parameters() {
+        // `def render(py: dict, error: str) -> dict` took the Python token's name and the error
+        // constructor's: `fn render_py(py: Python<'_>, py: Bound<'_, PyAny>)` binds `py` twice and
+        // `map_err(error)` hands `map_err` a `String`, so the crate did not compile. The binding's
+        // own names grow until the function's parameters leave them free, and the constructor is
+        // reached as a path.
+        let function = PortFn {
+            js_name: "render".into(),
+            rust_name: "render".into(),
+            params: vec![
+                ("py".into(), "serde_json::Value".into()),
+                ("error".into(), "String".into()),
+            ],
+            ret: "serde_json::Value".into(),
+            fallible: true,
+            is_async: false,
+        };
+        assert_eq!(local(&function, "py"), "py_");
+        assert_eq!(local(&function, "inner"), "inner");
+        // A parameter that takes the grown name pushes the binding on again.
+        let taken = PortFn {
+            params: vec![("py".into(), "i64".into()), ("py_".into(), "i64".into())],
+            ..function.clone()
+        };
+        assert_eq!(local(&taken, "py"), "py__");
+        let modules = Modules {
+            utf16: false,
+            js: false,
+        };
+        let mut m = verdict_manifest();
+        m.exports = vec![ExportedFn {
+            name: "render".into(),
+            file: "cc.py".into(),
+            line: 1,
+            params: vec![
+                Param {
+                    name: "py".into(),
+                    ts_type: "Record<string, number>".into(),
+                    ..Default::default()
+                },
+                Param {
+                    name: "error".into(),
+                    ts_type: "string".into(),
+                    ..Default::default()
+                },
+            ],
+            returns: "Record<string, number>".into(),
+            ..Default::default()
+        }];
+        let lib = lib_rs(
+            &m,
+            &PortApi {
+                functions: vec![function],
+                ..Default::default()
+            },
+            &modules,
+        )
+        .unwrap();
+        assert!(
+            lib.contains(
+                "fn render_py(py_: Python<'_>, py: Bound<'_, PyAny>, #[pyo3(from_py_with = crate::py_str::one_error)] error: String) -> PyResult<Py<PyAny>>"
+            ),
+            "{lib}"
+        );
+        assert!(
+            lib.contains(
+                "    render_inner(py, error).map_err(crate::error).and_then(|v| crate::pyconv::ToPy::into_py(v, py_))"
+            ),
+            "{lib}"
+        );
+        // A method's receiver is the same name, and `def wrap(self, inner: int)` took it.
+        let method = PortFn {
+            js_name: "wrap".into(),
+            rust_name: "wrap".into(),
+            params: vec![("inner".into(), "i64".into())],
+            ret: "i64".into(),
+            fallible: true,
+            is_async: false,
+        };
+        let mut m = verdict_manifest();
+        m.exports = Vec::new();
+        m.classes = vec![ExportedClass {
+            name: "Node".into(),
+            file: "shapes.py".into(),
+            line: 1,
+            constructor: Vec::new(),
+            methods: vec![ExportedFn {
+                name: "wrap".into(),
+                file: "shapes.py".into(),
+                line: 5,
+                params: vec![Param {
+                    name: "inner".into(),
+                    ts_type: "int".into(),
+                    ..Default::default()
+                }],
+                returns: "int".into(),
+                ..Default::default()
+            }],
+            blocker: None,
+        }];
+        let lib = lib_rs(
+            &m,
+            &PortApi {
+                classes: vec![PortClass {
+                    js_name: "Node".into(),
+                    rust_name: "Node".into(),
+                    constructor: PortFn {
+                        js_name: "constructor".into(),
+                        rust_name: "new".into(),
+                        params: Vec::new(),
+                        ret: "Self".into(),
+                        fallible: true,
+                        is_async: false,
+                    },
+                    methods: vec![(method, false)],
+                }],
+                ..Default::default()
+            },
+            &modules,
+        )
+        .unwrap();
+        assert!(
+            lib.contains("fn wrap_inner(inner_: &port::Node, inner: i64)"),
+            "{lib}"
+        );
+        assert!(
+            lib.contains("Self::wrap_inner(&self.inner, inner).map_err(crate::error)"),
+            "{lib}"
+        );
     }
 
     #[test]
@@ -2524,7 +2728,7 @@ print('ok')
             utf16: false,
             js: false,
         };
-        let lib = lib_rs(&verdict_manifest(), &api, &modules);
+        let lib = lib_rs(&verdict_manifest(), &api, &modules).unwrap();
         assert!(
             lib.contains("m.add_function(wrap_pyfunction!(crate::verdict_py, m)?)?;"),
             "{lib}"
@@ -2597,7 +2801,7 @@ print('ok')
             utf16: false,
             js: false,
         };
-        let lib = lib_rs(&verdict_manifest(), &api, &modules);
+        let lib = lib_rs(&verdict_manifest(), &api, &modules).unwrap();
         let mut names: Vec<&str> = lib
             .lines()
             .filter_map(|l| l.strip_prefix("fn ").or_else(|| l.strip_prefix("pub mod ")))
@@ -2672,7 +2876,7 @@ print('ok')
             utf16: false,
             js: false,
         };
-        let lib = lib_rs(&verdict_manifest(), &api, &modules);
+        let lib = lib_rs(&verdict_manifest(), &api, &modules).unwrap();
         assert!(
             lib.contains("#![allow(clippy::too_many_arguments)]"),
             "{lib}"
@@ -2707,7 +2911,7 @@ print('ok')
             utf16: false,
             js: false,
         };
-        let lib = lib_rs(&manifest, &api, &modules);
+        let lib = lib_rs(&manifest, &api, &modules).unwrap();
         assert!(
             lib.contains("#[pyo3(name = \"verdict\", signature = (readings, thresholds=None))]"),
             "{lib}"
@@ -2768,7 +2972,7 @@ print('ok')
             utf16: false,
             js: false,
         };
-        let lib = lib_rs(&manifest, &api, &modules);
+        let lib = lib_rs(&manifest, &api, &modules).unwrap();
         assert!(
             lib.contains("fn crc_inner(data: Bound<'_, PyAny>) -> Result<Vec<u8>, String>"),
             "{lib}"
@@ -2822,7 +3026,7 @@ print('ok')
             utf16: false,
             js: false,
         };
-        let lib = lib_rs(&manifest, &api, &modules);
+        let lib = lib_rs(&manifest, &api, &modules).unwrap();
         for expected in [
             "#[pyo3(from_py_with = crate::py_str::one_a)] a: String",
             "#[pyo3(from_py_with = crate::py_str::list_tags)] tags: Vec<String>",

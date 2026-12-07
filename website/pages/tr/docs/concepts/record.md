@@ -35,13 +35,13 @@ JSON `undefined`, NaN, Infinity, -0 veya tek başına surrogate'leri ifade edeme
 
 Bir fonksiyonun sözleşmesi dışındaki C girdileri orijinali çökertebilir. C sürücüsü her vakayı fork edilmiş bir alt süreçte çalıştırır ve `crash: SIGSEGV` kaydeder; C'nin davranışı tanımsız olduğundan `diff` orada portun her davranışını kabul eder.
 
-## İki çalıştırma ve farklı olanlar
+## Durum başına bir çalıştırma
 
-`record` orijinali iki kez çalıştırır ve çalıştırmalar arasında farklı olanları ayıklar: değişen değerler (zamanlar, id'ler) joker olur; başka bir sırayla gelen aynı satırlar (hash map'ler, eşzamanlılık) herhangi bir sırada karşılaştırılır; farklı sayıda satır `...` olur ve her şeyle eşleşir. `record` her türü listeler. Her birine bakın, çünkü hash sırası veya eşzamanlılık farkı tam olarak bir portta gerçekten değişebilecek şeydir.
+`record` orijinali her durum için bir kez çalıştırır ve aldığı değeri kaydeder. Her çalıştırmada değişen bir sonuç (saat, rastgele sayılar) olduğu gibi kaydedilir ve hiçbir port onunla eşleşemez: `record --pin-clock` ile kaydedin (napi bridge ile TS/JS ve Python); bu, record, diff ve gate sırasında zamanı ve rastgele sayıları sabitler. Ya da zamanı ve seed'i parametre olarak verin. Her durumu iki kez çalıştırıp farklı olanı wildcard'a çevirmek, bütün bir uygulama için `app record`'un işidir: bkz. [Kaydet ve yeniden oynat](/docs/whole-apps/record-replay).
 
 ## Kayıt orijinalini hatırlar
 
-`record`, birimin dosyalarının bir parmak izini kaydeder (`recorded-from.json`). Orijinal daha sonra değişirse, orijinalin eskiden yaptığına karşı geçmek yerine, siz yeniden kaydedene kadar `diff` uyarır ve `gate` başarısız olur. Bkz. [Diff](/docs/concepts/diff#stale-recordings).
+`record`, birimin dosyalarının bir parmak izini kaydeder (`recorded-from.json`). Orijinal daha sonra değişirse, orijinalin eskiden yaptığına karşı geçmek yerine, siz yeniden kaydedene kadar `diff` eskimiş kaydı bildirip 1 koduyla çıkar (tüm durumlar eşleşse bile) ve `gate` başarısız olur. Bkz. [Diff](/docs/concepts/diff#stale-recordings).
 
 ## TypeScript'e özgü ayrıntılar
 

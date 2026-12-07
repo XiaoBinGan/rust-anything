@@ -25,7 +25,7 @@ pub struct Check {
 }
 
 /// Recovery guidance when an outside tool failed to start (structured `SpawnError`).
-fn spawn_fix(err: &anyhow::Error) -> Option<String> {
+pub(crate) fn spawn_fix(err: &anyhow::Error) -> Option<String> {
     let spawn = err.downcast_ref::<crate::process::SpawnError>()?;
     Some(if spawn.missing {
         match crate::doctor::missing_command(&spawn.program) {
@@ -114,8 +114,9 @@ fn fix_for(check: &Check, crate_dir: &Path) -> Option<String> {
             crate::recording::KNOWN_DIFFS
         ),
         "tests" => format!(
-            "restore the removed tests or assertions; if the change is intended, delete \
-             `{c}/{TESTS_BASELINE}` and run gate again"
+            "restore the removed tests or assertions, or drop the `#[should_panic]` that makes a \
+             failing test pass; if the change is intended, delete `{c}/{TESTS_BASELINE}` and run \
+             gate again"
         ),
         "build" => format!("fix the compile error above, then `rust-anything build {q}`"),
         "recording" => format!("rust-anything record {q}"),
@@ -188,58 +189,156 @@ fn files_under(path: &Path, extensions: &[&str]) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// Lines of Rust in the port against lines of the source unit: a port several times larger
-/// usually re-implements what a crate already does.
 /// The unit's files and the repository files they import, directly or not: a port stands in
-/// for all of them.
-pub(crate) fn with_local_imports(root: &Path, files: Vec<PathBuf>) -> Vec<PathBuf> {
-    const TRIES: &[&str] = &[
-        "",
-        ".ts",
-        ".tsx",
-        ".mts",
-        ".cts",
-        ".js",
-        ".mjs",
-        ".cjs",
-        "/index.ts",
-        "/index.tsx",
-        "/index.js",
-        "/index.mjs",
-    ];
-    let resolve = |from: &Path, spec: &str| -> Option<PathBuf> {
-        let base = from.parent()?.join(spec);
-        let stem = base.with_extension("");
-        let js_to_ts = matches!(
-            base.extension().and_then(|e| e.to_str()),
-            Some("js" | "mjs" | "cjs")
-        );
-        TRIES
-            .iter()
-            .map(|t| PathBuf::from(format!("{}{t}", base.display())))
-            .chain(js_to_ts.then(|| stem.with_extension("ts")))
-            .find(|p| p.is_file())
-    };
-    let mut seen: std::collections::BTreeSet<PathBuf> = files.into_iter().collect();
-    let mut todo: Vec<PathBuf> = seen.iter().cloned().collect();
+/// for all of them, and a recording describes all of them. Each file is listed once, by its real
+/// path: an import spelled `../q/b` from two folders, or a cycle between sibling folders, names
+/// one file however many ways it is reached. Specifiers resolve as `record`'s resolve hook
+/// resolves them ([`resolve_import`]), with the one set of tsconfig `paths` it applies to every
+/// import (`harness::unit_aliases`). Type-only imports, files under `node_modules` and files
+/// outside `root` are left out.
+pub(crate) fn with_local_imports(
+    root: &Path,
+    aliases: &crate::ts::tsconfig::PathAliases,
+    files: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let root = root.canonical().unwrap_or_else(|_| root.to_path_buf());
+    // Read only when a specifier is neither relative nor an alias: most units never need it.
+    let workspace: std::cell::OnceCell<Vec<(String, PathBuf)>> = std::cell::OnceCell::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut todo: Vec<PathBuf> = Vec::new();
+    for file in files {
+        let file = file.canonical().unwrap_or(file);
+        if seen.insert(file.clone()) {
+            todo.push(file);
+        }
+    }
     while let Some(file) = todo.pop() {
         let Ok(text) = std::fs::read_to_string(&file) else {
             continue;
         };
         for import in crate::ts::scan::scan(&file.to_string_lossy(), &text).imports {
-            if !import.specifier.starts_with('.') || import.type_only {
+            if import.type_only {
                 continue;
             }
-            if let Some(found) = resolve(&file, &import.specifier)
-                && found.starts_with(root)
-                && !found.components().any(|c| c.as_os_str() == "node_modules")
-                && seen.insert(found.clone())
-            {
+            let Some(dir) = file.parent() else {
+                continue;
+            };
+            let found = resolve_import(&root, aliases, &workspace, dir, &import.specifier);
+            let Some(found) = found.and_then(|p| p.canonical().ok()) else {
+                continue;
+            };
+            let inside = found
+                .strip_prefix(&root)
+                .is_ok_and(|rel| !rel.components().any(|c| c.as_os_str() == "node_modules"));
+            if inside && seen.insert(found.clone()) {
                 todo.push(found);
             }
         }
     }
     seen.into_iter().collect()
+}
+
+/// The file `record`'s resolve hook loads for `spec`, imported from a file in `dir` (`resolve` in
+/// `harness::RESOLVE_JS`): tsconfig `paths` first, for every specifier, then the repository's
+/// workspace packages by name, then, for a relative or absolute specifier, the file it names (as
+/// Node resolves it) or the first of its [`source_candidates`]. What it finds outside the
+/// repository or under `node_modules` is left out by the caller.
+fn resolve_import(
+    root: &Path,
+    aliases: &crate::ts::tsconfig::PathAliases,
+    workspace: &std::cell::OnceCell<Vec<(String, PathBuf)>>,
+    dir: &Path,
+    spec: &str,
+) -> Option<PathBuf> {
+    let first = |base: &Path| source_candidates(base).into_iter().find(|p| p.is_file());
+    if let Some(found) = aliases
+        .candidates(spec)
+        .iter()
+        .find_map(|base| first(&root.join(base)))
+    {
+        return Some(found);
+    }
+    let path = if spec.starts_with('.') {
+        dir.join(spec)
+    } else if spec.starts_with('/') {
+        PathBuf::from(spec)
+    } else {
+        let packages = workspace.get_or_init(|| workspace_sources(root));
+        return workspace_targets(packages, spec)
+            .iter()
+            .find_map(|base| first(base));
+    };
+    if path.is_file() {
+        Some(path)
+    } else {
+        first(&path)
+    }
+}
+
+/// What `record`'s resolve hook appends to a path that names no file (`suffixes` in
+/// `harness::RESOLVE_JS`), after trying the path itself, with a `.js` ending taken off first.
+const SOURCE_SUFFIXES: [&str; 8] = [
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".js",
+    ".mjs",
+    "/index.ts",
+    "/index.mts",
+    "/index.js",
+];
+
+/// The endings `record`'s resolve hook tries in place of `.mjs`, `.cjs` and `.jsx`, after the path
+/// itself.
+const SOURCE_REPLACEMENTS: [(&str, &str); 3] = [("mjs", "mts"), ("cjs", "cts"), ("jsx", "tsx")];
+
+/// The files `record`'s resolve hook tries for a path, in its order (`sourceCandidates`).
+fn source_candidates(path: &Path) -> Vec<PathBuf> {
+    let text = path.to_string_lossy();
+    for (from, to) in SOURCE_REPLACEMENTS {
+        if let Some(stem) = text.strip_suffix(&format!(".{from}")) {
+            return vec![path.to_path_buf(), PathBuf::from(format!("{stem}.{to}"))];
+        }
+    }
+    let stem = text.strip_suffix(".js").unwrap_or(&text);
+    std::iter::once(PathBuf::from(stem))
+        .chain(
+            SOURCE_SUFFIXES
+                .iter()
+                .map(|suffix| PathBuf::from(format!("{stem}{suffix}"))),
+        )
+        .collect()
+}
+
+/// The repository's own packages by name, each with the folder its source starts in (`src/`
+/// when it has one), as `record`'s resolve hook reads them.
+fn workspace_sources(root: &Path) -> Vec<(String, PathBuf)> {
+    crate::ts::discover::discover(root)
+        .map(|ws| {
+            ws.packages
+                .into_iter()
+                .filter(|p| !p.dir.is_empty())
+                .map(|p| (p.name, root.join(&p.src_root)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Where a bare specifier points when it names a workspace package: `pkg` is its source's
+/// `index`, `pkg/sub` the file or folder `sub` in its source.
+fn workspace_targets(packages: &[(String, PathBuf)], spec: &str) -> Vec<PathBuf> {
+    for (name, src) in packages {
+        if spec == name {
+            return vec![src.join("index")];
+        }
+        if let Some(rest) = spec
+            .strip_prefix(name.as_str())
+            .and_then(|r| r.strip_prefix('/'))
+        {
+            return vec![src.join(rest), src.join(rest).join("index")];
+        }
+    }
+    Vec::new()
 }
 
 /// The original's files a port stands for: the unit, plus what it imports (TS) or calls (C).
@@ -249,7 +348,11 @@ fn source_files(manifest: &Manifest) -> Vec<PathBuf> {
         manifest.language.extensions(),
     );
     if manifest.language == crate::lang::Lang::Ts {
-        files = with_local_imports(&manifest.root, files);
+        files = with_local_imports(
+            &manifest.root,
+            &crate::harness::unit_aliases(manifest),
+            files,
+        );
     }
     if manifest.language == crate::lang::Lang::C {
         let ported: Vec<&str> = manifest.exports.iter().map(|f| f.name.as_str()).collect();
@@ -324,6 +427,8 @@ fn source_rs(crate_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Lines of Rust in the port against lines of the source unit: a port several times larger
+/// usually re-implements what a crate already does.
 fn size_check(crate_dir: &Path, manifest: &Manifest, notes: &mut Vec<String>) -> Option<Check> {
     let source: usize = source_files(manifest)
         .iter()
@@ -984,6 +1089,9 @@ pub fn literals_check(crate_dir: &Path, manifest: &Manifest) -> Option<Check> {
     let mut found: Vec<(String, String, String)> = Vec::new();
     let mut exempted: Vec<String> = Vec::new();
     let mut bare = 0usize;
+    // Markers on a line with no code: rustfmt moves a trailing comment after `{` to a line of its
+    // own, and a marker written above its literal exempts nothing either.
+    let mut lone: Vec<String> = Vec::new();
     let mut reads = Vec::new();
     let mut templates = 0usize;
     for file in source_rs(crate_dir) {
@@ -1000,6 +1108,13 @@ pub fn literals_check(crate_dir: &Path, manifest: &Manifest) -> Option<Check> {
             .unwrap_or(&file)
             .to_string_lossy()
             .replace('\\', "/");
+        let code: Vec<&str> = scan.code.lines().collect();
+        lone.extend(
+            scan.marked
+                .iter()
+                .filter(|&&line| code.get(line - 1).is_none_or(|l| l.trim().is_empty()))
+                .map(|line| format!("{name}:{line}")),
+        );
         let mut note = |key: String, shown: String, line: usize| {
             if scan.marked.contains(&line) {
                 if !exempted.contains(&key) {
@@ -1140,6 +1255,19 @@ pub fn literals_check(crate_dir: &Path, manifest: &Manifest) -> Option<Check> {
     };
     detail.push_str(&exempt_note);
     detail.push_str(&bare_note);
+    if !lone.is_empty() {
+        let (sits, exempts) = if lone.len() == 1 {
+            ("sits on a line", "exempts")
+        } else {
+            ("sit on lines", "exempt")
+        };
+        detail.push_str(&format!(
+            "; {} {sits} with no code and {exempts} nothing, as a marker exempts only the line \
+             it is on: {}",
+            crate::report::count(lone.len(), "`// recorded-literal:` comment"),
+            lone.iter().take(3).cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
     Some(Check {
         fix: None,
         name: "literals",
@@ -1378,6 +1506,15 @@ fn known_diffs_added(crate_dir: &Path) -> usize {
     known_diff_entries(crate_dir).saturating_sub(before)
 }
 
+/// "a known difference" for one, "known differences" for any other count.
+fn known_differences(n: usize) -> &'static str {
+    if n == 1 {
+        "a known difference"
+    } else {
+        "known differences"
+    }
+}
+
 /// What gate says about the cases a recording accepts through `known-diffs.jsonl`. The numbers
 /// are cases the port answers differently from the original; each is a judgement a person made.
 fn behavior_detail(passed: usize, total: usize, accepted: usize) -> String {
@@ -1385,9 +1522,9 @@ fn behavior_detail(passed: usize, total: usize, accepted: usize) -> String {
         format!("{passed}/{total} recorded cases match")
     } else {
         format!(
-            "{}/{total} recorded cases match exactly, {accepted} more accepted as known \
-             differences ({})",
+            "{}/{total} recorded cases match exactly, {accepted} more accepted as {} ({})",
             passed - accepted.min(passed),
+            known_differences(accepted),
             crate::recording::KNOWN_DIFFS
         )
     }
@@ -1466,7 +1603,8 @@ fn accepted_diffs_check(
         passed: problems.is_empty(),
         detail: if problems.is_empty() {
             format!(
-                "{accepted} of {total} cases accepted as known differences, {entries} {} in {}{said_note}",
+                "{accepted} of {total} cases accepted as {}, {entries} {} in {}{said_note}",
+                known_differences(accepted),
                 if entries == 1 { "entry" } else { "entries" },
                 crate::recording::KNOWN_DIFFS
             )
@@ -1499,8 +1637,8 @@ fn save_baseline(
     Ok(())
 }
 
-/// Fails when tests or assertions were removed, or tests ignored, since the last passing gate:
-/// weakening the tests is not a way to pass.
+/// Fails when tests or assertions were removed, tests ignored, or a test newly marked
+/// `#[should_panic]`, since the last passing gate: weakening the tests is not a way to pass.
 pub fn tests_check(crate_dir: &Path) -> Check {
     let now = test_counts(crate_dir);
     let counts = format!(
@@ -1525,6 +1663,14 @@ pub fn tests_check(crate_dir: &Path) -> Check {
     }
     if now.ignored > before.ignored {
         worse.push(format!("ignored {} -> {}", before.ignored, now.ignored));
+    }
+    // `cargo test` passes a test whose assertion fails once it is marked `#[should_panic]`, and
+    // neither the test nor the assertion count moves: only this count can see it.
+    if now.should_panic > before.should_panic {
+        worse.push(format!(
+            "tests marked `#[should_panic]` {} -> {}",
+            before.should_panic, now.should_panic
+        ));
     }
     Check {
         fix: None,
@@ -1813,6 +1959,7 @@ pub fn enable_preflight(crate_dir: &Path, manifest: &Manifest, whole: bool) -> P
             crate::recording::VerifyOptions {
                 per_export: whole,
                 accept_dropped: None,
+                runtime: false,
             },
         );
         pre.problems.extend(verified.problems);
@@ -1827,6 +1974,10 @@ pub fn enable_preflight(crate_dir: &Path, manifest: &Manifest, whole: bool) -> P
                 crate::app::cli_path(crate_dir)
             ));
         }
+    } else {
+        pre.problems.push(format!(
+            "no {CASES}: nothing was recorded (run `rust-anything record` first)"
+        ));
     }
     for check in [
         literals_check(crate_dir, manifest),
@@ -1875,6 +2026,7 @@ fn recording_check(
         crate::recording::VerifyOptions {
             per_export: true,
             accept_dropped: opts.accept_dropped,
+            runtime: true,
         },
     );
     let mut problems = verified.problems.clone();
@@ -1903,6 +2055,7 @@ fn recording_check(
         ));
     }
     notes.extend(verified.notes.iter().cloned());
+    notes.extend(crate::explore::gate_notes(crate_dir, manifest));
     let how = match (verified.generated, verified.dropped) {
         (Some(g), Some(d)) => format!("; record generated {g} and dropped {d}"),
         _ => "; this recording does not say how many cases record dropped".to_string(),
@@ -1985,11 +2138,17 @@ fn lifted_checks(crate_dir: &Path, app: &str) -> Result<GateOutcome> {
 }
 
 fn run(crate_dir: &Path, node_args: &[String], opts: &GateOptions) -> Result<GateOutcome> {
+    if !node_args.is_empty()
+        && let Ok(manifest) = Manifest::load(crate_dir)
+    {
+        harness::check_node_flags(None, None, node_args, &manifest)?;
+    }
     let _lock = crate::fuzz::RecordingLock::take_recovered(crate_dir)?;
     if let Some(app) = lifted_into(crate_dir) {
         return lifted_checks(crate_dir, &app);
     }
     let manifest = Manifest::load(crate_dir)?;
+    harness::check_node_flags(None, None, node_args, &manifest)?;
     let lockfile = lockfile_check(crate_dir);
     let mut cases = None;
     let mut notes = Vec::new();
@@ -2086,7 +2245,12 @@ fn run(crate_dir: &Path, node_args: &[String], opts: &GateOptions) -> Result<Gat
                     );
                     if let Some(n) = opts.accept_known_diffs.filter(|_| c.passed) {
                         notes.push(format!(
-                            "{n} known differences accepted with --accept-known-diffs"
+                            "{n} {} accepted with --accept-known-diffs",
+                            if n == 1 {
+                                "known difference"
+                            } else {
+                                "known differences"
+                            }
                         ));
                     }
                     checks.push(c);
@@ -2190,6 +2354,7 @@ fn held_out_check(
         cases,
         seed,
         node_args,
+        explore: crate::explore::Bounds::default(),
     });
     let secs = started.elapsed().as_secs_f64();
     let outcome = match outcome {
@@ -2233,17 +2398,29 @@ fn held_out_check(
             crate::recording::KNOWN_DIFFS
         )
     };
+    let kinds = |fresh: String, explored: String, perturbed: String| {
+        if outcome.explored == 0 {
+            format!("{fresh} fresh and {perturbed} perturbed")
+        } else {
+            format!("{fresh} fresh, {explored} explored and {perturbed} perturbed")
+        }
+    };
     if failed == 0 && outcome.missing.is_empty() {
         let matched = total - outcome.accepted.min(total);
+        let inputs = kinds(
+            outcome.fresh.to_string(),
+            outcome.explored.to_string(),
+            outcome.perturbed.to_string(),
+        );
         return skipped(if outcome.accepted == 0 {
             format!(
-                "{} fresh and {} perturbed inputs match the original (seed {}, {secs:.1}s){left_out}",
-                outcome.fresh, outcome.perturbed, outcome.seed
+                "{inputs} inputs match the original (seed {}, {secs:.1}s){left_out}",
+                outcome.seed
             )
         } else {
             format!(
-                "{} fresh and {} perturbed inputs, {matched} match the original{explained} (seed {}, {secs:.1}s){left_out}",
-                outcome.fresh, outcome.perturbed, outcome.seed
+                "{inputs} inputs, {matched} match the original{explained} (seed {}, {secs:.1}s){left_out}",
+                outcome.seed
             )
         });
     }
@@ -2275,12 +2452,13 @@ fn held_out_check(
             outcome.missing.join(", ")
         ),
     };
+    let inputs = kinds(
+        format!("{} of {}", outcome.fresh_failed, outcome.fresh),
+        format!("{} of {}", outcome.explored_failed, outcome.explored),
+        format!("{} of {}", outcome.perturbed_failed, outcome.perturbed),
+    );
     detail.push_str(&format!(
-        "\n{} of {} fresh and {} of {} perturbed inputs differ{explained} (seed {}, {secs:.1}s){left_out}",
-        outcome.fresh_failed,
-        outcome.fresh,
-        outcome.perturbed_failed,
-        outcome.perturbed,
+        "\n{inputs} inputs differ{explained} (seed {}, {secs:.1}s){left_out}",
         outcome.seed
     ));
     for m in outcome.mismatches.iter().skip(1).take(4) {
@@ -3286,8 +3464,8 @@ fn clippy_detail(stderr: &str, n: usize) -> String {
 mod tests {
     use super::{
         CASES, Check, GateOutcome, TESTS_BASELINE, behavior_detail, fix_for, known_diffs_added,
-        lifted_into, spawn_fix, spawn_sites, stubs, unexcused_spawns, unsafe_blocks,
-        unsafe_pass_detail,
+        lifted_into, save_tests_baseline, spawn_fix, spawn_sites, stubs, tests_check,
+        unexcused_spawns, unsafe_blocks, unsafe_pass_detail,
     };
     use std::path::{Path, PathBuf};
 
@@ -3323,6 +3501,11 @@ mod tests {
         assert_eq!(
             behavior_detail(10, 10, 3),
             "7/10 recorded cases match exactly, 3 more accepted as known differences \
+             (known-diffs.jsonl)"
+        );
+        assert_eq!(
+            behavior_detail(10, 10, 1),
+            "9/10 recorded cases match exactly, 1 more accepted as a known difference \
              (known-diffs.jsonl)"
         );
     }
@@ -3556,6 +3739,33 @@ mod tests {
             compile_fix.starts_with("fix the compile error above"),
             "{compile_fix}"
         );
+    }
+
+    #[test]
+    fn a_test_marked_should_panic_since_the_last_passing_gate_fails_the_tests_check() {
+        let dir = crate::app::temp_dir("gate-should-panic").unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let port = "pub fn halves(n: u32) -> u32 { n }\n\n#[cfg(test)]\nmod tests {\n    use super::halves;\n\n    #[test]\n    fn halves_two() {\n        assert_eq!(halves(2), 1);\n    }\n}\n";
+        std::fs::write(dir.join("src/port.rs"), port).unwrap();
+        save_tests_baseline(&dir).unwrap();
+        let before = tests_check(&dir);
+        assert!(before.passed, "{before:?}");
+        // `cargo test` passes a failing assertion once its test is `#[should_panic]`; the test
+        // and assertion counts do not move, so only the `#[should_panic]` count can see it.
+        let tricked = port.replace("#[test]", "#[test]\n    #[should_panic]");
+        std::fs::write(dir.join("src/port.rs"), tricked).unwrap();
+        let after = tests_check(&dir);
+        assert!(!after.passed, "{after:?}");
+        assert_eq!(
+            after.detail,
+            "tests marked `#[should_panic]` 0 -> 1 since the last passing gate"
+        );
+        // The other direction is not a weakening: dropping the mark makes the test panic again.
+        save_tests_baseline(&dir).unwrap();
+        std::fs::write(dir.join("src/port.rs"), port).unwrap();
+        let reverted = tests_check(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(reverted.passed, "{reverted:?}");
     }
 
     #[test]
@@ -3832,6 +4042,269 @@ mod tests {
         assert!(clippy_detail(warned, 15).starts_with("warning: unused variable"));
         let plain = "line one\nline two\nline three\n";
         assert_eq!(clippy_detail(plain, 2), "line two\nline three");
+    }
+
+    /// The files of an import walk from `dir`, as `/`-separated paths under it.
+    fn walked(dir: &Path, unit: &str) -> Vec<String> {
+        use crate::walk::Canonical;
+        let root = dir.canonical().unwrap();
+        let unit_dir = unit.rsplit_once('/').map_or("", |(d, _)| d);
+        let aliases = crate::ts::tsconfig::PathAliases::nearest(dir, unit_dir);
+        super::with_local_imports(dir, &aliases, vec![dir.join(unit)])
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&root)
+                    .unwrap_or(p)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_import_walk_lists_each_file_once_by_its_real_path() {
+        // Two folders that import each other: walked by spelled paths, `p/../q/../p/a.ts` and
+        // every longer spelling were new files until the path was too long to open (809 entries
+        // for these three files), and `size` counted each one's lines that many times.
+        let dir = crate::app::temp_dir("gate-walk-once").unwrap();
+        std::fs::create_dir_all(dir.join("p")).unwrap();
+        std::fs::create_dir_all(dir.join("q")).unwrap();
+        std::fs::write(
+            dir.join("lib.ts"),
+            "import { a } from './p/a'\nimport { b } from './q/b.js'\nexport const f = () => a() + b()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("p/a.ts"),
+            "import { b } from '../q/b'\nexport const a = () => 1\nexport const c = () => b()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("q/b.ts"),
+            "import { c } from '../p/a'\nexport const b = () => c()\n",
+        )
+        .unwrap();
+        let files = walked(&dir, "lib.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files, ["lib.ts", "p/a.ts", "q/b.ts"]);
+    }
+
+    #[test]
+    fn the_import_walk_follows_tsconfig_paths_and_workspace_packages() {
+        // As `record`'s resolve hook does: an adapter that imports a library through tsconfig
+        // `paths` (maskito's `@maskito/kit`) or a workspace package by name stands for that code.
+        let dir = crate::app::temp_dir("gate-walk-aliases").unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "tsconfig.json",
+            r#"{"compilerOptions": {"baseUrl": ".", "paths": {"@app/core": ["projects/core/src/index.ts"], "@lib/*": ["libs/*"]}}}"#,
+        );
+        write("projects/core/src/index.ts", "export * from './mask'\n");
+        write("projects/core/src/mask.ts", "export const m = 1\n");
+        write("libs/util.ts", "export const u = 1\n");
+        write("libs/types.ts", "export type T = number\n");
+        write(
+            "package.json",
+            r#"{"name": "root", "workspaces": ["packages/*"]}"#,
+        );
+        write("packages/ws/package.json", r#"{"name": "@ws/pkg"}"#);
+        write("packages/ws/src/index.ts", "export const w = 1\n");
+        write("packages/ws/src/sub/deep.ts", "export const d = 1\n");
+        write("node_modules/dep/index.js", "module.exports = 1\n");
+        write(
+            "adapter/main.ts",
+            "import { m } from '@app/core'\n\
+             import { u } from '@lib/util'\n\
+             import type { T } from '@lib/types'\n\
+             import { w } from '@ws/pkg'\n\
+             import { d } from '@ws/pkg/sub/deep'\n\
+             import dep from 'dep'\n\
+             export const f = (): T => m + u + w + d + dep\n",
+        );
+        let files = walked(&dir, "adapter/main.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            files,
+            [
+                "adapter/main.ts",
+                "libs/util.ts",
+                "packages/ws/src/index.ts",
+                "packages/ws/src/sub/deep.ts",
+                "projects/core/src/index.ts",
+                "projects/core/src/mask.ts",
+            ]
+        );
+    }
+
+    /// Review of the Maskito port: the walk tried other files than `record`'s resolve hook, so a
+    /// file the recording loaded (`./Comp.js` for `Comp.tsx`, `./x.mjs` for `x.mts`) was not in the
+    /// fingerprint, and editing it never made the recording stale.
+    #[test]
+    fn the_import_walk_tries_the_files_record_tries() {
+        let dir = crate::app::temp_dir("gate-walk-candidates").unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "tsconfig.json",
+            r#"{"compilerOptions": {"baseUrl": ".", "paths": {"@x/*": ["src/alias/*"]}}}"#,
+        );
+        for (file, export) in [
+            ("src/a.mts", "a"),
+            ("src/m.mts", "m"),
+            ("src/m.ts", "m"),
+            ("src/c.cts", "c"),
+            ("src/v.tsx", "v"),
+            ("src/dir/index.mts", "d"),
+            ("src/e.js", "e"),
+            ("src/e.ts", "e"),
+            ("src/alias/x.js", "x"),
+            ("src/alias/x.ts", "x"),
+        ] {
+            write(file, &format!("export const {export} = 1\n"));
+        }
+        write(
+            "src/lib.ts",
+            "import { a } from './a.js'\n\
+             import { m } from './m.mjs'\n\
+             import { c } from './c.cjs'\n\
+             import { v } from './v.jsx'\n\
+             import { d } from './dir'\n\
+             import { e } from './e.js'\n\
+             import { x } from '@x/x.js'\n\
+             export const f = () => a + m + c + v + d + e + x\n",
+        );
+        let files = walked(&dir, "src/lib.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        // `./e.js` is a file, which Node loads as it is; an alias target goes through the
+        // candidates at once, where `x.ts` comes before `x.js`; `./m.mjs` is never `m.ts`.
+        assert_eq!(
+            files,
+            [
+                "src/a.mts",
+                "src/alias/x.ts",
+                "src/c.cts",
+                "src/dir/index.mts",
+                "src/e.js",
+                "src/lib.ts",
+                "src/m.mts",
+                "src/v.tsx",
+            ]
+        );
+    }
+
+    /// The candidates are the resolve hook's, read from its own text: a change to one list that
+    /// is not made to the other fails here.
+    #[test]
+    fn the_walk_candidates_are_the_resolve_hooks() {
+        let js = crate::harness::RESOLVE_JS;
+        let suffixes: Vec<String> = super::SOURCE_SUFFIXES
+            .iter()
+            .map(|s| format!("'{s}'"))
+            .collect();
+        let line = format!("const suffixes = [{}]", suffixes.join(", "));
+        assert!(js.contains(&line), "{line}\n{js}");
+        let froms: Vec<&str> = super::SOURCE_REPLACEMENTS
+            .iter()
+            .map(|(from, _)| *from)
+            .collect();
+        let pattern = format!("path.match(/\\.({})$/)", froms.join("|"));
+        assert!(js.contains(&pattern), "{pattern}\n{js}");
+        let map: Vec<String> = super::SOURCE_REPLACEMENTS
+            .iter()
+            .map(|(from, to)| format!("{from}: '{to}'"))
+            .collect();
+        let line = format!("{{ {} }}[exact[1]]", map.join(", "));
+        assert!(js.contains(&line), "{line}\n{js}");
+        assert!(
+            js.contains("const stem = path.replace(/\\.js$/, '')"),
+            "{js}"
+        );
+        assert!(
+            js.contains("return [stem, ...suffixes.map(suffix => stem + suffix)]"),
+            "{js}"
+        );
+    }
+
+    /// The recorder applies the unit's tsconfig `paths` to every import, wherever the importing
+    /// file is; the walk took them from the tsconfig nearest each file, so a library folder with
+    /// a tsconfig of its own resolved its imports elsewhere.
+    #[test]
+    fn the_import_walk_applies_the_units_paths_to_every_import() {
+        let dir = crate::app::temp_dir("gate-walk-unit-paths").unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write(
+            "adapter/tsconfig.json",
+            r#"{"compilerOptions": {"baseUrl": "..", "paths": {"@lib/*": ["libs/*"]}}}"#,
+        );
+        write(
+            "libs/tsconfig.json",
+            r#"{"compilerOptions": {"baseUrl": "..", "paths": {"@lib/*": ["elsewhere/*"]}}}"#,
+        );
+        write(
+            "adapter/main.ts",
+            "import { a } from '@lib/a'\nexport const f = () => a\n",
+        );
+        write(
+            "libs/a.ts",
+            "import { b } from '@lib/b'\nexport const a = b\n",
+        );
+        write("libs/b.ts", "export const b = 1\n");
+        write("elsewhere/b.ts", "export const b = 2\n");
+        let files = walked(&dir, "adapter/main.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files, ["adapter/main.ts", "libs/a.ts", "libs/b.ts"]);
+    }
+
+    /// What the walk finds outside the repository (by `../`, by an absolute path or through a
+    /// link) or under `node_modules` is neither listed nor read for further imports, while an
+    /// absolute import inside the repository is followed, as `record` follows it.
+    #[test]
+    fn the_import_walk_leaves_out_node_modules_and_what_is_outside_the_repository() {
+        let dir = crate::app::temp_dir("gate-walk-outside").unwrap();
+        let write = |rel: &str, text: &str| {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let repo = dir.join("repo");
+        write(
+            "outside.ts",
+            "import { o2 } from './outside2'\nexport const o = o2\n",
+        );
+        write("outside2.ts", "export const o2 = 1\n");
+        write("far.ts", "export const far = 1\n");
+        write("repo/node_modules/dep/index.ts", "export const n = 1\n");
+        write("repo/src/abs.ts", "export const abs = 1\n");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("outside.ts"), repo.join("src/link.ts")).unwrap();
+        let absolute = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        write(
+            "repo/src/lib.ts",
+            &format!(
+                "import {{ o }} from '../../outside'\n\
+                 import {{ n }} from '../node_modules/dep/index.ts'\n\
+                 import {{ abs }} from '{}'\n\
+                 import {{ far }} from '{}'\n\
+                 import {{ k }} from './link'\n\
+                 export const f = () => o + n + abs + far\n",
+                absolute(&repo.join("src/abs.ts")),
+                absolute(&dir.join("far.ts")),
+            ),
+        );
+        let files = walked(&repo, "src/lib.ts");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(files, ["src/abs.ts", "src/lib.ts"]);
     }
 
     #[test]
@@ -4399,6 +4872,31 @@ mod guard_tests {
         );
         assert!(!bare.passed, "{bare:?}");
         assert!(bare.detail.contains("without a reason"), "{}", bare.detail);
+        // A marker on the line above, or moved below a `{` by rustfmt, marks no literal: the
+        // check says where it is instead of failing as if there were none.
+        let above = literals(
+            &dir,
+            &m,
+            &format!(
+                "{reasoned}\n{}{}pub fn h() -> &'static str {{\n    {reasoned}\n    \"hello world three\"\n}}\n",
+                line("hello world one", ""),
+                line("hello world two", "")
+            ),
+        );
+        assert!(!above.passed, "{above:?}");
+        assert!(
+            above.detail.contains(
+                "2 `// recorded-literal:` comments sit on lines with no code and exempt nothing"
+            ),
+            "{}",
+            above.detail
+        );
+        assert!(
+            above.detail.contains("src/port.rs:1, src/port.rs:5"),
+            "{}",
+            above.detail
+        );
+        assert!(!two.detail.contains("no code"), "{}", two.detail);
         let (lit, _) = {
             std::fs::write(
                 dir.join("src/port.rs"),
@@ -4738,6 +5236,15 @@ mod guard_tests {
             c.passed && c.detail.contains("named by --accept-known-diffs"),
             "{c:?}"
         );
+        // One accepted case reads in the singular.
+        write(1);
+        let c = accepted_diffs_check(&dir, 1, 100, &opts(Some(1))).unwrap();
+        assert_eq!(
+            c.detail,
+            "1 of 100 cases accepted as a known difference, 1 entry in known-diffs.jsonl; \
+             1 named by --accept-known-diffs"
+        );
+        write(2);
         // After a passing gate they are the baseline; one more is new again.
         save_baseline(&dir, Some(2), None).unwrap();
         assert!(

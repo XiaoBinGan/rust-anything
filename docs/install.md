@@ -69,8 +69,9 @@ successful run.
 ## Agents
 
 An agent needs two things: the MCP server (`rust-anything mcp`, every step as a tool) and the
-skill in [`skills/rust-anything/`](../skills/rust-anything) (the workflow, with `whole-app.md` and
-one file per language in `languages/`). Every route below still needs the `rust-anything` CLI
+skill in [`skills/rust-anything/`](../skills/rust-anything) (the workflow in `SKILL.md`, with
+`whole-app.md` for a whole app, `new-app.md` for a new app (`new`, `spec approve`, `spec check`)
+and one file per language in `languages/`). Every route below still needs the `rust-anything` CLI
 installed.
 
 ### `rust-anything setup`
@@ -147,9 +148,10 @@ offers two prompts, `port_unit` and `port_whole_app`, built from the skill.
 
 The server also serves the skill itself through MCP's skills extension
 (`io.modelcontextprotocol/skills`): `skills/list` and `skills/get` describe it at
-`skill://rust-anything/SKILL.md`, and `resources/read` returns `SKILL.md`, `whole-app.md` and
-each `languages/` file. A client that supports the extension (VS Code shows server skills as
-slash commands) gets the skill from the MCP server alone, with no plugin and no copied files.
+`skill://rust-anything/SKILL.md`, and `resources/read` returns `SKILL.md`, `whole-app.md`,
+`new-app.md` and each `languages/` file. A client that supports the extension (VS Code shows
+server skills as slash commands) gets the skill from the MCP server alone, with no plugin and no
+copied files.
 
 ## In CI
 

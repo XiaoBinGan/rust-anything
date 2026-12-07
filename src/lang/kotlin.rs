@@ -430,8 +430,8 @@ fn kotlin_to_ts_inner(t: &str, in_param: bool) -> Result<String, String> {
         "Float" | "Double" => "number".into(),
         "Boolean" => "boolean".into(),
         "Unit" | "Nothing" => "void".into(),
-        "List" | "MutableList" | "Collection" | "Iterable" | "Array" | "IntArray" | "LongArray"
-        | "DoubleArray" | "BooleanArray" => {
+        "List" | "MutableList" | "ArrayList" | "Collection" | "Iterable" | "Array" | "IntArray"
+        | "LongArray" | "DoubleArray" | "BooleanArray" | "LinkedHashSet" => {
             let inner = if head.ends_with("Array") && !matches!(head, "Array") {
                 match head {
                     "IntArray" | "LongArray" => "int".into(),
@@ -448,7 +448,7 @@ fn kotlin_to_ts_inner(t: &str, in_param: bool) -> Result<String, String> {
                 format!("{inner}[]")
             }
         }
-        "Map" | "MutableMap" | "LinkedHashMap" => {
+        "Map" | "MutableMap" | "LinkedHashMap" | "HashMap" => {
             if arg(0)? != "string" {
                 return Err(format!("`{t}`: JSON object keys are strings"));
             }
@@ -540,6 +540,8 @@ fn kotlin_to_java_inner(t: &str, in_param: bool) -> Option<String> {
         "Boolean" => "boolean".into(),
         "Unit" | "Nothing" => "void".into(),
         "List" | "MutableList" | "Collection" | "Iterable" => format!("List<{}>", arg(0)?),
+        "ArrayList" | "LinkedHashSet" => format!("{head}<{}>", arg(0)?),
+        "HashMap" => format!("HashMap<{}, {}>", arg(0)?, arg(1)?),
         "Map" | "MutableMap" | "LinkedHashMap" => {
             format!("Map<{}, {}>", arg(0)?, arg(1)?)
         }
@@ -1064,7 +1066,10 @@ fn collect(
                     .iter()
                     .find(|n| n.kind() == "identifier")
                     .map_or(String::new(), |n| text(*n, source).to_string());
-                let pmods = modifiers(p, source);
+                let pmods = p
+                    .prev_named_sibling()
+                    .filter(|n| n.kind() == "parameter_modifiers")
+                    .map_or("", |n| text(n, source));
                 if pmods.contains("vararg") || pmods.contains("noinline") {
                     blocker.get_or_insert_with(|| "is variadic or takes an inline function".into());
                 }
@@ -1624,6 +1629,15 @@ mod tests {
         assert!(kotlin_to_ts("Char").is_err());
         assert!(kotlin_to_ts("Any").is_err());
         assert!(kotlin_to_ts("Set<String>").is_err());
+        assert_eq!(kotlin_to_ts("ArrayList<Int>").unwrap(), "int[]");
+        assert_eq!(
+            kotlin_to_ts("HashMap<String, Int>").unwrap(),
+            "Record<string, int>"
+        );
+        assert!(kotlin_to_ts("HashMap<Int, Int>").is_err());
+        assert_eq!(kotlin_to_ts("LinkedHashSet<String>").unwrap(), "string[]");
+        assert!(kotlin_to_ts("HashSet<String>").is_err());
+        assert!(kotlin_to_ts("MutableSet<String>").is_err());
     }
 
     #[test]
@@ -1639,6 +1653,19 @@ mod tests {
         assert_eq!(kotlin_to_java("Unit").unwrap(), "void");
         assert!(kotlin_to_java("Char").is_none());
         assert!(kotlin_to_java("Foo").is_none());
+        assert_eq!(
+            kotlin_to_java("ArrayList<Int>").unwrap(),
+            "ArrayList<Integer>"
+        );
+        assert_eq!(
+            kotlin_to_java("HashMap<String, Int>").unwrap(),
+            "HashMap<String, Integer>"
+        );
+        assert_eq!(
+            kotlin_to_java("LinkedHashSet<String>").unwrap(),
+            "LinkedHashSet<String>"
+        );
+        assert!(kotlin_to_java("HashSet<String>").is_none());
     }
 
     #[test]
@@ -1694,7 +1721,8 @@ mod tests {
     fn blocks_suspend_and_generic() {
         let src = "package com.example\n\nsuspend fun slow(x: String): String = x\n\
                    fun <T> identity(x: T): T = x\n\
-                   @JvmName(\"renamed\") fun named(): String = \"\"\n";
+                   @JvmName(\"renamed\") fun named(): String = \"\"\n\
+                   fun joinTags(vararg tags: String): String = tags.joinToString(\",\")\n";
         let fns = exports("src/main/kotlin/com/example/X.kt", src);
         assert!(fns.iter().all(|f| f.blocker.is_some()), "{fns:?}");
         assert!(

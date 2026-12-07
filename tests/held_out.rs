@@ -351,6 +351,7 @@ fn a_correct_python_port_passes_the_held_out_check_with_float_arguments() {
         cases: 50,
         seed: Some(SEED),
         node_args: &[],
+        explore: Default::default(),
     })
     .unwrap();
     assert_eq!(
@@ -389,6 +390,7 @@ fn an_all_keyword_python_function_gets_perturbed_held_out_inputs() {
         cases: 50,
         seed: Some(SEED),
         node_args: &[],
+        explore: Default::default(),
     })
     .unwrap();
     assert!(outcome.perturbed > 0, "{outcome:?}");
@@ -486,6 +488,7 @@ fn inputs_that_cannot_be_recorded_fail_instead_of_reading_as_a_pass() {
         cases: 3,
         seed: Some(3),
         node_args: &[],
+        explore: Default::default(),
     });
     assert!(format!("{:#}", held.unwrap_err()).contains("none could be recorded"));
     assert_eq!(
@@ -537,6 +540,7 @@ fn held_out_seeds(
                 cases: 50,
                 seed: Some(seed),
                 node_args: &[],
+                explore: Default::default(),
             })
             .unwrap()
         })

@@ -21,8 +21,6 @@
 Schreibe deine App in Rust neu und beweise, dass sie sich weiterhin genauso verhält.
 </p>
 
-<p align="center">🚀 <b>Rust Anything ist heute auf Product Hunt.</b> Wenn es dir eine Neuschreibung erspart hat, <a href="https://www.producthunt.com/products/rust-anything?launch=rust-anything">sag dort Hallo</a>.</p>
-
 <p align="center">
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/daily?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the day on Trendshift" width="250" height="55"/></a>
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/weekly?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the week on Trendshift" width="250" height="55"/></a>
@@ -117,7 +115,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 > [!WARNING]
 > Die Aufzeichnung führt den echten Code des Originals aus. Arbeite an einer Kopie und richte einen Server auf eine Testdatenbank.
-> `record --sandbox` und `app record --sandbox` führen ihn ohne Netzwerk, mit schreibgeschütztem Repository und mit CPU- und Speicherlimits aus (bubblewrap unter Linux, sandbox-exec unter macOS; `doctor` prüft, ob es vorhanden ist).
+> `record --sandbox` und `app record --sandbox` führen ihn ohne Netzwerk, mit schreibgeschütztem Repository und mit CPU-Limit aus (sandbox-exec unter macOS, bubblewrap unter Linux; `doctor` prüft, ob es vorhanden ist). Unter macOS gibt es kein Speicherlimit, und der Linux-Weg ist noch nicht gelaufen (siehe [STATUS.md](STATUS.md)).
 
 > [!TIP]
 > **Agenten:** Lies [rustanything.ai/llms.txt](https://rustanything.ai/llms.txt) für die Installationsschritte, alle Befehle und den Portierungsablauf.
@@ -131,7 +129,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
   </picture>
 </p>
 
-**Was als fertig gilt.** Das Verhalten, nicht deine Tests. `record` führt das Original mit generierten und vorgegebenen Eingaben aus und speichert, was jeder Aufruf zurückgibt, wirft und ausgibt. Eine Portierung ist fertig, wenn `gate` besteht: Jeder aufgezeichnete Fall stimmt überein, und fmt, clippy, `cargo test`, die `unsafe`-Prüfung, die Stub-Prüfung und die Prüfung auf aufgezeichnete Antworten, die in die Portierung kopiert wurden, bestehen alle. Deine eigenen Tests laufen ebenfalls.
+**Was als fertig gilt.** Das Verhalten, nicht deine Tests. `record` führt das Original mit generierten und vorgegebenen Eingaben aus und speichert, was jeder Aufruf zurückgibt, wirft und ausgibt. Eine Portierung ist fertig, wenn `gate` besteht: Jeder aufgezeichnete Fall stimmt überein (einschließlich der Fehlertypen), und fmt, clippy, `cargo test`, die `unsafe`-Prüfung, die Stub-Prüfung und die Prüfung auf aufgezeichnete Antworten, die in die Portierung kopiert wurden, bestehen alle. Fehlermeldungen werden standardmäßig ignoriert. `record --messages` vergleicht sie bei jedem späteren `diff` und `gate`. Go und Swift vergleichen Meldungen mit oder ohne `--messages`, außer bei Swift-Traps. Deine eigenen Tests laufen ebenfalls.
 
 **Deine Tests werden zu Fällen.** `record --from-tests -- npx jest` (oder `pytest`) führt die eigene Testsuite des Originals aus und zeichnet jeden Aufruf auf, den sie an die Einheit macht. `--pin-clock` fixiert Uhr und Zufallszahlen auf beiden Seiten, damit datumsabhängiger Code übereinstimmen kann.
 
@@ -152,7 +150,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 **Du triffst die Entscheidungen.** Wenn du das Verhalten der Portierung korrigierst, behält `rules --add "<rule>"` es, und jeder spätere Agenten-Prompt enthält es. Alles, was rust-anything schreibt, liegt in `<repo>/rust/`.
 
-**Bericht oder Migration, du entscheidest.** `analyze` und `profile` berichten nur: ein priorisierter Plan, was portiert werden sollte, und was unter echter Last heiß ist. Es sind normale Befehle, der Bericht kostet also keine Tokens. `go` migriert eine Einheit: Es baut eine Brücke zur heißesten Funktion, zeichnet sie auf, übergibt die Portierung an deinen Agenten, kompiliert und vergleicht sie dann, lässt `gate` laufen und schaltet sie erst ein, wenn alles übereinstimmt (TS/JS, Python und PowerShell; `disable` schaltet sie wieder ab).
+**Bericht oder Migration, du entscheidest.** `analyze` und `profile` berichten nur: ein priorisierter Plan, was portiert werden sollte, und was unter echter Last heiß ist. Es sind normale Befehle, der Bericht kostet also keine Tokens. `go` migriert eine Einheit: Es baut eine Brücke zur heißesten Funktion, zeichnet sie auf, übergibt die Portierung an deinen Agenten, kompiliert und vergleicht sie dann, lässt `gate` laufen und schaltet sie erst ein, wenn alles übereinstimmt. `go` braucht `profile` und läuft daher für TS/JS, Python, Go, Ruby und Java; für TS/JS und Python schaltet es die Einheit direkt ein (`disable` schaltet sie wieder ab), für die anderen hört es nach `gate` und `bench` auf. PowerShell-Einheiten gehen von Hand durch `bridge`, `record`, `diff`, `gate` und `enable`: `profile` führt kein PowerShell aus.
 
 **Wie lange ein Lauf dauert.** Ein `go`-Lauf portiert eine Einheit, mit höchstens `--rounds` Agentenrunden (standardmäßig 3): eine für die Portierung, dann eine pro fehlgeschlagenem Diff oder Gate. Eine ganze App ist ein Lauf pro Einheit, du kannst also nach jedem aufhören.
 
@@ -164,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | Sprache | Status | Geprüft an |
 | --- | --- | --- |
-| TypeScript/JavaScript | Verifiziert | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Verifiziert | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Verifiziert | `colorsys` aus CPython (2,400/2,400 Fälle) |
 | Go | Verifiziert | `path` aus Go (2,642/2,642) |
 | Ruby | Verifiziert | `shellwords` aus Ruby 3.3 (1,617/1,617) |
@@ -172,7 +170,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | C | Verifiziert | libavutil aus ffmpeg, glibc |
 | C# | Verifiziert | Google.Protobuf (2,941/2,941) |
 | PHP | Verifiziert | PEAR `XML_Util` (1,838/1,838) |
-| Kotlin | Getestet | Fixtures dieses Repositorys, einschließlich Android |
+| Kotlin | Getestet | Fixtures dieses Repositorys; Android auf einem Fernseher, 279 von 291 Fällen stimmten überein, 12 noch nicht untersucht |
 | PowerShell | Getestet | Fixtures dieses Repositorys |
 | Swift | Getestet | Fixtures dieses Repositorys |
 
@@ -187,6 +185,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | Was unter echter Last heiß ist, und was portiert oder gebündelt werden sollte |
 | `rust-anything bridge <repo> <unit>` | Rust-Crate mit Bindings für eine Einheit, Stubs in `src/port.rs` |
 | `rust-anything record <crate>` | Aufzeichnen, was das Original zurückgibt, wirft und ausgibt (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | Jeder Zustand, den eine Klasse erreicht, jeweils über die kürzeste Aufruffolge (`--dot` zeichnet den Graphen) |
 | `rust-anything diff <crate>` | Jeden aufgezeichneten Fall gegen das Rust-Modul abspielen |
 | `rust-anything bench <crate>` | Original und Rust auf den aufgezeichneten Fällen messen, Brücke inklusive |
 | `rust-anything fuzz <crate>` | Frische Eingaben durch beide Seiten: was die Aufzeichnung nicht abgedeckt hat |
@@ -195,6 +194,8 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything enable` / `disable <crate>` | Aufrufer auf Rust umschalten, oder zurück |
 | `rust-anything report <crate>` | `REPORT.md` und eine Karte für einen Pull Request |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Eine ganze CLI oder einen ganzen Server portieren |
+| `rust-anything obligations <repo>` | Was das Original anbietet, und mit `--check`, was `app lift` noch blockiert |
+| `rust-anything result <id>` | Liest einen Teil eines Ergebnisses, das zu groß ist, um es ganz auszugeben (`--detail summary` oder `auto` bewahrt es auf), per JSON Pointer, `--match` und seitenweise |
 | `rust-anything rules <repo> --add "<rule>"` | Verhalten, das du korrigiert hast, von jeder späteren Portierung beibehalten |
 | `rust-anything map <repo>` | Jede Einheit, ihr Crate, ihre Fälle und der letzte Diff |
 | `rust-anything log <repo>` | Jedes Ein- oder Ausschalten, jedes wire-, lift- und gate-Ergebnis, aus `rust/audit.jsonl` |
