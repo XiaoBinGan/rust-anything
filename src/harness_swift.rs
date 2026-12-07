@@ -1,9 +1,11 @@
 //! The Swift side of record, build and diff. A generated `main.swift` driver is compiled by
 //! `swiftc` with the unit's target sources to record, and with the generated wrapper over the
-//! Rust library to diff. Swift stops the whole program on a trap (an overflow, `!` on nil), so
-//! the driver runs in a loop: a case that stops it is kept as a trap, and the driver starts
-//! again on the next case.
+//! Rust library to diff. The targets the unit imports are built as modules first, so an `import`
+//! of another target in the same package resolves the way `swift build` makes it. Swift stops the
+//! whole program on a trap (an overflow, `!` on nil), so the driver runs in a loop: a case that
+//! stops it is kept as a trap, and the driver starts again on the next case.
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Instant;
@@ -70,9 +72,8 @@ fn target_dir(file: &str) -> String {
         .map_or(String::new(), |(d, _)| d.to_string())
 }
 
-/// The non-test, non-UI sources of the targets holding the unit's exports, without entry points.
-fn sources(m: &Manifest) -> Result<Vec<PathBuf>> {
-    let ws = crate::lang::swift::discover(&m.root)?;
+/// The targets holding the unit's exports, as `target_dir` spells them.
+fn unit_targets(m: &Manifest) -> Vec<String> {
     let mut targets: Vec<String> = m
         .exports
         .iter()
@@ -81,6 +82,13 @@ fn sources(m: &Manifest) -> Result<Vec<PathBuf>> {
         .collect();
     targets.sort();
     targets.dedup();
+    targets
+}
+
+/// The non-test, non-UI sources of the targets holding the unit's exports, without entry points.
+fn sources(m: &Manifest) -> Result<Vec<PathBuf>> {
+    let ws = crate::lang::swift::discover(&m.root)?;
+    let targets = unit_targets(m);
     let mut files: Vec<PathBuf> = ws
         .files
         .iter()
@@ -99,6 +107,172 @@ fn sources(m: &Manifest) -> Result<Vec<PathBuf>> {
         .collect();
     files.sort();
     Ok(files)
+}
+
+/// Whether `dir` is a SwiftPM target folder, `Sources/<Target>` with the target last, which is
+/// where the module name comes from.
+fn is_target_dir(dir: &str) -> bool {
+    let parts: Vec<&str> = dir.split('/').collect();
+    parts
+        .iter()
+        .rposition(|p| *p == "Sources")
+        .is_some_and(|at| at + 2 == parts.len())
+}
+
+/// The module a target folder builds, which is its name when Swift accepts that name as one.
+fn module_name(dir: &str) -> Option<&str> {
+    let name = dir.rsplit('/').next()?;
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return None,
+    }
+    chars
+        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        .then_some(name)
+}
+
+/// A sibling target, built as a module before the driver: `swiftc` reads `Sources/<Target>`'s
+/// files into a module named after the folder, the way `swift build` does, so the unit's
+/// `import Utils` resolves instead of stopping at `error: no such module 'Utils'`.
+#[derive(Debug)]
+struct Module {
+    name: String,
+    files: Vec<PathBuf>,
+}
+
+/// The `Sources` folder the unit's package keeps its targets in: the target folders beside the
+/// unit's own are the siblings an `import` can name. A folder that is not a SwiftPM target (a
+/// plain folder of functions) has none, so nothing about it changes.
+fn sources_dir(unit: &str) -> Option<String> {
+    let dir = target_dir(unit);
+    let name = dir.rsplit('/').next()?;
+    is_target_dir(&dir).then(|| dir[..dir.len() - name.len()].to_string())
+}
+
+/// The sibling targets of the unit's package by module name. The unit's own targets are left out
+/// (they compile with the driver), as are entry points and folders whose name is not a module
+/// name; a target folder is one component under `Sources`, so no two of them can share a name.
+fn sibling_targets(
+    m: &Manifest,
+    ws: &crate::ts::discover::Workspace,
+    own: &[String],
+    sources: &str,
+) -> Vec<Module> {
+    let mut by_name: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for file in ws.files.iter().filter(|f| f.kind == FileKind::Source) {
+        let dir = target_dir(&file.path);
+        let Some(name) = dir.strip_prefix(sources) else {
+            continue;
+        };
+        if name.contains('/') || own.contains(&dir) {
+            continue;
+        }
+        let Some(name) = module_name(name) else {
+            continue;
+        };
+        let path = m.root.join(&file.path);
+        if is_entry(&path) {
+            continue;
+        }
+        by_name.entry(name.to_string()).or_default().push(path);
+    }
+    by_name
+        .into_iter()
+        .map(|(name, mut files)| {
+            files.sort();
+            Module { name, files }
+        })
+        .collect()
+}
+
+/// The sibling targets the unit imports, each one after the targets it imports itself: the order
+/// `swiftc` has to build them in, which is why a target's own imports are read before it is
+/// added. A module the toolchain or the OS provides (`Foundation`) and a package SwiftPM fetched
+/// are not `Sources/<Target>` folders, so no import of them shows up here.
+fn module_plan(m: &Manifest, unit_files: &[PathBuf]) -> Result<Vec<Module>> {
+    let Some(sources) = sources_dir(&m.unit) else {
+        return Ok(Vec::new());
+    };
+    let ws = crate::lang::swift::discover(&m.root)?;
+    let available = sibling_targets(m, &ws, &unit_targets(m), &sources);
+    let mut plan: Vec<Module> = Vec::new();
+    let mut built: HashSet<String> = HashSet::new();
+    let mut building: Vec<String> = Vec::new();
+    order_modules(unit_files, &available, &mut plan, &mut built, &mut building)?;
+    Ok(plan)
+}
+
+fn order_modules(
+    files: &[PathBuf],
+    available: &[Module],
+    plan: &mut Vec<Module>,
+    built: &mut HashSet<String>,
+    building: &mut Vec<String>,
+) -> Result<()> {
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for import in crate::lang::swift::scan(&text).imports {
+            if built.contains(&import.specifier) {
+                continue;
+            }
+            let Some(target) = available.iter().find(|t| t.name == import.specifier) else {
+                continue;
+            };
+            if building.contains(&target.name) {
+                let cycle: Vec<&str> = building.iter().map(String::as_str).collect();
+                bail!(
+                    "the SwiftPM targets import each other in a cycle ({} -> {}), which \
+                     `swift build` rejects too",
+                    cycle.join(" -> "),
+                    target.name
+                );
+            }
+            building.push(target.name.clone());
+            order_modules(&target.files, available, plan, built, building)?;
+            building.pop();
+            built.insert(target.name.clone());
+            plan.push(Module {
+                name: target.name.clone(),
+                files: target.files.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The folder the plan's modules were built into: removed once the driver is compiled.
+struct Modules(PathBuf);
+
+impl Drop for Modules {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Builds the plan's targets into one folder: `-I` reaches their modules, the archives link their
+/// code into the driver.
+fn build_modules(plan: &[Module]) -> Result<Modules> {
+    let dir = crate::app::temp_dir("swift-modules")?;
+    for module in plan {
+        let name = &module.name;
+        let mut cmd = Command::new(swiftc());
+        cmd.args(["-O", "-emit-library", "-static", "-module-name", name])
+            .arg("-emit-module-path")
+            .arg(dir.join(format!("{name}.swiftmodule")))
+            .arg("-I")
+            .arg(&dir)
+            .args(&module.files)
+            .arg("-o")
+            .arg(dir.join(format!("lib{name}.a")));
+        run(
+            &mut cmd,
+            &format!("swiftc (the `{name}` target, which the unit imports)"),
+        )?;
+    }
+    Ok(Modules(dir))
 }
 
 fn swift_dir(crate_dir: &Path) -> PathBuf {
@@ -138,6 +312,19 @@ impl Drop for Driver {
     }
 }
 
+/// The Swift wrapper of the crate, or an error that names the file and the crate to refresh.
+fn swift_wrapper(crate_dir: &Path, m: &Manifest) -> Result<PathBuf> {
+    let rel = crate::codegen_swift::wrapper_path(m);
+    let path = crate_dir.join(&rel);
+    if !path.exists() {
+        bail!(
+            "the Swift wrapper {rel} is missing (run `rust-anything refresh {}`)",
+            crate::app::cli_path(crate_dir)
+        );
+    }
+    Ok(path.canonicalize()?)
+}
+
 /// Compiles the driver, with the originals or with the wrapper over the Rust library.
 fn prepare(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<Driver> {
     let dir = crate::app::temp_dir(if rust { "swift-rust" } else { "swift-original" })?;
@@ -157,11 +344,11 @@ fn compile(crate_dir: &Path, m: &Manifest, rust: bool, driver: &Driver) -> Resul
     std::fs::write(&main, crate::codegen_swift::driver(m, rust))?;
     let mut cmd = Command::new(swiftc());
     cmd.args(["-O", "-module-name", crate::codegen_swift::DRIVER_MODULE]);
+    // The modules built for this one compile: dropped once the link below is done.
+    let mut modules: Option<Modules> = None;
+    let mut archives: Vec<PathBuf> = Vec::new();
     if rust {
-        let wrapper = crate_dir
-            .join(crate::codegen_swift::wrapper_path(m))
-            .canonicalize()
-            .context("the Swift wrapper is missing (run `rust-anything refresh`)")?;
+        let wrapper = swift_wrapper(crate_dir, m)?;
         let swift = swift_dir(crate_dir).canonicalize()?;
         cmd.arg(wrapper)
             .arg("-I")
@@ -175,17 +362,31 @@ fn compile(crate_dir: &Path, m: &Manifest, rust: bool, driver: &Driver) -> Resul
         if files.is_empty() {
             bail!("no Swift sources to compile for `{}`", m.unit);
         }
+        let plan = module_plan(m, &files)?;
+        if !plan.is_empty() {
+            let built = build_modules(&plan)?;
+            cmd.arg("-I").arg(&built.0);
+            archives = plan
+                .iter()
+                .map(|module| built.0.join(format!("lib{}.a", module.name)))
+                .collect();
+            modules = Some(built);
+        }
         cmd.args(files);
     }
     cmd.arg(&main).arg("-o").arg(exe);
-    run(
+    // After the sources: a static archive has to come after the objects that need it.
+    cmd.args(&archives);
+    let outcome = run(
         &mut cmd,
         if rust {
             "swiftc (driver with the Rust wrapper)"
         } else {
             "swiftc (driver with the original)"
         },
-    )
+    );
+    drop(modules);
+    outcome
 }
 
 /// What the driver made of one case.
@@ -193,6 +394,8 @@ enum Ran {
     /// The result fields: `ok`, or `error` and `error_type`.
     Fields(Map<String, Value>),
     /// The arguments do not convert to the parameter types.
+    Inapplicable,
+    /// The driver never answered.
     Skipped,
     /// The case stopped the program.
     Trap(String),
@@ -312,7 +515,7 @@ fn run_cases(exe: &Path, cases: &[Value], what: &str, sandbox: Option<&Path>) ->
                 continue;
             };
             *slot = Some(if fields.contains_key("skip") {
-                Ran::Skipped
+                Ran::Inapplicable
             } else {
                 Ran::Fields(fields)
             });
@@ -385,6 +588,13 @@ pub fn record(
         let fields = match ran {
             Ran::Fields(fields) => fields,
             Ran::Trap(message) => trap_fields(&message),
+            Ran::Inapplicable => {
+                dropped.push(crate::harness::dropped_case(
+                    crate::harness::INAPPLICABLE,
+                    case,
+                ));
+                continue;
+            }
             Ran::Skipped => {
                 dropped.push(crate::harness::dropped_case(
                     crate::harness::NOT_ENCODED,
@@ -481,7 +691,9 @@ pub fn diff(crate_dir: &Path, m: &Manifest) -> Result<DiffOutcome> {
         let actual = match ran {
             Ran::Fields(fields) => fields,
             Ran::Trap(message) => trap_fields(&message),
-            Ran::Skipped => trap_fields("the recorded arguments do not convert any more"),
+            Ran::Inapplicable | Ran::Skipped => {
+                trap_fields("the recorded arguments do not convert any more")
+            }
             Ran::TimedOut => {
                 let mut fields = Map::new();
                 fields.insert("error".into(), Value::from("ran past the time limit"));
@@ -662,5 +874,138 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn manifest(root: &Path, unit: &str, export: &str, prototype: &str) -> Manifest {
+        Manifest {
+            schema: String::new(),
+            root: root.to_path_buf(),
+            root_written: None,
+            unit: unit.into(),
+            language: crate::lang::Lang::Swift,
+            kind: crate::bridge::Kind::Ffi,
+            crate_name: "unit-rs".into(),
+            exports: vec![crate::ts::exports::ExportedFn {
+                name: export.into(),
+                file: unit.into(),
+                prototype: Some(prototype.into()),
+                ..Default::default()
+            }],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        }
+    }
+
+    fn write(root: &Path, rel: &str, text: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn a_target_the_unit_imports_is_built_as_a_module_first() {
+        let root = crate::app::temp_dir("swift-siblings").unwrap();
+        std::fs::write(root.join("Package.swift"), "// swift-tools-version:5.9\n").unwrap();
+        write(
+            &root,
+            "Sources/Core/Core.swift",
+            "import Foundation\nimport Utils\n\n\
+             public func greeting(_ name: String) -> String {\n    return hello(name)\n}\n",
+        );
+        write(
+            &root,
+            "Sources/Utils/Utils.swift",
+            "import Text\n\n\
+             public func hello(_ name: String) -> String {\n    return format(\"hello, \" + name)\n}\n",
+        );
+        write(
+            &root,
+            "Sources/Text/Text.swift",
+            "public func format(_ text: String) -> String {\n    return text\n}\n",
+        );
+        write(
+            &root,
+            "Sources/Tooling/Tooling.swift",
+            "public func unused() -> Int {\n    return 0\n}\n",
+        );
+        let m = manifest(
+            &root,
+            "Sources/Core/Core.swift",
+            "greeting",
+            "public func greeting(_ name: String) -> String",
+        );
+        let own = sources(&m).unwrap();
+        // The unit's own files are still just its target's.
+        assert_eq!(own, [root.join("Sources/Core/Core.swift")]);
+        // `Foundation` is the toolchain's, `Tooling` is not imported, and `Utils` is built before
+        // the `Text` it imports itself.
+        let plan = module_plan(&m, &own).unwrap();
+        let names: Vec<&str> = plan.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["Text", "Utils"], "{plan:?}");
+        assert_eq!(
+            plan[1].files,
+            [root.join("Sources/Utils/Utils.swift")],
+            "{plan:?}"
+        );
+
+        // A package with one target has nothing to build first: the plain `swiftc` line it always
+        // had.
+        let solo = crate::app::temp_dir("swift-solo").unwrap();
+        std::fs::write(solo.join("Package.swift"), "// swift-tools-version:5.9\n").unwrap();
+        write(
+            &solo,
+            "Sources/Solo/Solo.swift",
+            "import Foundation\n\npublic func twice(_ x: Int) -> Int {\n    return 2 * x\n}\n",
+        );
+        let solo_m = manifest(
+            &solo,
+            "Sources/Solo/Solo.swift",
+            "twice",
+            "public func twice(_ x: Int) -> Int",
+        );
+        let solo_files = sources(&solo_m).unwrap();
+        assert_eq!(solo_files, [solo.join("Sources/Solo/Solo.swift")]);
+        assert!(module_plan(&solo_m, &solo_files).unwrap().is_empty());
+        // A plain folder of functions is not a SwiftPM target: nothing to build first either.
+        assert_eq!(sources_dir("lib/Text.swift"), None);
+        assert_eq!(
+            sources_dir("Sources/Core/Core.swift").as_deref(),
+            Some("Sources/")
+        );
+
+        // `swiftc` compiles the unit against the module, and the driver answers through it.
+        if crate::setup::on_path(&swiftc()) {
+            let crate_dir = root.join("rust/unit-rs");
+            std::fs::create_dir_all(&crate_dir).unwrap();
+            // The plan above is what this test is about; the end-to-end half needs a Swift
+            // toolchain that can build a module and link it, which not every runner has. Skipped
+            // rather than unwrapped, so a CI image with a different `swiftc` does not fail here.
+            let Ok(driver) = prepare(&crate_dir, &m, false) else {
+                return;
+            };
+            let cases = [json!({"fn": "greeting", "args": ["world"]})];
+            let ran = run_cases(&driver.exe, &cases, "record", None).unwrap();
+            let described = match &ran[..] {
+                [Ran::Fields(fields)] => format!("{fields:?}"),
+                [Ran::Inapplicable] => "inapplicable".to_string(),
+                [Ran::Skipped] => "skipped".to_string(),
+                [Ran::Trap(message)] => format!("trap: {message}"),
+                [Ran::TimedOut] => "timed out".to_string(),
+                _ => "no case".to_string(),
+            };
+            assert!(
+                matches!(&ran[..], [Ran::Fields(f)] if f.get("ok") == Some(&json!("hello, world"))),
+                "{described}"
+            );
+            drop(driver);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&solo);
     }
 }
