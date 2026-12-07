@@ -18,6 +18,23 @@ use crate::walk::Canonical;
 pub const RECORDED_FROM: &str = "recorded-from.json";
 pub const KNOWN_DIFFS: &str = "known-diffs.jsonl";
 
+/// The line `diff` prints when a `known-diffs.jsonl` entry accepts some of the cases: they are
+/// not counted as exact matches.
+pub fn accepted_line(passed: usize, total: usize, accepted: usize) -> String {
+    format!(
+        "{}/{} cases match exactly, {} more accepted as {} ({})",
+        passed - accepted.min(passed),
+        total,
+        accepted,
+        if accepted == 1 {
+            "a known difference"
+        } else {
+            "known differences"
+        },
+        KNOWN_DIFFS
+    )
+}
+
 /// FNV-1a over the unit's files (relative path and contents, in path order): stable across Rust
 /// versions and platforms, unlike `DefaultHasher`.
 pub fn fingerprint(m: &Manifest) -> Option<(String, usize)> {
@@ -65,16 +82,34 @@ pub fn fingerprint(m: &Manifest) -> Option<(String, usize)> {
 /// in the reverse order of `enable` does.
 fn original_bytes(file: &Path) -> Option<Vec<u8>> {
     let bytes = std::fs::read(file).ok()?;
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return Some(bytes);
-    };
-    let mut text = text.to_string();
+    match String::from_utf8(bytes) {
+        Ok(text) => Some(strip_enable_blocks(text).into_bytes()),
+        Err(err) => Some(err.into_bytes()),
+    }
+}
+
+/// UTF-8 source of `file` as the original wrote it, without any `enable` block.
+pub(crate) fn original_text(file: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    Some(strip_enable_blocks(text))
+}
+
+/// Like `original_text`, plus the number of lines removed by stripping `enable` blocks.
+pub(crate) fn original_text_with_shift(file: &Path) -> Option<(String, usize)> {
+    let raw = std::fs::read_to_string(file).ok()?;
+    let raw_lines = raw.lines().count();
+    let orig = strip_enable_blocks(raw);
+    let shift = raw_lines.saturating_sub(orig.lines().count());
+    Some((orig, shift))
+}
+
+pub(crate) fn strip_enable_blocks(mut text: String) -> String {
     while let Some(owner) = last_block_owner(&text)
         && let Some(restored) = crate::enable::remove(&text, &owner)
     {
         text = restored;
     }
-    Some(text.into_bytes())
+    text
 }
 
 /// The crate whose `enable` block starts last in `text`.
@@ -898,7 +933,10 @@ pub(crate) fn track_in(path: &Path, hash: &str, passed: usize, total: usize) -> 
         let _ = std::fs::create_dir_all(dir);
     }
     let text: String = runs.iter().map(|r| format!("{r}\n")).collect();
-    let _ = std::fs::write(path, text);
+    // Written whole, as `record` writes the recording: writing in place empties the file first, so
+    // a run stopped in between (Ctrl-C, a CI timeout, a full disk) loses every count before it and
+    // the next `diff` reads a trend of one run and no stall, while `map` calls the crate "not run".
+    let _ = crate::setup::write(path, &text);
     trend(
         runs.iter()
             .filter_map(|r| r["passed"].as_u64().map(|p| p as usize))
@@ -1097,6 +1135,19 @@ pub fn listed(entry: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_diff_line_says_difference_for_one_accepted_case() {
+        assert_eq!(
+            accepted_line(215, 215, 1),
+            "214/215 cases match exactly, 1 more accepted as a known difference \
+             (known-diffs.jsonl)"
+        );
+        assert_eq!(
+            accepted_line(10, 10, 2),
+            "8/10 cases match exactly, 2 more accepted as known differences (known-diffs.jsonl)"
+        );
+    }
 
     #[test]
     fn settings_refuse_a_file_they_cannot_read_and_put_back_a_missing_one() {
@@ -1355,6 +1406,56 @@ mod tests {
         let last = last.unwrap();
         assert_eq!(last.passed, vec![2, 2, 2, 2, 2]);
         assert!(last.stalled);
+    }
+
+    /// A run stopped between emptying `diff-history.jsonl` and filling it (Ctrl-C, a CI timeout, a
+    /// full disk) must keep the counts before it, or the next `diff` reads a trend of one run and
+    /// says nothing about the port having stalled. `ulimit -f 0` stops the write the way a killed
+    /// run does: the file is opened, then nothing can be written to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_diff_stopped_mid_write_keeps_the_runs_before_it() {
+        // The other half: this test, run by the shell below with the file to write.
+        if let Some(path) = std::env::var_os("RA_TREND_WRITE_INTO") {
+            let _ = track_in(Path::new(&path), "z", 2, 50);
+            return;
+        }
+        let dir = crate::app::temp_dir("trend-stopped").unwrap();
+        let path = dir.join(HISTORY);
+        for port in ["a", "b", "c", "d"] {
+            track_in(&path, port, 2, 50);
+        }
+        assert!(track_in(&path, "e", 2, 50).stalled, "the seed is too short");
+        let before = std::fs::read_to_string(&path).unwrap();
+        let stopped = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "ulimit -f 0; exec \"$0\" --exact recording::tests::a_diff_stopped_mid_write_keeps_the_runs_before_it",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .env("RA_TREND_WRITE_INTO", &path)
+            .output()
+            .unwrap();
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let trend = track_in(&path, "g", 2, 50);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !stopped.status.success(),
+            "the shell did not stop the run (ulimit -f 0): {stopped:?}"
+        );
+        assert_eq!(
+            after, before,
+            "the counts before the stopped write were lost (stopped run: {stopped:?})"
+        );
+        assert_eq!(
+            trend.passed,
+            vec![2, 2, 2, 2, 2, 2],
+            "the next `diff` reads the trend of a single run"
+        );
+        assert!(
+            trend.stalled,
+            "the next `diff` no longer says the port stalled"
+        );
     }
 
     #[test]

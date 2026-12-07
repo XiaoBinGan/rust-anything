@@ -864,8 +864,7 @@ fn module_elsewhere(
         // Not a module name, so not in the table by name: the scan the table replaces.
         let file = format!("{top}.py");
         let nested = format!("/{file}");
-        index
-            .iter()
+        each_path(index.iter())
             .filter(|(path, _)| **path == file || path.ends_with(&nested))
             .filter(|(path, _)| outside_a_package(path))
             .map(|(_, i)| *i)
@@ -889,13 +888,29 @@ fn module_elsewhere(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    static SCANNED_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_scanned_paths() -> usize {
+    SCANNED_PATHS.with(|n| n.replace(0))
+}
+
+fn each_path<I: Iterator>(paths: I) -> impl Iterator<Item = I::Item> {
+    paths.inspect(|_| {
+        #[cfg(test)]
+        SCANNED_PATHS.with(|n| n.set(n.get() + 1));
+    })
+}
+
 /// Whether some path of the workspace has a folder called `top`: a local package imported by a
 /// shorter path than its files.
 fn has_folder(top: &str, index: &HashMap<&str, usize>, paths: &PathIndex) -> bool {
     if top.is_empty() || top.contains('/') {
         // Not a folder name, so not in the set by name: the scan the set replaces.
-        return index
-            .keys()
+        return each_path(index.keys())
             .any(|p| p.starts_with(&format!("{top}/")) || p.contains(&format!("/{top}/")));
     }
     paths.dir_names.contains(top)
@@ -2358,35 +2373,41 @@ mod tests {
     }
 
     #[test]
-    fn resolving_many_imports_of_a_big_workspace_stays_fast() {
-        // 10,000 files and 10,000 imports of libraries the crate table does not know: each one
-        // used to scan every path twice, with an allocation per path, about 10^8 allocations.
-        let paths_owned: Vec<String> = (0..10_000)
-            .map(|i| format!("src/pkg{}/mod{i}.py", i % 100))
-            .collect();
-        let index: HashMap<&str, usize> = paths_owned
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.as_str(), i))
-            .collect();
-        let ws = Workspace {
-            packages: vec![],
-            files: vec![],
+    fn resolving_many_imports_scans_no_path_per_import() {
+        let scanned = |files: usize| {
+            let paths_owned: Vec<String> = (0..files)
+                .map(|i| format!("src/pkg{}/mod{i}.py", i % 100))
+                .collect();
+            let index: HashMap<&str, usize> = paths_owned
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.as_str(), i))
+                .collect();
+            let ws = Workspace {
+                packages: vec![],
+                files: vec![],
+            };
+            let shared = PathIndex::new(&index, &ws);
+            take_scanned_paths();
+            assert!(!has_folder("src/nothing", &index, &shared));
+            assert!(module_elsewhere("src/nothing", &index, &shared).is_none());
+            assert_eq!(take_scanned_paths(), 2 * files, "a scan counts every path");
+            for i in 0..files {
+                let spec = format!("unknownlib{i}.thing");
+                assert!(matches!(
+                    resolve_with("src/pkg1/mod1.py", &spec, &index, &shared),
+                    Resolution::External(_)
+                ));
+            }
+            take_scanned_paths()
         };
-        let shared = PathIndex::new(&index, &ws);
-        let started = std::time::Instant::now();
-        for i in 0..10_000 {
-            let spec = format!("unknownlib{i}.thing");
-            assert!(matches!(
-                resolve_with("src/pkg1/mod1.py", &spec, &index, &shared),
-                Resolution::External(_)
-            ));
+        for files in [250, 1_000] {
+            let n = scanned(files);
+            assert!(
+                n <= files,
+                "{files} imports of unknown libraries scanned {n} paths of {files}"
+            );
         }
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "took {:?}",
-            started.elapsed()
-        );
     }
 
     #[test]
@@ -2720,11 +2741,14 @@ mod tests {
     #[test]
     fn infers_numbers_from_arithmetic() {
         let src = "def rgb_to_hsv(r, g, b):\n    maxc = max(r, g, b)\n    return maxc - r\n\n\
-                   def greet(name):\n    return 'hi ' + name\n";
+                   def greet(name):\n    return 'hi ' + name\n\n\
+                   def twice(x):\n    return x * 2\n";
         let (fns, _) = exports("colorsys.py", src);
         let types: Vec<&str> = fns[0].params.iter().map(|p| p.ts_type.as_str()).collect();
         assert_eq!(types, ["number", "number", "number"]);
         assert_eq!(fns[1].params[0].ts_type, "unknown");
+        // `x * 2` also repeats a string, so it does not make `x` a number.
+        assert_eq!(fns[2].params[0].ts_type, "unknown");
     }
 
     #[test]

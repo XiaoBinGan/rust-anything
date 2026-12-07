@@ -119,6 +119,7 @@ paths in what you commit. CI runs it on every file.
   - `tests/java_lone_surrogate.rs`: Java strings holding a lone UTF-16 surrogate, recorded and
     replayed as `{"$utf16": [...]}`.
   - `tests/ruby_recording.rs`: Ruby results that cannot be encoded.
+  - `tests/php_record_autoload.rs`: a PHP unit whose functions use the project's other classes is recorded with the same class map `diff` uses;
   - `tests/powershell.rs`: a PowerShell module bridged, recorded, diffed, gated and enabled;
     skipped without `pwsh` 7.4+.
   - `tests/swift.rs`: a SwiftPM target bridged, recorded (an overflow trap and thrown errors
@@ -140,7 +141,8 @@ paths in what you commit. CI runs it on every file.
   - `tests/obligations.rs`: the obligation ledger built from the original's source, and
     `--write` in a folder with nothing to list.
   - `tests/obligations_blocking.rs`: open obligations, attestations and waivers that control lift,
-    and a folder with no source and no case that cannot be attested, waived or checked.
+    a folder with no source and no case that cannot be attested, waived or checked, and a
+    decision that waits for the lock while the source changes.
   - `tests/obligations_core_closure.rs`: import resolution, aliases and package closure.
   - `tests/obligations_core_packages.rs`: unclassified packages and linked source files.
   - `tests/obligations_core_stack.rs`: deep source trees and their diagnostic messages.

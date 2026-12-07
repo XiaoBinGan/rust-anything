@@ -279,10 +279,36 @@ fn napi_out(ret: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// A name for a local the generated `rank` binds: `base`, or `base_` (`base__`, ...) when one of
+/// the ports' own parameters, which are in scope there, already declares it. The parameter list of
+/// the function being generated is the list: a second one would drift from it.
+pub(crate) fn local(base: &str, params: &[&str]) -> String {
+    let mut name = base.to_string();
+    while params.contains(&name.as_str()) {
+        name.push('_');
+    }
+    name
+}
+
+/// The result `rank` sorts by, as a Rust expression over `r`, when results can be ranked.
+fn rank_value(ret: &str) -> Option<&'static str> {
+    match ret {
+        "f64" => Some("r"),
+        "i64" => Some("r as f64"),
+        _ => None,
+    }
+}
+
+/// Whether a batch over a port returning `ret` gets a `rank` at all.
+pub(crate) fn ranked(ret: &str) -> bool {
+    rank_value(ret).is_some()
+}
+
 /// The ranking code for a spec: the index's own `rank` when it has one, else the generic body
-/// over `run`'s results (the generated call is switched by [`use_custom_rank`]).
-pub(crate) fn rank_for(s: &Spec) -> Option<String> {
-    let body = rank_body(s.f.ret.trim())?;
+/// over `run`'s results (the generated call is switched by [`use_custom_rank`]). `names` is the
+/// generated function's own parameter list, which the threshold's name must stay free of.
+pub(crate) fn rank_for(s: &Spec, names: &[&str]) -> Option<String> {
+    let body = rank_body(s.f.ret.trim(), &local("min", names))?;
     Some(if s.custom_rank {
         "let order: Vec<u32> = out;".to_string()
     } else {
@@ -297,24 +323,23 @@ pub(crate) fn use_custom_rank(out: &mut String, from: usize, s: &Spec, names: &[
         return;
     }
     let args = names.join(", ");
+    let min = local("min", names);
     let with_min = if args.is_empty() {
-        "min".to_string()
+        min
     } else {
-        format!("{args}, min")
+        format!("{args}, {min}")
     };
     let tail = out.split_off(from);
     out.push_str(&tail.replacen(&format!(".run({args})"), &format!(".rank({with_min})"), 1));
 }
 
-pub(crate) fn rank_body(ret: &str) -> Option<String> {
-    let value = match ret {
-        "f64" => "r",
-        "i64" => "r as f64",
-        _ => return None,
-    };
+/// The generic `rank` body over `run`'s results, reading the threshold from `min`: the caller
+/// passes the name its own parameter list leaves free (see [`local`]).
+pub(crate) fn rank_body(ret: &str, min: &str) -> Option<String> {
+    let value = rank_value(ret)?;
     Some(format!(
         "let mut hits: Vec<(f64, u32)> = out\n            .into_iter()\n            .enumerate()\n            \
-         .map(|(i, r)| ({value}, u32::try_from(i).unwrap_or(u32::MAX)))\n            .filter(|(r, _)| *r >= min)\n            .collect();\n        \
+         .map(|(i, r)| ({value}, u32::try_from(i).unwrap_or(u32::MAX)))\n            .filter(|(r, _)| *r >= {min})\n            .collect();\n        \
          // Stable: equal results keep the items' order, as JS `sort` and Python `sorted` do.\n        \
          hits.sort_by(|a, b| b.0.total_cmp(&a.0));\n        let order: Vec<u32> = hits.into_iter().map(|(_, i)| i).collect();"
     ))
@@ -439,7 +464,7 @@ pub fn js_rs(m: &Manifest, api: &PortApi) -> Result<String, String> {
                 String::new()
             },
         );
-        if let Some(rank) = rank_for(&s) {
+        if let Some(rank) = rank_for(&s, &names) {
             let from = out.len();
             let order_ty = if wasm {
                 "Vec<u32>"
@@ -452,10 +477,13 @@ pub fn js_rs(m: &Manifest, api: &PortApi) -> Result<String, String> {
                 "napi::bindgen_prelude::Uint32Array::new(order)"
             };
             let sep = if params.is_empty() { "" } else { ", " };
+            // A port parameter called `min` is in `rank`'s own parameter list: the threshold must
+            // not be declared beside it.
+            let min = local("min", &names);
             let _ = write!(
                 out,
                 "\n    /// Indexes of the items whose result is at least `min`, highest result first.\n    #[{attr}]\n    \
-                 pub fn rank(&self, {}{sep}min: f64) -> {} {{\n        {}\n    }}\n",
+                 pub fn rank(&self, {}{sep}{min}: f64) -> {} {{\n        {}\n    }}\n",
                 params.join(", "),
                 res.replace("{T}", order_ty),
                 call(&format!("{rank}\n        Ok({order_expr})"))
@@ -663,12 +691,13 @@ pub fn py_rs(m: &Manifest, api: &PortApi) -> Result<(String, Vec<String>), Strin
             params = params.join(", "),
             names = names.join(", "),
         );
-        if let Some(rank) = rank_for(&s) {
+        if let Some(rank) = rank_for(&s, &names) {
             let from = out.len();
+            let min = local("min", &names);
             let _ = write!(
                 out,
                 "\n    /// Indexes of the items whose result is at least `min`, highest result first.\n    \
-                 fn rank(&self, py: Python<'_>{sep}{params}, min: f64) -> PyResult<Vec<u32>> {{\n        \
+                 fn rank(&self, py: Python<'_>{sep}{params}, {min}: f64) -> PyResult<Vec<u32>> {{\n        \
                  let out = py.detach(|| self.inner.run({names})).map_err(error)?;\n        {rank}\n        Ok(order)\n    }}\n",
                 params = params.join(", "),
                 names = names.join(", "),
@@ -735,5 +764,66 @@ mod tests {
         );
         assert_eq!(pascal("fuzzyScore"), "FuzzyScore");
         assert_eq!(pascal("rgb_to_hsv"), "RgbToHsv");
+    }
+
+    fn manifest(batches: Vec<Batch>) -> Manifest {
+        Manifest {
+            schema: "1".into(),
+            root: std::path::PathBuf::from("/tmp"),
+            root_written: None,
+            unit: "a.ts".into(),
+            language: crate::lang::Lang::Ts,
+            kind: crate::bridge::Kind::Napi,
+            crate_name: "a-rs".into(),
+            exports: Vec::new(),
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches,
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        }
+    }
+
+    #[test]
+    fn rank_threshold_avoids_a_port_parameter_called_min() {
+        let api = crate::codegen::parse_port(
+            "pub fn clamp(v: i64, min: i64) -> f64 {\n    v.max(min) as f64\n}\n\
+             pub fn scale(v: i64, by: i64) -> f64 {\n    (v * by) as f64\n}\n",
+        );
+        let m = manifest(vec![
+            Batch::parse("clamp:v").unwrap(),
+            Batch::parse("scale:v").unwrap(),
+        ]);
+        let js = js_rs(&m, &api).unwrap();
+        // The port's own `min` is in `rank`'s parameter list: the threshold is renamed, once.
+        assert!(
+            js.contains("pub fn rank(&self, min: i64, min_: f64)"),
+            "{js}"
+        );
+        // One `min_` for the port that declares `min`, one `min` for the one that does not.
+        assert_eq!(js.matches(">= min_)").count(), 1, "{js}");
+        // A port that does not declare `min` keeps the name it always had.
+        assert!(js.contains("pub fn rank(&self, by: i64, min: f64)"), "{js}");
+        assert_eq!(js.matches(">= min)").count(), 1, "{js}");
+
+        let py = py_rs(&m, &api).unwrap().0;
+        assert!(
+            py.contains("fn rank(&self, py: Python<'_>, min: i64, min_: f64)"),
+            "{py}"
+        );
+        assert!(
+            py.contains("fn rank(&self, py: Python<'_>, by: i64, min: f64)"),
+            "{py}"
+        );
+
+        // A custom index's `rank` is called with the same free name.
+        let mut s = spec(&Batch::parse("clamp:v").unwrap(), &api).unwrap();
+        s.custom_rank = true;
+        let mut out = "x.run(min)".to_string();
+        use_custom_rank(&mut out, 0, &s, &["min"]);
+        assert_eq!(out, "x.rank(min, min_)");
     }
 }

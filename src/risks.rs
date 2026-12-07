@@ -502,6 +502,30 @@ impl Risk {
                     lang = lang.name(),
                 ))
             }
+            (Self::OrderedCollections, Lang::Php | Lang::Ruby | Lang::Powershell) => {
+                let (kind, remove) = match lang {
+                    Lang::Php => ("PHP arrays keep", "`unset($a[$k])`"),
+                    Lang::Ruby => ("A Ruby `Hash` keeps", "`Hash#delete`"),
+                    _ => ("A PowerShell `[ordered]` table keeps", "`.Remove(key)`"),
+                };
+                Cow::Owned(format!(
+                    "{kind} insertion order. `HashMap` does not: use `indexmap` wherever order \
+                     reaches output. With serde_json's `preserve_order`, `Map::remove` swaps the \
+                     last key into the hole: use `shift_remove` for {remove}, so the keys after it \
+                     keep their order."
+                ))
+            }
+            (Self::ClockAndRandom, lang) if !matches!(lang, Lang::Ts | Lang::Python) => {
+                Cow::Owned(format!(
+                    "Results that depend on the time or on random numbers differ on every run, so \
+                     a recording cannot pin them down, and `record` cannot fix the clock or the \
+                     seed of a {lang} original. `bridge` keeps a function that takes nothing and \
+                     reads the clock or randomness in {lang}, since its one recorded case is one \
+                     moment. For the others, pass the time and the seed in as parameters, so the \
+                     same arguments give the same result in the original and in the port.",
+                    lang = lang.name(),
+                ))
+            }
             _ => Cow::Borrowed(self.guidance()),
         }
     }

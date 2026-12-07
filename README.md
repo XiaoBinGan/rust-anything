@@ -19,7 +19,7 @@
 <a href="https://www.npmjs.com/package/rust-anything"><img src="https://img.shields.io/npm/d18m/rust-anything?style=flat&colorA=111111&colorB=b34a1a&label=npm%20downloads" alt="npm downloads"></a>
 </p>
 
-**13.8K GitHub stars · 1.1K forks · 86 contributors** (read 2026-12-04) · #1 Rust repository of the day and the week on Trendshift · live on [Product Hunt](https://www.producthunt.com/products/rust-anything?launch=rust-anything) today
+**14.6K GitHub stars · 1.2K forks · 108 contributors** · #1 Rust repository of the day and the week on Trendshift
 
 > Rust Anything has no translator inside. Your coding agent writes the Rust. Rust Anything records what the original code does, replays every recorded case against the port, and only calls the port done when every case matches. [Docs](https://rustanything.ai/)
 
@@ -103,7 +103,7 @@ Rust is not automatically faster. A small function called across a bridge one ca
 
 ## How it works
 
-**What counts as done.** Behavior, not your tests. `record` runs the original on generated and given inputs and saves what each call returns, throws and prints. A port is done when `gate` passes: every recorded case matches (an error must have the original's type; its message text is not compared), and fmt, clippy, `cargo test`, the `unsafe` check, the stub check and the check for recorded answers pasted into the port all pass. Your own tests run too.
+**What counts as done.** Behavior, not your tests. `record` runs the original on generated and given inputs and saves what each call returns, throws and prints. A port is done when `gate` passes: every recorded case matches (including error types), and fmt, clippy, `cargo test`, the `unsafe` check, the stub check and the check for recorded answers pasted into the port all pass. Error messages are ignored by default. `record --messages` compares them in every later `diff` and `gate`. Go and Swift compare messages with or without `--messages`, except for Swift traps. Your own tests run too.
 
 **Your tests become cases.** `record --from-tests -- npx jest` (or `pytest`) runs the original's own suite and records the calls it makes to the unit. `--pin-clock` fixes the clock and random numbers on both sides (TS/JS with the napi bridge, and Python), so date-dependent code can match. Calls whose arguments include a function, a symbol, a cycle, a RegExp or an Error are left out of what `--from-tests` records.
 
@@ -167,6 +167,7 @@ Rust is not automatically faster. A small function called across a bridge one ca
 | `rust-anything enable` / `disable <crate>` | Switch callers to Rust, or back |
 | `rust-anything report <crate>` | `REPORT.md` and a card for a pull request |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Port a whole CLI or server |
+| `rust-anything obligations <repo>` | What the original offers, and with `--check` what still blocks `app lift` |
 | `rust-anything rules <repo> --add "<rule>"` | Behavior you corrected, kept by every later port |
 | `rust-anything map <repo>` | Every unit, its crate, cases and last diff |
 | `rust-anything log <repo>` | Every switch on or off, wire, lift and gate result, from `rust/audit.jsonl` |
@@ -248,6 +249,6 @@ Unless you explicitly state otherwise, any contribution you intentionally submit
 
 ## Community
 
-Questions and ideas on [Discord](https://discord.gg/FXhUEA8eBR). Bugs and requests in [issues](https://github.com/erkamyaman/rust-anything/issues); new to the repo? Start with a [good first issue](https://github.com/erkamyaman/rust-anything/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
+Questions and ideas on [Discord](https://discord.gg/FXhUEA8eBR). Bugs and requests in [issues](https://github.com/erkamyaman/rust-anything/issues).
 
 Every contributor gets a badge and share cards in their own language: [find yours](https://github.com/erkamyaman/rust-anything/discussions/1508).

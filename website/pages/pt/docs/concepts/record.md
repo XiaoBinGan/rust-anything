@@ -35,13 +35,13 @@ O JSON não consegue exprimir `undefined`, NaN, Infinity, -0 nem surrogates isol
 
 Entradas C fora do contrato de uma função podem fazer o original falhar. O driver C executa cada caso num processo filho criado por fork e regista `crash: SIGSEGV`; o `diff` aceita aí qualquer comportamento da migração, já que o do C é indefinido.
 
-## Duas execuções, e o que difere
+## Uma execução por caso
 
-O `record` executa o original duas vezes e separa o que diferiu entre as execuções: valores alterados (horas, ids) passam a wildcards; as mesmas linhas noutra ordem (hash maps, concorrência) são comparadas em qualquer ordem; um número diferente de linhas passa a `...`, que corresponde a qualquer coisa. O `record` lista cada tipo. Analise cada um, pois uma diferença de ordem de hash ou de concorrência é exatamente o que pode mudar a sério numa migração.
+O `record` executa o original uma vez por caso e guarda o valor que obteve. Um resultado que muda a cada execução (o relógio, números aleatórios) é guardado tal como saiu, e nenhum port o consegue igualar: registe com `record --pin-clock` (TS/JS com o bridge napi, e Python), que fixa a hora e os números aleatórios durante record, diff e gate, ou passe a hora e a semente como parâmetros. Executar cada caso duas vezes e transformar o que difere em wildcards é o que o `app record` faz para uma aplicação inteira: consulte [Registar e reproduzir](/docs/whole-apps/record-replay).
 
 ## O registo lembra-se do seu original
 
-O `record` guarda uma impressão digital dos ficheiros da unidade (`recorded-from.json`). Quando o original muda mais tarde, o `diff` avisa e o `gate` falha até registar de novo, em vez de passar contra o que o original costumava fazer. Consulte [Diff](/docs/concepts/diff#stale-recordings).
+O `record` guarda uma impressão digital dos ficheiros da unidade (`recorded-from.json`). Quando o original muda mais tarde, o `diff` assinala o registo desatualizado e termina com o código 1 (mesmo quando todos os casos coincidem), e o `gate` falha até registar de novo, em vez de passar contra o que o original costumava fazer. Consulte [Diff](/docs/concepts/diff#stale-recordings).
 
 ## Especificidades do TypeScript
 

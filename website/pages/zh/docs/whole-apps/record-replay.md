@@ -5,7 +5,7 @@ description: app record 在应用文档中的示例、你的输入和语义陷�
 
 # 录制与回放
 
-`record` 和 `diff` 验证一个单元；`app record` 和 `app replay` 验证整个应用，适用于六种语言中任意一种的 CLI 和服务端。应用被当作黑盒。
+`record` 和 `diff` 验证一个单元；`app record` 和 `app replay` 验证整个应用，适用于任何语言的 CLI 和服务端：应用被当作黑盒，由它自己的命令运行。
 
 ```sh
 rust-anything app record . -- python3 cli.py          # 运行原实现的命令
@@ -18,7 +18,7 @@ rust-anything app replay . --build "target/release/mytool"
 `app record` 会用以下输入运行原实现：
 
 - 应用自己文档中的示例：Markdown 和 shell 文件中的 `$ mytool ...` 命令行，以及它们引用的文件；
-- 一个 `--inputs` JSONL 文件，每行一个 `{"name", "args", "stdin", "env", "files"}`；
+- 一个 `--inputs` JSONL 文件，每行一个 `{"name", "args", "stdin", "env", "files", "remove"}`，其中 `"remove"` 会在用例运行前从 `--fresh` 副本中删除路径；
 - 从这些用例衍生出的语义陷阱：非 ASCII 和 emoji 字符串、负数除法与取模、溢出、极大和极小的浮点数、Map 顺序、缺失的文件。
 
 每条用例运行两次；两次运行之间不同的部分会变成 `[..]` 通配符。`--normalize timestamps|uuids|key-order` 或 `--normalize name=regex` 可以添加归一化规则，并与用例一起保存。`app record` 会按类别报告不同之处：值（现在是通配符）、顺序（行按任意顺序比较）和行数（一个可以匹配任何内容的 `...`）。请逐一查看。
@@ -34,6 +34,8 @@ rust-anything app replay . --build "target/release/mytool"
 | `<case>.stdout`、`<case>.stderr` | 原实现打印的内容 |
 | `<case>.in/` | 输入文件 |
 | `<case>.out/` | 写出的文件 |
+| `<case>.removed` | 用例删除的路径，每行一个 |
+| `<case>.effects` | 到达 `--effects` 接收端的内容 |
 
 你可以手动阅读和编辑它们；一旦移植版有了二进制文件，Rust 测试就可以用 `trycmd` 运行它们。
 

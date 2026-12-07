@@ -67,33 +67,40 @@ fn driver_command(
     std::fs::write(&script, crate::codegen_php::driver())?;
     let targets = work.join("targets.json");
     std::fs::write(&targets, crate::codegen_php::targets(m).to_string())?;
-    let originals = m
+    let originals: Vec<&str> = m
         .exports
         .iter()
         .map(|f| f.file.as_str())
-        .chain(m.js_only.iter().map(|j| j.file.as_str()));
+        .chain(m.js_only.iter().map(|j| j.file.as_str()))
+        .collect();
     let mut cmd = Command::new("php");
     cmd.args(["-d", "memory_limit=-1", "-d", "display_errors=stderr"]);
+    // The unit's own files are loaded from `$argv`; every other class of the project resolves
+    // through this class map, in both modes: PHP finds a class the unit calls no other way, and
+    // without it `record` records "Class not found" as if it were the original's behavior.
+    let ported: HashSet<&str> = originals.iter().copied().collect();
+    let types = project_types(m, &ported)?;
+    let classmap = work.join(if rust {
+        "php-classes.json"
+    } else {
+        "php-classes-original.json"
+    });
+    std::fs::write(&classmap, serde_json::to_vec(&types)?)?;
+    cmd.env("RUST_ANYTHING_PHP_CLASSMAP", classmap);
     let files = if rust {
-        let ported = originals.collect();
-        let types = project_types(m, &ported)?;
-        let classmap = work.join("php-classes.json");
-        std::fs::write(&classmap, serde_json::to_vec(&types)?)?;
         cmd.args(["-d", "ffi.enable=1"])
-            .env_remove("RUST_ANYTHING_PHP_AUTOLOAD")
-            .env("RUST_ANYTHING_PHP_CLASSMAP", classmap);
+            .env_remove("RUST_ANYTHING_PHP_AUTOLOAD");
         vec![
             crate_dir
                 .join(crate::codegen_php::wrapper_path(m))
                 .canonical()?,
         ]
     } else {
-        cmd.env_remove("RUST_ANYTHING_PHP_CLASSMAP");
         let autoload = m.root.join("vendor/autoload.php");
         if autoload.is_file() {
             cmd.env("RUST_ANYTHING_PHP_AUTOLOAD", autoload);
         }
-        let mut files: Vec<_> = originals.map(|file| m.root.join(file)).collect();
+        let mut files: Vec<_> = originals.iter().map(|file| m.root.join(file)).collect();
         files.sort();
         files.dedup();
         files

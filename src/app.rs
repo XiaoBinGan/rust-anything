@@ -976,6 +976,27 @@ pub fn shell_split(line: &str) -> Result<Vec<String>> {
     Ok(toks.into_iter().map(|t| t.text).collect())
 }
 
+/// `text` as one Markdown code span: CommonMark closes a span only at a run of
+/// backticks as long as the one that opened it, and drops one space on each
+/// side, so the padding keeps a backtick at either end apart from the fence.
+pub(crate) fn code_span(text: &str) -> String {
+    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    if longest == 0 {
+        return format!("`{text}`");
+    }
+    let ticks = "`".repeat(longest + 1);
+    format!("{ticks} {text} {ticks}")
+}
+
+/// A case's arguments for a report line: one code span, or "none" when there are no arguments.
+pub(crate) fn arguments(words: &[String]) -> String {
+    if words.is_empty() {
+        return "none".to_string();
+    }
+    let quoted: Vec<String> = words.iter().map(|w| shell_quote(w)).collect();
+    code_span(&quoted.join(" "))
+}
+
 pub(crate) fn shell_quote(word: &str) -> String {
     let plain = !word.is_empty()
         && word
@@ -2619,6 +2640,164 @@ impl Drop for PendingSnapshot {
     }
 }
 
+/// A new recording, written into a copy of the cases folder and switched in with one swap, so a
+/// failure before the swap leaves the previous recording exactly as it was (issue #1118).
+struct StagedCases {
+    root: PathBuf,
+    dir: PathBuf,
+    dest: PathBuf,
+    keep: bool,
+}
+
+impl StagedCases {
+    fn take(repo: &Path, replaced: Option<&Path>) -> Result<Self> {
+        let dest = cases_dir(repo);
+        let root = repo.join("rust/.app-record/staged");
+        if std::fs::symlink_metadata(&root).is_ok() {
+            std::fs::remove_dir_all(&root)
+                .with_context(|| format!("removing {}", root.display()))?;
+        }
+        std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        std::fs::write(root.join(".gitignore"), "*\n")
+            .with_context(|| format!("writing {}", root.join(".gitignore").display()))?;
+        let staged = StagedCases {
+            dir: root.join(dest.file_name().unwrap_or_default()),
+            root,
+            dest,
+            keep: false,
+        };
+        if staged.dest.is_dir() {
+            let http = Path::new(crate::http::HTTP_DIR);
+            let skip: Vec<PathBuf> = [
+                Path::new("files.pending"),
+                Path::new("files.old"),
+                &http.join("files.pending"),
+                &http.join("files.old"),
+            ]
+            .into_iter()
+            .chain(replaced)
+            .map(|p| staged.dest.join(p))
+            .collect();
+            copy_recording(&staged.dest, &staged.dir, &skip, 0)?;
+        }
+        Ok(staged)
+    }
+
+    /// Swaps the staged folder in, then runs `after`, which reads the published cases. When
+    /// `after` fails, the previous recording goes back in place.
+    fn publish<T>(mut self, after: impl FnOnce() -> Result<T>) -> Result<T> {
+        let previous = self.root.join("previous");
+        let replaced = match swap_in(&self.dir, &self.dest, &previous) {
+            Ok(replaced) => replaced,
+            Err(e) if previous.exists() => {
+                self.keep = true;
+                return Err(e);
+            }
+            Err(e) => {
+                return Err(e.context(format!(
+                    "the new recording was not published, and {} is as it was",
+                    self.dest.display()
+                )));
+            }
+        };
+        let error = match after() {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        match self.put_back(replaced.as_deref()) {
+            Ok(()) => Err(error.context(format!(
+                "the previous recording is back in {}",
+                self.dest.display()
+            ))),
+            Err(state) => {
+                self.keep = true;
+                Err(error.context(format!(
+                    "putting the previous recording back failed: {state}"
+                )))
+            }
+        }
+    }
+
+    fn put_back(&self, previous: Option<&Path>) -> std::result::Result<(), String> {
+        let failed = self.root.join("failed");
+        let kept = |p: &Path| format!("{} holds it until the next `app record`", p.display());
+        if let Err(e) = std::fs::rename(&self.dest, &failed) {
+            return Err(format!(
+                "{} could not be moved aside ({e}), so it holds the new recording; the previous \
+                 one is in {}",
+                self.dest.display(),
+                previous.map_or_else(|| "no folder".to_string(), kept)
+            ));
+        }
+        let Some(previous) = previous else {
+            return Ok(());
+        };
+        let Err(e) = std::fs::rename(previous, &self.dest) else {
+            return Ok(());
+        };
+        match std::fs::rename(&failed, &self.dest) {
+            Ok(()) => Err(format!(
+                "{} could not be put back ({e}), so {} holds the new recording; {}",
+                previous.display(),
+                self.dest.display(),
+                kept(previous)
+            )),
+            Err(back) => Err(format!(
+                "{} could not be put back ({e}), and the new recording could not return from {} \
+                 either ({back}), so {} is missing; {}",
+                previous.display(),
+                failed.display(),
+                self.dest.display(),
+                kept(previous)
+            )),
+        }
+    }
+}
+
+impl Drop for StagedCases {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+fn copy_recording(from: &Path, to: &Path, skip: &[PathBuf], depth: usize) -> Result<()> {
+    ensure!(
+        depth <= 64,
+        "directory nesting too deep while copying {}",
+        from.display()
+    );
+    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    for entry in std::fs::read_dir(from).with_context(|| format!("reading {}", from.display()))? {
+        let entry = entry?;
+        let path = entry.path();
+        if skip.contains(&path) {
+            continue;
+        }
+        let target = to.join(entry.file_name());
+        #[cfg(unix)]
+        if entry.file_type()?.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(&path)?, &target)
+                .with_context(|| format!("copying {}", path.display()))?;
+            continue;
+        }
+        if path.is_dir() {
+            copy_recording(&path, &target, skip, depth + 1)?;
+        } else {
+            std::fs::copy(&path, &target)
+                .with_context(|| format!("copying {} to {}", path.display(), target.display()))?;
+        }
+    }
+    Ok(())
+}
+
+fn write_config(dir: &Path, config: &Config) -> Result<()> {
+    let path = dir.join(CONFIG_FILE);
+    std::fs::write(&path, serde_json::to_string_pretty(config)? + "\n")
+        .with_context(|| format!("writing {}", path.display()))
+}
+
 /// Per-repository lock held across `app::record`, so two concurrent records of one repository take
 /// turns instead of racing on `cases_dir` or `.pending` snapshots.
 struct AppRecordLock(Option<(std::fs::File, PathBuf)>);
@@ -2870,46 +3049,28 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     let norm = Normalizers::new(&config)?;
     // Even a partial recording publishes its new name and unordered cases. Refresh the lifted
     // test at the same point for CLI and HTTP, before a timeout or snapshot error is returned.
-    let save_config = |config: &Config| {
-        crate::lift::save_record_config(&repo, config, existing.as_ref(), &previous_skips)
+    let refresh_test = |config: &Config| {
+        crate::lift::refresh_record_test(&repo, config, existing.as_ref(), &previous_skips)
     };
     if let Some(http) = &config.http {
-        let snapshot = PendingSnapshot::take(
-            &repo,
-            &http.fresh,
-            cases_dir(&repo)
-                .join(crate::http::HTTP_DIR)
-                .join(crate::http::FILES_DIR),
-        )?;
-        let mut outcome = crate::http::record(&repo, &config, &norm, opts, snapshot.path())?;
+        let snapshot_dir = Path::new(crate::http::HTTP_DIR).join(crate::http::FILES_DIR);
+        let staged = StagedCases::take(&repo, (!http.fresh.is_empty()).then_some(&snapshot_dir))?;
+        let files = staged.dir.join(&snapshot_dir);
+        let snapshot = PendingSnapshot::take(&repo, &http.fresh, files.clone())?;
+        let mut outcome =
+            crate::http::record(&repo, &config, &norm, opts, snapshot.path(), &staged.dir)?;
         let dropped = update_recorded_cases(&mut config, existing.as_ref(), &mut outcome)?;
-        outcome.trycmd_test = save_config(&config)?;
-        // Same as the CLI path: a failure says what was already published (issue #1118).
-        let staged_snapshot = snapshot.path().is_some();
-        let previous_snapshot = snapshot.commit().with_context(|| {
-            format!("{CONFIG_FILE} is published, but the captured-file snapshot is not")
-        })?;
-        // The swap hands the previous snapshot back, so this branch drops it once the recording is
-        // known to be complete (review of #1385).
-        let complete = check_recording_complete(dropped, outcome.trycmd_test.as_deref())
-            .with_context(|| {
-                if staged_snapshot {
-                    "the snapshot is published, but the recording is incomplete".to_string()
-                } else {
-                    format!("{CONFIG_FILE} is published, but the recording is incomplete")
-                }
-            });
-        if let Some(previous) = previous_snapshot {
-            let _ = std::fs::remove_dir_all(previous);
+        write_config(&staged.dir, &config)?;
+        if let Some(previous) = snapshot.commit()? {
+            std::fs::remove_dir_all(&previous)
+                .with_context(|| format!("removing {}", previous.display()))?;
         }
-        complete?;
         if config.http.as_ref().is_some_and(|h| h.fresh.is_empty()) {
-            let _ = std::fs::remove_dir_all(
-                cases_dir(&repo)
-                    .join(crate::http::HTTP_DIR)
-                    .join(crate::http::FILES_DIR),
-            );
+            let _ = std::fs::remove_dir_all(&files);
         }
+        outcome.trycmd_test = staged.publish(|| refresh_test(&config))?;
+        outcome.dir = cases_dir(&repo).join(crate::http::HTTP_DIR);
+        check_recording_complete(dropped, outcome.trycmd_test.as_deref())?;
         return Ok(outcome);
     }
 
@@ -2993,7 +3154,11 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     };
     let timeout = Duration::from_secs(config.timeout_secs);
     let effects = config.effects.as_ref();
-    let snapshot = PendingSnapshot::take(&repo, &config.fresh, cases_dir(&repo).join(FRESH_DIR))?;
+    let staged = StagedCases::take(
+        &repo,
+        (!config.fresh.is_empty()).then_some(Path::new(FRESH_DIR)),
+    )?;
+    let snapshot = PendingSnapshot::take(&repo, &config.fresh, staged.dir.join(FRESH_DIR))?;
     let base = snapshot.path();
     let run_twice = |(_, case): &(String, Case)| -> Result<(Run, Run)> {
         let one = run_case(
@@ -3021,7 +3186,7 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     } else {
         par_map(&planned, stack_for(0), run_twice)
     };
-    let dir = cases_dir(&repo);
+    let dir = staged.dir.clone();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let mut outcome = RecordOutcome {
         trycmd_test: None,
@@ -3135,32 +3300,12 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     }
     meta.cases
         .retain(|name, _| dir.join(format!("{name}.toml")).is_file());
-    // The three publishes are still three steps, but a failure in one now says which ones already
-    // happened, instead of leaving a recording that looks complete (issue #1118).
-    outcome.trycmd_test = save_config(&config)?;
-    // The name on disk, not "config.json": `app record` writes `rust-anything.json` (review of #1290).
-    let staged_snapshot = snapshot.path().is_some();
-    let previous_snapshot = snapshot.commit().with_context(|| {
-        format!("{CONFIG_FILE} is published, but the fresh-file snapshot is not")
-    })?;
-    // The swap handed the previous snapshot back instead of removing it, so the publish drops it
-    // as soon as the new one is in place: no later step puts it back (issue #1118 did not make the
-    // three publishes one), and returning on the metadata write would leave `files.old` in the
-    // cases folder beside the published snapshot, where nothing reads it and no message names it.
-    let metadata = meta.save(&dir);
-    if let Some(previous) = previous_snapshot {
-        let _ = std::fs::remove_dir_all(previous);
+    write_config(&dir, &config)?;
+    if let Some(previous) = snapshot.commit()? {
+        std::fs::remove_dir_all(&previous)
+            .with_context(|| format!("removing {}", previous.display()))?;
     }
-    metadata.with_context(|| {
-        // With no fresh files there is no snapshot to publish, so the message must not claim one
-        // (review of #1290).
-        if staged_snapshot {
-            "the fresh-file snapshot is published, but the CLI metadata is not".to_string()
-        } else {
-            format!("{CONFIG_FILE} is published, but the CLI metadata is not")
-        }
-    })?;
-    check_recording_complete(dropped, outcome.trycmd_test.as_deref())?;
+    meta.save(&dir)?;
     if config.fresh.is_empty() {
         let fresh_dir = dir.join(FRESH_DIR);
         let retained_reads = bases_read(&dir, &BTreeSet::new());
@@ -3169,6 +3314,9 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
             let _ = std::fs::remove_dir_all(&fresh_dir);
         }
     }
+    outcome.trycmd_test = staged.publish(|| refresh_test(&config))?;
+    outcome.dir = cases_dir(&repo);
+    check_recording_complete(dropped, outcome.trycmd_test.as_deref())?;
     Ok(outcome)
 }
 
@@ -4358,15 +4506,7 @@ fn report_body(outcome: &ReplayOutcome) -> String {
     }
     out += "## Failing cases\n";
     for f in &outcome.failures {
-        out += &format!(
-            "\n### {}\n\nArguments: `{}`\n",
-            f.case,
-            f.args
-                .iter()
-                .map(|w| shell_quote(w))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
+        out += &format!("\n### {}\n\nArguments: {}\n", f.case, arguments(&f.args));
         for p in &f.problems {
             if let Some(at) = &p.at {
                 out += &format!("\n{}\n", at.describe().replace("```", "`\u{200b}``"));
@@ -4382,12 +4522,11 @@ fn report_body(outcome: &ReplayOutcome) -> String {
 }
 
 fn load_specs(dir: &Path) -> Result<Vec<Spec>> {
-    let no_cases = || {
-        format!(
-            "no cases in {}: run `rust-anything app record` first",
-            dir.display()
-        )
-    };
+    load_specs_or(dir, "rust-anything app record")
+}
+
+fn load_specs_or(dir: &Path, record: &str) -> Result<Vec<Spec>> {
+    let no_cases = || format!("no cases in {}: run `{record}` first", dir.display());
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => bail!("{}", no_cases()),
@@ -4562,13 +4701,22 @@ fn replay_cases(opts: &ReplayOptions) -> Result<ReplayOutcome> {
         );
         return crate::library::replay_unwritten(&repo, &state, opts.case);
     }
+    let record = format!(
+        "rust-anything app record {}{}",
+        cli_path(opts.repo),
+        if config.is_none() {
+            " -- <command>"
+        } else {
+            ""
+        }
+    );
     let command = match (opts.build, &config) {
         (Some(build), _) => shell_split(build)?,
         (None, Some(c)) => c.run.clone(),
         (None, None) => {
-            load_specs(&dir)?;
+            load_specs_or(&dir, &record)?;
             bail!(
-                "no {} in {}: run `rust-anything app record` first, or pass --build",
+                "no {} in {}: run `{record}` first, or pass --build",
                 CONFIG_FILE,
                 dir.display()
             );
@@ -4593,7 +4741,7 @@ fn replay_cases(opts: &ReplayOptions) -> Result<ReplayOutcome> {
             &repo, &config, &norm, &command, opts.port, opts.case, timeout,
         );
     }
-    let specs = only_case(load_specs(&dir)?, opts.case, |s| &s.name)?;
+    let specs = only_case(load_specs_or(&dir, &record)?, opts.case, |s| &s.name)?;
     let effects = config.effects.as_ref();
     let base = if config.fresh.is_empty() {
         None
@@ -4823,11 +4971,12 @@ mod tests {
         let empty = replay_error(None);
         std::fs::write(dir.join("first.toml"), "status = \"success\"\n").unwrap();
         let missing_config = replay_error(None);
-        std::fs::remove_dir_all(repo).unwrap();
+        std::fs::remove_dir_all(&repo).unwrap();
 
         let no_cases = format!(
-            "no cases in {}: run `rust-anything app record` first",
-            dir.display()
+            "no cases in {}: run `rust-anything app record {} -- <command>` first",
+            dir.display(),
+            cli_path(&repo)
         );
         assert_eq!(missing, no_cases);
         assert_eq!(missing_with_build, no_cases);
@@ -4987,6 +5136,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(committed.is_err());
         assert_eq!(kept.as_deref(), Some("{}"));
+    }
+
+    #[test]
+    fn a_failed_step_after_the_swap_puts_the_previous_recording_back() {
+        let repo = temp_dir("staged-put-back").unwrap();
+        let dest = cases_dir(&repo);
+        std::fs::create_dir_all(dest.join("files")).unwrap();
+        std::fs::write(dest.join("a.toml"), "old").unwrap();
+        std::fs::write(dest.join("files/seed.txt"), "seed").unwrap();
+        let staged = StagedCases::take(&repo, Some(Path::new(FRESH_DIR))).unwrap();
+        let copied = std::fs::read_to_string(staged.dir.join("a.toml")).ok();
+        let skipped = staged.dir.join("files").exists();
+        std::fs::write(staged.dir.join("a.toml"), "new").unwrap();
+        let root = staged.root.clone();
+        let published = staged.publish(|| -> Result<()> { bail!("the refresh failed") });
+        let kept = std::fs::read_to_string(dest.join("a.toml")).ok();
+        let seed = std::fs::read_to_string(dest.join("files/seed.txt")).ok();
+        let left = root.exists();
+        let _ = std::fs::remove_dir_all(&repo);
+        let err = format!("{:#}", published.unwrap_err());
+        assert_eq!(copied.as_deref(), Some("old"));
+        assert!(
+            !skipped,
+            "the folder the new snapshot replaces is not copied"
+        );
+        assert!(err.contains("the refresh failed"), "{err}");
+        assert!(err.contains("the previous recording is back"), "{err}");
+        assert_eq!(kept.as_deref(), Some("old"));
+        assert_eq!(seed.as_deref(), Some("seed"));
+        assert!(!left, "the staged folder is left behind");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_put_back_names_where_each_recording_is() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo = temp_dir("staged-put-back-fails").unwrap();
+        let dest = cases_dir(&repo);
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("a.toml"), "old").unwrap();
+        let staged = StagedCases::take(&repo, None).unwrap();
+        std::fs::write(staged.dir.join("a.toml"), "new").unwrap();
+        let previous = staged.root.join("previous");
+        let rust = repo.join("rust");
+        let published = staged.publish(|| -> Result<()> {
+            std::fs::set_permissions(&rust, std::fs::Permissions::from_mode(0o555))?;
+            bail!("the refresh failed")
+        });
+        std::fs::set_permissions(&rust, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let now = std::fs::read_to_string(dest.join("a.toml")).ok();
+        let saved = std::fs::read_to_string(previous.join("a.toml")).ok();
+        let _ = std::fs::remove_dir_all(&repo);
+        let err = format!("{:#}", published.unwrap_err());
+        assert!(
+            err.contains("putting the previous recording back failed"),
+            "{err}"
+        );
+        assert!(err.contains(&previous.display().to_string()), "{err}");
+        assert_eq!(now.as_deref(), Some("new"));
+        assert_eq!(
+            saved.as_deref(),
+            Some("old"),
+            "the previous recording is kept"
+        );
     }
 
     #[test]
@@ -5230,6 +5443,29 @@ mod tests {
             stable_paths(&line.replace("4242-7", "99-0")),
             "{stable}"
         );
+    }
+
+    #[test]
+    fn the_replay_report_writes_arguments_as_one_code_span() {
+        let case = |name: &str, args: &[&str]| Failure {
+            case: name.to_string(),
+            args: args.iter().map(|w| w.to_string()).collect(),
+            problems: vec![Problem::new("stdout", "-a\n+b\n")],
+        };
+        let outcome = ReplayOutcome {
+            build: vec!["python3".to_string(), "other.py".to_string()],
+            passed: 0,
+            total: 2,
+            skipped: 0,
+            failures: vec![case("tick", &["a`b c"]), case("bare", &[])],
+            fallback: None,
+            report: PathBuf::new(),
+            groups: Vec::new(),
+        };
+        let text = report_markdown(&outcome);
+        assert!(text.contains("\nArguments: `` 'a`b c' ``\n"), "{text}");
+        assert!(text.contains("\nArguments: none\n"), "{text}");
+        assert!(!text.contains("Arguments: ``\n"), "{text}");
     }
 
     fn text_matches_exact(e: &str, a: &str) -> bool {

@@ -21,8 +21,6 @@
 Перепишите своё приложение на Rust и докажите, что оно ведёт себя так же.
 </p>
 
-<p align="center">🚀 <b>Rust Anything сегодня на Product Hunt.</b> Если он избавил вас от переписывания, <a href="https://www.producthunt.com/products/rust-anything?launch=rust-anything">загляните и поздоровайтесь</a>.</p>
-
 <p align="center">
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/daily?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the day on Trendshift" width="250" height="55"/></a>
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/weekly?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the week on Trendshift" width="250" height="55"/></a>
@@ -117,7 +115,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 > [!WARNING]
 > Запись запускает настоящий код оригинала. Работайте с копией и направляйте сервер на тестовую базу данных.
-> `record --sandbox` и `app record --sandbox` запускают его без сети, с репозиторием только для чтения и с ограничениями CPU и памяти (bubblewrap в Linux, sandbox-exec в macOS; `doctor` проверяет, есть ли он).
+> `record --sandbox` и `app record --sandbox` запускают его без сети, с репозиторием только для чтения и с ограничением CPU (sandbox-exec в macOS, bubblewrap в Linux; `doctor` проверяет, есть ли он). В macOS ограничения памяти нет, а путь для Linux ещё не запускался (см. [STATUS.md](STATUS.md)).
 
 > [!TIP]
 > **Агентам:** прочитайте [rustanything.ai/llms.txt](https://rustanything.ai/llms.txt), там шаги установки, все команды и порядок портирования.
@@ -131,7 +129,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
   </picture>
 </p>
 
-**Что считается готовым.** Поведение, а не ваши тесты. `record` запускает оригинал на сгенерированных и заданных входных данных и сохраняет, что каждый вызов возвращает, выбрасывает и печатает. Порт готов, когда проходит `gate`: каждый записанный случай совпадает, а fmt, clippy, `cargo test`, проверка `unsafe`, проверка заглушек и проверка на записанные ответы, вставленные в порт, тоже проходят. Ваши собственные тесты тоже запускаются.
+**Что считается готовым.** Поведение, а не ваши тесты. `record` запускает оригинал на сгенерированных и заданных входных данных и сохраняет, что каждый вызов возвращает, выбрасывает и печатает. Порт готов, когда проходит `gate`: каждый записанный случай совпадает (включая типы ошибок), а fmt, clippy, `cargo test`, проверка `unsafe`, проверка заглушек и проверка на записанные ответы, вставленные в порт, тоже проходят. Сообщения об ошибках по умолчанию игнорируются. `record --messages` сравнивает их во всех последующих `diff` и `gate`. Go и Swift сравнивают сообщения с `--messages` и без него, кроме ловушек (traps) Swift. Ваши собственные тесты тоже запускаются.
 
 **Ваши тесты становятся случаями.** `record --from-tests -- npx jest` (или `pytest`) запускает собственный набор тестов оригинала и записывает каждый вызов, который он делает к модулю. `--pin-clock` фиксирует часы и случайные числа на обеих сторонах, так что код, зависящий от даты, тоже может совпасть.
 
@@ -152,7 +150,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 **Решаете вы.** Когда вы исправляете поведение порта, `rules --add "<rule>"` сохраняет это, и каждый следующий промпт агента это включает. Всё, что пишет rust-anything, лежит в `<repo>/rust/`.
 
-**Отчёт или миграция, выбирать вам.** `analyze` и `profile` только сообщают: ранжированный план того, что портировать, и что горячее всего под реальной нагрузкой. Это обычные команды, поэтому отчёт не тратит токенов. `go` переносит один модуль: строит мост к самой горячей функции, записывает её, передаёт порт вашему агенту, затем собирает, сравнивает и прогоняет через `gate`, и включает его, только когда всё совпадает (TS/JS, Python и PowerShell; `disable` выключает обратно).
+**Отчёт или миграция, выбирать вам.** `analyze` и `profile` только сообщают: ранжированный план того, что портировать, и что горячее всего под реальной нагрузкой. Это обычные команды, поэтому отчёт не тратит токенов. `go` переносит один модуль: строит мост к самой горячей функции, записывает её, передаёт порт вашему агенту, затем собирает, сравнивает и прогоняет через `gate`, и включает его, только когда всё совпадает. Для `go` нужен `profile`, поэтому он работает для TS/JS, Python, Go, Ruby и Java; для TS/JS и Python он включает модуль на месте (`disable` выключает обратно), а для остальных останавливается после `gate` и `bench`. Модули PowerShell проходят `bridge`, `record`, `diff`, `gate` и `enable` вручную: `profile` не запускает PowerShell.
 
 **Сколько длится запуск.** Один запуск `go` портирует один модуль, максимум за `--rounds` ходов агента (по умолчанию 3): один на порт, затем по одному на каждый непройденный diff или gate. Целое приложение переносится по одному запуску на модуль, так что можно остановиться после любого из них.
 
@@ -172,7 +170,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | C | Подтверждено | libavutil из ffmpeg, glibc |
 | C# | Подтверждено | Google.Protobuf (2,941/2,941) |
 | PHP | Подтверждено | PEAR `XML_Util` (1,838/1,838) |
-| Kotlin | Протестировано | фикстуры этого репозитория, включая Android |
+| Kotlin | Протестировано | фикстуры этого репозитория; Android на одном телевизоре: совпали 279 из 291 случая, 12 ещё не разобраны |
 | PowerShell | Протестировано | фикстуры этого репозитория |
 | Swift | Протестировано | фикстуры этого репозитория |
 
@@ -195,6 +193,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything enable` / `disable <crate>` | Переключает вызывающий код на Rust или обратно |
 | `rust-anything report <crate>` | `REPORT.md` и карточка для pull request |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Портирует целый CLI или сервер |
+| `rust-anything obligations <repo>` | Что предлагает оригинал, а с `--check` что ещё блокирует `app lift` |
 | `rust-anything rules <repo> --add "<rule>"` | Исправленное вами поведение, которое сохраняет каждый следующий порт |
 | `rust-anything map <repo>` | Каждый модуль, его крейт, случаи и последний diff |
 | `rust-anything log <repo>` | Каждое включение или выключение, каждый результат wire, lift и gate, из `rust/audit.jsonl` |

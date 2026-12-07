@@ -9,7 +9,7 @@ description: 每個項目呼叫一次的移植版本會輸給 JIT。批次會把
 rust-anything bridge <repo> <unit> --batch fn:param    # 或：rust-anything refresh <crate> --batch fn:param
 ```
 
-`--batch` 會產生一個類別，一次接收 `param` 的值並將它們保留在 Rust 中：`new FnBatch(items)`（TS、Python、Java）、`Mod::FnBatch.new(items)`（Ruby）、`NewFnBatch(items)`（Go）。每次查詢時，`run(<other args>)` 會以一個陣列回傳所有結果，而 `rank(<other args>, min)` 會回傳項目索引，最好的排在前面。它使用所有核心執行，錯誤則與原始版本相同。除了 C 以外，每種語言都支援批次。
+`--batch` 會產生一個類別，一次接收 `param` 的值並將它們保留在 Rust 中：`new FnBatch(items)`（TS、Java）、`FnBatch(items)`（Python、Kotlin）、`Mod::FnBatch.new(items)`（Ruby）、`NewFnBatch(items)`（Go）。每次查詢時，`run(<other args>)` 會以一個陣列回傳所有結果，而 `rank(<other args>, min)` 會回傳項目索引，最好的排在前面。它使用所有核心執行，錯誤則與原始版本相同。除了 C 以外，每種語言都支援批次。
 
 每個項目呼叫一次的移植版本，每個項目都要付出一次橋接成本，因此會輸給 JIT。勝出的方法是
 搬移迴圈：`profile` 會找出它，而 `--batch` 會產生一個類別，一次接收所有項目，

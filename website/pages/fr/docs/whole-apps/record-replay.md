@@ -5,7 +5,7 @@ description: app record exécute toute l'application sur ses exemples documenté
 
 # Enregistrer et rejouer
 
-`record` et `diff` prouvent une unité ; `app record` et `app replay` prouvent l'application, pour les CLI et les serveurs dans n'importe lequel des six langages. L'application est une boîte noire.
+`record` et `diff` prouvent une unité ; `app record` et `app replay` prouvent l'application, pour les CLI et les serveurs dans n'importe quel langage : l'application est une boîte noire, lancée par sa commande.
 
 ```sh
 rust-anything app record . -- python3 cli.py          # la commande qui exécute l'original
@@ -18,7 +18,7 @@ rust-anything app replay . --build "target/release/mytool"
 `app record` exécute l'original sur :
 
 - les propres exemples documentés de l'application : les lignes `$ mytool ...` de ses fichiers Markdown et shell, avec les fichiers qu'elles nomment ;
-- un fichier JSONL `--inputs`, avec un `{"name", "args", "stdin", "env", "files"}` par ligne ;
+- un fichier JSONL `--inputs`, avec un `{"name", "args", "stdin", "env", "files", "remove"}` par ligne, où `"remove"` supprime des chemins de la copie `--fresh` avant que le cas ne s'exécute ;
 - des pièges sémantiques dérivés de ces cas : chaînes non ASCII et emoji, division et modulo négatifs, dépassement, flottants très grands et très petits, ordre des maps, fichiers manquants.
 
 Chaque cas est exécuté deux fois ; ce qui diffère entre les deux exécutions devient un joker `[..]`. `--normalize timestamps|uuids|key-order` ou `--normalize name=regex` ajoute des normaliseurs, sauvegardés avec les cas. `app record` rapporte ce qui a différé par type : valeurs (désormais des jokers), ordre (lignes comparées dans n'importe quel ordre) et lignes (un `...` qui correspond à tout). Examinez-les tous.
@@ -34,6 +34,8 @@ Les cas sont des fichiers [trycmd](https://docs.rs/trycmd) dans `rust/app-cases/
 | `<case>.stdout`, `<case>.stderr` | ce qu'a affiché l'original |
 | `<case>.in/` | fichiers en entrée |
 | `<case>.out/` | fichiers écrits |
+| `<case>.removed` | chemins supprimés par le cas, un par ligne |
+| `<case>.effects` | ce qui a atteint les puits `--effects` |
 
 Lisez-les et modifiez-les à la main ; un test Rust peut les exécuter avec `trycmd` dès que le portage a un binaire.
 

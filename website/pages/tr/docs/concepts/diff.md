@@ -14,9 +14,15 @@ rust-anything diff <crate> --json
 `diff`, `cases.jsonl`'i derlenmiş Rust modülüne karşı, orijinali çağıranların çağırdığı şekilde yeniden oynatır ve uyuşmazlıkları listeler. Bir uyuşmazlık bir davranış farkıdır: kaydı değil, portu düzeltin.
 
 ```
-198/200 cases match
+comparison: exact
+199/200 cases match
+1 distinct difference in 1 case:
+     1  5c1f3a90  fuzzyScore: return $ (value)
 - fuzzyScore("b😀", "a😀b😀c"): expected {"ok":1997}, got {"ok":1998}
+  at return $ (value): expected 1997, got 1998
 ```
+
+`comparison:` satırı önce gelir ve sonuçların ne kadar sıkı karşılaştırıldığını söyler. Her ayrı fark, ilk olarak aynı yerde ayrışan başarısız durumları gruplar, kaç durumu kapsadığını ve kısa bir id'yi gösterir; bu yüzden tek bir düzeltme çoğu zaman birçok durumu çözer. Bir uyuşmazlığın altındaki `at` satırı, sonucun ilk nerede ayrıştığını söyler.
 
 ## Bilinen farklar
 
@@ -31,7 +37,7 @@ Bazen portun farklı olması amaçlanır: kullanıcı, orijinaldeki bir hatayı 
 
 ## Eskimiş kayıtlar
 
-`record`, orijinal birimin dosyalarının bir parmak izini `recorded-from.json` içine kaydeder. Orijinal daha sonra değişirse, orijinalin eskiden yaptığına karşı geçmek yerine, siz yeniden kaydedene kadar `diff` uyarır ve `gate` başarısız olur. `gate` kaydın eskidiğini söylüyorsa, port etmeye devam etmeden önce yeniden kaydedin.
+`record`, orijinal birimin dosyalarının bir parmak izini `recorded-from.json` içine kaydeder. Orijinal daha sonra değişirse, orijinalin eskiden yaptığına karşı geçmek yerine, siz yeniden kaydedene kadar `diff` eskimiş kaydı bildirip 1 koduyla çıkar (tüm durumlar eşleşse bile) ve `gate` başarısız olur. `gate` kaydın eskidiğini söylüyorsa, port etmeye devam etmeden önce yeniden kaydedin.
 
 ## Port tıkandığında
 

@@ -52,6 +52,65 @@ fn a_changed_original_makes_the_recording_stale() {
     assert!(changed.is_some_and(|why| why.contains("twice.py changed")));
 }
 
+#[test]
+fn diff_on_a_stale_recording_exits_1_even_when_every_case_matches() {
+    if !common::have("python3") {
+        return;
+    }
+    let root =
+        std::env::temp_dir().join(format!("rust-anything-stale-diff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname = \"twice\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let source = "def twice(n: int) -> int:\n    return n * 2\n";
+    std::fs::write(root.join("twice.py"), source).unwrap();
+    let crate_dir = root.join("port");
+    let run = |args: &[&std::ffi::OsStr]| common::cli().args(args).output().unwrap();
+    let bridged = run(&[
+        "bridge".as_ref(),
+        root.as_os_str(),
+        "twice.py".as_ref(),
+        "--out".as_ref(),
+        crate_dir.as_os_str(),
+    ]);
+    assert!(bridged.status.success(), "{bridged:?}");
+    let recorded = run(&["record".as_ref(), crate_dir.as_os_str()]);
+    assert!(recorded.status.success(), "{recorded:?}");
+    common::mark_built(&crate_dir);
+    let lib = Manifest::load(&crate_dir).unwrap().lib_name();
+    std::fs::write(
+        crate_dir.join("python").join(lib).join("__init__.py"),
+        "def twice(n):\n    return n * 2\n",
+    )
+    .unwrap();
+    let fresh = run(&["diff".as_ref(), crate_dir.as_os_str()]);
+    std::fs::write(root.join("twice.py"), format!("# doubles\n{source}")).unwrap();
+    let stale = run(&["diff".as_ref(), crate_dir.as_os_str()]);
+    std::fs::remove_dir_all(&root).unwrap();
+    let fresh_out = String::from_utf8_lossy(&fresh.stdout);
+    let stale_out = String::from_utf8_lossy(&stale.stdout);
+    assert_eq!(fresh.status.code(), Some(0), "{fresh:?}");
+    assert!(!fresh_out.contains("Recording problem:"), "{fresh_out}");
+    let matched = stale_out
+        .lines()
+        .find(|l| l.ends_with("cases match"))
+        .unwrap_or_else(|| panic!("{stale:?}"));
+    let (passed, total) = matched
+        .trim_end_matches(" cases match")
+        .split_once('/')
+        .unwrap();
+    assert_eq!(passed, total, "{stale_out}");
+    assert!(
+        stale_out.contains("Recording problem:") && stale_out.contains("twice.py changed"),
+        "{stale:?}"
+    );
+    assert_eq!(stale.status.code(), Some(1), "{stale:?}");
+}
+
 fn project(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
     let root = std::env::temp_dir().join(format!(
         "rust-anything-from-tests-{name}-{}",

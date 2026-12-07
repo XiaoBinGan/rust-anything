@@ -21,8 +21,6 @@
 अपने ऐप को Rust में दोबारा लिखें, और साबित करें कि वह अब भी ठीक वैसे ही चलता है।
 </p>
 
-<p align="center">🚀 <b>Rust Anything आज Product Hunt पर है।</b> अगर इसने आपको दोबारा लिखने से बचाया, <a href="https://www.producthunt.com/products/rust-anything?launch=rust-anything">तो आकर नमस्ते कहिए</a>।</p>
-
 <p align="center">
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/daily?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the day on Trendshift" width="250" height="55"/></a>
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/weekly?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the week on Trendshift" width="250" height="55"/></a>
@@ -117,7 +115,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 > [!WARNING]
 > रिकॉर्डिंग मूल कोड को सच में चलाती है। एक कॉपी पर काम करें, और सर्वर को टेस्ट डेटाबेस से जोड़ें।
-> `record --sandbox` और `app record --sandbox` इसे बिना नेटवर्क, रिपॉज़िटरी को सिर्फ़ पढ़ने लायक रखकर और CPU व मेमोरी की सीमाओं के साथ चलाते हैं (Linux पर bubblewrap, macOS पर sandbox-exec; `doctor` इसकी जाँच करता है)।
+> `record --sandbox` और `app record --sandbox` इसे बिना नेटवर्क, रिपॉज़िटरी को सिर्फ़ पढ़ने लायक रखकर और CPU की सीमा के साथ चलाते हैं (macOS पर sandbox-exec, Linux पर bubblewrap; `doctor` इसकी जाँच करता है)। macOS पर मेमोरी की कोई सीमा नहीं है, और Linux वाला रास्ता अभी तक चलाया नहीं गया है (देखें [STATUS.md](STATUS.md))।
 
 > [!TIP]
 > **एजेंट:** इंस्टॉल के चरण, सभी कमांड और पोर्टिंग का तरीका जानने के लिए [rustanything.ai/llms.txt](https://rustanything.ai/llms.txt) पढ़ें।
@@ -131,7 +129,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
   </picture>
 </p>
 
-**किसे पूरा माना जाता है।** व्यवहार, आपके टेस्ट नहीं। `record` मूल कोड को जनरेट किए गए और दिए गए इनपुट पर चलाता है, और हर कॉल जो लौटाती है, फेंकती है और प्रिंट करती है, उसे सहेजता है। पोर्ट तब पूरा होता है जब `gate` पास हो जाए: रिकॉर्ड किया गया हर केस मेल खाता है, और fmt, clippy, `cargo test`, `unsafe` जाँच, स्टब जाँच और पोर्ट में चिपकाए गए रिकॉर्ड किए गए जवाबों की जाँच, सब पास होते हैं। आपके अपने टेस्ट भी चलते हैं।
+**किसे पूरा माना जाता है।** व्यवहार, आपके टेस्ट नहीं। `record` मूल कोड को जनरेट किए गए और दिए गए इनपुट पर चलाता है, और हर कॉल जो लौटाती है, फेंकती है और प्रिंट करती है, उसे सहेजता है। पोर्ट तब पूरा होता है जब `gate` पास हो जाए: रिकॉर्ड किया गया हर केस मेल खाता है (एरर के टाइप समेत), और fmt, clippy, `cargo test`, `unsafe` जाँच, स्टब जाँच और पोर्ट में चिपकाए गए रिकॉर्ड किए गए जवाबों की जाँच, सब पास होते हैं। एरर मैसेज डिफ़ॉल्ट रूप से अनदेखे किए जाते हैं। `record --messages` के बाद हर `diff` और `gate` में उनकी तुलना होती है। Go और Swift, `--messages` हो या न हो, मैसेज की तुलना करते हैं, सिवाय Swift traps के। आपके अपने टेस्ट भी चलते हैं।
 
 **आपके टेस्ट केस बन जाते हैं।** `record --from-tests -- npx jest` (या `pytest`) मूल कोड का अपना टेस्ट सूट चलाता है और यूनिट को की गई हर कॉल रिकॉर्ड करता है। `--pin-clock` दोनों तरफ़ घड़ी और रैंडम नंबर तय कर देता है, ताकि तारीख़ पर निर्भर कोड भी मेल खा सके।
 
@@ -152,7 +150,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 **फ़ैसले आप करते हैं।** जब आप पोर्ट का व्यवहार सुधारते हैं, तो `rules --add "<rule>"` उसे सहेज लेता है, और बाद का हर एजेंट प्रॉम्प्ट उसे शामिल करता है। rust-anything जो कुछ लिखता है, वह सब `<repo>/rust/` में रहता है।
 
-**रिपोर्ट या माइग्रेशन, आप चुनें।** `analyze` और `profile` सिर्फ़ रिपोर्ट करते हैं: क्या पोर्ट करना है उसकी प्राथमिकता के क्रम में योजना, और असली वर्कलोड में कौन सा हिस्सा सबसे ज़्यादा समय लेता है। ये साधारण कमांड हैं, इसलिए रिपोर्ट में कोई टोकन खर्च नहीं होता। `go` एक यूनिट माइग्रेट करता है: सबसे ज़्यादा समय लेने वाले फ़ंक्शन के लिए ब्रिज बनाता है, उसे रिकॉर्ड करता है, पोर्ट आपके एजेंट को सौंपता है, फिर उसे बिल्ड करता है, diff करता है और `gate` से गुज़ारता है, और सब कुछ मेल खाने पर ही उसे चालू करता है (TS/JS, Python और PowerShell; `disable` उसे फिर से बंद करता है)।
+**रिपोर्ट या माइग्रेशन, आप चुनें।** `analyze` और `profile` सिर्फ़ रिपोर्ट करते हैं: क्या पोर्ट करना है उसकी प्राथमिकता के क्रम में योजना, और असली वर्कलोड में कौन सा हिस्सा सबसे ज़्यादा समय लेता है। ये साधारण कमांड हैं, इसलिए रिपोर्ट में कोई टोकन खर्च नहीं होता। `go` एक यूनिट माइग्रेट करता है: सबसे ज़्यादा समय लेने वाले फ़ंक्शन के लिए ब्रिज बनाता है, उसे रिकॉर्ड करता है, पोर्ट आपके एजेंट को सौंपता है, फिर उसे बिल्ड करता है, diff करता है और `gate` से गुज़ारता है, और सब कुछ मेल खाने पर ही उसे चालू करता है। `go` को `profile` चाहिए, इसलिए यह TS/JS, Python, Go, Ruby और Java के लिए चलता है; TS/JS और Python में यह यूनिट को वहीं चालू करता है (`disable` उसे फिर से बंद करता है), और बाकी भाषाओं में `gate` और `bench` के बाद रुक जाता है। PowerShell यूनिट हाथ से `bridge`, `record`, `diff`, `gate` और `enable` से गुज़रती हैं: `profile` PowerShell नहीं चलाता।
 
 **एक रन में कितना समय लगता है।** एक `go` रन एक यूनिट पोर्ट करता है, ज़्यादा से ज़्यादा `--rounds` एजेंट टर्न में (डिफ़ॉल्ट 3): एक पोर्ट के लिए, फिर हर फ़ेल हुए diff या gate के लिए एक। पूरा ऐप हर यूनिट के लिए एक रन है, इसलिए आप किसी भी रन के बाद रुक सकते हैं।
 
@@ -172,7 +170,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | C | सत्यापित | ffmpeg का libavutil, glibc |
 | C# | सत्यापित | Google.Protobuf (2,941/2,941) |
 | PHP | सत्यापित | PEAR `XML_Util` (1,838/1,838) |
-| Kotlin | परीक्षित | इस रिपॉज़िटरी के fixtures, Android समेत |
+| Kotlin | परीक्षित | इस रिपॉज़िटरी के fixtures; एक TV पर Android, 291 में से 279 केस मेल खाए, 12 की जाँच अभी नहीं हुई |
 | PowerShell | परीक्षित | इस रिपॉज़िटरी के fixtures |
 | Swift | परीक्षित | इस रिपॉज़िटरी के fixtures |
 
@@ -195,6 +193,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything enable` / `disable <crate>` | कॉल करने वालों को Rust पर ले जाता है, या वापस |
 | `rust-anything report <crate>` | `REPORT.md` और pull request के लिए एक कार्ड |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | पूरी CLI या सर्वर पोर्ट करता है |
+| `rust-anything obligations <repo>` | मूल कोड क्या-क्या देता है, और `--check` के साथ `app lift` को अब भी क्या रोक रहा है |
 | `rust-anything rules <repo> --add "<rule>"` | आपका सुधारा हुआ व्यवहार, बाद के हर पोर्ट में रखा जाता है |
 | `rust-anything map <repo>` | हर यूनिट, उसका crate, केस और आख़िरी diff |
 | `rust-anything log <repo>` | हर चालू या बंद करना, हर wire, lift और gate नतीजा, `rust/audit.jsonl` से |

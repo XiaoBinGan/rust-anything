@@ -23,8 +23,6 @@
 أعد كتابة تطبيقك بلغة Rust، وأثبت أنه ما زال يعمل بالطريقة نفسها.
 </p>
 
-<p align="center">🚀 <b>Rust Anything متاح اليوم على Product Hunt.</b> إذا وفّر عليك إعادة كتابة، <a href="https://www.producthunt.com/products/rust-anything?launch=rust-anything">تعال وقل مرحبًا</a>.</p>
-
 <p align="center">
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/daily?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the day on Trendshift" width="250" height="55"/></a>
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/weekly?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the week on Trendshift" width="250" height="55"/></a>
@@ -119,7 +117,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 > [!WARNING]
 > التسجيل يشغّل الشيفرة الحقيقية للأصل. اعمل على نسخة، ووجّه أي خادم إلى قاعدة بيانات اختبارية.
-> يشغّله `record --sandbox` و`app record --sandbox` دون شبكة، مع مستودع للقراءة فقط وحدود للمعالج والذاكرة (bubblewrap على Linux، وsandbox-exec على macOS؛ ويتحقق `doctor` من وجوده).
+> يشغّله `record --sandbox` و`app record --sandbox` دون شبكة، مع مستودع للقراءة فقط وحدّ للمعالج (sandbox-exec على macOS، وbubblewrap على Linux؛ ويتحقق `doctor` من وجوده). لا يوجد حدّ للذاكرة على macOS، ولم يُشغَّل مسار Linux بعد (راجع [STATUS.md](STATUS.md)).
 
 > **للوكلاء:** اقرأ [rustanything.ai/llms.txt](https://rustanything.ai/llms.txt) لخطوات التثبيت وكل الأوامر وسير عمل النقل.
 
@@ -132,7 +130,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
   </picture>
 </p>
 
-**ما الذي يُعدّ منجزًا.** السلوك، لا اختباراتك. يشغّل `record` الأصل على مدخلات مولّدة ومعطاة، ويحفظ ما يعيده كل استدعاء وما يرميه وما يطبعه. يكتمل النقل عندما ينجح `gate`: تتطابق كل حالة مسجّلة، وتنجح جميعها: fmt وclippy و`cargo test` وفحص `unsafe` وفحص البدائل الفارغة (stub) وفحص الإجابات المسجّلة الملصوقة في النقل. وتُشغَّل اختباراتك أيضًا.
+**ما الذي يُعدّ منجزًا.** السلوك، لا اختباراتك. يشغّل `record` الأصل على مدخلات مولّدة ومعطاة، ويحفظ ما يعيده كل استدعاء وما يرميه وما يطبعه. يكتمل النقل عندما ينجح `gate`: تتطابق كل حالة مسجّلة (بما في ذلك أنواع الأخطاء)، وتنجح جميعها: fmt وclippy و`cargo test` وفحص `unsafe` وفحص البدائل الفارغة (stub) وفحص الإجابات المسجّلة الملصوقة في النقل. تُتجاهل رسائل الأخطاء افتراضيًا. يقارنها `record --messages` في كل `diff` و`gate` لاحق. تقارن Go وSwift الرسائل مع `--messages` أو بدونه، باستثناء أخطاء trap في Swift. وتُشغَّل اختباراتك أيضًا.
 
 **اختباراتك تصبح حالات.** يشغّل `record --from-tests -- npx jest` (أو `pytest`) مجموعة اختبارات الأصل نفسه، ويسجّل كل استدعاء تجريه للوحدة. ويثبّت `--pin-clock` الساعة والأرقام العشوائية في الجانبين، حتى تتطابق الشيفرة التي تعتمد على التاريخ.
 
@@ -153,7 +151,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 **القرار لك.** عندما تصحّح سلوك النقل، يحتفظ به `rules --add "<rule>"`، ويتضمّنه كل موجّه (prompt) لاحق للوكيل. كل ما يكتبه rust-anything موجود في `<repo>/rust/`.
 
-**تقرير أو ترحيل، الخيار لك.** يكتفي `analyze` و`profile` بالتقرير: خطة مرتّبة لما يجب نقله، وما هو الأكثر استهلاكًا للوقت تحت حمل عمل حقيقي. إنهما أمران عاديان، فلا يكلّف التقرير أي رموز (tokens). أما `go` فيرحّل وحدة واحدة: يبني جسرًا لأكثر دالة استهلاكًا للوقت، ويسجّلها، ويسلّم النقل إلى وكيلك، ثم يُجمّعه ويقارنه ويمرّره على `gate`، ولا يفعّله إلا عندما يتطابق كل شيء (TS/JS وPython وPowerShell؛ و`disable` يوقفه من جديد).
+**تقرير أو ترحيل، الخيار لك.** يكتفي `analyze` و`profile` بالتقرير: خطة مرتّبة لما يجب نقله، وما هو الأكثر استهلاكًا للوقت تحت حمل عمل حقيقي. إنهما أمران عاديان، فلا يكلّف التقرير أي رموز (tokens). أما `go` فيرحّل وحدة واحدة: يبني جسرًا لأكثر دالة استهلاكًا للوقت، ويسجّلها، ويسلّم النقل إلى وكيلك، ثم يُجمّعه ويقارنه ويمرّره على `gate`، ولا يفعّله إلا عندما يتطابق كل شيء. يحتاج `go` إلى `profile`، لذا يعمل مع TS/JS وPython وGo وRuby وJava؛ ويفعّل الوحدة في مكانها مع TS/JS وPython (و`disable` يوقفها من جديد)، ومع البقية يتوقف بعد `gate` و`bench`. أما وحدات PowerShell فتمرّ عبر `bridge` و`record` و`diff` و`gate` و`enable` يدويًا: فـ`profile` لا يشغّل PowerShell.
 
 **كم يستغرق التشغيل.** تشغيل واحد لـ `go` ينقل وحدة واحدة، بحدّ أقصى `--rounds` من أدوار الوكيل (3 افتراضيًا): دور للنقل، ثم دور لكل diff أو gate يفشل. التطبيق كله تشغيل واحد لكل وحدة، فيمكنك التوقف بعد أيٍّ منها.
 
@@ -173,7 +171,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | C | متحقَّق منه | libavutil من ffmpeg، وglibc |
 | C# | متحقَّق منه | Google.Protobuf (2,941/2,941) |
 | PHP | متحقَّق منه | PEAR `XML_Util` (1,838/1,838) |
-| Kotlin | مختبَر | حالات الاختبار الثابتة (fixtures) في هذا المستودع، ومنها Android |
+| Kotlin | مختبَر | حالات الاختبار الثابتة (fixtures) في هذا المستودع؛ Android على جهاز تلفاز واحد، تطابقت 279 من 291 حالة، ولم يُتحقق بعد من 12 |
 | PowerShell | مختبَر | حالات الاختبار الثابتة (fixtures) في هذا المستودع |
 | Swift | مختبَر | حالات الاختبار الثابتة (fixtures) في هذا المستودع |
 
@@ -196,6 +194,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything enable` / `disable <crate>` | يحوّل الاستدعاءات إلى Rust، أو يعيدها |
 | `rust-anything report <crate>` | `REPORT.md` وبطاقة لطلب سحب (pull request) |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | ينقل أداة CLI أو خادمًا بالكامل |
+| `rust-anything obligations <repo>` | يسرد ما يقدّمه الأصل، ومع `--check` ما الذي لا يزال يمنع `app lift` |
 | `rust-anything rules <repo> --add "<rule>"` | سلوك صحّحته، تحتفظ به كل عملية نقل لاحقة |
 | `rust-anything map <repo>` | كل وحدة، وحزمتها crate، وحالاتها، وآخر diff |
 | `rust-anything log <repo>` | كل تفعيل أو إيقاف، وكل نتيجة لـ wire وlift وgate، من `rust/audit.jsonl` |

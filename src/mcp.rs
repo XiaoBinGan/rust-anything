@@ -587,8 +587,25 @@ const FAILURES: &[FailureKind] = &[
                 && (t.contains("` must be ")
                     || t.contains("` needs `")
                     || t.contains("cannot be combined with")
+                    || t.contains("` does not combine with `")
+                    || t.contains("` covers ")
+                    || t.contains("` is not available for ")
+                    || t.contains("` only applies to ")
                     || t.contains("needs profile")
                     || t.contains("need profile"))
+        },
+        next: None,
+        next_for_repo: None,
+    },
+    // A folder with crates under `rust/` (the repository root): `Manifest::missing` names them
+    // and the command to rerun, so `next` is not `bridge`, which would make a second crate
+    // (issue #1590). Ahead of the rules that match free text, since the crate names it lists
+    // could contain their words ("no recorded cases", "still running after").
+    FailureKind {
+        code: "not_bridged",
+        retryable: false,
+        matches: |t| {
+            t.starts_with("no rust-anything.json in ") && t.contains(crate::bridge::PASS_THE_CRATE)
         },
         next: None,
         next_for_repo: None,
@@ -617,8 +634,9 @@ const FAILURES: &[FailureKind] = &[
         code: "no_recording",
         retryable: false,
         matches: |t| {
-            (t.contains("no recorded cases") || t.contains("no cases in"))
-                && t.contains("app record` first")
+            ((t.contains("no recorded cases") || t.contains("no cases in"))
+                && t.contains("app record` first"))
+                || (t.contains("rust-anything app record ") && t.contains(" -- <command>` first"))
         },
         next: Some("rust-anything app record {path} -- <command that runs the original>"),
         next_for_repo: None,
@@ -633,9 +651,10 @@ const FAILURES: &[FailureKind] = &[
         // step where the CLI has said `not_recorded` all along. Matching the hint covers every site
         // that writes it, the three above included.
         matches: |t| {
-            // The hint is parenthesised in the message, so a crate path that happens to contain
-            // the sentence is not mistaken for it (review of #1645).
-            t.contains("no recorded cases") || t.contains("(run `rust-anything record` first)")
+            // The hint ends the message, so a crate path that happens to read like it is not
+            // mistaken for it (reviews of #1645 and #1766).
+            t.contains("no recorded cases")
+                || t.trim_end().ends_with("(run `rust-anything record` first)")
         },
         next: Some("rust-anything record {path}"),
         next_for_repo: None,
@@ -651,6 +670,13 @@ const FAILURES: &[FailureKind] = &[
         code: "stale_build",
         retryable: false,
         matches: |t| t.contains("is older than the crate's sources"),
+        next: Some("rust-anything build {path}"),
+        next_for_repo: None,
+    },
+    FailureKind {
+        code: "not_built",
+        retryable: false,
+        matches: |t| t.contains("no built library in") && t.contains("run `rust-anything build"),
         next: Some("rust-anything build {path}"),
         next_for_repo: None,
     },
@@ -1088,7 +1114,7 @@ fn tool_schemas() -> Value {
         {
             "name": "shadow",
             "description": "Generate a drop-in shadow (a TS or Python module, Go package, Ruby file, Java classes or C file) that runs the original and the Rust port side by side and reports mismatches. TS, Python, Go and Ruby read RUST_ANYTHING_MODE=old|shadow|new at runtime; Java and Kotlin read the JVM property -Drust-anything.mode=old|shadow|new; a C shadow has no switch and always returns the original's result. RUST_ANYTHING_UNIT_<NAME>=original sends one unit to the original, in every shadow but C.",
-            "inputSchema": { "type": "object", "properties": { "crate": crate_dir, "out": { "type": "string", "description": "Where to write the module; defaults per target: `<crate>/shadow/` (TS, Python, C), `<crate>/ruby/` (Ruby), `<crate>/go/shadow/` (Go), `<crate>/java/` (Java, Kotlin)." } }, "required": ["crate"] },
+            "inputSchema": { "type": "object", "properties": { "crate": crate_dir, "out": { "type": "string", "description": "Where to write the module. The default depends on the language: `<crate>/shadow/<name>.shadow.ts` (TypeScript), `<crate>/shadow/<name>_shadow.py` (Python), `<crate>/shadow/<name>_shadow.c` (C), `<crate>/go/shadow/<pkg>.go` (Go), `<crate>/ruby/<lib>_shadow.rb` (Ruby), and a folder, `<crate>/java/`, for Java and Kotlin. PHP, C#, PowerShell and Swift have no shadow module yet and stop with an error." } }, "required": ["crate"] },
         },
         {
             "name": "map",
@@ -1193,7 +1219,7 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "app_front_door",
-            "description": "Scaffold `<repo>/rust/app`, the Rust entry point for a CLI, server or library (wiring recorded effects too): for a CLI, a clap parser for the recorded commands and flags, every command running the original with the same argv, stdin and env (each fallback counted); for a server, an axum app that starts the original on a port of its own and proxies every route no unit answers; for a library, a Rust crate re-exporting each wired unit's port. Builds it and replays the cases: 100% passed at 100% fallback. Needs app_record first; never overwrites rust/app.",
+            "description": "Scaffold `<repo>/rust/app`, the Rust entry point for a CLI, server or library (wiring recorded effects too): for a CLI, a clap parser for the recorded commands and flags, every command running the original with the same argv, stdin and env (each fallback counted); for a server, an axum app that starts the original on a port of its own and proxies every route no unit answers; for a library, a Rust crate re-exporting each wired unit's port. Builds it and replays the cases: 100% passed at 100% fallback. A CLI or server needs app_record first; a library does not. Never overwrites rust/app.",
             "inputSchema": { "type": "object", "properties": {
                 "repo": { "type": "string", "description": "Repository root." },
                 "check": { "type": "boolean", "description": "Build and replay (default true)." },
@@ -1224,7 +1250,7 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "obligations_check",
-            "description": "Say what blocks app_lift in a repository: obligations no recorded case exercises, families that are not complete and that nobody attested, expected-output files with a `...` line, and fallbacks no case or registry entry explains. Returns the standing (rust-anything/standing@1) plus `clear`, `lift_blockers` (one sentence per group, with the command that unblocks it) and `closed_by_binding`: the obligations a person closed by hand in rust/obligations-bindings.toml, with no ADR and whatever case they named (report them next to `waived` and `attested`). An open registry is the normal answer, not an error; a decisions or bindings file that cannot be read is an error, and so is a folder with no source of a supported language, nothing listed and no recorded case. Read-only. `clear: true` means no listed blocker is left, not that the original was listed in full (an attestation is a person's word) nor that the port is right. Waiving an obligation, attesting a family and binding cases to an obligation by hand are decisions for a person, so there is no tool for them: ask the user, and never run `rust-anything obligations waive` or `attest`, or write a binding, on your own to make this clear.",
+            "description": "Say what blocks app_lift in a repository: obligations no recorded case exercises, families that are not complete and that nobody attested, expected-output files with a `...` line, and fallbacks no case or registry entry explains. Returns the standing (rust-anything/standing@1) plus `clear`, `lift_blockers` (one sentence per group, with the command that unblocks it) and `closed_by_binding`: the obligations a person closed by hand in rust/obligations-bindings.toml, with no ADR and whatever case they named (report them next to `waived` and `attested`). An open registry is the normal answer, not an error; a decisions or bindings file that cannot be read is an error, and so is a folder with no source of a supported language, nothing listed and nothing recorded (no case, no stored fallback and no bindings file). Read-only. `clear: true` means no listed blocker is left, not that the original was listed in full (an attestation is a person's word) nor that the port is right. Waiving an obligation, attesting a family and binding cases to an obligation by hand are decisions for a person, so there is no tool for them: ask the user, and never run `rust-anything obligations waive` or `attest`, or write a binding, on your own to make this clear.",
             "inputSchema": { "type": "object", "properties": {
                 "repo": { "type": "string", "description": "Repository root." },
             }, "required": ["repo"] },
@@ -1519,7 +1545,9 @@ fn call(name: &str, args: &Value) -> Result<Value> {
     };
     Ok(match name {
         "analyze" => {
-            let root = path("root")?;
+            // The folder `analyze` plans: a crate folder stands for its repository, as it does
+            // for the plan itself, the CLI title and `map` (#1743).
+            let root = crate::rules::repo_of(&path("root")?);
             let lang = lang_arg(args)?;
             let whole_app = opt_bool(args, "whole_app")?.unwrap_or(false);
             let mut report = analyze::analyze_opts(&root, lang)?;
@@ -1534,7 +1562,7 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             let allocator = allocator_arg(args)?;
             let end_state = end_state_arg(args)?;
             let force = opt_bool(args, "force")?.unwrap_or(false);
-            let outcome = bridge::bridge(&bridge::Options {
+            let options = bridge::Options {
                 root: &root,
                 unit: &req_string(args, "unit")?,
                 kind,
@@ -1546,7 +1574,8 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                 batch: strings("batch")?,
                 as_json: strings("as_json")?,
                 allocator,
-            })?;
+            };
+            let outcome = bridge::bridge_as(&options, "batch")?;
             if let Some(end_state) = end_state {
                 bridge::set_end_state(&outcome.crate_dir, end_state)?;
             }
@@ -1576,14 +1605,28 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             let device = opt_string(args, "device")?;
             let test_command = strings("test_command")?;
             anyhow::ensure!(
+                count != 0 || inputs.is_some() || !test_command.is_empty(),
+                "`count` must be at least 1 unless `inputs` or `test_command` gives the cases, not 0"
+            );
+            anyhow::ensure!(
                 !sandbox || test_command.is_empty(),
-                crate::from_tests::NOT_SANDBOXED
+                crate::from_tests::not_sandboxed("sandbox", "test_command")
             );
             let mut _run_inputs = crate::from_tests::RunInputsGuard::new(&crate_dir);
             let mut captured_inputs = None;
             let captured = if test_command.is_empty() {
                 None
             } else {
+                if (module.is_some() || resolve_from.is_some() || !node_args.is_empty())
+                    && let Ok(manifest) = bridge::Manifest::load(&crate_dir)
+                {
+                    harness::check_node_flags(
+                        module.as_deref(),
+                        resolve_from.as_deref(),
+                        &node_args,
+                        &manifest,
+                    )?;
+                }
                 let c = crate::from_tests::capture(&crate_dir, &test_command)?;
                 _run_inputs.track(&c.inputs);
                 let combined =
@@ -1624,7 +1667,7 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                     manifest.save(&crate_dir)?;
                 }
                 let helper = match pin_clock {
-                    Some(on) => crate::pin::set(&crate_dir, on)?,
+                    Some(on) => crate::pin::set_as(&crate_dir, on, "pin_clock")?,
                     None => None,
                 };
                 let opts = harness::RecordOptions {
@@ -1667,7 +1710,7 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             serde_json::to_value(if batch.is_empty() {
                 bridge::refresh(&crate_dir)?
             } else {
-                bridge::add_batches(&crate_dir, &batch)?
+                bridge::add_batches_as(&crate_dir, &batch, "batch")?
             })?
         }
         "profile" => {
@@ -1882,8 +1925,13 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             let _lock = crate::fuzz::RecordingLock::take_recovered(&crate_dir)?;
             let manifest = bridge::Manifest::load(&crate_dir)?;
             // The recording and the cheat guard first, as `gate` reads them.
-            let mut notes =
-                crate::enable::guard(&crate_dir, &manifest, force, !partial && only.is_empty())?;
+            let mut notes = crate::enable::guard_as(
+                &crate_dir,
+                &manifest,
+                force,
+                !partial && only.is_empty(),
+                "force",
+            )?;
             let diff_opts = harness::DiffOptions {
                 crate_dir: &crate_dir,
                 module: None,
@@ -2043,12 +2091,15 @@ fn call(name: &str, args: &Value) -> Result<Value> {
         "app_front_door" => {
             let repo = path("repo")?;
             let commands = strings("commands")?;
-            serde_json::to_value(front_door::front_door(&front_door::FrontDoorOptions {
-                repo: &repo,
-                library: opt_bool(args, "library")?.unwrap_or(false),
-                check: opt_bool(args, "check")?.unwrap_or(true),
-                commands: &commands,
-            })?)?
+            serde_json::to_value(front_door::front_door_as(
+                &front_door::FrontDoorOptions {
+                    repo: &repo,
+                    library: opt_bool(args, "library")?.unwrap_or(false),
+                    check: opt_bool(args, "check")?.unwrap_or(true),
+                    commands: &commands,
+                },
+                "commands",
+            )?)?
         }
         "app_wire" => {
             let repo = path("repo")?;
@@ -2349,6 +2400,11 @@ mod tests {
                 "`rounds` must be at least 1, not 0",
             ),
             (
+                "record",
+                json!({ "crate": ".", "count": 0 }),
+                "`count` must be at least 1 unless `inputs` or `test_command` gives the cases, not 0",
+            ),
+            (
                 "bench",
                 json!({ "crate": ".", "min_ms": 0 }),
                 "`min_ms` must be at least 1, not 0",
@@ -2376,6 +2432,31 @@ mod tests {
     }
 
     #[test]
+    fn record_count_zero_with_inputs_or_a_test_command_is_not_refused_for_the_count() {
+        for extra in [
+            json!({ "inputs": "cases.json" }),
+            json!({ "test_command": ["true"] }),
+        ] {
+            let mut arguments = json!({ "crate": ".", "count": 0 });
+            arguments
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let response = handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "record", "arguments": arguments } }))
+            .unwrap();
+            let result = &response["result"]["structuredContent"];
+            assert!(
+                !result["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("`count` must be at least 1"),
+                "{arguments}: {result}"
+            );
+        }
+    }
+
+    #[test]
     fn a_combination_the_server_refuses_is_classified_as_invalid_arguments() {
         // Issue #1471: `partial` with `force`, and `device` without `profile`, are the caller's
         // mistake, not a failure — a client that retries `failed` would loop on them.
@@ -2393,6 +2474,49 @@ mod tests {
             assert_eq!(s["code"], "invalid_arguments", "{tool}: {s}");
             assert_eq!(s["retryable"], false, "{tool}: {s}");
         }
+    }
+
+    #[test]
+    fn front_door_refusals_of_commands_name_commands_and_are_invalid_arguments() {
+        let dir = std::env::temp_dir().join(format!("ra-mcp-front-door-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for arguments in [
+            json!({ "repo": &dir, "library": true, "commands": ["add"] }),
+            json!({ "repo": &dir, "commands": ["add now"] }),
+        ] {
+            let s = &tool_call("app_front_door", arguments.clone())["structuredContent"];
+            let message = s["message"].as_str().unwrap_or_default();
+            assert_eq!(s["code"], "invalid_arguments", "{arguments}: {s}");
+            assert!(message.starts_with("`commands`"), "{arguments}: {s}");
+            assert!(!message.contains("--"), "{arguments}: {s}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_refusals_of_sandbox_and_pin_clock_name_the_tool_arguments() {
+        let dir =
+            std::env::temp_dir().join(format!("ra-mcp-record-refusals-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = r#"{"schema": "rust-anything/bridge@1", "root": ".", "unit": "tally.go", "language": "go", "kind": "ffi", "crate_name": "tally-rs", "exports": []}"#;
+        std::fs::write(dir.join(bridge::MANIFEST), manifest).unwrap();
+        for arguments in [
+            json!({ "crate": &dir, "pin_clock": true }),
+            json!({ "crate": &dir, "sandbox": true, "test_command": ["go", "test"] }),
+        ] {
+            let s = &tool_call("record", arguments.clone())["structuredContent"];
+            let message = s["message"].as_str().unwrap_or_default();
+            assert_eq!(s["code"], "invalid_arguments", "{arguments}: {s}");
+            assert!(!message.contains("--"), "{arguments}: {s}");
+            for (key, _) in arguments.as_object().unwrap() {
+                if key != "crate" {
+                    assert!(message.contains(&format!("`{key}`")), "{arguments}: {s}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2487,6 +2611,43 @@ mod tests {
             assert_eq!(s["retryable"], false, "{s}");
             assert_eq!(s["message"], "`keep` must be an array of strings", "{s}");
         }
+    }
+
+    #[test]
+    fn a_batch_the_tool_refuses_names_batch_and_is_invalid_arguments() {
+        let dir = std::env::temp_dir().join(format!("ra-mcp-batch-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (go, php, calc) = (dir.join("tally-rs"), dir.join("calc-rs"), dir.join("calc"));
+        for crate_dir in [&go, &php, &calc] {
+            std::fs::create_dir_all(crate_dir).unwrap();
+        }
+        let manifest = |unit: &str, language: &str| {
+            format!(
+                r#"{{"schema": "rust-anything/bridge@1", "root": ".", "unit": "{unit}", "language": "{language}", "kind": "ffi", "crate_name": "x-rs", "exports": []}}"#
+            )
+        };
+        std::fs::write(go.join(bridge::MANIFEST), manifest("tally.go", "go")).unwrap();
+        std::fs::write(php.join(bridge::MANIFEST), manifest("calc.php", "php")).unwrap();
+        std::fs::write(
+            calc.join("calc.php"),
+            "<?php\nfunction add(int $a, int $b): int { return $a + $b; }\n",
+        )
+        .unwrap();
+        for (tool, arguments) in [
+            ("refresh", json!({ "crate": &go, "batch": ["Add"] })),
+            ("refresh", json!({ "crate": &php, "batch": ["add:a"] })),
+            (
+                "bridge",
+                json!({ "root": &calc, "unit": "calc.php", "batch": ["add:a"] }),
+            ),
+        ] {
+            let s = &tool_call(tool, arguments.clone())["structuredContent"];
+            let message = s["message"].as_str().unwrap_or_default();
+            assert_eq!(s["code"], "invalid_arguments", "{tool} {arguments}: {s}");
+            assert!(message.starts_with("`batch`"), "{tool} {arguments}: {s}");
+            assert!(!message.contains("--"), "{tool} {arguments}: {s}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3366,6 +3527,12 @@ mod tests {
                 Some("rust-anything app record rust/slug -- <command that runs the original>"),
             ),
             (
+                "no rust-anything.json in app/rust/app-cases: run `rust-anything app record app -- <command>` first, or pass --build",
+                "no_recording",
+                false,
+                Some("rust-anything app record rust/slug -- <command that runs the original>"),
+            ),
+            (
                 "slug changed since it was recorded: re-run `rust-anything record rust/slug`",
                 "stale_recording",
                 false,
@@ -3382,6 +3549,12 @@ mod tests {
                 "missing_tool",
                 false,
                 Some("rust-anything doctor"),
+            ),
+            (
+                "no built library in rust/slug/target/release (run `rust-anything build rust/slug` first)",
+                "not_built",
+                false,
+                Some("rust-anything build rust/slug"),
             ),
             (
                 "cargo build failed (exit status: 101):\nerror[E0308]",
@@ -3410,6 +3583,18 @@ mod tests {
             ),
             (
                 "`port` must be a non-negative integer, not \"8080\"",
+                "invalid_arguments",
+                false,
+                None,
+            ),
+            (
+                "`sandbox` does not combine with `test_command`: the project's own test suite would run outside the sandbox (and TS/JS capture edits the unit's files for the run). Use one or the other",
+                "invalid_arguments",
+                false,
+                None,
+            ),
+            (
+                "`pin_clock` covers TS/JS units with the napi bridge and Python units; this crate is Go with a JSON dispatcher bridge",
                 "invalid_arguments",
                 false,
                 None,
@@ -3503,6 +3688,31 @@ mod tests {
     }
 
     #[test]
+    fn app_replay_and_drift_on_an_unrecorded_folder_say_no_recording() {
+        let repo = std::env::temp_dir().join(format!("ra-mcp-norec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        for tool in ["app_replay", "app_drift"] {
+            let response = handle(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": tool, "arguments": { "repo": repo } },
+            }))
+            .unwrap();
+            let s = &response["result"]["structuredContent"];
+            assert_eq!(s["code"], "no_recording", "{tool}: {s}");
+            assert_eq!(
+                s["next"],
+                format!(
+                    "rust-anything app record {} -- <command that runs the original>",
+                    crate::app::cli_path(&repo)
+                ),
+                "{tool}: {s}"
+            );
+        }
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
     fn a_crate_path_that_reads_like_a_hint_is_not_one() {
         // Review of #1645: `Manifest::missing` puts the path in the message, so a path holding the
         // hint would otherwise classify as a missing recording.
@@ -3511,6 +3721,13 @@ mod tests {
             &json!({ "crate": "rust/slug" }),
         );
         assert_ne!(odd["code"], "no_recording", "{odd}");
+        // A path that reads like the hint inside its own parentheses is the harder shape: the
+        // message ends with the bridge hint there (review of #1766).
+        let harder = failure(
+            "no folder /tmp/(run `rust-anything record` first (run `rust-anything bridge` first)",
+            &json!({ "crate": "rust/slug" }),
+        );
+        assert_ne!(harder["code"], "no_recording", "{harder}");
         let plain = failure(
             "no cases.jsonl in rust/slug (run `rust-anything record` first)",
             &json!({ "crate": "rust/slug" }),
@@ -3571,6 +3788,25 @@ mod tests {
         );
         assert_eq!(empty["code"], "not_bridged", "{empty}");
         assert_eq!(empty["retryable"], false, "{empty}");
+
+        // With a crate under `rust/` (issue #1590) it is still `not_bridged`, but `next` is not
+        // `bridge`, which would make a second crate: the message names the crate to pass.
+        let tally = dir.join("rust").join("tally-rs");
+        std::fs::create_dir_all(&tally).unwrap();
+        std::fs::write(tally.join(bridge::MANIFEST), "{}").unwrap();
+        let root = call("report", &dir);
+        let message = root["message"].as_str().unwrap();
+        assert!(message.contains(bridge::PASS_THE_CRATE), "{root}");
+        assert!(message.contains("tally-rs"), "{root}");
+        assert_eq!(root["code"], "not_bridged", "{root}");
+        assert!(root["next"].is_null(), "{root}");
+        // A crate name that reads like another rule's text does not change the decision.
+        let odd = dir.join("rust").join("no recorded cases");
+        std::fs::create_dir_all(&odd).unwrap();
+        std::fs::write(odd.join(bridge::MANIFEST), "{}").unwrap();
+        let odd_root = call("report", &dir);
+        assert_eq!(odd_root["code"], "not_bridged", "{odd_root}");
+        assert!(odd_root["next"].is_null(), "{odd_root}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3619,6 +3855,32 @@ mod tests {
         );
         assert_eq!(gone["code"], "not_bridged", "{gone}");
         assert_eq!(gone["next"], "rust-anything bridge <root> <unit>", "{gone}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_enable_refused_for_a_failing_check_names_force_not_the_flag() {
+        // `enable::guard` is the CLI's too and said "`--force` switches it on anyway"; the tool's
+        // argument is `force`, as in the other `enable` refusal here.
+        let dir = std::env::temp_dir().join(format!("ra-mcp-force-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = r#"{"schema": "rust-anything/bridge@1", "root": ".", "unit": "src/x.ts", "kind": "napi", "crate_name": "x-rs", "exports": []}"#;
+        std::fs::write(dir.join(bridge::MANIFEST), manifest).unwrap();
+        std::fs::write(dir.join("cases.jsonl"), "{\"a\":1}\n").unwrap();
+        // The recording had two lines; one was removed.
+        std::fs::write(
+            dir.join(crate::recording::RECORDED_FROM),
+            r#"{"fingerprint": "0", "cases": 2, "cases_hash": "0"}"#,
+        )
+        .unwrap();
+        let out = tool_call("enable", json!({ "crate": &dir }));
+        let message = out["structuredContent"]["message"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(message.contains("edited or removed"), "{out}");
+        assert!(message.contains("`force` switches it on anyway"), "{out}");
+        assert!(!message.contains("--force"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -292,7 +292,7 @@ fn compiled_hint() -> &'static str {
 /// say why a mixed folder came out empty instead of saying nothing.
 fn other_language_sources(root: &Path, lang: Lang) -> Vec<(Lang, usize)> {
     use clap::ValueEnum;
-    let mut counts: BTreeMap<&'static str, (Lang, usize)> = BTreeMap::new();
+    let mut present: BTreeMap<&'static str, Lang> = BTreeMap::new();
     for entry in crate::walk::builder(root).build().flatten() {
         // `.flatten()` yields directories too: a folder called `example.py` is not a Python source.
         if !entry.file_type().is_some_and(|t| t.is_file()) {
@@ -302,32 +302,29 @@ fn other_language_sources(root: &Path, lang: Lang) -> Vec<(Lang, usize)> {
             continue;
         };
         for other in Lang::value_variants() {
-            if *other == lang || !other.extensions().contains(&ext) {
-                continue;
+            if *other != lang && other.extensions().contains(&ext) {
+                present.entry(other.name()).or_insert(*other);
             }
-            // That language's own discovery skips its dependency tree and virtual environments, so
-            // counting those files would suggest a language that then finds nothing. Only components
-            // inside `root` count: a project that happens to live under a folder called `docs` is not
-            // skipped by discovery, which starts at `root`.
-            let skipped = other.skip_dirs();
-            let Ok(rel) = entry.path().strip_prefix(root) else {
-                continue;
-            };
-            if rel
-                .components()
-                .any(|c| skipped.contains(&c.as_os_str().to_string_lossy().as_ref()))
-            {
-                continue;
-            }
-            let slot = counts.entry(other.name()).or_insert((*other, 0));
-            slot.1 += 1;
         }
     }
-    counts.into_values().collect()
+    present
+        .into_values()
+        .filter_map(|other| {
+            let ws = match other {
+                Lang::Ts => discover::discover(root),
+                _ => crate::lang::discover(other, root),
+            };
+            let n = ws.map_or(0, |ws| ws.files.len());
+            (n > 0).then_some((other, n))
+        })
+        .collect()
 }
 
 pub fn analyze(root: &Path) -> Result<Report> {
-    analyze_opts(root, None)
+    // A crate folder made by `bridge` stands for the repository its manifest names, as it does for
+    // `map`, `rules` and `log` (#1743). `analyze_lang` is `bridge`'s entry point and does not
+    // resolve, because `bridge` builds the crate it was given (review of #1766).
+    analyze_opts(&crate::rules::repo_of(root), None)
 }
 
 pub fn analyze_lang(root: &Path, lang: Lang) -> Result<Report> {
@@ -417,9 +414,12 @@ pub fn analyze_opts(root: &Path, requested_lang: Option<Lang>) -> Result<Report>
         } else {
             format!("{} {what}", not_utf8.len())
         };
+        // One file is one file, and a file is in no unit when it is a test or sits outside the
+        // folders `analyze` maps: the note says what holds for a unit that does hold one, rather
+        // than claiming each file has a unit (`report.rs` states its parse-error note this way).
         report.warnings.push(format!(
-            "{what} not valid UTF-8 and read with replacement characters (results for their \
-             units are partial): {}. Save {them} as UTF-8 to analyze {them}.",
+            "{what} not valid UTF-8 and read with replacement characters (units that hold one \
+             have partial results): {}. Save {them} as UTF-8 to analyze {them}.",
             not_utf8.join(", "),
         ));
     }
@@ -2012,5 +2012,60 @@ mod tests {
             .find(|u| u.files.iter().any(|f| f.ends_with("Shapes.cs")))
             .unwrap();
         assert_eq!((geo.exports, geo.bridgeable), (1, 1), "{geo:?}");
+    }
+
+    #[test]
+    fn a_crate_folder_plans_the_repository_its_manifest_names() {
+        // `map`, `rules` and `log` take a crate folder made by `bridge` for its repository
+        // (#1743); `analyze` planned the crate, so its plan's only unit was the generated
+        // `index.cjs` wrapper and its note was about a folder nobody ports.
+        let repo = crate::app::temp_dir("analyze-crate-folder").unwrap();
+        std::fs::write(repo.join("package.json"), "{\"name\": \"demo\"}\n").unwrap();
+        std::fs::write(
+            repo.join("util.js"),
+            "export function pad(s, n) {\n  let out = String(s);\n  while (out.length < n) out = \" \" + out;\n  return out;\n}\n",
+        )
+        .unwrap();
+        let crate_dir = repo.join("rust/util-rs");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("index.cjs"),
+            "exports.pad = (s, n) => {\n  let out = String(s);\n  while (out.length < n) out = \" \" + out;\n  return out;\n};\n",
+        )
+        .unwrap();
+        std::fs::write(
+            crate_dir.join(crate::bridge::MANIFEST),
+            "{\n  \"schema\": \"rust-anything/bridge@1\",\n  \"root\": \"../..\",\n  \"unit\": \"util.js\",\n  \"language\": \"ts\",\n  \"kind\": \"wasm\",\n  \"crate_name\": \"util-rs\",\n  \"exports\": []\n}\n",
+        )
+        .unwrap();
+        // A folder with no manifest is nobody's crate: it still stands for itself.
+        let plain = crate::app::temp_dir("analyze-plain-folder").unwrap();
+        std::fs::write(
+            plain.join("pad.js"),
+            "export const pad = (s) => String(s);\n",
+        )
+        .unwrap();
+        let from_crate = analyze(&crate_dir).unwrap();
+        let from_plain = analyze(&plain).unwrap();
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&plain);
+        let files = |r: &Report| {
+            r.units
+                .iter()
+                .flat_map(|u| u.files.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            files(&from_crate),
+            vec!["util.js".to_string()],
+            "{:?}",
+            from_crate.units
+        );
+        assert_eq!(
+            files(&from_plain),
+            vec!["pad.js".to_string()],
+            "{:?}",
+            from_plain.units
+        );
     }
 }
