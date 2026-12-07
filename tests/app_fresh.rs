@@ -220,6 +220,16 @@ fn a_publish_that_fails_after_the_case_files_leaves_the_previous_recording_intac
     let mut readonly = std::fs::metadata(&config).unwrap().permissions();
     readonly.set_readonly(true);
     std::fs::set_permissions(&config, readonly).unwrap();
+    // Run as root, a read-only file takes writes and the publish cannot fail.
+    if std::fs::OpenOptions::new()
+        .append(true)
+        .open(&config)
+        .is_ok()
+    {
+        eprintln!("skipped: a read-only file takes writes here (the tests run as root)");
+        let _ = std::fs::remove_dir_all(&repo);
+        return;
+    }
     let before = tree(&dir);
     std::fs::write(repo.join("fixtures/project/config.txt"), "name = second\n").unwrap();
     std::fs::write(repo.join("louder.sh"), TOOL.replace("built", "built twice")).unwrap();

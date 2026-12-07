@@ -81,6 +81,13 @@ command and the call, and `go` passes over a function that mostly waits (and sto
 is most of the run). An asynchronous `spawn` or `exec` waits while the thread is idle, so it
 makes nothing look hot and is not listed.
 
+**`profile` put compiled TypeScript in `dist/`.** `node --cpu-prof` names the script that ran, so a
+`tsc` build's hottest function was reported in `dist/score.js`, outside every unit, and neither
+`profile` nor `go` could say "port it". `profile` now places a frame of compiled JavaScript at the
+source its source map names (`src/sourcemap.rs`), and says when a map could not be used and why;
+`go` says that a workload running `dist/` captures no calls in the source. Place a frame at its
+source before judging which unit owns it, and test a compiled workload next to a source one.
+
 **`bridge` scaffolded a function as pure that read app state through another.** Each export was
 judged by its own signature, so `instance()` stayed in Java for returning `Config` while
 `getContinuationQuery`, which calls it, was bridged with a clean `String -> String`. Plugins now
@@ -108,6 +115,40 @@ name of its own in the package: `bridge` names exports by bare method name.
 **A bridge found no functions in a module that exports a list.** `export { a, b as c }` was not
 read. `ts/exports.rs` reads export lists; check `bridge` on a unit written that way.
 
+**The binary wire lost what the JSON path kept.** It had no tag for a BigInt, `Date`, `Map`, `Set`
+or bytes: a port's `{"$date": ...}` result reached JS as a plain object with a `$date` key, where
+the JSON path revives a `Date`, and a plain `{ $date: 'x' }` from the app crossed unescaped and was
+read in Rust as a marker. Those values now go as JSON text with their markers (tag 8) both ways,
+and an object shaped like a marker goes through JSON, which escapes it. A new wire shortcut is
+tested against the JSON path on the same value, with the JSON functions made to throw. The first
+version put tag 8 in the `wire.rs` that Go, Java and Kotlin crates share: their `serde_json` has
+no `unbounded_depth` and their readers know no tag 8, and their crates stopped building. It is in
+the JS ending of the file (`wire::wire_rs`); after changing `WIRE_RS`, run the Go and Java tests.
+A typed result shaped like a marker (a map whose one key is `$date`) then became a `Date` on the
+wire only, since the JSON path writes typed results with `to_plain_json`, which escapes it: the
+wire reads markers where the JSON path does (a port that names `serde_json::Value`) and writes
+other results with `write_dyn_plain`.
+
+**Generated JS called a helper that another block defines.** The wire's fallback for a `Date` or a
+BigInt calls the codec's `enc`, and `index.cjs` left the codec out when no export needed the JSON
+path: a crate whose exports take native types threw `ReferenceError: enc is not defined` on such a
+value. A generated block that calls a helper of another block emits it under the same condition;
+generate the file of a crate that needs only that block and look for each helper's definition.
+
+**A batch parameter went through napi's own conversion.** A `serde_json::Value` query parameter
+of a batch was converted by napi, which turns a `Date` into `{}` and throws on a BigInt ("Unknown
+JS variables cannot be represented"), while a plain call sends the same value as JSON with markers.
+Batch parameters other than the items now cross as a plain call's do (`encodeParams`).
+
+**A batch changed lone surrogates without a word.** `String` items and results went through
+UTF-8, so a lone surrogate became U+FFFD where a plain call refuses it; maskito's mask results can
+hold one (a split emoji), and the batch's answers differed from the recording. An item with one
+now throws a `TypeError` naming its index, and a function whose result may hold one returns
+`Vec<u16>`, which crosses as UTF-16 (napi only). `napi_string_batches_cross_joined` pinned the old
+behaviour and was changed with it. The batch's other `String` parameters (of `run` and `rank`)
+still went through napi until review: a check on one argument of a call covers every argument of
+that type.
+
 ## Checking the checks
 
 **`gate` kept passing after the recording it checks was deleted.** `cases_tampered` read
@@ -122,11 +163,43 @@ compared it with anything; the cheat guard read recorded values and tests, not w
 calls. `gate` now has `spawns` (and `runtime`). A guard against a cheat is not finished until a planted port that
 does it, and one that does it with the escape hatch's mark, are both refused (`selftest`).
 
+**`doctor` passed a runtime whose version it could not read.** `grade` returned `ok` when the
+banner held no version, so a required `cargo` that printed something unexpected passed the
+minimum-version check it never made. It is `unknown` now, and a required one fails the report. A
+check that reads a value to compare must fail closed when it finds none. The same check read the
+wrong value where one was found: with `JAVA_TOOL_OPTIONS` set, `java -version` first prints
+"Picked up JAVA_TOOL_OPTIONS: ... -Dhttps.proxyHost=127.0.0.1", and Java's version became 127.
+Read a version from the line the program wrote about itself (`doctor::banner_line`), and test the
+parser on a banner from a machine behind a proxy.
+
+**A batch check compared only the cases it could write.** The generated check skipped a recorded
+case whose values it could not write as the batch's Rust types, and a `Vec<u16>` result, which a TS
+recording holds as a string, was one: Maskito's `TransformIndex` compared its 80 error cases of
+3,347 and said "80/80 cases match". The check counts what it leaves out, says so, and fails when
+that is more than a tenth of the cases. When a batch accepts a new type, record a value of it the
+way the language records it (not the shape the Rust type has) and plant a wrong answer.
+
 **A planted bug can be refused for the wrong reason.** A planted port that did not build, or one
 that a tolerance could not forgive (whole numbers match exactly), looked like a catch. Each
 `selftest` row names the check meant to refuse it and ends `UNEXPECTED` when another one did;
 a port that does not build is an error of the selftest, not a catch. When adding a row, run it
 once against the product with the check removed and see it go red.
+
+**An import walk listed one file under every path that reached it.** `gate::with_local_imports`
+kept each import as spelled, so two folders importing each other gave `p/../q/../p/a.ts` and every
+longer spelling until the path was too long to open: 809 entries for three files, whose lines
+`size` counted hundreds of times. The fix for "Coverage listed one file three times" had gone into
+the coverage report, not into the walk that `size` and the fingerprint share. The walk also
+followed only relative imports, so maskito's adapter, which reaches its library through tsconfig
+`paths`, counted 462 lines against a 9,829-line port, and its recording's fingerprint did not cover
+the library at all. Fix a path bug where the paths are made, not in one reader of them; a walk
+lists real paths (`canonical`) and resolves specifiers as `record`'s resolve hook does. The first
+version of that walk copied the hook's rules by hand and a review found what it missed (`./x.js` for
+`x.mts`, `/index.mts`, the one set of `paths` the hook applies to every file): the walk's candidate
+lists are constants that a test finds in the hook's own text (`the_walk_candidates_are_the_resolve_hooks`). Changing
+what a fingerprint covers must not call an unchanged original "changed": a recording without
+`closure` in `recorded-from.json` is checked with the walk that made it, and only the files that
+walk never covered send it back to `record`.
 
 ## Recording
 
@@ -195,10 +268,33 @@ way needs it too, or a longer `--timeout`.
 and collided. Given names keep 96 characters (`given_slug`); look at the case count after
 recording against the number of input lines.
 
+**An error message with a lone surrogate made the recording unreadable.** V8 quotes what it was
+given, so maskito building `new RegExp(s)` from a string split inside an emoji threw a message
+holding half of it, written to JSON as `"\ud83d"`; every reader of `cases.jsonl` then failed
+("unexpected end of hex escape"). The recorder and `shadow` keep such a message with U+FFFD in
+its place, which is what a port's Rust `String` can say. Read a fresh recording back with the
+crate's reader, not only count its lines. What a function prints (`stdout`) was left raw by the
+same fix and found by review: a fix for one text field of a recorded line covers every text field
+the line holds.
+
+**`diff` waited for ever on a port that looped.** `record` stopped a case past its time limit, but
+`diff` ran the port with none, so a port that looped inside a regex on one of 16,256 cases hung
+with nothing to say which. The Node driver now writes each case it starts to a progress file, and a
+case past `RUST_ANYTHING_CASE_TIMEOUT` stops the run with an error naming it. The other
+languages' `diff` drivers still have no such watchdog.
+
 **A Java case failed on a JVM warning.** With many JVMs starting at once, one found its
 `/tmp/hsperfdata_<user>/<pid>` file locked and printed `[warning][perf,memops] Cannot use file`
 to stdout, so the replay's stdout differed. Java test apps run with `-XX:-UsePerfData`; an app
 recorded on a busy machine needs it too.
+
+**Java CLI cases held the container, not the program.** In a container with `JAVA_TOOL_OPTIONS` set
+(a proxy) and no locale, `java_cli_records_and_replays` and `java_cli_lifts_to_pure_rust` failed:
+every recorded stderr began with "Picked up JAVA_TOOL_OPTIONS: ...", and under the POSIX locale
+the JVM decoded `héllo` from argv as ASCII, so the original printed 6 for its length and the Rust
+front door 5. Both pass with `env -u JAVA_TOOL_OPTIONS -u _JAVA_OPTIONS LANG=C.UTF-8`. Record a
+JVM program under the locale and options it runs with in production, and read the first lines of
+a recorded stderr before trusting it.
 
 **A broken port passed because its case was never recorded.** Recording drops a case whose
 result JSON cannot hold (a PHP string that is not UTF-8). The only `html_entity_decode` input with
@@ -255,10 +351,33 @@ marked block.
 failures, the likeliest place for a port to differ. The shadow runs Rust after an exception too,
 compares the error messages and re-raises the original's exception.
 
+**A new message read as an older kind of failure.** The MCP server sorts failures by their words,
+and `diff`'s watchdog stop says "still running after", so it answered a retryable `timed_out` that
+named `RUST_ANYTHING_COMMAND_TIMEOUT`, while a retry loops on the same case and the limit is
+`RUST_ANYTHING_CASE_TIMEOUT`. A new message that holds another kind's words gets its own kind ahead
+of it in `mcp::FAILURES`, matched on a constant the writer uses (`harness::DIFF_STOPPED`).
+
 **An MCP tool answered "failed verdict" with `isError: false`.** A client that reads the flag saw
 a failed gate, a stale diff or a mismatching `go` as success. `tool_result` sets `isError` and
 `verdict` from the result of every tool that gives one; add a tool with a verdict to
 `verdict_failed`.
+
+**`analyze` and `obligations` answered an agent with megabytes.** Run on REA's repository, they gave
+792,878 and 7,556,188 bytes of JSON, while Claude Code moves an MCP result over 25,000 tokens out of
+the model's context. Tools whose answer grows with the repository have a summary view
+(`delivery::view_schema`): over the budget the answer is the summary with `delivery` facts, and
+`result` pages the kept complete result. A new tool whose answer grows with its input gets a summary
+view too; measure its answer on a large repository (REA's, or ESLint's) before calling it done.
+
+**A class port that kept the wrong state passed every transition.** State exploration first recorded each
+transition once (a state's shortest call sequence plus one call) and checked only that call's answer. An LRU port
+whose `get` did not mark the key as recently used answered every `get` right and evicted the wrong key later, and
+passed all 356 cases. Each transition is now followed by the calls that tell the state it reaches from the
+others; plant a port that differs only in state after a call and see `diff` fail.
+
+**A state fingerprint sorted object keys.** `fuzz::norm` sorts keys so that two runtimes' objects compare equal,
+and used for states it merged a Python LRU's `{a, b}` and `{b, a}` dicts, whose order decides what is evicted.
+States compare numbers by value and keep key order (`explore::exact`).
 
 ## Numbers and claims
 
@@ -722,6 +841,21 @@ and skips without it; to run those tests, put a current Ruby first on `PATH` (Ho
 other tests were starting processes; a child forked during the write still held the file open for
 writing, so exec failed. Write a script that a test runs from a separate process (`cp` from a text
 file) and never rewrite one that already ran.
+
+**Tests that need a write to fail passed only for a normal user.** Three tests make a file or folder
+read-only to force a failed write (`a_failed_put_back_names_where_each_recording_is`,
+`a_failed_write_puts_back_the_files_already_written`,
+`a_publish_that_fails_after_the_case_files_leaves_the_previous_recording_intact`); root ignores the
+mode bits, so in a container that runs as root the write succeeds and the three fail. Read such a
+failure as the environment before reading it as a regression, and make a new test's write fail in a
+way root cannot get past (a folder where the file should be).
+
+**Two changes merged the same day each kept its own test, and main failed one.** A test added
+with one merge expected `app lift` on an empty folder to name `app front-door`; a fix merged beside
+it made that lift name `app record` (the front door refuses until something is recorded), with a
+unit test of its own. Neither branch contained the other, so each was green alone, and no CI run on
+main finished its `check` job to show the clash. After merging two branches, run the full suite on
+the merge; when two tests pin one message, keep the one whose change states the reason.
 
 **A test stopped a front door with `Child::kill` and its original stayed.** The HTTP front door
 runs the original in a process group of its own and stops it when it ends; SIGKILL gives it no

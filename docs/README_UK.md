@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | Мова | Статус | На чому перевірено |
 | --- | --- | --- |
-| TypeScript/JavaScript | Підтверджено | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Підтверджено | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Підтверджено | `colorsys` із CPython (2,400/2,400 випадків) |
 | Go | Підтверджено | `path` із Go (2,642/2,642) |
 | Ruby | Підтверджено | `shellwords` із Ruby 3.3 (1,617/1,617) |
@@ -185,6 +185,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | Що найгарячіше під реальним навантаженням, і що портувати або об'єднувати в пакети |
 | `rust-anything bridge <repo> <unit>` | Rust-крейт із прив'язками для одного модуля, заглушки в `src/port.rs` |
 | `rust-anything record <crate>` | Записує, що оригінал повертає, викидає і друкує (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | Кожен стан, якого досягає клас, кожен за найкоротшою послідовністю викликів (`--dot` малює граф) |
 | `rust-anything diff <crate>` | Проганяє кожен записаний випадок проти модуля на Rust |
 | `rust-anything bench <crate>` | Вимірює час оригіналу і Rust на записаних випадках, разом із мостом |
 | `rust-anything fuzz <crate>` | Свіжі вхідні дані через обидва боки: те, чого не покрив запис |
@@ -194,6 +195,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` і картка для pull request |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Портує цілий CLI або сервер |
 | `rust-anything obligations <repo>` | Що пропонує оригінал, а з `--check` що ще блокує `app lift` |
+| `rust-anything result <id>` | Читає частину результату, завеликого, щоб видати його цілим (`--detail summary` або `auto` зберігає його), за JSON pointer, `--match` і сторінками |
 | `rust-anything rules <repo> --add "<rule>"` | Виправлена вами поведінка, яку зберігає кожен наступний порт |
 | `rust-anything map <repo>` | Кожен модуль, його крейт, випадки й останній diff |
 | `rust-anything log <repo>` | Кожне вмикання чи вимикання, кожен результат wire, lift і gate, з `rust/audit.jsonl` |

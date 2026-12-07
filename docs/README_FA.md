@@ -163,7 +163,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | زبان | وضعیت | بررسی‌شده روی |
 | --- | --- | --- |
-| TypeScript/JavaScript | تأییدشده | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | تأییدشده | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | تأییدشده | `colorsys` از CPython (2,400/2,400 مورد) |
 | Go | تأییدشده | `path` از Go (2,642/2,642) |
 | Ruby | تأییدشده | `shellwords` از Ruby 3.3 (1,617/1,617) |
@@ -186,6 +186,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | زیر بار کاری واقعی چه بخشی داغ است، و چه چیزی را پورت یا دسته‌ای کنید |
 | `rust-anything bridge <repo> <unit>` | یک crate در Rust با bindingهای یک واحد، و stubها در `src/port.rs` |
 | `rust-anything record <crate>` | آنچه نسخهٔ اصلی برمی‌گرداند، پرتاب می‌کند و چاپ می‌کند را ضبط می‌کند (`--inputs`، `--from-tests`، `--pin-clock`) |
+| `rust-anything explore <crate>` | هر حالتی که یک کلاس به آن می‌رسد، هر کدام با کوتاه‌ترین دنباله فراخوانی (`--dot` گراف را رسم می‌کند) |
 | `rust-anything diff <crate>` | هر مورد ضبط‌شده را در برابر ماژول Rust دوباره اجرا می‌کند |
 | `rust-anything bench <crate>` | زمان نسخهٔ اصلی و Rust را روی موردهای ضبط‌شده می‌سنجد، با احتساب پل |
 | `rust-anything fuzz <crate>` | ورودی‌های تازه از هر دو طرف: آنچه ضبط پوشش نداده |
@@ -195,6 +196,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` و یک کارت برای pull request |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | یک CLI یا سرور کامل را پورت می‌کند |
 | `rust-anything obligations <repo>` | آنچه نسخهٔ اصلی ارائه می‌دهد، و با `--check` آنچه هنوز جلوی `app lift` را گرفته است |
+| `rust-anything result <id>` | بخشی از نتیجه‌ای را می‌خواند که برای دادن یکجا بیش از حد بزرگ است (`--detail summary` یا `auto` آن را نگه می‌دارد)، با JSON pointer، `--match` و صفحه‌به‌صفحه |
 | `rust-anything rules <repo> --add "<rule>"` | رفتاری که اصلاح کرده‌اید، و هر پورت بعدی آن را حفظ می‌کند |
 | `rust-anything map <repo>` | هر واحد، crate آن، موردها و آخرین diff |
 | `rust-anything log <repo>` | هر روشن یا خاموش کردن، و هر نتیجهٔ wire، lift و gate، از `rust/audit.jsonl` |

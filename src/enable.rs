@@ -970,6 +970,9 @@ mod tests {
     #[test]
     fn a_failed_write_puts_back_the_files_already_written() {
         use std::os::unix::fs::PermissionsExt as _;
+        if !crate::app::read_only_folders_refuse_writes() {
+            return;
+        }
         let dir = crate::app::temp_dir("enable-rollback").unwrap();
         let (a, b) = (dir.join("a.py"), dir.join("locked/b.py"));
         std::fs::create_dir(dir.join("locked")).unwrap();

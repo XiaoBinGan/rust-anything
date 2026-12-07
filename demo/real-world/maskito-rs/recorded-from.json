@@ -1,0 +1,16 @@
+{
+  "unit": "projects/rust-adapter/src/maskito.ts",
+  "files": 176,
+  "fingerprint": "41d0260d7f7da7bf",
+  "closure": 2,
+  "loosened": {
+    "float_tolerance": null,
+    "ignore_key_order": false,
+    "messages": true
+  },
+  "cases": 16256,
+  "cases_hash": "ea36109b6e4e96a9",
+  "generated": 16256,
+  "dropped": 0,
+  "inapplicable": 0
+}

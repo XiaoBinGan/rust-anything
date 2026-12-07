@@ -1494,6 +1494,203 @@ console.log(JSON.stringify([
     );
 }
 
+/// An `unknown` result crosses the binary wire as a tagged value. A bigint, Date, Map, Set or
+/// bytes has no tag of its own and came back as its marker object (`{ $bigint: '10' }`), and a
+/// plain object shaped like a marker went to the port as that marker (`{ $num: 'NaN' }` became
+/// NaN). Found porting maskito, whose `parseNumberBigint` returned objects. Such arguments sent
+/// the whole call down the JSON path; `same`, whose JSON path throws, shows they now cross on
+/// the wire.
+#[test]
+fn napi_wire_revives_markers_and_keeps_marker_shaped_objects() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "napi-wire-markers",
+        &[
+            ("package.json", r#"{"name":"markers","version":"0.1.0"}"#),
+            (
+                "src/markers.ts",
+                "export function pick(i: number): unknown {\n  \
+                 return [10n, new Date(0), new Map([['a', 1]]), new Set(['x']), new Uint8Array([1, 2]), { $num: 'NaN' }][i]\n}\n\
+                 export function echo(v: unknown): unknown { return v }\n\
+                 export function same(v: unknown): unknown { return v }\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/markers.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let mut port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    for (name, body) in [
+        (
+            "pick",
+            "Ok(match i as i64 {\n        \
+             0 => serde_json::json!({ \"$bigint\": \"10\" }),\n        \
+             1 => serde_json::json!({ \"$date\": \"1970-01-01T00:00:00.000Z\" }),\n        \
+             2 => serde_json::json!({ \"$map\": [[\"a\", 1]] }),\n        \
+             3 => serde_json::json!({ \"$set\": [\"x\"] }),\n        \
+             4 => serde_json::json!({ \"$bytes\": [1, 2] }),\n        \
+             _ => serde_json::json!({ \"$object\": { \"$num\": \"NaN\" } }),\n    })",
+        ),
+        ("echo", "Ok(v)"),
+        ("same", "Ok(v)"),
+    ] {
+        let stub = format!("unimplemented!(\"port `{name}` from src/markers.ts\")");
+        assert!(port.contains(&stub), "{port}");
+        port = port.replacen(&stub, body, 1);
+    }
+    std::fs::write(dir.join("src/port.rs"), &port).unwrap();
+    harness::build(&dir).unwrap();
+    let index = std::fs::read_to_string(dir.join("index.cjs")).unwrap();
+    assert!(
+        index.contains("pickWire"),
+        "pick is not on the wire:\n{index}"
+    );
+    let script = r#"
+const fs = require('fs'), path = require('path')
+const dir = path.dirname(process.argv[1])
+const native = require(path.join(dir, fs.readdirSync(dir).find(f => f.endsWith('.node'))))
+native.same = () => { throw new Error('the JSON path ran') }
+const m = require(process.argv[1])
+const out = [0, 1, 2, 3, 4, 5].map(i => m.pick(i))
+const back = m.same([new Date(0), 10n, new Map([['a', 1n]]), new Set(['x']), new Uint8Array([1, 2]), { at: new Date(5) }])
+console.log(JSON.stringify([
+  typeof out[0] === 'bigint' && String(out[0]),
+  out[1] instanceof Date && out[1].getTime(),
+  out[2] instanceof Map && out[2].get('a'),
+  out[3] instanceof Set && out[3].has('x'),
+  out[4] instanceof Uint8Array && [...out[4]].join(','),
+  out[5],
+  m.echo({ $num: 'NaN' }),
+  m.echo([{ $date: 'x' }, 1n]),
+  Object.is(m.echo(-0), -0),
+  back[0] instanceof Date && back[0].getTime(),
+  back[1],
+  back[2] instanceof Map && back[2].get('a'),
+  back[3] instanceof Set && back[3].has('x'),
+  back[4] instanceof Uint8Array && [...back[4]].join(','),
+  back[5].at instanceof Date && back[5].at.getTime(),
+], (k, v) => typeof v === 'bigint' ? `${v}n` : v))
+"#;
+    let output = Command::new("node")
+        .args(["-e", script])
+        .arg(dir.join("index.cjs"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        r#"["10",0,1,true,"1,2",{"$num":"NaN"},{"$num":"NaN"},[{"$date":"x"},"1n"],true,0,"10n","1n",true,"1,2",5]"#,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Review of the Maskito port: a typed result (a map, not `serde_json::Value`) whose JSON is a
+/// one-key object shaped like a marker crossed the wire as that marker, and JS made a `Date`, a
+/// `Set` or `undefined` of it, or threw on `BigInt('x')`, while the JSON path, through
+/// `to_plain_json`, escapes it and JS gets the plain object. Both paths now give the plain object.
+#[test]
+fn napi_wire_keeps_a_typed_marker_shaped_result_plain() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "napi-wire-typed-markers",
+        &[
+            ("package.json", r#"{"name":"typed","version":"0.1.0"}"#),
+            (
+                "src/typed.ts",
+                "export function wrap(k: string): unknown {\n  return { [k]: 'x' }\n}\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/typed.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: Some("typed-markers-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    // A typed port: nothing in it names `serde_json::Value`, so the JSON path escapes markers.
+    std::fs::write(
+        dir.join("src/port.rs"),
+        "//! Port of src/typed.ts.\n\nuse std::collections::BTreeMap;\n\n\
+         /// Port of `wrap`\npub fn wrap(k: String) -> BTreeMap<String, String> {\n    \
+         BTreeMap::from([(k, \"x\".to_string())])\n}\n",
+    )
+    .unwrap();
+    bridge::refresh(&dir).unwrap();
+    harness::build(&dir).unwrap();
+    let index = std::fs::read_to_string(dir.join("index.cjs")).unwrap();
+    assert!(
+        index.contains("wrapWire"),
+        "wrap is not on the wire:\n{index}"
+    );
+    // `wrap(k)` crosses the wire; `wrap(k, 'json')` has one argument too many for it and takes
+    // the JSON path.
+    let script = r#"
+const m = require(process.argv[1])
+const show = v => v === undefined ? 'undefined' : v instanceof Date ? 'Date' : typeof v === 'bigint' ? 'bigint'
+  : v instanceof Set ? 'Set' : v instanceof Map ? 'Map' : v instanceof Uint8Array ? 'bytes' : JSON.stringify(v)
+const said = f => { try { return show(f()) } catch (e) { return e.constructor.name } }
+const keys = ['$date', '$bigint', '$set', '$map', '$bytes', '$buffer', '$undefined', '$num', '$utf16', '$object', 'plain']
+console.log(JSON.stringify(keys.map(k => [said(() => m.wrap(k)), said(() => m.wrap(k, 'json'))])))
+"#;
+    let output = Command::new("node")
+        .args(["-e", script])
+        .arg(dir.join("index.cjs"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    let said: Vec<(String, String)> = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{e}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let keys = [
+        "$date",
+        "$bigint",
+        "$set",
+        "$map",
+        "$bytes",
+        "$buffer",
+        "$undefined",
+        "$num",
+        "$utf16",
+        "$object",
+        "plain",
+    ];
+    for (key, (wire, json)) in keys.iter().zip(&said) {
+        let plain = format!("{{\"{key}\":\"x\"}}");
+        assert_eq!((wire, json), (&plain, &plain), "{key}: {said:?}");
+    }
+    assert_eq!(said.len(), keys.len(), "{said:?}");
+}
+
 #[test]
 fn java_records_with_the_bridge_crate_inside_the_project() {
     if !common::have("javac") {
@@ -1809,9 +2006,10 @@ fn napi_string_batches_cross_joined() {
     harness::build(&dir).unwrap();
     let script = r#"
 const { WrapBatch } = require(process.argv[1])
-const items = ['', 'a', 'é', '😀x', '日本', 'b\uD800c', 'ascii only']
+const items = ['', 'a', 'é', '😀x', '日本', 'ascii only']
 const batch = new WrapBatch(items)
-const refused = [() => new WrapBatch('ab'), () => new WrapBatch(['a', 1])].map(f => { try { f(); return 'no' } catch (e) { return e.name } })
+// An item a Rust String cannot hold is refused, as a plain call refuses it (it became U+FFFD).
+const refused = [() => new WrapBatch('ab'), () => new WrapBatch(['a', 1]), () => new WrapBatch(['b\uD800c'])].map(f => { try { f(); return 'no' } catch (e) { return e.name } })
 console.log(JSON.stringify([batch.run(), batch instanceof WrapBatch, refused, new WrapBatch([]).run()]))
 "#;
     let output = Command::new("node")
@@ -1822,7 +2020,83 @@ console.log(JSON.stringify([batch.run(), batch instanceof WrapBatch, refused, ne
     std::fs::remove_dir_all(&root).unwrap();
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
-        r#"[["<>","<a>","<é>","<😀x>","<日本>","<b�c>","<ascii only>"],true,["TypeError","TypeError"],[]]"#,
+        r#"[["<>","<a>","<é>","<😀x>","<日本>","<ascii only>"],true,["TypeError","TypeError","TypeError"],[]]"#,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A batch over a port that returns code units (`Vec<u16>`) keeps a lone surrogate, and a
+/// structured parameter reaches it with its markers: napi's own conversion of a
+/// `serde_json::Value` made the Date `{}` and refused the bigint. Found porting maskito, whose
+/// `transform` returns code units and takes a spec with Dates and bigints.
+#[test]
+fn napi_batches_return_code_units_and_take_marked_parameters() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "batch-units",
+        &[
+            ("package.json", r#"{"name":"cut","version":"0.1.0"}"#),
+            (
+                "src/cut.ts",
+                "export function cut(s: string, opts: { at: Date; n: bigint }): string {\n  \
+                 return s.slice(0, Number(opts.n)) + opts.at.toISOString()\n}\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/cut.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: vec!["cut:s".into()],
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    std::fs::write(
+        dir.join("src/port.rs"),
+        "//! Port of src/cut.ts.\n\n\
+         /// Port of `cut` (src/cut.ts:1).\n\
+         pub fn cut(s: String, opts: serde_json::Value) -> Result<Vec<u16>, String> {\n    \
+         let n: usize = opts[\"n\"][\"$bigint\"].as_str().ok_or(\"no bigint\")?.parse().map_err(|e| format!(\"{e}\"))?;\n    \
+         let at = opts[\"at\"][\"$date\"].as_str().ok_or(\"no date\")?;\n    \
+         let mut out: Vec<u16> = s.encode_utf16().take(n).collect();\n    \
+         out.extend(at.encode_utf16());\n    \
+         Ok(out)\n}\n",
+    )
+    .unwrap();
+    bridge::refresh(&dir).unwrap();
+    harness::build(&dir).unwrap();
+    let script = r#"
+const { CutBatch, cut } = require(process.argv[1])
+const opts = { at: new Date(0), n: 1n }
+const items = ['😀a', 'xy', '']
+const out = new CutBatch(items).run(opts)
+const refused = (() => { try { new CutBatch(['\uD800']); return 'no' } catch (e) { return e.name } })()
+console.log(JSON.stringify([
+  out.map(s => [s.length, s.isWellFormed()]),
+  out[1],
+  out.every((s, i) => s === cut(items[i], opts)),
+  refused,
+]))
+"#;
+    let output = Command::new("node")
+        .args(["-e", script])
+        .arg(dir.join("index.cjs"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        r#"[[[25,false],[25,true],[24,true]],"x1970-01-01T00:00:00.000Z",true,"TypeError"]"#,
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );

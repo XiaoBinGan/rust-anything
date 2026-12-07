@@ -285,20 +285,35 @@ pub fn shadow(crate_dir: &Path, out: Option<&Path>) -> Result<ShadowOutcome> {
          \x20   result = run()\n\
          \x20 }}\n\
          \x20 catch (error) {{\n\
-         \x20   return compare(name, args, want, {{ error: String((error as Error)?.message ?? error) }})\n\
+         \x20   return compare(name, args, want, {{ error: thrownText(error) }})\n\
          \x20 }}\n\
          \x20 // An async port: compare when it settles; callers never wait for Rust.\n\
          \x20 if (result && typeof (result as any).then === 'function') {{\n\
          \x20   (result as Promise<unknown>).then(\n\
          \x20     value => compare(name, args, want, {{ ok: encoded(value) }}),\n\
-         \x20     error => compare(name, args, want, {{ error: String(error?.message ?? error) }}),\n\
+         \x20     error => compare(name, args, want, {{ error: thrownText(error) }}),\n\
          \x20   )\n\
          \x20   return\n\
          \x20 }}\n\
          \x20 compare(name, args, want, {{ ok: encoded(result) }})\n\
          }}\n\
          function thrown(error: unknown): {{ error: string }} {{\n\
-         \x20 return {{ error: String((error as Error)?.message ?? error) }}\n\
+         \x20 return {{ error: thrownText(error) }}\n\
+         }}\n\
+         // What a throw says, compared as a port can say it: a Rust String has no lone surrogate, so\n\
+         // each one in the original's message reads as U+FFFD, as recordings keep it.\n\
+         function thrownText(error: unknown): string {{\n\
+         \x20 const text = String((error as Error)?.message ?? error)\n\
+         \x20 let out = ''\n\
+         \x20 for (let i = 0; i < text.length; i++) {{\n\
+         \x20   const unit = text.charCodeAt(i)\n\
+         \x20   if (unit >= 0xd800 && unit <= 0xdbff && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {{\n\
+         \x20     out += text.slice(i, i + 2)\n\
+         \x20     i++\n\
+         \x20   }}\n\
+         \x20   else out += unit >= 0xd800 && unit <= 0xdfff ? '\\ufffd' : text[i]\n\
+         \x20 }}\n\
+         \x20 return out\n\
          }}\n\
          /** What a call changed and printed, for the exports whose port changes arguments or prints. */\n\
          const effectful = new Set<string>({effectful})\n\
@@ -330,7 +345,7 @@ pub fn shadow(crate_dir: &Path, out: Option<&Path>) -> Result<ShadowOutcome> {
          \x20 if (theirs && !(first.value && typeof (first.value as any).then === 'function')) {{\n\
          \x20   shadowStats.calls++\n\
          \x20   const second = ran(() => native[name](...theirs!), false)\n\
-         \x20   const view = (r: typeof first, after: unknown[]): unknown => ({{ ...(r.threw ? {{ error: String((r.error as Error)?.message ?? r.error) }} : {{ ok: encoded(r.value) }}), args_after: encoded(after), stdout: r.text }})\n\
+         \x20   const view = (r: typeof first, after: unknown[]): unknown => ({{ ...(r.threw ? {{ error: thrownText(r.error) }} : {{ ok: encoded(r.value) }}), args_after: encoded(after), stdout: r.text }})\n\
          \x20   compare(name, args, view(first, args), view(second, theirs))\n\
          \x20 }}\n\
          \x20 if (first.threw) throw first.error\n\

@@ -98,6 +98,10 @@ pub struct RecordOutcome {
     /// recording, and no loss, since the original cannot be called with them.
     #[serde(skip_serializing_if = "is_zero")]
     pub inapplicable: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub explored: Vec<crate::explore::Summary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explore_skipped: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -368,7 +372,7 @@ pub(crate) fn generate_cases_salted(
 
 /// The module a case of `file` is imported from: `--module` when given, else the file in the
 /// original's repository.
-fn module_path(opts: &RecordOptions, manifest: &Manifest, file: &str) -> Result<String> {
+pub(crate) fn module_path(opts: &RecordOptions, manifest: &Manifest, file: &str) -> Result<String> {
     let path = match opts.module {
         Some(m) => m
             .canonical()
@@ -662,6 +666,14 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
 /// (`--allow-dropped N`); `RUST_ANYTHING_ALLOW_DROPPED` raises it. With 0 a recording that lost
 /// an input fails and the previous one is kept.
 pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<RecordOutcome> {
+    record_exploring(opts, allowed, crate::explore::Bounds::default())
+}
+
+pub fn record_exploring(
+    opts: &RecordOptions,
+    allowed: usize,
+    explore: crate::explore::Bounds,
+) -> Result<RecordOutcome> {
     check_count(opts)?;
     let crate_dir = std::path::absolute(opts.crate_dir)?;
     let _lock = crate::fuzz::RecordingLock::take_recovered(&crate_dir)?;
@@ -671,7 +683,7 @@ pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<R
     };
     let manifest = Manifest::load(opts.crate_dir)?;
     check_node_flags(opts.module, opts.resolve_from, opts.node_args, &manifest)?;
-    let fingerprint = crate::recording::fingerprint(&manifest);
+    let fingerprint = crate::recording::snapshot(&manifest);
     let Generated {
         cases,
         traps,
@@ -680,6 +692,11 @@ pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<R
         decoded,
     } = generate_cases(opts, &manifest)?;
     check_original(opts.module, &manifest)?;
+    let graphs = crate::explore::run_original(opts, &manifest, explore, None)?;
+    let mut cases = cases;
+    for graph in &graphs {
+        cases.extend(graph.scenarios());
+    }
 
     let timed_out_path = opts.crate_dir.join(WORK_DIR).join(TIMED_OUT);
     let _ = std::fs::remove_file(&timed_out_path);
@@ -716,25 +733,40 @@ pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<R
         );
     }
     refuse_recorded_secrets(&out, previous, unicode_env())?;
+    let explored = crate::explore::recorded_summaries(
+        &graphs,
+        &std::fs::read_to_string(&out).unwrap_or_default(),
+    );
     let coverage = if manifest.language == crate::lang::Lang::Python {
         crate::recording::python_coverage(&coverage_dir, &manifest)
     } else {
         crate::recording::node_coverage(&coverage_dir, &manifest)
     };
     if let Some(fingerprint) = &fingerprint {
+        let mut counts = serde_json::json!({
+            "generated": generated,
+            "dropped": dropped.len(),
+            "inapplicable": inapplicable.len(),
+            "explored": explored,
+        });
+        // What the original ran under, so a later `diff` on another version can say so.
+        if let Some(runtime) = crate::recording::runtime_identity(manifest.language) {
+            counts["runtime"] = runtime;
+        }
         crate::recording::save_recorded_from(
             opts.crate_dir,
             &manifest,
             fingerprint,
             coverage.as_ref(),
-            serde_json::json!({
-                "generated": generated,
-                "dropped": dropped.len(),
-                "inapplicable": inapplicable.len(),
-            }),
+            counts,
         )?;
     }
     let mut outcome = summarize(opts, &out, traps, regex_functions, coverage)?;
+    outcome.explore_skipped = (explore.states > 0
+        && !crate::explore::explorable(&manifest).is_empty())
+    .then(|| crate::explore::unsupported(manifest.language))
+    .flatten();
+    outcome.explored = explored;
     outcome.nested = nested;
     outcome.decoded = decoded;
     outcome.pinned = crate::pin::load(opts.crate_dir)?.filter(|_| crate::pin::supported(&manifest));
@@ -877,7 +909,7 @@ pub fn record_android(opts: &RecordOptions, device: Option<&str>) -> Result<Reco
     let _lock = crate::fuzz::RecordingLock::take_recovered(opts.crate_dir)?;
     let manifest = Manifest::load(opts.crate_dir)?;
     check_node_flags(opts.module, opts.resolve_from, opts.node_args, &manifest)?;
-    let fingerprint = crate::recording::fingerprint(&manifest);
+    let fingerprint = crate::recording::snapshot(&manifest);
     let Generated {
         cases,
         traps,
@@ -950,6 +982,8 @@ fn summarize(
         generated: 0,
         dropped: Vec::new(),
         inapplicable: 0,
+        explored: Vec::new(),
+        explore_skipped: None,
     })
 }
 
@@ -966,7 +1000,7 @@ fn record_node(
     std::fs::write(
         &script,
         format!(
-            "{CODEC_JS}\n{ERROR_JS}\n{POST_JS}\n{}\n{RECORD_JS}",
+            "{CODEC_JS}\n{ERROR_JS}\n{POST_JS}\n{SNAPSHOT_JS}\n{}\n{RECORD_JS}",
             crate::pin::PIN_JS
         ),
     )?;
@@ -2190,7 +2224,7 @@ pub(crate) fn diff_exact_within(
         cmd.env("RUST_ANYTHING_MODE", "new");
     }
     match limit {
-        None => run(&mut cmd, "node")?,
+        None => watched(&mut cmd, &work, &cases)?,
         Some(limit) => {
             let _scratch = scratch_cwd(&mut cmd)?;
             let output = crate::process::output(&mut cmd, limit)?;
@@ -2213,7 +2247,7 @@ pub(crate) fn diff_exact_within(
 /// recording's fingerprint covers these too (TS/JS imports, Python imports, Ruby `require_relative`).
 pub(crate) fn imported_closure(m: &Manifest, files: Vec<PathBuf>) -> Vec<PathBuf> {
     match m.language {
-        crate::lang::Lang::Ts => crate::gate::with_local_imports(&m.root, files),
+        crate::lang::Lang::Ts => crate::gate::with_local_imports(&m.root, &unit_aliases(m), files),
         crate::lang::Lang::Python => python_closure(&m.root, files),
         crate::lang::Lang::Ruby => ruby_closure(&m.root, files),
         _ => files,
@@ -2986,7 +3020,7 @@ const DATES: &[&str] = &[
 ];
 
 /// A value that fits a TS shape. Named types resolve against `types`; recursion stops at a depth.
-fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value {
+pub(crate) fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value {
     match s {
         Shape::Str => value(&RType::Str, rng),
         Shape::Num => value(&RType::F64, rng),
@@ -3684,6 +3718,67 @@ pub(crate) fn scratch_cwd(cmd: &mut Command) -> Result<Option<Scratch>> {
     Ok(Some(Scratch(dir)))
 }
 
+/// The words that tell `diff`'s watchdog stop from a command that ran out of time: the MCP server
+/// reads them (`mcp::FAILURES`), since retrying the same port on the same case loops again.
+pub(crate) const DIFF_STOPPED: &str = "and diff was stopped";
+
+/// What `diff` says when its watchdog stops a port on the case at `index` (from 0).
+pub(crate) fn case_stopped(
+    index: usize,
+    name: &str,
+    shown: &str,
+    timeout: std::time::Duration,
+) -> String {
+    format!(
+        "case {} of {CASES} (`{name}`) was still running after {}s {DIFF_STOPPED}: the port loops \
+         on it, or is far slower on it than the original. The case:\n{shown}\n\
+         Set RUST_ANYTHING_CASE_TIMEOUT (seconds) to allow longer.",
+        index + 1,
+        crate::process::seconds_text(timeout)
+    )
+}
+
+/// Runs the diff driver with a watchdog: a case still running after [`case_timeout`] (a port that
+/// loops on an input, or is far slower on it than the original) stops the run, and the error names
+/// the case instead of leaving `diff` waiting for ever.
+fn watched(cmd: &mut Command, work: &Path, cases: &Path) -> Result<()> {
+    let _scratch = scratch_cwd(cmd)?;
+    let progress = work.join("diff-progress");
+    cmd.env("RUST_ANYTHING_PROGRESS", &progress);
+    let timeout = case_timeout();
+    let output = match crate::process::output_watched(cmd, &progress, timeout)? {
+        crate::process::Watched::Done(output) => output,
+        crate::process::Watched::Stuck(index) => {
+            let text = std::fs::read_to_string(cases).unwrap_or_default();
+            let line = text
+                .lines()
+                .filter(|l| !l.is_empty())
+                .nth(index)
+                .unwrap_or("");
+            let case: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+            let name = case["fn"]
+                .as_str()
+                .or_else(|| case["class"].as_str())
+                .unwrap_or("?");
+            let mut shown: String = line.chars().take(400).collect();
+            if shown.len() < line.len() {
+                shown.push_str(" ...");
+            }
+            bail!(case_stopped(index, name, &shown, timeout));
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: Vec<&str> = stderr.lines().rev().take(25).collect();
+        bail!(
+            "node failed ({}):\n{}",
+            output.status,
+            tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+        );
+    }
+    Ok(())
+}
+
 fn run(cmd: &mut Command, what: &str) -> Result<()> {
     let _scratch = scratch_cwd(cmd)?;
     let output = crate::process::output(cmd, std::time::Duration::MAX)?;
@@ -3860,8 +3955,11 @@ fn workspace_env(manifest: &Manifest) -> String {
     serde_json::to_string(&packages).unwrap_or_else(|_| "{}".into())
 }
 
-/// The tsconfig `paths` of the unit's files, as JSON for the resolve hook: `[[pattern, [absolute targets]]]`.
-fn alias_env(manifest: &Manifest) -> String {
+/// The tsconfig `paths` `record`'s resolve hook applies to every import of the unit, wherever the
+/// importing file is: those of the tsconfig nearest each export's file, the first one's entry
+/// winning for a pattern, as root-relative targets. The import walk (`gate::with_local_imports`)
+/// takes the same set.
+pub(crate) fn unit_aliases(manifest: &Manifest) -> crate::ts::tsconfig::PathAliases {
     let mut entries: Vec<(String, Vec<String>)> = Vec::new();
     let files = manifest
         .exports
@@ -3874,14 +3972,26 @@ fn alias_env(manifest: &Manifest) -> String {
             crate::ts::tsconfig::PathAliases::nearest(&manifest.root, dir).entries
         {
             if entries.iter().all(|(p, _)| *p != pattern) {
-                let absolute = targets
-                    .iter()
-                    .map(|t| manifest.root.join(t).to_string_lossy().into_owned())
-                    .collect();
-                entries.push((pattern, absolute));
+                entries.push((pattern, targets));
             }
         }
     }
+    crate::ts::tsconfig::PathAliases { entries }
+}
+
+/// [`unit_aliases`] as JSON for the resolve hook: `[[pattern, [absolute targets]]]`.
+fn alias_env(manifest: &Manifest) -> String {
+    let entries: Vec<(String, Vec<String>)> = unit_aliases(manifest)
+        .entries
+        .into_iter()
+        .map(|(pattern, targets)| {
+            let absolute = targets
+                .iter()
+                .map(|t| manifest.root.join(t).to_string_lossy().into_owned())
+                .collect();
+            (pattern, absolute)
+        })
+        .collect();
     serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
 }
 
@@ -3911,7 +4021,7 @@ const REGISTER_JS: &str =
 
 /// Node resolve hook: bundler-style relative imports, and npm packages from
 /// `RUST_ANYTHING_RESOLVE_FROM` when the source tree has none installed.
-const RESOLVE_JS: &str = r#"
+pub(crate) const RESOLVE_JS: &str = r#"
 import { existsSync, statSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -4065,8 +4175,16 @@ const errorType = (e) => {
 const BUILT_IN_ERRORS = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError', 'AggregateError']
 // A WebAssembly trap is how a Rust panic reaches JS under wasm32 (panic=abort).
 const isPanic = (e) => e?.code === 'RUST_PANIC' || (typeof WebAssembly !== 'undefined' && e instanceof WebAssembly.RuntimeError) || String(e?.message ?? '').startsWith('Rust panic:')
-const portThrown = (e) => {
+// What a throw says, as a recording can hold it: JSON has no room for a lone surrogate (serde_json
+// refuses one), and a port's message is a Rust String, which has none, so each becomes U+FFFD, as
+// the Java driver's `message` does. A V8 message quotes what it was given (a `RegExp` built from a
+// string split by code units), so an original's message can hold one.
+const thrownMessage = (e) => {
   const message = String(e?.message ?? e)
+  return message.isWellFormed() ? message : message.toWellFormed()
+}
+const portThrown = (e) => {
+  const message = thrownMessage(e)
   return { error: isPanic(e) && !message.startsWith('Rust panic:') ? `Rust panic: ${message}` : message, error_type: e instanceof Error && e.name ? e.name : 'Error' }
 }
 // Whether the port's error class `got` agrees with the recorded `want` (absent in old recordings).
@@ -4088,7 +4206,9 @@ const captureStdout = () => {
     if (typeof done === 'function') done()
     return true
   }
-  return () => { stream.write = original; return text }
+  // Node prints a lone surrogate as U+FFFD, and JSON has no room for one: the text is kept as the
+  // program prints it, as `thrownMessage` keeps a message.
+  return () => { stream.write = original; return text.isWellFormed() ? text : text.toWellFormed() }
 }
 const encodeArgs = (args) => args.map(a => enc(a))
 // The encoded arguments after the call when they are not what they were before it.
@@ -4098,7 +4218,24 @@ const changedArgs = (before, args) => {
 }
 "#;
 
+const SNAPSHOT_JS: &str = r#"
+const withoutAccessors = (v, stack = []) => {
+  if (v === null || typeof v !== 'object') return v
+  if (stack.includes(v)) return { $cycle: true }
+  const next = [...stack, v]
+  if (Array.isArray(v)) return v.map(x => withoutAccessors(x, next))
+  if (v instanceof Map) return new Map([...v].map(([k, x]) => [withoutAccessors(k, next), withoutAccessors(x, next)]))
+  if (v instanceof Set) return new Set([...v].map(x => withoutAccessors(x, next)))
+  if (ArrayBuffer.isView(v) || v instanceof Date || v instanceof RegExp || v instanceof Error) return v
+  return Object.fromEntries(Object.keys(v).map(k => {
+    const d = Object.getOwnPropertyDescriptor(v, k)
+    return [k, d && 'value' in d ? withoutAccessors(d.value, next) : { $accessor: true }]
+  }))
+}
+"#;
+
 const RECORD_JS: &str = r#"
+import { createHash } from 'node:crypto'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
@@ -4119,7 +4256,7 @@ const callRecord = async (call) => {
     value = await call()
   }
   catch (error) {
-    return { error: String(error?.message ?? error), error_type: errorType(error) }
+    return { error: thrownMessage(error), error_type: errorType(error) }
   }
   try {
     return { ok: enc(value) }
@@ -4129,23 +4266,37 @@ const callRecord = async (call) => {
   }
 }
 // A class scenario: construct, then call each method in turn; every step's result is recorded.
+const fieldsOf = (instance, ignore = []) => {
+  try {
+    const fields = withoutAccessors(instance)
+    if (Object.getPrototypeOf(fields) === Object.prototype) for (const k of ignore) delete fields[k]
+    const text = JSON.stringify(enc(fields))
+    return text.length <= 20000 ? JSON.parse(text) : { $sha256: createHash('sha256').update(text).digest('hex') }
+  }
+  catch {
+    return null
+  }
+}
 const runScenario = async (Class, c) => {
   const results = []
+  let state
   let instance
   try {
     instance = new Class(...c.ctor.map(dec))
     results.push({ ok: true })
   }
   catch (error) {
-    results.push({ error: String(error?.message ?? error), error_type: errorType(error) })
-    return results
+    results.push({ error: thrownMessage(error), error_type: errorType(error) })
+    return { results, state }
   }
-  for (const call of c.calls) {
+  for (const [i, call] of c.calls.entries()) {
+    if (c.snapshot === i) state = fieldsOf(instance, c.ignore)
     const step = await callRecord(() => instance[call.method](...call.args.map(dec)))
     if (step === undefined) return undefined
     results.push(step)
   }
-  return results
+  if (c.snapshot === c.calls.length) state = fieldsOf(instance, c.ignore)
+  return { results, state }
 }
 for (const [index, c] of inputs.entries()) {
   if (progress) appendFileSync(progress, `${index}\n`)
@@ -4161,9 +4312,9 @@ for (const [index, c] of inputs.entries()) {
       process.exit(2)
     }
     pinCase(index)
-    const results = await runScenario(Class, c)
-    if (results === undefined) continue
-    lines.push(JSON.stringify({ class: c.class, ctor: c.ctor, calls: c.calls, results }))
+    const run = await runScenario(Class, c)
+    if (run === undefined) continue
+    lines.push(JSON.stringify({ class: c.class, ctor: c.ctor, calls: c.calls, results: run.results, ...(run.state !== undefined ? { state: run.state } : {}) }))
     continue
   }
   const fn = mod[c.fn] ?? mod.default?.[c.fn]
@@ -4269,7 +4420,7 @@ writeFileSync(outPath, JSON.stringify(rows))
 "#;
 
 const DIFF_JS: &str = r#"
-import { readFileSync, writeFileSync } from 'node:fs'
+import { openSync, readFileSync, writeFileSync, writeSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 const [modulePath, casesPath, outPath, keyOrder, errorText] = process.argv.slice(2)
@@ -4307,7 +4458,10 @@ const errorsAgree = (want, got) => {
 }
 const stepsMatch = (want, got) => want.length === got.length && want.every((w, i) =>
   ('error' in w && 'error' in got[i] && errorsAgree(w, got[i])) || ('ok' in w && 'ok' in got[i] && same(w.ok, got[i].ok, keyOrder === 'sort')))
+// The index of each case as it starts, for the watchdog that stops a port looping on one.
+const progress = process.env.RUST_ANYTHING_PROGRESS ? openSync(process.env.RUST_ANYTHING_PROGRESS, 'a') : null
 for (const [index, c] of cases.entries()) {
+  if (progress !== null) writeSync(progress, `${index}\n`)
   pinCase(index)
   if (c.class) {
     const Class = mod[c.class]
@@ -4372,11 +4526,20 @@ for (const [index, c] of cases.entries()) {
     summary.mismatches.push({ fn: c.fn, args: c.args, expected, actual })
   }
 }
+if (progress !== null) writeSync(progress, 'end\n')
 writeFileSync(outPath, JSON.stringify(summary, null, 2))
 "#;
 
 #[cfg(test)]
 mod tests {
+    /// The watchdog stops timing at the line the driver writes after its last case; a driver that
+    /// wrote another would have its summary timed as part of the last case.
+    #[test]
+    fn the_diff_driver_ends_its_progress_with_the_line_the_watchdog_reads() {
+        let end = format!("writeSync(progress, '{}\\n')", crate::process::PROGRESS_END);
+        assert!(super::DIFF_JS.contains(&end), "{end}");
+    }
+
     #[test]
     fn swift_unsigned_parameters_get_values_above_i64_max() {
         let param = |name: &str, native: &str| crate::ts::exports::Param {
@@ -5051,6 +5214,39 @@ for (const T of [Float64Array, Float32Array, Int32Array, Uint8ClampedArray, BigI
 }
 assert(JSON.stringify(enc(new Float64Array([1, 2]))) !== JSON.stringify(enc(new Int32Array([1, 2]))), 'kinds differ')
 assert(round(new Uint8Array([1])) instanceof Uint8Array, 'bytes stay bytes')
+"#
+        );
+        let Ok(out) = Command::new("node")
+            .args(["--input-type=module", "-e", &script])
+            .output()
+        else {
+            return;
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn a_state_snapshot_runs_no_getter() {
+        let script = format!(
+            "{CODEC_JS}\n{SNAPSHOT_JS}\n{}",
+            r#"
+const assert = (ok, what) => { if (!ok) { console.error(what); process.exit(1) } }
+let reads = 0
+const inner = { b: 2 }
+Object.defineProperty(inner, 'c', { enumerable: true, get: () => ++reads })
+const o = { a: 1 }
+Object.defineProperty(o, 'count', { enumerable: true, get: () => ++reads })
+Object.assign(o, { nested: inner, list: [inner], map: new Map([['k', inner]]) })
+const held = { b: 2, c: { $accessor: true } }
+const want = { a: 1, count: { $accessor: true }, nested: held, list: [held], map: { $map: [['k', held]] } }
+const got = JSON.stringify(enc(withoutAccessors(o)))
+assert(got === JSON.stringify(want), got)
+assert(reads === 0, 'a getter ran')
+assert(enc(o).count === 1 && reads === 4, 'answers still read getters')
 "#
         );
         let Ok(out) = Command::new("node")

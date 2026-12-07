@@ -23,6 +23,29 @@ rust-anything record <crate> --inputs extra.jsonl
 
 Python callers pass `1` as often as `1.0`, so recording passes integral numbers as ints in every fourth Python case.
 
+## Classes: every state
+
+A class (TS/JS or Python) is a state machine: what `get` answers depends on the calls before it. Random call sequences reach few of its states, and a port can answer every recorded call right and still keep the wrong state. So `record` explores each class the way a model checker does:
+
+- From each constructor it calls every method, on small shared arguments (`"a"`, `"b"`, `"c"`; `0`, `1`, `2`; every literal of a union), in every state found, breadth first, so each state is reached by its shortest call sequence.
+- A state is the instance's own fields plus what each call answers there; two runs that end in the same state are explored once.
+- Every transition is recorded, followed by the calls that tell the state it reaches from every other state found. A port of an LRU cache whose `get` forgets to mark the key as recently used answers that `get` right, and then evicts the wrong key: the calls after it show the difference.
+- The search stops at `--explore-states` states (default 100) or `--explore-depth` calls (default 8), and says which bound stopped it. `--explore-states 0` turns it off.
+- Every `fuzz` round and `gate`'s held-out check explore each class again with argument values drawn from their seed, and run what the recording does not hold through the original and the port, so a state only other values reach is checked too.
+
+```sh
+rust-anything explore <crate>                    # list each state by its shortest call sequence, with its fields
+rust-anything explore <crate> --dot states.dot   # the state graph for Graphviz
+```
+
+`record` prints a line per class (`Lru: 37 states, 370 transitions, reached by up to 2 calls; 1143 scenarios take every transition and check the state each one reaches`), and `gate` and the `report` card repeat it. `explore.json` in the crate chooses the constructor and call arguments, fields to leave out of a state, and bounds per class:
+
+```json
+{ "Lru": { "ctor": [[2]], "calls": { "get": [["a"], ["b"]] }, "ignore": ["hits"], "states": 200 } }
+```
+
+The idea, the breadth-first search over every reachable state with a fingerprint per state and the shortest trace to each, comes from model checkers such as [everystate](https://github.com/mattzcarey/everystate) (a TLA+ checker in Rust). Here the original class is the spec.
+
 ## Markers in cases.jsonl
 
 JSON cannot express `undefined`, NaN, Infinity, -0 or lone surrogates. Structured values carry markers that the generated `index.cjs` translates, with helpers in the crate's `js.rs`:

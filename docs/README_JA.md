@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | 言語 | 状態 | 確認対象 |
 | --- | --- | --- |
-| TypeScript/JavaScript | 検証済み | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | 検証済み | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | 検証済み | CPython の `colorsys`（2,400/2,400 ケース） |
 | Go | 検証済み | Go の `path`（2,642/2,642） |
 | Ruby | 検証済み | Ruby 3.3 の `shellwords`（1,617/1,617） |
@@ -185,6 +185,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | 実際のワークロードで何がホットか、何を移植またはバッチ化するか |
 | `rust-anything bridge <repo> <unit>` | 1 つのユニット用のバインディング付き Rust クレート、スタブは `src/port.rs` |
 | `rust-anything record <crate>` | オリジナルが返す値、投げる例外、出力する内容を記録（`--inputs`、`--from-tests`、`--pin-clock`） |
+| `rust-anything explore <crate>` | クラスが到達するすべての状態を、それぞれ最短の呼び出し列で示す（`--dot` でグラフを描く） |
 | `rust-anything diff <crate>` | 記録したすべてのケースを Rust モジュールに対して再実行 |
 | `rust-anything bench <crate>` | 記録したケースでオリジナルと Rust の時間を計測、ブリッジ込み |
 | `rust-anything fuzz <crate>` | 新しい入力を両側に通す: 記録でカバーできなかった部分 |
@@ -194,6 +195,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` とプルリクエスト用のカード |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | CLI やサーバー全体を移植 |
 | `rust-anything obligations <repo>` | オリジナルが提供するもの。`--check` では、まだ `app lift` を止めているもの |
+| `rust-anything result <id>` | 大きすぎて丸ごと返せない結果の一部を読む（`--detail summary` または `auto` が保存）。JSON pointer、`--match`、ページ単位で |
 | `rust-anything rules <repo> --add "<rule>"` | あなたが直した振る舞い、以降のすべての移植で保持 |
 | `rust-anything map <repo>` | すべてのユニット、そのクレート、ケース、最後の diff |
 | `rust-anything log <repo>` | すべての有効化と無効化、wire、lift、gate の結果を `rust/audit.jsonl` から表示 |

@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | 언어 | 상태 | 확인 대상 |
 | --- | --- | --- |
-| TypeScript/JavaScript | 검증됨 | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | 검증됨 | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | 검증됨 | CPython의 `colorsys` (2,400/2,400 케이스) |
 | Go | 검증됨 | Go의 `path` (2,642/2,642) |
 | Ruby | 검증됨 | Ruby 3.3의 `shellwords` (1,617/1,617) |
@@ -185,6 +185,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | 실제 워크로드에서 무엇이 뜨거운지, 무엇을 포팅하거나 묶을지 |
 | `rust-anything bridge <repo> <unit>` | 한 유닛의 바인딩을 담은 Rust 크레이트, 스텁은 `src/port.rs`에 |
 | `rust-anything record <crate>` | 원본이 반환하고 던지고 출력하는 것을 기록 (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | 클래스가 도달하는 모든 상태를 각각 가장 짧은 호출 순서로 보여 줌 (`--dot`은 그래프를 그림) |
 | `rust-anything diff <crate>` | 기록된 모든 케이스를 Rust 모듈에 대고 다시 실행 |
 | `rust-anything bench <crate>` | 기록된 케이스로 원본과 Rust의 시간을 측정, 브리지 포함 |
 | `rust-anything fuzz <crate>` | 양쪽에 새 입력을 넣기: 기록이 다루지 못한 부분 |
@@ -194,6 +195,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md`와 풀 리퀘스트용 카드 |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | CLI나 서버 전체를 포팅 |
 | `rust-anything obligations <repo>` | 원본이 제공하는 것, `--check`로는 아직 `app lift`를 막고 있는 것 |
+| `rust-anything result <id>` | 통째로 주기엔 너무 큰 결과의 일부를 읽음 (`--detail summary` 또는 `auto`가 보관), JSON pointer, `--match`, 페이지 단위로 |
 | `rust-anything rules <repo> --add "<rule>"` | 여러분이 바로잡은 동작, 이후 모든 포팅에서 유지 |
 | `rust-anything map <repo>` | 모든 유닛과 그 크레이트, 케이스, 마지막 diff |
 | `rust-anything log <repo>` | 모든 켜기와 끄기, wire, lift, gate 결과를 `rust/audit.jsonl`에서 보여 줌 |

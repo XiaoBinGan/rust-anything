@@ -45,6 +45,7 @@ pub struct FuzzOptions<'a> {
     /// built-in generator. It runs with `RUST_ANYTHING_SEED` (the round's seed) and
     /// `RUST_ANYTHING_CASES` set.
     pub generator: Option<&'a str>,
+    pub explore: crate::explore::Bounds,
 }
 
 #[derive(Debug, Serialize)]
@@ -67,6 +68,8 @@ pub struct FuzzOutcome {
     /// ended the run): they were not compared.
     #[serde(skip_serializing_if = "is_zero")]
     pub dropped: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub explored: usize,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -80,10 +83,10 @@ const RESTORE_DIR: &str = "fuzz-restore";
 const RESTORE_LIST: &str = "present.txt";
 
 /// Puts `cases.jsonl` and the timed-out list back as they were, also on an error.
-struct Restore(Vec<(PathBuf, Option<Vec<u8>>)>);
+pub(crate) struct Restore(Vec<(PathBuf, Option<Vec<u8>>)>);
 
 impl Restore {
-    fn new(paths: &[PathBuf]) -> Self {
+    pub(crate) fn new(paths: &[PathBuf]) -> Self {
         Self(
             paths
                 .iter()
@@ -105,7 +108,7 @@ impl Drop for Restore {
 }
 
 /// The files a round writes into and puts back: the recording and the two lists the drivers write.
-fn round_files(crate_dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn round_files(crate_dir: &Path) -> Vec<PathBuf> {
     let work = crate_dir.join(WORK_DIR);
     vec![
         crate_dir.join(CASES),
@@ -123,10 +126,10 @@ fn restore_dir(crate_dir: &Path) -> PathBuf {
 /// (SIGINT, SIGTERM, a CI timeout) runs no `Drop`: the copy stays, and the next command that
 /// reads the recording puts it back ([`put_back_locked`]). The list of present files is written
 /// last, so a copy without one was still being made and the recording was never touched.
-struct RestorePoint(PathBuf);
+pub(crate) struct RestorePoint(PathBuf);
 
 impl RestorePoint {
-    fn save(crate_dir: &Path) -> Result<Self> {
+    pub(crate) fn save(crate_dir: &Path) -> Result<Self> {
         let dir = restore_dir(crate_dir);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
@@ -184,7 +187,7 @@ fn put_back_locked(crate_dir: &Path) -> Result<Option<String>> {
     }
     std::fs::remove_dir_all(&dir)?;
     Ok(Some(format!(
-        "restored {CASES} and its lists from the copy an interrupted `fuzz` or `held-out` left in {}",
+        "restored {CASES} and its lists from the copy an interrupted `fuzz`, `held-out` or state exploration left in {}",
         dir.display()
     )))
 }
@@ -205,10 +208,10 @@ pub fn recover_interrupted(crate_dir: &Path) -> Result<Option<String>> {
 /// Removes the driver's scratch files (the inputs it was given, what it recorded so far, the
 /// diff it wrote) when dropped, also on an error, so inputs the recording does not hold are not
 /// left in `.rust-anything/`. Each run writes them again, and nothing reads them in between.
-struct Leftovers(Vec<PathBuf>);
+pub(crate) struct Leftovers(Vec<PathBuf>);
 
 impl Leftovers {
-    fn of(crate_dir: &Path) -> Self {
+    pub(crate) fn of(crate_dir: &Path) -> Self {
         let work = crate_dir.join(WORK_DIR);
         Self(
             [
@@ -351,7 +354,7 @@ fn random_seed() -> u64 {
 
 /// Numbers compared by value and object keys sorted, so the same value from two runtimes (`1`
 /// and `1.0`, or the keys of one object in a different order) is one key.
-fn norm(v: &Value) -> Value {
+pub(crate) fn norm(v: &Value) -> Value {
     match v {
         Value::Number(n) => n
             .as_f64()
@@ -533,6 +536,7 @@ pub fn fuzz(opts: &FuzzOptions) -> Result<FuzzOutcome> {
         kept: 0,
         recording: recording.clone(),
         dropped: 0,
+        explored: 0,
     };
     let mut keep = String::new();
     let mut empty_rounds = 0;
@@ -547,20 +551,28 @@ pub fn fuzz(opts: &FuzzOptions) -> Result<FuzzOutcome> {
                 }
                 let round_seed = seed.wrapping_add(outcome.rounds);
                 outcome.rounds += 1;
+                let salt = splitmix(round_seed) | 0x100;
                 let generated = match opts.generator {
                     Some(command) => {
                         from_generator(command, &record_opts, &manifest, round_seed, opts.cases)?
                     }
                     None => {
-                        let salt = splitmix(round_seed) | 0x100;
                         harness::generate_cases_salted(&record_opts, &manifest, salt, &recorded)?
                             .cases
                     }
                 };
-                let fresh: Vec<Value> = generated
+                let mut fresh: Vec<Value> = generated
                     .into_iter()
                     .filter(|c| seen.insert(case_id(c)))
                     .collect();
+                let explored_ids = add_explored(
+                    &record_opts,
+                    &manifest,
+                    opts.explore,
+                    salt,
+                    &mut seen,
+                    &mut fresh,
+                )?;
                 if fresh.is_empty() {
                     // This round's seed made nothing new. With a time budget the next round has
                     // another seed; a generator that stays exhausted is given up on.
@@ -578,6 +590,9 @@ pub fn fuzz(opts: &FuzzOptions) -> Result<FuzzOutcome> {
                     unrecorded += fresh.len();
                 }
                 outcome.dropped += harness::last_dropped(&crate_dir);
+                outcome.explored += lines(&ran)
+                    .filter(|(_, c)| explored_ids.contains(&case_id(c)))
+                    .count();
                 outcome.cases += d.total;
                 outcome.passed += d.passed;
                 outcome.failed += d.failed;
@@ -717,6 +732,7 @@ pub struct HeldOutOptions<'a> {
     /// Random (from the clock) when `None`.
     pub seed: Option<u64>,
     pub node_args: &'a [String],
+    pub explore: crate::explore::Bounds,
 }
 
 #[derive(Debug, Serialize)]
@@ -726,6 +742,8 @@ pub struct HeldOutOutcome {
     /// Fresh inputs recorded on the original and run on both sides.
     pub fresh: usize,
     pub fresh_failed: usize,
+    pub explored: usize,
+    pub explored_failed: usize,
     /// Recorded arguments with one change, run on both sides.
     pub perturbed: usize,
     pub perturbed_failed: usize,
@@ -746,11 +764,11 @@ pub struct HeldOutOutcome {
 
 impl HeldOutOutcome {
     pub fn total(&self) -> usize {
-        self.fresh + self.perturbed
+        self.fresh + self.explored + self.perturbed
     }
 
     pub fn failed(&self) -> usize {
-        self.fresh_failed + self.perturbed_failed
+        self.fresh_failed + self.explored_failed + self.perturbed_failed
     }
 }
 
@@ -1116,6 +1134,8 @@ pub fn held_out(opts: &HeldOutOptions) -> Result<HeldOutOutcome> {
         seed,
         fresh: 0,
         fresh_failed: 0,
+        explored: 0,
+        explored_failed: 0,
         perturbed: 0,
         perturbed_failed: 0,
         missing: Vec::new(),
@@ -1147,6 +1167,14 @@ pub fn held_out(opts: &HeldOutOptions) -> Result<HeldOutOutcome> {
             new
         })
         .collect();
+    let explored_ids = add_explored(
+        &record_opts,
+        &manifest,
+        opts.explore,
+        salt,
+        &mut seen,
+        &mut cases,
+    )?;
     cases.extend(perturbed_cases(
         &original,
         &manifest,
@@ -1175,9 +1203,13 @@ pub fn held_out(opts: &HeldOutOptions) -> Result<HeldOutOutcome> {
         .collect();
     for (_, c) in lines(&ran) {
         let failed = case_keys(&c).iter().any(|k| failing.contains(k));
-        if fresh_ids.contains(&case_id(&c)) {
+        let id = case_id(&c);
+        if fresh_ids.contains(&id) {
             outcome.fresh += 1;
             outcome.fresh_failed += usize::from(failed);
+        } else if explored_ids.contains(&id) {
+            outcome.explored += 1;
+            outcome.explored_failed += usize::from(failed);
         } else {
             outcome.perturbed += 1;
             outcome.perturbed_failed += usize::from(failed);
@@ -1197,6 +1229,27 @@ pub fn held_out(opts: &HeldOutOptions) -> Result<HeldOutOutcome> {
         .mismatches
         .sort_by_key(|m| serde_json::to_string(&m["args"]).map_or(usize::MAX, |a| a.len()));
     Ok(outcome)
+}
+
+fn add_explored(
+    record_opts: &RecordOptions,
+    manifest: &Manifest,
+    bounds: crate::explore::Bounds,
+    salt: u64,
+    seen: &mut HashSet<String>,
+    cases: &mut Vec<Value>,
+) -> Result<HashSet<String>> {
+    let values = crate::explore::Values::fresh(salt);
+    let graphs = crate::explore::run_fresh(record_opts, manifest, bounds, &values)?;
+    let mut ids = HashSet::new();
+    for case in graphs.iter().flat_map(crate::explore::Graph::scenarios) {
+        let id = case_id(&case);
+        if seen.insert(id.clone()) {
+            ids.insert(id);
+            cases.push(case);
+        }
+    }
+    Ok(ids)
 }
 
 /// Appends kept fuzz cases to `recording`, refusing before writing if any kept case holds the

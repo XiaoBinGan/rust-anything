@@ -20,7 +20,7 @@ const WORK_DIR: &str = ".rust-anything";
 /// The `error_type` of a case that stopped the program.
 pub const TRAP: &str = "trap";
 
-fn swiftc() -> String {
+pub(crate) fn swiftc() -> String {
     std::env::var("SWIFTC").unwrap_or_else(|_| "swiftc".into())
 }
 

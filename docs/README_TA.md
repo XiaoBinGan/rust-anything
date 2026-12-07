@@ -166,7 +166,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | மொழி | Status | எதுல check பண்ணோம் |
 | --- | --- | --- |
-| TypeScript/JavaScript | Verified | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Verified | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Verified | CPython-ஓட `colorsys` (2,400/2,400 cases) |
 | Go | Verified | Go-ஓட `path` (2,642/2,642) |
 | Ruby | Verified | Ruby 3.3-ல இருந்து `shellwords` (1,617/1,617) |
@@ -189,6 +189,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | Real workload-ல எங்க slow ஆகுது, எதை port இல்ல batch பண்ணணும் |
 | `rust-anything bridge <repo> <unit>` | ஒரு unit-க்கான bindings கொண்ட Rust crate, `src/port.rs`-ல stubs |
 | `rust-anything record <crate>` | Original என்ன return, throw மற்றும் print பண்ணுதுன்னு record பண்ணும் (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | ஒரு class அடையும் ஒவ்வொரு நிலையும், ஒவ்வொன்றும் அதன் மிகச் சிறிய அழைப்பு வரிசையால் (`--dot` வரைபடத்தை வரைகிறது) |
 | `rust-anything diff <crate>` | Record ஆன ஒவ்வொரு case-ஐயும் Rust module மேல replay பண்ணும் |
 | `rust-anything bench <crate>` | Record ஆன cases-ல original மற்றும் Rust நேரத்தை அளக்கும், bridge உட்பட |
 | `rust-anything fuzz <crate>` | ரெண்டு பக்கமும் fresh inputs: recording பிடிக்காத cases |
@@ -198,6 +199,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` மற்றும் pull request-க்கான ஒரு card |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | ஒரு முழு CLI இல்ல server-ஐ port பண்ணும் |
 | `rust-anything obligations <repo>` | original என்னென்ன கொடுக்குது, `--check` கூட இன்னும் `app lift`-ஐ எது block பண்ணுது |
+| `rust-anything result <id>` | முழுதாகத் தர முடியாத அளவு பெரிய முடிவின் ஒரு பகுதியைப் படிக்கிறது (`--detail summary` அல்லது `auto` அதை வைத்திருக்கும்), JSON pointer, `--match` மற்றும் பக்கங்களாக |
 | `rust-anything rules <repo> --add "<rule>"` | நீங்க திருத்துன behavior, அப்புறம் வர்ற எல்லா ports-லயும் இருக்கும் |
 | `rust-anything map <repo>` | ஒவ்வொரு unit, அதோட crate, cases மற்றும் கடைசி diff |
 | `rust-anything log <repo>` | `rust/audit.jsonl`-ல இருந்து ஒவ்வொரு on/off, wire, lift மற்றும் gate result |
