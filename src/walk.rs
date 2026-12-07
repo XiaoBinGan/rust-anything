@@ -2,6 +2,7 @@
 //! scanned folder and below it, never from folders above the repository (a `*` in a home-folder
 //! `.gitignore` would otherwise hide every file).
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -82,14 +83,20 @@ impl Canonical for Path {
 /// the words `analyze`, `log` and `rules` use, instead of the operating system's error.
 pub fn resolve_root(root: &Path) -> anyhow::Result<PathBuf> {
     use anyhow::Context;
-    if !root
-        .try_exists()
-        .with_context(|| format!("reading {}", root.display()))?
-    {
-        anyhow::bail!("no folder {}", root.display());
-    }
+    require_existing_path(root, "")?;
     root.canonical()
         .with_context(|| format!("resolving {}", root.display()))
+}
+
+pub(crate) fn require_existing_path(path: &Path, hint: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    if !path
+        .try_exists()
+        .with_context(|| format!("reading {}", path.display()))?
+    {
+        anyhow::bail!("no folder {}{hint}", path.display());
+    }
+    Ok(())
 }
 
 /// [`resolve_root`] for a command that runs a workload in the folder: a file as the root would
@@ -143,6 +150,40 @@ fn port_folder(entry: &DirEntry) -> bool {
             .any(|d| entry.path().join(d).join(crate::app::CONFIG_FILE).is_file())
 }
 
+/// Folders that never hold source: dependencies, build output and version control. Language
+/// discovery leaves most of them to ignore rules, so a walk without those rules skips them itself.
+const NEVER: [&str; 6] = ["node_modules", "target", "vendor", ".git", "dist", "build"];
+
+/// Whether `path`, an entry of a walk of `root`, is inside a folder that never holds source. Only
+/// the part below `root` counts: no walk filters its own root, so a repository in a folder called
+/// `build` is walked, and counting the root's own name would make every file under it look
+/// skipped.
+fn never_folder(path: &Path, root: &Path) -> bool {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .any(|c| NEVER.contains(&c.as_os_str().to_string_lossy().as_ref()))
+}
+
+thread_local! {
+    static RULES_OFF: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with every walk `filtered` builds on this thread reading no ignore rules
+/// (`.gitignore`, `.ignore`, git's excludes and an enclosing repository's), and skipping the
+/// folders that never hold source instead. A language's own discovery run inside `f` finds what it
+/// would find if those rules excluded nothing.
+pub fn without_ignore_rules<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RULES_OFF.with(|off| off.set(self.0));
+        }
+    }
+    let _restore = Restore(RULES_OFF.with(|off| off.replace(true)));
+    f()
+}
+
 /// A walk of `root` that keeps an entry when `keep` says so and git would not ignore it.
 pub fn filtered<F>(root: &Path, keep: F) -> WalkBuilder
 where
@@ -150,12 +191,26 @@ where
 {
     let mut walk = WalkBuilder::new(root);
     walk.parents(false);
-    let outer = Outer::new(root).map(Arc::new);
+    let rules_off = RULES_OFF.with(Cell::get);
+    if rules_off {
+        walk.git_ignore(false)
+            .git_exclude(false)
+            .git_global(false)
+            .ignore(false);
+    }
+    let outer = (!rules_off)
+        .then(|| Outer::new(root))
+        .flatten()
+        .map(Arc::new);
+    let walk_root = root.to_path_buf();
     walk.filter_entry(move |e| {
         keep(e)
             && !bridge_crate(e)
             && !port_folder(e)
             && !outer.as_ref().is_some_and(|o| o.ignores(e))
+            // The walks never filter `root` itself: a repository in a folder called `build` is
+            // walked.
+            && !(rules_off && never_folder(e.path(), &walk_root))
     });
     walk
 }
@@ -166,33 +221,32 @@ pub fn builder(root: &Path) -> WalkBuilder {
 }
 
 /// Files with one of `extensions` under `root` that ignore rules exclude, outside folders that
-/// never hold source (dependencies, build output, version control).
+/// never hold source (dependencies, build output, version control). `analyze` counts ignored
+/// source with each language's own discovery inside `without_ignore_rules` instead, so a folder
+/// that discovery skips holds none; this count goes by extension only.
 pub fn ignored_files(root: &Path, extensions: &[&str]) -> usize {
-    const SKIP: [&str; 6] = ["node_modules", "target", "vendor", ".git", "dist", "build"];
     let has_ext = |p: &Path| {
         p.extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| extensions.contains(&e))
     };
+    let skipped = root.to_path_buf();
     let all = WalkBuilder::new(root)
         .standard_filters(false)
         .hidden(true)
-        .filter_entry(|e| !SKIP.contains(&e.file_name().to_string_lossy().as_ref()))
+        .filter_entry(move |e| !never_folder(e.path(), &skipped))
         .build()
         .flatten()
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()) && has_ext(e.path()))
         .count();
+    let walked = root.to_path_buf();
     let kept = builder(root)
         .hidden(true)
         .require_git(false)
         .build()
         .flatten()
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()) && has_ext(e.path()))
-        .filter(|e| {
-            !e.path()
-                .components()
-                .any(|c| SKIP.contains(&c.as_os_str().to_string_lossy().as_ref()))
-        })
+        .filter(move |e| !never_folder(e.path(), &walked))
         .count();
     all.saturating_sub(kept)
 }
@@ -295,6 +349,29 @@ mod tests {
             files(&tmp.join("rust/x-rs")).contains(&"java/A.java".to_string()),
             "a walk of the crate itself still sees its files"
         );
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn a_root_inside_a_folder_that_never_holds_source_ignores_nothing_extra() {
+        let tmp = std::env::temp_dir().join(format!("ra-walk-never-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        // The same folder twice: once under a name of its own, once under `build`, which is a
+        // folder the walks skip below their root. Its own name is not below its root.
+        let plain = tmp.join("plain");
+        let under_build = tmp.join("build/proj");
+        for root in [&plain, &under_build] {
+            std::fs::create_dir_all(root.join("src")).unwrap();
+            std::fs::write(root.join("src/a.ts"), "").unwrap();
+            std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+            std::fs::write(root.join("a.log"), "").unwrap();
+            assert_eq!(
+                ignored_files(root, &["ts", "log"]),
+                1,
+                "only the .log file is ignored, in {}",
+                root.display()
+            );
+        }
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }
