@@ -301,12 +301,16 @@ const wUnits = s => {
   for (let i = 0; i < s.length; i++) { iv.setUint16(at, s.charCodeAt(i), true); at += 2 }
 }
 const wStr = s => { wU8(4); wUnits(s) }
+// A bigint, Date, Map, Set or bytes has no tag of its own: it goes as the JSON text the JSON path
+// sends for it (tag 8), so the rest of the call stays binary.
+const wJson = v => { wU8(8); wUnits(JSON.stringify(enc(v))); return true }
 const wDyn = v => {
   switch (typeof v) {
     case 'undefined': wU8(0); return true
     case 'boolean': wU8(v ? 3 : 2); return true
     case 'number': wU8(4); wF64(v); return true
     case 'string': wU8(5); wUnits(v); return true
+    case 'bigint': return wJson(v)
     case 'object':
       if (v === null) { wU8(1); return true }
       if (Array.isArray(v)) {
@@ -314,9 +318,12 @@ const wDyn = v => {
         for (let i = 0; i < v.length; i++) if (!wDyn(v[i])) return false
         return true
       }
+      if (v instanceof Date || v instanceof Map || v instanceof Set || v instanceof Uint8Array) return wJson(v)
       if (Object.getPrototypeOf(v) !== Object.prototype && Object.getPrototypeOf(v) !== null) return false
       {
         const keys = Object.keys(v)
+        // A plain object shaped like a marker goes through JSON, which escapes it.
+        if (keys.length === 1 && MARKERS.includes(keys[0])) return false
         wU8(7); wU32(keys.length)
         for (const k of keys) { wUnits(k); if (!wDyn(v[k])) return false }
         return true
@@ -352,6 +359,8 @@ const rDyn = () => {
     case 5: return rUnits(false)
     case 6: { const n = rU32(); const a = new Array(n); for (let i = 0; i < n; i++) a[i] = rDyn(); return a }
     case 7: { const n = rU32(); const o = {}; for (let i = 0; i < n; i++) { const k = rUnits(false); put(o, k, rDyn()) } return o }
+    // A bigint, Date, Map, Set, bytes or escaped object: JSON text with its markers.
+    case 8: return revive(JSON.parse(rStr()))
   }
 }
 const put = (o, k, v) => {
@@ -646,6 +655,14 @@ fn wire_fns<'m>(m: &'m Manifest, api: &'m PortApi) -> Vec<WireFn<'m>> {
                 let Some(w) = rust_write(t, &f.ret, "out", &schema, 0) else {
                     continue;
                 };
+                // A typed result crosses the JSON path through `to_plain_json`, which escapes an
+                // object shaped like a marker: the wire keeps it a plain object too (review of
+                // the Maskito port).
+                let w = if crate::codegen::uses_json_value(api, &f.ret) {
+                    w
+                } else {
+                    w.replace("wire::write_dyn(", "wire::write_dyn_plain(")
+                };
                 if w.contains(&schema) {
                     let _ = writeln!(
                         statics,
@@ -870,6 +887,59 @@ mod tests {
         }
         for hidden in ["\n        let w: f64", "\n        let r: f64"] {
             assert!(!lib.contains(hidden), "{lib}");
+        }
+    }
+
+    /// Review of the Maskito port: napi wires every synchronous export, and a parameter typed
+    /// `any` whose port type is native (`f64`) needs no JSON wrapper, so `index.cjs` left out the
+    /// codec while the wire called `enc`, `MARKERS` and `revive`; a `Date` argument threw
+    /// `ReferenceError: enc is not defined`.
+    #[test]
+    fn the_codec_the_wire_calls_is_in_index_cjs_when_no_export_needs_the_json_path() {
+        let m = Manifest {
+            schema: "1".into(),
+            root: std::path::PathBuf::from("/nonexistent-rust-anything"),
+            root_written: None,
+            unit: "a.ts".into(),
+            language: crate::lang::Lang::Ts,
+            kind: crate::bridge::Kind::Napi,
+            crate_name: "a-rs".into(),
+            exports: vec![ExportedFn {
+                name: "twice".into(),
+                file: "a.ts".into(),
+                line: 1,
+                params: vec![crate::ts::exports::Param {
+                    name: "n".into(),
+                    ts_type: "any".into(),
+                    ..Default::default()
+                }],
+                returns: "any".into(),
+                ..Default::default()
+            }],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let api = crate::codegen::parse_port(
+            "/// Port of `twice`\npub fn twice(n: f64) -> f64 {\n    n * 2.0\n}\n",
+        );
+        let cjs = crate::codegen::index_cjs(&m, &api) + &index_cjs(&m, &api);
+        assert!(cjs.contains("// `twice`: binary wire"), "{cjs}");
+        for (used, defined) in [
+            ("enc(", "const enc = "),
+            ("MARKERS.", "const MARKERS = "),
+            ("revive(", "const revive = "),
+        ] {
+            assert!(cjs.contains(used), "{used} {cjs}");
+            assert!(
+                cjs.contains(defined),
+                "{defined} is not in index.cjs:\n{cjs}"
+            );
         }
     }
 

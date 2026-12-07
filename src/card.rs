@@ -178,6 +178,7 @@ pub fn report(opts: &Options) -> Result<Card> {
     // "same result as the original on all N recorded cases" without it, which reads as a stronger
     // claim than the run made when errors were compared by class only.
     notes.extend(comparison.messages_line());
+    notes.extend(crate::explore::gate_notes(&crate_dir, &manifest));
     let fallback_cases = diff
         .missing
         .iter()

@@ -46,6 +46,9 @@ pub struct BatchDiff {
     pub rank_passed: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rank_failed: usize,
+    /// Recorded cases of the function whose values cannot be written as the batch's Rust types.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_out: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mismatches: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -212,14 +215,20 @@ fn unwrap_object_markers(value: Value) -> Value {
 fn decode_string(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
-        Value::Object(o) if o.len() == 1 => {
-            let arr = o.get("$utf16")?.as_array()?;
-            let units: Option<Vec<u16>> = arr
-                .iter()
-                .map(|u| u.as_u64().and_then(|n| u16::try_from(n).ok()))
-                .collect();
-            Some(String::from_utf16_lossy(&units?))
-        }
+        _ => Some(String::from_utf16_lossy(&decode_units(v)?)),
+    }
+}
+
+/// A recorded JS string as its UTF-16 code units: a JSON string, or `{"$utf16": [...]}`.
+fn decode_units(v: &Value) -> Option<Vec<u16>> {
+    match v {
+        Value::String(s) => Some(s.encode_utf16().collect()),
+        Value::Object(o) if o.len() == 1 => o
+            .get("$utf16")?
+            .as_array()?
+            .iter()
+            .map(|u| u.as_u64().and_then(|n| u16::try_from(n).ok()))
+            .collect(),
         _ => None,
     }
 }
@@ -323,6 +332,16 @@ fn rust_expr_with(
                 let (expr, key) = rust_expr_with(v, inner, unwrap_markers, uses_serde)?;
                 Some((format!("Some({expr})"), format!("O:Some({key})")))
             }
+        }
+        // A JS string as its UTF-16 code units: recorded as a string, or as `$utf16` when it
+        // holds a lone surrogate.
+        "Vec<u16>" if !v.is_array() => {
+            let units = decode_units(v)?;
+            let list: Vec<String> = units.iter().map(|u| format!("{u}_u16")).collect();
+            Some((
+                format!("Vec::<u16>::from([{}])", list.join(", ")),
+                format!("W:{units:?}"),
+            ))
         }
         _ if vec_inner(ty).is_some() => {
             let inner = vec_inner(ty)?;
@@ -728,17 +747,22 @@ fn build_batch_test_body(
 
     let mut groups: BTreeMap<String, OkGroup> = BTreeMap::new();
     let mut single_cases: Vec<SingleCase> = Vec::new();
+    // Recorded cases of the function that cannot be written as values of the batch's Rust
+    // types: reported, and more than a tenth of them fails the check.
+    let mut left_out = 0usize;
 
     for case in ctx.cases {
         if case["fn"].as_str() != Some(cb.batch.function.as_str()) {
             continue;
         }
         let Some(full_args) = extract_case_args(case, s.f, cb.export) else {
+            left_out += 1;
             continue;
         };
         let Some((item_expr, _)) =
             rust_expr_for(ctx, cb, &full_args[s.item], &s.item_ty, uses_serde)
         else {
+            left_out += 1;
             continue;
         };
         let mut fixed_exprs = Vec::with_capacity(fixed_indices.len());
@@ -759,6 +783,7 @@ fn build_batch_test_body(
             }
         }
         if !valid_fixed {
+            left_out += 1;
             continue;
         }
         let group_key = fixed_keys.join("\x1f");
@@ -767,6 +792,7 @@ fn build_batch_test_body(
 
         if let Some(ok_val) = case.get("ok") {
             let Some((ok_expr, _)) = rust_expr_for(ctx, cb, ok_val, ret_ty, uses_serde) else {
+                left_out += 1;
                 continue;
             };
             let mut expected_exprs = vec![(ok_expr, None)];
@@ -843,6 +869,8 @@ fn build_batch_test_body(
                 expected_errors,
                 expected_display: disp_parts.join(" or "),
             });
+        } else {
+            left_out += 1;
         }
     }
 
@@ -1240,11 +1268,18 @@ fn build_batch_test_body(
         "    let BatchTally {{ mut passed, mut failed, mut rank_checks, mut rank_passed, mut rank_failed, mut mismatches, mut used_known, mut skipped }} = tally;"
     );
     let _ = writeln!(out, "    let cases: usize = {total_cases} - skipped;");
+    let _ = writeln!(out, "    let left_out: usize = {left_out};");
     let _ = writeln!(out, "    if cases == 0 {{");
     let _ = writeln!(out, "        failed = 1;");
     let _ = writeln!(
         out,
         "        mismatches.push(json_object(&[(\"fn\", json_string({fn_lit})), (\"index\", json_string({idx_lit})), (\"expected\", json_string(\">= 1 recorded case\")), (\"actual\", json_string(\"0 recorded cases matched\"))]));"
+    );
+    let _ = writeln!(out, "    }} else if left_out * 10 > cases + left_out {{");
+    let _ = writeln!(out, "        failed += 1;");
+    let _ = writeln!(
+        out,
+        "        mismatches.push(json_object(&[(\"fn\", json_string({fn_lit})), (\"index\", json_string({idx_lit})), (\"expected\", json_string(\"at most a tenth of the recorded cases left out\")), (\"actual\", json_string(&format!(\"{{left_out}} of {{}} recorded cases left out: their values cannot be written as the batch's Rust types\", cases + left_out)))]));"
     );
     let _ = writeln!(out, "    }}");
 
@@ -1266,6 +1301,7 @@ fn build_batch_test_body(
          \x20       (\"rank_checks\", rank_checks.to_string()),\n\
          \x20       (\"rank_passed\", rank_passed.to_string()),\n\
          \x20       (\"rank_failed\", rank_failed.to_string()),\n\
+         \x20       (\"left_out\", left_out.to_string()),\n\
          \x20       (\"mismatches\", format!(\"[{{}}]\", shown.join(\",\"))),\n\
          \x20       (\"used_known_diffs\", format!(\"[{{}}]\", used_known.iter().map(ToString::to_string).collect::<Vec<_>>().join(\",\"))),\n\
          \x20   ]);"
@@ -1325,7 +1361,7 @@ fn compare_expr(
     match ret_ty {
         "f64" => format!("f64_matches({expected_expr}, *{actual_ref}, {tol_expr})"),
         "i64" | "bool" => format!("*{actual_ref} == {expected_expr}"),
-        "String" => format!("{actual_ref} == &{expected_expr}"),
+        "String" | "Vec<u16>" => format!("{actual_ref} == &{expected_expr}"),
         _ => format!("value_matches(&{expected_expr}, {actual_ref}, {tol_expr}, {sort_keys})"),
     }
 }
@@ -1918,6 +1954,14 @@ pub fn diff_line(b: &BatchDiff) -> String {
     );
     if b.failed > 0 {
         let _ = write!(line, " ({} failed)", b.failed);
+    }
+    if b.left_out > 0 {
+        let _ = write!(
+            line,
+            "; {} recorded {} left out (values the batch's Rust types cannot hold)",
+            b.left_out,
+            if b.left_out == 1 { "case" } else { "cases" }
+        );
     }
     if b.rank_checks > 0 {
         let _ = write!(
@@ -2674,6 +2718,81 @@ mod tests {
         assert_eq!(
             used_known_diffs(&[batch(vec![2, 0]), batch(vec![0]), batch(Vec::new())]),
             2
+        );
+    }
+
+    /// A recorded case whose values the batch's Rust types cannot hold is counted, named in the
+    /// verdict, and fails the check when such cases are more than a tenth: before, it was left out
+    /// without a word, and a `Vec<u16>` batch compared only the cases that throw.
+    #[test]
+    fn cases_the_batch_types_cannot_hold_are_counted_and_named() {
+        let f = PortFn {
+            js_name: "count".into(),
+            rust_name: "count".into(),
+            params: vec![("text".into(), "String".into())],
+            ret: "f64".into(),
+            fallible: false,
+            is_async: false,
+        };
+        let batch = Batch {
+            function: "count".into(),
+            param: "text".into(),
+        };
+        let api = PortApi {
+            functions: vec![f],
+            ..Default::default()
+        };
+        let mut spec = spec_with(&batch, &api, false).unwrap();
+        spec.custom = true;
+        let cb = CustomBatch {
+            batch: &batch,
+            spec,
+            export: None,
+            api_uses_json_value: false,
+        };
+        // One result an `f64` holds, and one it cannot.
+        let cases = vec![
+            json!({"fn": "count", "args": ["a b"], "ok": 1.0}),
+            json!({"fn": "count", "args": ["c"], "ok": "one"}),
+        ];
+        let ctx = EmitContext {
+            crate_ident: "demo",
+            lang: Lang::Ts,
+            cases: &cases,
+            known_diffs: &[],
+            tol: None,
+            sort_keys: false,
+            messages: false,
+        };
+        let (mut serde, mut rank, mut errors) = (false, false, false);
+        let (_name, body) = build_batch_test_body(
+            &ctx,
+            &cb,
+            "0_count.json",
+            &mut serde,
+            &mut rank,
+            &mut errors,
+        );
+        assert!(body.contains("let cases: usize = 1 - skipped;"), "{body}");
+        assert!(body.contains("let left_out: usize = 1;"), "{body}");
+        assert!(body.contains("left_out * 10 > cases + left_out"), "{body}");
+        assert!(
+            body.contains("(\"left_out\", left_out.to_string())"),
+            "{body}"
+        );
+        let line = diff_line(&BatchDiff {
+            function: "count".into(),
+            index: "CountIndex".into(),
+            groups: 1,
+            cases: 1,
+            passed: 1,
+            left_out: 1,
+            ..Default::default()
+        });
+        assert_eq!(
+            line,
+            "Batch CountIndex (count): 1/1 cases match across 1 group; 1 recorded case left out \
+             (values the batch's Rust types cannot hold)"
         );
     }
 

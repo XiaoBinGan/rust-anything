@@ -455,6 +455,11 @@ pub fn go(opts: &Options) -> Result<Outcome> {
                 crate::from_tests::publish_test_inputs(&crate_dir, &c.inputs)?;
                 captured_calls = c.per_function.values().sum();
                 say(&mut steps, captured_line(captured_calls));
+                if captured_calls == 0
+                    && let Some(why) = compiled_from(&report, &pick.file)
+                {
+                    say(&mut steps, why);
+                }
                 if let Some(notice) = c.capped_notice() {
                     say(&mut steps, notice);
                 }
@@ -479,7 +484,13 @@ pub fn go(opts: &Options) -> Result<Outcome> {
             resolve_from: None,
             node_args: &[],
             sandbox: false,
-        })?;
+        })
+        .map_err(
+            |e| match record_from_compiled(&report, &pick.file, &crate_dir, &e) {
+                Some(hint) => e.context(hint),
+                None => e,
+            },
+        )?;
         facts = RecordingFacts {
             cases: recorded.cases,
             generated: Some(recorded.cases.saturating_sub(captured_calls)),
@@ -883,6 +894,67 @@ fn check(crate_dir: &Path, steps: &mut Vec<String>) -> Result<CheckResult> {
     })
 }
 
+/// Why no call was captured when the workload runs a script compiled from the picked file: the
+/// capture is added to the source, which that run never loads.
+fn compiled_from(report: &crate::profile::Report, file: &str) -> Option<String> {
+    let scripts: Vec<&str> = report
+        .source_maps
+        .iter()
+        .filter(|m| m.sources.iter().any(|s| s == file))
+        .map(|m| m.script.as_str())
+        .collect();
+    (!scripts.is_empty()).then(|| {
+        format!(
+            "the workload runs `{}`, compiled from `{file}`, and calls are captured in `{file}` \
+             itself, so none were seen: to record real calls, run the workload from the source \
+             (for example through `npx tsx`)",
+            scripts.join("`, `")
+        )
+    })
+}
+
+/// What to run when Node could not load the picked TypeScript source (a CommonJS package with
+/// `export` in its `.ts` files) while the workload ran a script compiled from it: record that
+/// script, as the workload runs it.
+fn record_from_compiled(
+    report: &crate::profile::Report,
+    file: &str,
+    crate_dir: &Path,
+    error: &anyhow::Error,
+) -> Option<String> {
+    let text = format!("{error:#}");
+    if !(text.contains("Failed to load the ES module")
+        || text.contains("Unexpected token 'export'")
+        || text.contains("Cannot use import statement outside a module"))
+    {
+        return None;
+    }
+    let scripts: Vec<&str> = report
+        .source_maps
+        .iter()
+        .filter(|m| m.sources.iter().any(|s| s == file))
+        .map(|m| m.script.as_str())
+        .collect();
+    let [script] = scripts.as_slice() else {
+        return None;
+    };
+    Some(format!(
+        "Node could not load `{file}` as it is: the workload runs `{script}`, compiled from it. \
+         Record from that script, then run `go` again (it keeps the recording): `rust-anything \
+         record {} --module {}`",
+        crate::app::cli_path(crate_dir),
+        crate::app::cli_path(report_root_join(crate_dir, script))
+    ))
+}
+
+/// `script` (from the repository root) as a path: the crate is `<root>/rust/<name>`.
+fn report_root_join(crate_dir: &Path, script: &str) -> PathBuf {
+    crate_dir
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| PathBuf::from(script), |root| root.join(script))
+}
+
 fn captured_line(calls: usize) -> String {
     format!(
         "captured {} from the workload",
@@ -1284,7 +1356,56 @@ mod tests {
             compiled: Vec::new(),
             child_pct: 0.0,
             child_processes: Vec::new(),
+            source_maps: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_source_node_cannot_load_is_recorded_from_the_script_the_workload_ran() {
+        let mut r = report(Vec::new());
+        r.source_maps = vec![crate::profile::ScriptMap {
+            script: "dist/score.js".into(),
+            sources: vec!["src/score.ts".into()],
+            ..Default::default()
+        }];
+        let crate_dir = Path::new("/repo/rust/score-all-rs");
+        let failed = anyhow::anyhow!(
+            "node failed (exit status: 1):\nWarning: Failed to load the ES module: /repo/src/score.ts"
+        );
+        let hint = record_from_compiled(&r, "src/score.ts", crate_dir, &failed).unwrap();
+        assert!(
+            hint.ends_with(
+                "`rust-anything record /repo/rust/score-all-rs --module /repo/dist/score.js`"
+            ),
+            "{hint}"
+        );
+        let other = anyhow::anyhow!("node failed: TypeError: x is not a function");
+        assert_eq!(
+            record_from_compiled(&r, "src/score.ts", crate_dir, &other),
+            None
+        );
+        assert_eq!(
+            record_from_compiled(&report(Vec::new()), "src/score.ts", crate_dir, &failed),
+            None,
+            "no compiled script: nothing to suggest"
+        );
+    }
+
+    #[test]
+    fn a_workload_that_runs_compiled_code_says_why_it_captured_nothing() {
+        let mut r = report(Vec::new());
+        assert_eq!(compiled_from(&r, "src/score.ts"), None);
+        r.source_maps = vec![crate::profile::ScriptMap {
+            script: "dist/score.js".into(),
+            sources: vec!["src/score.ts".into()],
+            ..Default::default()
+        }];
+        let why = compiled_from(&r, "src/score.ts").unwrap();
+        assert!(
+            why.starts_with("the workload runs `dist/score.js`, compiled from `src/score.ts`"),
+            "{why}"
+        );
+        assert_eq!(compiled_from(&r, "src/other.ts"), None);
     }
 
     #[test]

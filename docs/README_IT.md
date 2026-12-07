@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | Linguaggio | Stato | Controllato su |
 | --- | --- | --- |
-| TypeScript/JavaScript | Verificato | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Verificato | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Verificato | `colorsys` di CPython (2,400/2,400 casi) |
 | Go | Verificato | `path` di Go (2,642/2,642) |
 | Ruby | Verificato | `shellwords` di Ruby 3.3 (1,617/1,617) |
@@ -185,6 +185,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | Cosa è caldo sotto un carico reale, e cosa portare o raggruppare |
 | `rust-anything bridge <repo> <unit>` | Crate Rust con i binding per un'unità, stub in `src/port.rs` |
 | `rust-anything record <crate>` | Registra ciò che l'originale restituisce, lancia e stampa (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | Ogni stato che una classe raggiunge, ciascuno con la sua sequenza di chiamate più breve (`--dot` disegna il grafo) |
 | `rust-anything diff <crate>` | Riesegue ogni caso registrato contro il modulo Rust |
 | `rust-anything bench <crate>` | Cronometra l'originale e Rust sui casi registrati, ponte incluso |
 | `rust-anything fuzz <crate>` | Input nuovi su entrambi i lati: ciò che la registrazione non ha coperto |
@@ -194,6 +195,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` e una scheda per una pull request |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Porta un'intera CLI o un intero server |
 | `rust-anything obligations <repo>` | Ciò che l'originale offre e, con `--check`, cosa blocca ancora `app lift` |
+| `rust-anything result <id>` | Legge parte di un risultato troppo grande per darlo intero (`--detail summary` o `auto` lo conserva), per JSON pointer, `--match` e pagine |
 | `rust-anything rules <repo> --add "<rule>"` | Comportamento che hai corretto, mantenuto da ogni port successivo |
 | `rust-anything map <repo>` | Ogni unità, il suo crate, i casi e l'ultimo diff |
 | `rust-anything log <repo>` | Ogni attivazione o disattivazione, ogni risultato di wire, lift e gate, da `rust/audit.jsonl` |

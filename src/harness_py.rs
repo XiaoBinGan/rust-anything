@@ -12,7 +12,7 @@ use crate::harness::{BenchRow, CASES, DiffOutcome};
 
 const WORK_DIR: &str = ".rust-anything";
 
-fn python() -> &'static str {
+pub(crate) fn python() -> &'static str {
     if Command::new("python3")
         .arg("--version")
         .output()
@@ -600,10 +600,43 @@ def shown_args(c):
     return c["args"] + [c["kwargs"]] if c.get("kwargs") else c["args"]
 
 
+def fields_of(instance, ignore=()):
+    try:
+        try:
+            fields = dict(object.__getattribute__(instance, "__dict__"))
+        except AttributeError:
+            fields = {}
+        for klass in type(instance).__mro__:
+            own = klass.__dict__
+            slots = own.get("__slots__", ())
+            for name in (slots,) if isinstance(slots, str) else slots:
+                prefix = klass.__name__.lstrip("_")
+                if name.startswith("__") and not name.endswith("__") and prefix:
+                    name = f"_{prefix}{name}"
+                slot = own.get(name)
+                if name in fields or not inspect.ismemberdescriptor(slot):
+                    continue
+                try:
+                    fields[name] = slot.__get__(instance, klass)
+                except AttributeError:
+                    pass
+        for name in ignore:
+            fields.pop(name, None)
+        text = json.dumps(enc(fields), ensure_ascii=False)
+        if len(text) <= 20000:
+            return json.loads(text)
+        import hashlib
+        return {"$sha256": hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()}
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def run_case(mod, c, rename=None):
     if c.get("class"):
         cls = getattr(mod, c["class"])
         results = []
+        snapshot = c.get("snapshot")
+        state = {}
         try:
             instance = cls(*call_args(c["ctor"], cls))
             results.append({"ok": True})
@@ -612,7 +645,9 @@ def run_case(mod, c, rename=None):
         except BaseException as e:  # noqa: BLE001
             results.append({"error": error_text(e)})
             return {"results": results}
-        for call in c["calls"]:
+        for i, call in enumerate(c["calls"]):
+            if snapshot == i:
+                state["state"] = fields_of(instance, c.get("ignore", ()))
             try:
                 method = getattr(instance, call["method"])
                 results.append({"ok": enc(method(*call_args(call["args"], method)))})
@@ -620,7 +655,9 @@ def run_case(mod, c, rename=None):
                 raise
             except BaseException as e:  # noqa: BLE001
                 results.append({"error": error_text(e)})
-        return {"results": results}
+        if snapshot == len(c["calls"]):
+            state["state"] = fields_of(instance, c.get("ignore", ()))
+        return {"results": results, **state}
     kwargs = case_kwargs(c)
     args = before = buffer = None
     try:
@@ -1107,6 +1144,67 @@ print(json.dumps(out))
         let checks: serde_json::Map<String, Value> =
             serde_json::from_slice(&output.stdout).unwrap();
         assert!(checks.len() >= 10, "{checks:?}");
+        for (name, ok) in &checks {
+            assert_eq!(ok, &Value::Bool(true), "{name}: {checks:?}");
+        }
+    }
+
+    #[test]
+    fn a_state_snapshot_reads_storage_without_running_the_class() {
+        if !Command::new(python())
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "rust-anything-driver-py-fields-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let driver = dir.join("driver.py");
+        std::fs::write(&driver, DRIVER_PY).unwrap();
+        let script = r#"
+import sys, importlib.util, json
+spec = importlib.util.spec_from_file_location("driver", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+class Probe:
+    __slots__ = ("__value", "plain", "unset", "__dict__")
+    def __init__(self):
+        self.__value = 1
+        self.plain = 2
+        self.scratch = "x" * 30000
+    def __getattribute__(self, name):
+        storage = object.__getattribute__(self, "__dict__")
+        storage["reads"] = storage.get("reads", 0) + 1
+        return object.__getattribute__(self, name)
+p = Probe()
+storage = object.__getattribute__(p, "__dict__")
+before = storage.get("reads", 0)
+fields = m.fields_of(p, ["scratch", "reads"])
+out = {
+    "private_slot": fields.get("_Probe__value") == 1,
+    "plain_slot": fields.get("plain") == 2,
+    "unset_slot_left_out": "unset" not in fields and "_Probe__unset" not in fields,
+    "ignored_before_hashing": "$sha256" not in fields and "scratch" not in fields,
+    "no_attribute_lookup": storage.get("reads", 0) == before,
+    "hashed_when_kept": "$sha256" in m.fields_of(p),
+}
+print(json.dumps(out))
+"#;
+        let output = Command::new(python())
+            .arg("-c")
+            .arg(script)
+            .arg(&driver)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(output.status.success(), "{output:?}");
+        let checks: serde_json::Map<String, Value> =
+            serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(checks.len(), 6, "{checks:?}");
         for (name, ok) in &checks {
             assert_eq!(ok, &Value::Bool(true), "{name}: {checks:?}");
         }

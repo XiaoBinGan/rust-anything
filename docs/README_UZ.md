@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | Til | Maqomi | Nimada tekshirilgan |
 | --- | --- | --- |
-| TypeScript/JavaScript | Tasdiqlangan | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Tasdiqlangan | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Tasdiqlangan | CPython'ning `colorsys` moduli (2,400/2,400 holat) |
 | Go | Tasdiqlangan | Go'ning `path` paketi (2,642/2,642) |
 | Ruby | Tasdiqlangan | Ruby 3.3 dagi `shellwords` (1,617/1,617) |
@@ -185,6 +185,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | Real yuklama ostida nima eng qaynoq, nimani portlash yoki guruhlash kerak |
 | `rust-anything bridge <repo> <unit>` | Bitta birlik uchun bog'lamalari bor Rust crate, stub'lar `src/port.rs` ichida |
 | `rust-anything record <crate>` | Asl dastur nima qaytarishi, nima tashlashi va nima chop etishini yozib oladi (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | Klass yetadigan har bir holat, har biri eng qisqa chaqiruvlar ketma-ketligi bilan (`--dot` grafikni chizadi) |
 | `rust-anything diff <crate>` | Yozib olingan har bir holatni Rust moduliga qarshi qayta ishga tushiradi |
 | `rust-anything bench <crate>` | Yozib olingan holatlarda asl dastur va Rust vaqtini o'lchaydi, ko'prik bilan birga |
 | `rust-anything fuzz <crate>` | Ikkala tomonga yangi kirish ma'lumotlari: yozuv qamramagan narsalar |
@@ -194,6 +195,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` va pull request uchun karta |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Butun CLI yoki serverni portlaydi |
 | `rust-anything obligations <repo>` | Asl dastur taklif qiladigan narsalar, `--check` bilan esa `app lift` oldida hali nima to'siq bo'lib turgani |
+| `rust-anything result <id>` | To'liq berish uchun juda katta natijaning bir qismini o'qiydi (`--detail summary` yoki `auto` uni saqlaydi): JSON pointer, `--match` va sahifalar bilan |
 | `rust-anything rules <repo> --add "<rule>"` | Siz tuzatgan xatti-harakat, keyingi har bir port saqlaydi |
 | `rust-anything map <repo>` | Har bir birlik, uning crate'i, holatlari va oxirgi diff |
 | `rust-anything log <repo>` | Har bir yoqish yoki o'chirish, har bir wire, lift va gate natijasi, `rust/audit.jsonl` ichidan |

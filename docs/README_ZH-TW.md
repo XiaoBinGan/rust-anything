@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | 語言 | 狀態 | 檢查對象 |
 | --- | --- | --- |
-| TypeScript/JavaScript | 已驗證 | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | 已驗證 | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | 已驗證 | CPython 的 `colorsys`（2,400/2,400 個案例） |
 | Go | 已驗證 | Go 的 `path`（2,642/2,642） |
 | Ruby | 已驗證 | Ruby 3.3 的 `shellwords`（1,617/1,617） |
@@ -185,6 +185,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | 真實負載下哪些程式碼最熱，以及哪些該移植或批次呼叫 |
 | `rust-anything bridge <repo> <unit>` | 含單一單元綁定的 Rust crate，stub 在 `src/port.rs` |
 | `rust-anything record <crate>` | 錄製原始程式的回傳值、拋出的例外和印出的輸出（`--inputs`、`--from-tests`、`--pin-clock`） |
+| `rust-anything explore <crate>` | 類別能到達的每個狀態，各自依最短呼叫序列列出（`--dot` 畫出狀態圖） |
 | `rust-anything diff <crate>` | 用 Rust 模組重播每個錄製的案例 |
 | `rust-anything bench <crate>` | 在錄製的案例上為原始程式和 Rust 計時，包含橋接開銷 |
 | `rust-anything fuzz <crate>` | 給兩邊餵新的輸入：找出錄製沒有涵蓋的部分 |
@@ -194,6 +195,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` 和一張用於 pull request 的卡片 |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | 移植整個 CLI 或伺服器 |
 | `rust-anything obligations <repo>` | 原始程式提供的東西，加上 `--check` 時說明還有什麼在擋住 `app lift` |
+| `rust-anything result <id>` | 讀取一個大到無法整體回傳的結果的一部分（`--detail summary` 或 `auto` 會保存它），依 JSON pointer、`--match` 與分頁 |
 | `rust-anything rules <repo> --add "<rule>"` | 你修正過的行為，之後每次移植都會保留 |
 | `rust-anything map <repo>` | 每個單元、它的 crate、案例和最近一次 diff |
 | `rust-anything log <repo>` | 每一次啟用或關閉，以及每個 wire、lift 和 gate 的結果，來自 `rust/audit.jsonl` |

@@ -556,6 +556,26 @@ pub(crate) fn temp_dir(tag: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Whether a folder set to `0o555` refuses a new file on this machine: not when the tests run as
+/// root, which writes through permissions. A test that needs a write to fail skips without it.
+#[cfg(all(test, unix))]
+pub(crate) fn read_only_folders_refuse_writes() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(dir) = temp_dir("probe-read-only") else {
+        return false;
+    };
+    let locked = dir.join("locked");
+    let refused = std::fs::create_dir(&locked).is_ok()
+        && std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).is_ok()
+        && std::fs::write(locked.join("probe"), "").is_err();
+    let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+    let _ = std::fs::remove_dir_all(&dir);
+    if !refused {
+        eprintln!("skipped: a read-only folder takes writes here (the tests run as root)");
+    }
+    refused
+}
+
 /// Removes the `temp_dir(tag)` folders whose process is gone.
 pub(crate) fn sweep_temp_dirs(tag: &str) {
     if !cfg!(unix) {
@@ -5172,6 +5192,9 @@ mod tests {
     #[test]
     fn a_failed_put_back_names_where_each_recording_is() {
         use std::os::unix::fs::PermissionsExt;
+        if !read_only_folders_refuse_writes() {
+            return;
+        }
         let repo = temp_dir("staged-put-back-fails").unwrap();
         let dest = cases_dir(&repo);
         std::fs::create_dir_all(&dest).unwrap();

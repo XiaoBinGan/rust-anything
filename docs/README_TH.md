@@ -164,7 +164,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | ภาษา | สถานะ | ตรวจกับ |
 | --- | --- | --- |
-| TypeScript/JavaScript | ยืนยันแล้ว | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | ยืนยันแล้ว | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | ยืนยันแล้ว | `colorsys` ของ CPython (2,400/2,400 เคส) |
 | Go | ยืนยันแล้ว | `path` ของ Go (2,642/2,642) |
 | Ruby | ยืนยันแล้ว | `shellwords` จาก Ruby 3.3 (1,617/1,617) |
@@ -187,6 +187,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | ส่วนไหนร้อนภายใต้งานจริง และอะไรควรพอร์ตหรือรวมเป็นชุด |
 | `rust-anything bridge <repo> <unit>` | crate ของ Rust พร้อม binding สำหรับหนึ่งยูนิต และ stub ใน `src/port.rs` |
 | `rust-anything record <crate>` | บันทึกสิ่งที่ต้นฉบับคืนค่า โยนออกมา และพิมพ์ออกมา (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | ทุกสถานะที่คลาสไปถึง แต่ละสถานะด้วยลำดับการเรียกที่สั้นที่สุด (`--dot` วาดกราฟ) |
 | `rust-anything diff <crate>` | รันทุกเคสที่บันทึกไว้ซ้ำกับโมดูล Rust |
 | `rust-anything bench <crate>` | จับเวลาต้นฉบับและ Rust บนเคสที่บันทึกไว้ รวมบริดจ์ด้วย |
 | `rust-anything fuzz <crate>` | อินพุตใหม่ผ่านทั้งสองฝั่ง: สิ่งที่การบันทึกไม่ได้ครอบคลุม |
@@ -196,6 +197,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` และการ์ดสำหรับ pull request |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | พอร์ตทั้ง CLI หรือทั้งเซิร์ฟเวอร์ |
 | `rust-anything obligations <repo>` | สิ่งที่ต้นฉบับมีให้ และเมื่อใช้ `--check` จะบอกว่าอะไรยังขวาง `app lift` อยู่ |
+| `rust-anything result <id>` | อ่านบางส่วนของผลลัพธ์ที่ใหญ่เกินกว่าจะให้ทั้งหมด (`--detail summary` หรือ `auto` เก็บไว้) ด้วย JSON pointer, `--match` และเป็นหน้า |
 | `rust-anything rules <repo> --add "<rule>"` | พฤติกรรมที่คุณแก้ไว้ ถูกเก็บไว้ในการพอร์ตทุกครั้งหลังจากนั้น |
 | `rust-anything map <repo>` | ทุกยูนิต พร้อม crate เคส และ diff ล่าสุด |
 | `rust-anything log <repo>` | ทุกการเปิดหรือปิด และผลของ wire, lift และ gate ทุกครั้ง จาก `rust/audit.jsonl` |

@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | Sprache | Status | Geprüft an |
 | --- | --- | --- |
-| TypeScript/JavaScript | Verifiziert | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Verifiziert | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Verifiziert | `colorsys` aus CPython (2,400/2,400 Fälle) |
 | Go | Verifiziert | `path` aus Go (2,642/2,642) |
 | Ruby | Verifiziert | `shellwords` aus Ruby 3.3 (1,617/1,617) |
@@ -185,6 +185,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | Was unter echter Last heiß ist, und was portiert oder gebündelt werden sollte |
 | `rust-anything bridge <repo> <unit>` | Rust-Crate mit Bindings für eine Einheit, Stubs in `src/port.rs` |
 | `rust-anything record <crate>` | Aufzeichnen, was das Original zurückgibt, wirft und ausgibt (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | Jeder Zustand, den eine Klasse erreicht, jeweils über die kürzeste Aufruffolge (`--dot` zeichnet den Graphen) |
 | `rust-anything diff <crate>` | Jeden aufgezeichneten Fall gegen das Rust-Modul abspielen |
 | `rust-anything bench <crate>` | Original und Rust auf den aufgezeichneten Fällen messen, Brücke inklusive |
 | `rust-anything fuzz <crate>` | Frische Eingaben durch beide Seiten: was die Aufzeichnung nicht abgedeckt hat |
@@ -194,6 +195,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` und eine Karte für einen Pull Request |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Eine ganze CLI oder einen ganzen Server portieren |
 | `rust-anything obligations <repo>` | Was das Original anbietet, und mit `--check`, was `app lift` noch blockiert |
+| `rust-anything result <id>` | Liest einen Teil eines Ergebnisses, das zu groß ist, um es ganz auszugeben (`--detail summary` oder `auto` bewahrt es auf), per JSON Pointer, `--match` und seitenweise |
 | `rust-anything rules <repo> --add "<rule>"` | Verhalten, das du korrigiert hast, von jeder späteren Portierung beibehalten |
 | `rust-anything map <repo>` | Jede Einheit, ihr Crate, ihre Fälle und der letzte Diff |
 | `rust-anything log <repo>` | Jedes Ein- oder Ausschalten, jedes wire-, lift- und gate-Ergebnis, aus `rust/audit.jsonl` |

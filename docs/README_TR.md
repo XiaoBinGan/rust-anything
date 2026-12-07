@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | Dil | Durum | Nerede denendi |
 | --- | --- | --- |
-| TypeScript/JavaScript | Doğrulandı | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Doğrulandı | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Doğrulandı | CPython'ın `colorsys` modülü (2,400/2,400 vaka) |
 | Go | Doğrulandı | Go'nun `path` paketi (2,642/2,642) |
 | Ruby | Doğrulandı | Ruby 3.3'ten `shellwords` (1,617/1,617) |
@@ -185,6 +185,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | Gerçek bir iş yükü altında neyin sıcak olduğu, neyin port edileceği ya da toplu çağrılacağı |
 | `rust-anything bridge <repo> <unit>` | Bir birim için bağlamaları olan Rust crate'i, stub'lar `src/port.rs` içinde |
 | `rust-anything record <crate>` | Orijinalin döndürdüğünü, fırlattığını ve yazdırdığını kaydeder (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | Bir class'ın ulaştığı her durum, her biri en kısa çağrı dizisiyle (`--dot` grafiği çizer) |
 | `rust-anything diff <crate>` | Kaydedilen her vakayı Rust modülüne karşı yeniden oynatır |
 | `rust-anything bench <crate>` | Orijinali ve Rust'ı kaydedilen vakalarda ölçer, köprü dahil |
 | `rust-anything fuzz <crate>` | İki taraftan da yeni girdiler: kaydın kapsamadığı şeyler |
@@ -194,6 +195,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` ve bir pull request için kart |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Bütün bir CLI'ı ya da sunucuyu port eder |
 | `rust-anything obligations <repo>` | Orijinalin sundukları, `--check` ile de `app lift`'i hâlâ neyin engellediği |
+| `rust-anything result <id>` | Tamamı verilemeyecek kadar büyük bir sonucun bir kısmını okur (`--detail summary` ya da `auto` onu saklar): JSON pointer, `--match` ve sayfalarla |
 | `rust-anything rules <repo> --add "<rule>"` | Düzelttiğiniz davranış, sonraki her portta korunur |
 | `rust-anything map <repo>` | Her birim, crate'i, vakaları ve son diff'i |
 | `rust-anything log <repo>` | Her devreye alma ya da kapatma, her wire, lift ve gate sonucu, `rust/audit.jsonl` dosyasından |

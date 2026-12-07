@@ -98,6 +98,7 @@ Real code someone else wrote, run through Rust Anything. Every row links to the 
 | [json-server](docs/real-world.md#json-server) | the whole server, lifted to a 5.3 MB Rust binary | 514/514 recorded requests | `GET /posts`, 50 connections: 19.7k to 115.0k requests/s |
 | [Fuse.js](docs/real-world.md#fusejs) | fuzzy search | 3,414/3,414 | 50,000 strings: **32x** on all cores, 5.3x on one |
 | [vercel/ms](docs/real-world.md#vercelms) | `parse`, `format` | 975/975, including 340 calls from its own Jest tests | `parse` x100,000 in a batch: **18x** |
+| [Maskito](docs/real-world.md#maskito) | input masks (`@maskito/core`, `@maskito/kit`), with a JS regex engine checked against V8 | 16,256/16,256, and 976 inputs it was not recorded on | number mask: **8x** per call; 1,000 to 10,000 numbers: **30x** on all cores, 9x to 13x on one; slower per call: a phone pattern (0.54x) and `parseDate` (0.59x) |
 
 Rust is not automatically faster. A small function called across a bridge one call at a time is often slower than the JIT, and `bench` shows it. Port what is hot, or batch it.
 
@@ -136,7 +137,7 @@ Rust is not automatically faster. A small function called across a bridge one ca
 
 | Language | Status | Checked on |
 | --- | --- | --- |
-| TypeScript/JavaScript | Verified | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Verified | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Verified | CPython's `colorsys` (2,400/2,400 cases) |
 | Go | Verified | Go's `path` (2,642/2,642) |
 | Ruby | Verified | `shellwords` from Ruby 3.3 (1,617/1,617) |
@@ -159,6 +160,7 @@ Rust is not automatically faster. A small function called across a bridge one ca
 | `rust-anything profile <repo> -- <workload>` | What is hot under a real workload, and what to port or batch |
 | `rust-anything bridge <repo> <unit>` | Rust crate with bindings for one unit, stubs in `src/port.rs` |
 | `rust-anything record <crate>` | Record what the original returns, throws and prints (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | Every state a class reaches, each by its shortest call sequence (`--dot` draws the graph) |
 | `rust-anything diff <crate>` | Replay every recorded case against the Rust module |
 | `rust-anything bench <crate>` | Time the original and Rust on the recorded cases, bridge included |
 | `rust-anything fuzz <crate>` | Fresh inputs through both sides: what the recording did not cover |
@@ -168,6 +170,7 @@ Rust is not automatically faster. A small function called across a bridge one ca
 | `rust-anything report <crate>` | `REPORT.md` and a card for a pull request |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Port a whole CLI or server |
 | `rust-anything obligations <repo>` | What the original offers, and with `--check` what still blocks `app lift` |
+| `rust-anything result <id>` | Read part of a result too large to give whole (`--detail summary` or `auto` keeps it), by JSON pointer, `--match` and pages |
 | `rust-anything rules <repo> --add "<rule>"` | Behavior you corrected, kept by every later port |
 | `rust-anything map <repo>` | Every unit, its crate, cases and last diff |
 | `rust-anything log <repo>` | Every switch on or off, wire, lift and gate result, from `rust/audit.jsonl` |
