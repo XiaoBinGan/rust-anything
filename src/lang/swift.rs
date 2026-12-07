@@ -772,6 +772,14 @@ fn function_export(path: &str, function: Node, source: &str) -> Option<ExportedF
     if has_attribute(function, source, "@objc") {
         blocker.get_or_insert_with(|| "is `@objc`: Objective-C callers bind it by selector".into());
     }
+    // The driver that records a unit calls every function from a plain `fileprivate func`, which is
+    // nonisolated and synchronous: `swiftc` refuses to call a main-actor function from there, and the
+    // whole driver stops compiling, taking the unit's other functions with it.
+    if has_attribute(function, source, "@MainActor") {
+        blocker.get_or_insert_with(|| {
+            "is `@MainActor`: the driver calls a function from a synchronous, nonisolated context".into()
+        });
+    }
     let mut params = Vec::new();
     for p in &sig.params {
         if p.variadic {
@@ -1036,6 +1044,46 @@ func greet(_ name: String, note: String = "hi \(defaultWidth)") -> String { note
             Some("func shout(word w: String) -> String")
         );
         assert_eq!(out[1].params[0].name, "w");
+    }
+
+    #[test]
+    fn a_main_actor_function_stays_in_swift() {
+        // The driver that records a unit calls each function from a `fileprivate func` of its own,
+        // which is nonisolated and synchronous. `swiftc` refuses to call a main-actor function from
+        // there, so a unit holding one did not record at all: the driver failed to compile and took
+        // the unit's other functions with it.
+        let src = "@MainActor\npublic func bump() -> Int { 1 }\n\n\
+                   @MainActor public func reset(_ to: Int) -> Int { to }\n\n\
+                   public func plain(_ x: Int) -> Int { x }\n";
+        let out = exports("Sources/Cache/Cache.swift", src);
+        let got: Vec<(&str, Option<&str>)> = out
+            .iter()
+            .map(|f| (f.name.as_str(), f.blocker.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "bump",
+                    Some(
+                        "is `@MainActor`: the driver calls a function from a synchronous, nonisolated context"
+                    )
+                ),
+                (
+                    "reset",
+                    Some(
+                        "is `@MainActor`: the driver calls a function from a synchronous, nonisolated context"
+                    )
+                ),
+                ("plain", None),
+            ]
+        );
+        // The attribute is on its own line above one function and on the same line as the other, as
+        // both are written in the wild.
+        assert_eq!(
+            out[2].prototype.as_deref(),
+            Some("public func plain(_ x: Int) -> Int")
+        );
     }
 
     #[test]

@@ -678,22 +678,39 @@ fn class_rust_name(m: &Manifest, js: &str) -> String {
     rust
 }
 
-/// The Rust name of an export's binding. `lib.rs` has helpers of its own (`run`, `panic_message`,
-/// `wire_io`) and, for every export `x`, `x_wire` and (wasm) `x_inner`; a binding that would repeat
-/// one of them, or another export's name, gets a trailing `_`. `js_name` keeps the JavaScript name.
-fn binding_name(api: &PortApi, kind: Kind, f: &PortFn) -> String {
+/// The `fn`s `lib.rs` defines next to the bindings: the panic and run helpers `codegen.rs` writes
+/// (`run`, `run_async`, `panic_message`) and the binary wire `codegen_tswire` appends
+/// (`rust_anything_wire_init`/`_flush` for napi, `rust_anything_wire_memory`/`_in`/`_out` for
+/// wasm, and `wire_io` for both). Read out of the very text that goes into `lib.rs`, so a helper
+/// added there is reserved without a second list to keep in sync.
+fn runtime_fn_names(runtime: &str) -> Vec<&str> {
+    runtime
+        .lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix("pub ").unwrap_or(line);
+            let line = line.strip_prefix("async ").unwrap_or(line);
+            // `fn run<T>(` and `fn wire_io(f: …` alike; a nested `fn` is indented, so it does
+            // not reach this.
+            let rest = line.strip_prefix("fn ")?;
+            Some(&rest[..rest.find(['<', '(']).unwrap_or(rest.len())])
+        })
+        .collect()
+}
+
+/// The Rust name of an export's binding. `lib.rs` has helpers of its own (see `runtime_fn_names`)
+/// and, for every export `x`, `x_wire` and (wasm) `x_inner`; a binding that would repeat one of
+/// them, or another export's name, gets a trailing `_`. `js_name` keeps the JavaScript name.
+fn binding_name(api: &PortApi, kind: Kind, f: &PortFn, runtime: &[&str]) -> String {
     let others = || api.functions.iter().filter(|g| g.rust_name != f.rust_name);
     let taken = |n: &str| {
-        n == "wire_io"
-            || (kind == Kind::Napi && matches!(n, "run" | "run_async" | "panic_message"))
+        let n = n.trim_start_matches("r#");
+        runtime.contains(&n)
             || others().any(|g| {
                 let base = g.rust_name.trim_start_matches("r#");
-                n.trim_start_matches("r#") == base
-                    || n.trim_start_matches("r#")
-                        .strip_prefix(base)
-                        .is_some_and(|rest| {
-                            rest == "_wire" || (kind != Kind::Napi && rest == "_inner")
-                        })
+                n == base
+                    || n.strip_prefix(base).is_some_and(|rest| {
+                        rest == "_wire" || (kind != Kind::Napi && rest == "_inner")
+                    })
             })
     };
     let mut name = if kind == Kind::Napi {
@@ -748,12 +765,22 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
     if modules.utf16 {
         out.push_str("pub mod utf16;\n");
     }
+    let mut runtime = String::new();
     if m.kind == Kind::Napi {
-        out.push_str(NAPI_RUN);
+        runtime.push_str(NAPI_RUN);
         if api.all().any(|f| f.is_async) {
-            out.push_str(NAPI_RUN_ASYNC);
+            runtime.push_str(NAPI_RUN_ASYNC);
         }
     }
+    out.push_str(&runtime);
+    // `bridge.rs` appends the wire runtime after the bindings, in this same module: its
+    // functions are reserved too. Only read here; appending it twice would repeat them.
+    let wire = match m.kind {
+        Kind::Napi | Kind::Wasm => crate::codegen_tswire::napi_rs(m, api),
+        _ => String::new(),
+    };
+    let mut reserved = runtime_fn_names(&runtime);
+    reserved.extend(runtime_fn_names(&wire));
     let mut scopes: std::collections::HashMap<&str, Vec<LocalType>> =
         std::collections::HashMap::new();
     for f in &api.functions {
@@ -769,7 +796,7 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
                     .or_insert_with(|| crate::codegen_tswire::types_for(m, &e.file));
                 none_is_null(Some(&e.returns), types)
             });
-        bind(&mut out, api, m.kind, f, null);
+        bind(&mut out, api, m.kind, f, null, &reserved);
     }
     for c in &api.classes {
         bind_class(&mut out, api, m.kind, c);
@@ -1239,8 +1266,15 @@ fn bind_effects(out: &mut String, kind: Kind, f: &PortFn, name: &str, none_is_nu
     }
 }
 
-fn bind(out: &mut String, api: &PortApi, kind: Kind, f: &PortFn, none_is_null: bool) {
-    let name = binding_name(api, kind, f);
+fn bind(
+    out: &mut String,
+    api: &PortApi,
+    kind: Kind,
+    f: &PortFn,
+    none_is_null: bool,
+    runtime: &[&str],
+) {
+    let name = binding_name(api, kind, f, runtime);
     if f.has_effects() {
         bind_effects(out, kind, f, &name, none_is_null);
         return;
@@ -2305,21 +2339,129 @@ mod tests {
         }
     }
 
+    /// Every `fn` at the top level of `lib.rs`, in order.
+    fn top_level_fns(lib: &str) -> Vec<String> {
+        lib.lines()
+            .filter_map(|line| {
+                let rest = line.strip_prefix("pub ").unwrap_or(line);
+                let rest = rest.strip_prefix("async ").unwrap_or(rest);
+                let rest = rest.strip_prefix("fn ")?;
+                Some(
+                    rest.chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
     /// Every `fn` at the top level of `lib.rs` twice is a compile error.
     fn assert_no_fn_defined_twice(lib: &str) {
         let mut seen = std::collections::HashSet::new();
-        for line in lib.lines() {
-            let rest = line.strip_prefix("pub ").unwrap_or(line);
-            let rest = rest.strip_prefix("async ").unwrap_or(rest);
-            let Some(rest) = rest.strip_prefix("fn ") else {
-                continue;
-            };
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
+        for name in top_level_fns(lib) {
             assert!(seen.insert(name.clone()), "`{name}` twice in\n{lib}");
         }
+    }
+
+    /// The binary wire is appended to `lib.rs` after the bindings, in the same module: an export
+    /// named like one of its functions must not repeat it (`E0428` twice, then `E0061`).
+    #[test]
+    fn a_binding_does_not_take_the_name_of_a_wire_runtime_function() {
+        // The `fn`s `lib.rs` defines beside the bindings, per kind, as `NAPI_RUN`,
+        // `NAPI_RUN_ASYNC` and `codegen_tswire`'s `WIRE_NAPI_RS`/`WIRE_WASM_RS` declare them.
+        let runtime: [(Kind, &[&str], &str); 2] = [
+            (
+                Kind::Napi,
+                &[
+                    "run",
+                    "panic_message",
+                    "wire_io",
+                    "rust_anything_wire_init",
+                    "rust_anything_wire_flush",
+                ],
+                "number",
+            ),
+            // wasm gets the wire only for a structured argument or result.
+            (
+                Kind::Wasm,
+                &[
+                    "wire_io",
+                    "rust_anything_wire_memory",
+                    "rust_anything_wire_in",
+                    "rust_anything_wire_out",
+                ],
+                "Record<string, number>",
+            ),
+        ];
+        for (kind, names, ts) in runtime {
+            let js: Vec<String> = names.iter().map(|name| camel_case(name)).collect();
+            let exports = js
+                .iter()
+                .map(|name| ExportedFn {
+                    name: name.clone(),
+                    file: "a.ts".into(),
+                    line: 1,
+                    params: vec![Param {
+                        name: "n".into(),
+                        ts_type: ts.into(),
+                        ..Default::default()
+                    }],
+                    returns: ts.into(),
+                    ..Default::default()
+                })
+                .collect();
+            let m = manifest(kind, exports, Vec::new());
+            let api = parse_port(&port_rs(&m));
+            let modules = Modules {
+                utf16: false,
+                js: false,
+            };
+            let lib = lib_rs(&m, &api, &modules) + &crate::codegen_tswire::napi_rs(&m, &api);
+            assert_no_fn_defined_twice(&lib);
+            let fns = top_level_fns(&lib);
+            for (rust, js) in names.iter().zip(&js) {
+                assert!(
+                    fns.contains(&format!("{rust}_")),
+                    "`{rust}` not renamed in\n{lib}"
+                );
+                assert!(
+                    fns.contains(&rust.to_string()),
+                    "the runtime's `{rust}` gone from\n{lib}"
+                );
+                assert!(
+                    lib.contains(&format!("js_name = \"{js}\")]")),
+                    "`{js}` not kept for `{rust}` in\n{lib}"
+                );
+            }
+        }
+        // `run_async` is written only for a crate with an async export, so only that crate
+        // reserves it.
+        let api = parse_port(
+            "/// Port of `runAsync`.\npub async fn run_async() -> Result<f64, String> {\n    Ok(0.0)\n}\n",
+        );
+        let m = fn_manifest(Kind::Napi, &[]);
+        let modules = Modules {
+            utf16: false,
+            js: false,
+        };
+        let lib = lib_rs(&m, &api, &modules) + &crate::codegen_tswire::napi_rs(&m, &api);
+        assert_no_fn_defined_twice(&lib);
+        assert!(
+            top_level_fns(&lib).contains(&"run_async_".to_string()),
+            "`run_async` not renamed in\n{lib}"
+        );
+        // Negative control: an ordinary export keeps its name.
+        let lib = bindings(Kind::Napi, &["call", "fetch"]);
+        assert!(
+            lib.contains("#[napi(js_name = \"call\")]\npub fn call("),
+            "{lib}"
+        );
+        assert!(
+            lib.contains("#[napi(js_name = \"fetch\")]\npub fn fetch("),
+            "{lib}"
+        );
+        assert!(!lib.contains("fn call_("), "{lib}");
+        assert!(!lib.contains("fn fetch_("), "{lib}");
     }
 
     #[test]
@@ -2474,8 +2616,8 @@ mod tests {
         );
         let f = &api.functions[0];
         let (mut null, mut undefined) = (String::new(), String::new());
-        bind(&mut null, &api, Kind::Napi, f, true);
-        bind(&mut undefined, &api, Kind::Napi, f, false);
+        bind(&mut null, &api, Kind::Napi, f, true, &[]);
+        bind(&mut undefined, &api, Kind::Napi, f, false, &[]);
         assert!(null.contains("-> napi::Result<Option<String>>"), "{null}");
         assert!(!null.contains("Either"), "{null}");
         assert!(undefined.contains("Either<String, ()>"), "{undefined}");
