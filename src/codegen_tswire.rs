@@ -777,18 +777,28 @@ pub fn index_cjs(m: &Manifest, api: &PortApi) -> String {
                 )
             })
             .collect();
+        // The wrapper takes its name from the property it is assigned to, not from a binding of
+        // its own: named after its export (`function call (a0)`), that binding is the only one in
+        // the body's own scope and it hid the block's `json`, `call`, `encode` and `decode` and
+        // the runtime's `busy`, `wireCall`, `illFormed` and `jsError` for the whole body.
+        // `call(n)` generated `wireCall(call)` with `call` the wrapper itself, so every call threw
+        // `Failed to convert napi value Undefined into rust type f64`, and `illFormed(s)` threw
+        // `Maximum call stack size exceeded` for every string, because its own lone-surrogate
+        // guard called the wrapper. A computed key keeps `Function#name` (and quotes
+        // `__proto__`, which a literal key would not make a property).
         let _ = write!(
             out,
             "\n// `{js}`: binary wire; the JSON version handles inputs of other shapes.\n{{\n\
              const json = module.exports.{js}\nconst call = native.{wire_js}\n\
              const encode = ({args}) => {{\nat = 0\n{enc}return true\n}}\n\
              const decode = () => {{\nlet t\n{dec}return t\n}}\n\
-             module.exports.{js} = function {js} ({args}) {{\n{checks}  try {{\n    \
+             module.exports.{js} = {{ [{key}]: function ({args}) {{\n{checks}  try {{\n    \
              if (arguments.length <= {n} && !busy) {{\n      busy = true\n      try {{\n        \
              if (encode({args}) && wireCall(call)) return decode()\n      }} finally {{\n        \
              busy = false\n      }}\n    }}\n    \
-             return json(...arguments)\n  }} catch (e) {{\n    throw jsError(e)\n  }}\n}}\n}}\n",
+             return json(...arguments)\n  }} catch (e) {{\n    throw jsError(e)\n  }}\n}} }}[{key}]\n}}\n",
             args = names.join(", "),
+            key = js_key(js),
         );
         let _ = f.export;
     }
@@ -888,6 +898,87 @@ mod tests {
         for hidden in ["\n        let w: f64", "\n        let r: f64"] {
             assert!(!lib.contains(hidden), "{lib}");
         }
+    }
+
+    /// `index.cjs` writes one wrapper per wire function, and the runtime it reads from is made of
+    /// the block's `json`, `call`, `encode` and `decode` and the module's `busy`, `wireCall`,
+    /// `illFormed` and `jsError`. A wrapper named after its export put that name in the body's own
+    /// scope, over all of them: `call(n)` generated `wireCall(call)` with `call` the wrapper
+    /// itself (every call threw `Failed to convert napi value Undefined into rust type f64`),
+    /// `illFormed(s)` threw `Maximum call stack size exceeded` for every string through its own
+    /// guard, and `json(v)` recursed in `return json(...arguments)` whenever the wire could not
+    /// encode `v`. The wrapper is defined under a computed key instead — `{ ['call']: function
+    /// (a0) { ... } }['call']`, the shape a batch constructor already uses — so it keeps its name
+    /// for `Function#name` without a binding that could hide those.
+    #[test]
+    fn a_wrapper_is_not_named_after_its_export() {
+        let fun = |name: &str, params: &[(&str, &str)]| ExportedFn {
+            name: name.into(),
+            file: "a.ts".into(),
+            line: 1,
+            params: params
+                .iter()
+                .map(|(n, t)| crate::ts::exports::Param {
+                    name: (*n).into(),
+                    ts_type: (*t).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            returns: "number".into(),
+            ..Default::default()
+        };
+        let m = Manifest {
+            schema: "1".into(),
+            root: std::path::PathBuf::from("/nonexistent-rust-anything"),
+            root_written: None,
+            unit: "a.ts".into(),
+            language: crate::lang::Lang::Ts,
+            kind: crate::bridge::Kind::Napi,
+            crate_name: "a-rs".into(),
+            exports: vec![
+                fun("call", &[("n", "number")]),
+                fun("decode", &[("n", "number")]),
+                fun("wireCall", &[("n", "number")]),
+                fun("json", &[("n", "number")]),
+                // A string argument puts `illFormed` in the body; `s` is the port's `String`.
+                fun("illFormed", &[("s", "string")]),
+                fun("plain", &[("n", "number")]),
+            ],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let api = crate::codegen::parse_port(&crate::codegen::port_rs(&m));
+        let js = index_cjs(&m, &api);
+        // The whole assignment, indentation included: nothing else in `index.cjs` names a
+        // function, so a name here is this wrapper's.
+        for name in ["call", "decode", "wireCall", "json", "illFormed", "plain"] {
+            assert!(
+                js.contains(&format!(
+                    "\nmodule.exports.{name} = {{ [\"{name}\"]: function (a0) {{\n"
+                )),
+                "{name}: {js}"
+            );
+            assert!(
+                !js.contains(&format!("function {name} (")),
+                "{name} still binds its own name: {js}"
+            );
+        }
+        // The names the body reads are still the runtime's, not the export's.
+        assert!(js.contains("\nconst call = native.callWire\n"), "{js}");
+        assert!(
+            js.contains("if (encode(a0) && wireCall(call)) return decode()"),
+            "{js}"
+        );
+        assert!(
+            js.contains("  if (illFormed(a0)) throw new TypeError("),
+            "{js}"
+        );
     }
 
     /// Review of the Maskito port: napi wires every synchronous export, and a parameter typed
