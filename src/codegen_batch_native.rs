@@ -6,7 +6,8 @@ use std::fmt::Write as _;
 use crate::bridge::Manifest;
 use crate::codegen::PortApi;
 use crate::codegen_batch::{
-    Batch, default_index, fixed, local, rank_for, ranked, spec_with, use_custom_rank,
+    Batch, default_index, fixed, local, rank_for, ranked, result_refused, spec_with,
+    use_custom_rank,
 };
 use crate::ts::exports::ExportedFn;
 
@@ -67,6 +68,9 @@ pub fn ruby_rs(m: &Manifest, api: &PortApi) -> Result<(String, String), String> 
     let mut init = String::new();
     for b in &m.batches {
         let s = spec_with(b, api, true)?;
+        if let Some(why) = result_refused(s.f.ret.trim(), "a Ruby extension") {
+            return Err(why);
+        }
         if !s.custom {
             code.push_str(&default_index(&s, true));
         }
@@ -275,6 +279,9 @@ fn go_batches<'a>(m: &'a Manifest, api: &'a PortApi) -> Result<Vec<GoBatch<'a>>,
     let mut out = Vec::new();
     for b in &m.batches {
         let s = spec_with(b, api, false)?;
+        if let Some(why) = result_refused(s.f.ret.trim(), "a Go module") {
+            return Err(why);
+        }
         let e = export(m, b)?;
         let typed = |p: &crate::ts::exports::Param| {
             let go = p.native_type.clone().unwrap_or_default();
@@ -889,6 +896,9 @@ fn java_batches<'a>(m: &'a Manifest, api: &'a PortApi) -> Result<Vec<JavaBatch<'
     let mut out = Vec::new();
     for b in &m.batches {
         let s = spec_with(b, api, false)?;
+        if let Some(why) = result_refused(s.f.ret.trim(), "a JVM library") {
+            return Err(why);
+        }
         let e = export(m, b)?;
         let ty = |java: &str, what: &str| {
             java_ty(java).ok_or_else(|| {
@@ -1334,6 +1344,46 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+        }
+    }
+
+    /// Review of the Maskito port: `spec_with` accepts a `Vec<u16>` result, which only a napi
+    /// crate can hand back as a string, and the Ruby, Go and Java generators emitted code for it
+    /// (arrays of integers in Ruby, code that does not compile in Go and Java) instead of refusing.
+    #[test]
+    fn a_code_unit_result_is_refused_outside_napi() {
+        use crate::lang::Lang;
+        let units = "/// Port of `NAME`\npub fn spaced(text: String) -> Vec<u16> {\n    text.encode_utf16().collect()\n}\n";
+        for (lang, unit, src, name) in [
+            (
+                Lang::Go,
+                "names.go",
+                "package names\n\nfunc Spaced(text string) string {\n\treturn text\n}\n",
+                "Spaced",
+            ),
+            (
+                Lang::Java,
+                "com/example/Textkit.java",
+                "package com.example;\n\npublic class Textkit {\n    public static String spaced(String text) {\n        return text;\n    }\n}\n",
+                "spaced",
+            ),
+            (
+                Lang::Ruby,
+                "names.rb",
+                "def spaced(text)\n  text\nend\n",
+                "spaced",
+            ),
+        ] {
+            let m = manifest(lang, unit, src, &format!("{name}:text"));
+            let mut api = crate::codegen::parse_port(&units.replace("NAME", name));
+            crate::bridge::match_export_names(&m, &mut api);
+            let refused = match lang {
+                Lang::Go => go_rs(&m, &api).err(),
+                Lang::Java => java_rs(&m, &api).err(),
+                _ => ruby_rs(&m, &api).err(),
+            };
+            let why = refused.unwrap_or_else(|| panic!("{lang:?}: a Vec<u16> batch was generated"));
+            assert!(why.contains("need a napi crate"), "{lang:?}: {why}");
         }
     }
 

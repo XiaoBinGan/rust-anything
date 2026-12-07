@@ -91,6 +91,105 @@ pub fn output(cmd: &mut Command, default: Duration) -> Result<Output> {
     })
 }
 
+/// How a driver run under [`output_watched`] ended.
+pub(crate) enum Watched {
+    Done(Output),
+    /// The case with this index was still running at the time limit, and the driver was stopped.
+    Stuck(usize),
+}
+
+/// The progress line a driver writes after its last case, so that writing its summary is not
+/// timed as part of that case.
+pub(crate) const PROGRESS_END: &str = "end";
+
+/// Runs `cmd` like [`output`], with a watchdog on its progress: the driver appends the index of
+/// each case it starts to `progress` (one line each, [`PROGRESS_END`] after the last), and a case
+/// still running after `per_case` stops it. Before the first case it gets `per_case`, and at least
+/// 30 seconds, to load.
+pub(crate) fn output_watched(
+    cmd: &mut Command,
+    progress: &Path,
+    per_case: Duration,
+) -> Result<Watched> {
+    std::fs::write(progress, "")?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let overall = limit(Duration::MAX);
+    let (mut child, _tracked) = spawn(cmd)?;
+    let out = Drain::start(child.stdout.take(), KEEP);
+    let err = Drain::start(child.stderr.take(), KEEP);
+    let start = Instant::now();
+    let mut current: Option<(String, Instant)> = None;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() > overall {
+            kill(&mut child);
+            settle(&[&out, &err]);
+            bail!(
+                "`{}` was still running after {}s and was stopped (set RUST_ANYTHING_COMMAND_TIMEOUT to allow longer)",
+                shown(cmd),
+                seconds_text(overall)
+            );
+        }
+        if let Some(line) = last_line(progress)
+            && current.as_ref().is_none_or(|(seen, _)| *seen != line)
+        {
+            current = Some((line, Instant::now()));
+        }
+        let stuck = match &current {
+            Some((line, _)) if line == PROGRESS_END => None,
+            Some((line, since)) => (since.elapsed() > per_case)
+                .then(|| line.parse::<usize>().ok())
+                .flatten(),
+            None => None,
+        };
+        let loading = current.is_none() && start.elapsed() > per_case.max(Duration::from_secs(30));
+        if let Some(index) = stuck {
+            kill(&mut child);
+            settle(&[&out, &err]);
+            return Ok(Watched::Stuck(index));
+        }
+        if loading {
+            kill(&mut child);
+            settle(&[&out, &err]);
+            bail!(
+                "`{}` started no case in {}s and was stopped",
+                shown(cmd),
+                seconds_text(per_case.max(Duration::from_secs(30)))
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let grace = Instant::now() + Duration::from_millis(500);
+    while !(out.is_finished() && err.is_finished()) && Instant::now() < grace {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !(out.is_finished() && err.is_finished()) {
+        kill_group(child.id());
+        settle(&[&out, &err]);
+    }
+    Ok(Watched::Done(Output {
+        status,
+        stdout: out.take(),
+        stderr: err.take(),
+    }))
+}
+
+/// The last complete line of a progress file, read from its end: a driver that has started
+/// thousands of cases has a long one.
+fn last_line(path: &Path) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(64))).ok()?;
+    let mut tail = String::new();
+    file.read_to_string(&mut tail).ok()?;
+    let complete = &tail[..tail.rfind('\n')?];
+    let line = complete.rsplit('\n').next()?.trim();
+    (!line.is_empty()).then(|| line.to_string())
+}
+
 /// Runs `cmd` with the output streams it was given.
 pub fn status(cmd: &mut Command, default: Duration) -> Result<ExitStatus> {
     let (mut child, _tracked) = spawn(cmd)?;

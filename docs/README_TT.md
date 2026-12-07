@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | Тел | Халәт | Нәрсәдә тикшерелде |
 | --- | --- | --- |
-| TypeScript/JavaScript | Расланган | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Расланган | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Расланган | CPython'ның `colorsys` модуле (2,400/2,400 очрак) |
 | Go | Расланган | Go'ның `path` пакеты (2,642/2,642) |
 | Ruby | Расланган | Ruby 3.3 тән `shellwords` (1,617/1,617) |
@@ -185,6 +185,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | Чын йөкләнештә нәрсә иң кайнар, нәрсәне портларга яки төркемләргә кирәк |
 | `rust-anything bridge <repo> <unit>` | Бер берәмлек өчен бәйләнешләре булган Rust crate, stub'лар `src/port.rs` эчендә |
 | `rust-anything record <crate>` | Оригинал нәрсә кайтарганын, нәрсә ыргытканын һәм нәрсә чыгарганын яза (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | Класс ирешә торган һәр халәт, һәрберсе иң кыска чакыру эзлеклелеге белән (`--dot` графны сыза) |
 | `rust-anything diff <crate>` | Язылган һәр очракны Rust модуленә каршы кабат эшләтә |
 | `rust-anything bench <crate>` | Язылган очракларда оригинал һәм Rust вакытын үлчи, күперне кертеп |
 | `rust-anything fuzz <crate>` | Ике якка да яңа кертү мәгълүматлары: язма колачламаган нәрсәләр |
@@ -194,6 +195,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` һәм pull request өчен карта |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Бөтен CLI'ны яки серверны портлый |
 | `rust-anything obligations <repo>` | Оригинал тәкъдим иткән нәрсәләр, `--check` белән `app lift` алдында әле нәрсә киртә булып торганы |
+| `rust-anything result <id>` | Тулысынча бирергә артык зур нәтиҗәнең бер өлешен укый (`--detail summary` яки `auto` аны саклый): JSON pointer, `--match` һәм битләр белән |
 | `rust-anything rules <repo> --add "<rule>"` | Сез төзәткән тотыш, киләсе һәр порт саклый |
 | `rust-anything map <repo>` | Һәр берәмлек, аның crate'ы, очраклары һәм соңгы diff |
 | `rust-anything log <repo>` | Һәр кабызу яки сүндерү, һәр wire, lift һәм gate нәтиҗәсе, `rust/audit.jsonl` эченнән |

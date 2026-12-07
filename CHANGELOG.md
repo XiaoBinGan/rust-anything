@@ -2,6 +2,121 @@
 
 ## Unreleased
 
+- The MCP tools `analyze`, `obligations` and `obligations_check` answer with their summary view
+  when the complete result's compact JSON is over 32,768 bytes, with `delivery` facts: the sizes,
+  what each list left out (`omitted`, every listed item carrying `at`, its JSON pointer), the
+  `result_id` and `next`, the call that reads the rest. The complete result is kept in the user
+  cache for 7 days, and the new `result` tool and `rust-anything result <id>` read any part of it
+  (`pointer`, `match`, `offset`, `limit`). `detail: "complete"` (CLI `--detail complete`, the CLI's
+  default) gives everything at once; `RUST_ANYTHING_RESULT_BUDGET_BYTES` sets the budget, `0` turns
+  it off. Before, on REA's repository (310 units, 25,148 obligations) they answered with 792,878,
+  7,556,188 and 7,379,362 bytes, which an agent's client moves out of the model's context; now with
+  23,431, 27,038 and 29,123.
+- `profile` reports compiled JavaScript at the source its source map names: a `tsc` build run as
+  `node dist/main.js` shows `scoreAll` at `src/score.ts:11`, in unit `src/score.ts`, with "port
+  it". A source in the map's `ignoreList` counts as a library; a map that cannot be used (missing,
+  on the network, an index map) leaves the frame at the compiled file, and `source_maps` in the
+  JSON says why; a source edited since the build is named, since the lines shown are those that
+  ran. Before, the time sat in `dist/`, outside every unit, and nothing was "port it".
+- `go` on a workload that runs compiled JavaScript says why it captured no calls (they are captured
+  in the TypeScript source, which the workload never loads) and how to capture them, and when Node
+  cannot load the source as a module it suggests `record --module` with the compiled script.
+  Before, it went on with generated cases only and said nothing.
+- A stale recording names its files: "src/a.ts changed since it was recorded (changed: util.ts
+  (imported); added: src/c.ts; removed: src/b.ts)". `recorded-from.json` keeps the SHA-256 of each
+  file next to the fingerprint, and a change the 64-bit fingerprint misses is still stale.
+  Recordings made before keep working, judged by their fingerprint. Before, it said only that the
+  unit changed.
+- `doctor` grades a runtime that runs but prints no version it can read as `unknown`, quoting what
+  it printed; for `cargo`, which is required, the report fails with `rustup update stable` as the
+  fix. Before, it was `ok`, past the minimum-version check it could not make.
+- `doctor` reads Java's version from the JVM's own banner when `JAVA_TOOL_OPTIONS`,
+  `_JAVA_OPTIONS` or `JDK_JAVA_OPTIONS` is set. Before, it read the first number of the JVM's
+  "Picked up JAVA_TOOL_OPTIONS: ..." line, so behind a proxy (`-Dhttps.proxyHost=127.0.0.1`) every
+  Java was version 127 and passed the minimum of 17.
+- `record` saves the runtime it ran the original under (`node` and its version, `python3`, `java`,
+  the C compiler, ...) in `recorded-from.json`, and `diff` and `gate` add a note when they run under
+  another one: "the recording was made under `node` (v22.11.0) and this run uses `node` (v24.1.0):
+  a mismatch may come from the runtime rather than the port". It is a note, not a failure.
+- The MCP `bridge` answer lists the exports kept in the original as `kept`, each with its file,
+  line and reason. Before, the reasons were only in `notes`, as sentences.
+- `docs/research/rea-comparison.md` compares rust-anything with REA area by area, lists what was
+  taken from it and why, and ranks thirteen follow-ups with the REA files they come from.
+- `record` explores the states of every TS/JS and Python class it records, as a model checker explores a spec
+  (after [everystate](https://github.com/mattzcarey/everystate), rebuilt here): from each constructor it calls
+  every method on small shared arguments in every state found, breadth first, so each state is reached by its
+  shortest call sequence. A state is the instance's own fields plus what every call answers there. Every
+  transition is recorded, followed by the calls that tell the state it reaches from every other state, so a port
+  that answers each call right but keeps the wrong state fails `diff`: an LRU cache whose `get` forgot to mark the
+  key as recently used passed all 356 cases recorded when each transition was taken once, and fails 22 of the
+  1,163 recorded now. `--explore-states N` (default 100, 0 turns it off) and `--explore-depth N` (default 8) bound the search, the
+  output names the bound that stopped it, and `explore.json` in the crate sets the arguments, fields to ignore and
+  bounds per class. `record` prints a line per class, `recorded-from.json` keeps it, and `gate` and the
+  `report` card repeat it as a note. The new `explore` command (and MCP tool) lists each state by its shortest call sequence with its fields,
+  transitions per method, states where every call throws and states no call tells apart, and writes the
+  graph as Graphviz DOT to a new file with `--dot`. Every `fuzz` round and `gate`'s held-out check explore each class again
+  with argument values drawn from their seed and run what the recording does not hold through the original and
+  the port, so a class recorded without exploration, or a state only other values reach, is checked too
+  (`fuzz --explore-states`, `--explore-depth`) (#1228).
+- Case study: [Maskito](https://github.com/taiga-family/maskito)'s `@maskito/core` and
+  `@maskito/kit` behind a plain-data adapter, with a JS regular expression engine written for the
+  port: 16,256/16,256 recorded cases, the batch's index 3,347/3,347, gate passes; the number mask 8x
+  faster per call and 30x in batches on 4 cores, a phone pattern and `parseDate` slower per call
+  (0.54x and 0.59x) (`demo/real-world/maskito-rs`, `docs/real-world.md#maskito`). The engine's
+  differential test against V8, 657,180 generated cases with 0 differences, is in
+  `demo/real-world/maskito-rs-regex-oracle`, a crate whose library is the port's copy of the engine.
+- The batch check compares every recorded result of a `--batch` whose function returns `Vec<u16>`
+  (a TS recording holds the result as a string, or as `{"$utf16": [...]}`), and counts the recorded
+  cases whose values the batch's Rust types cannot hold: the verdict names the count, and more than
+  a tenth of the cases left out fails the check. Before, such a case was skipped without a word, so
+  Maskito's `TransformIndex` compared its 80 error cases of 3,347 and said "80/80 cases match"; it
+  now compares 3,347 of 3,347.
+- `gate`'s `literals` line names each `// recorded-literal:` comment that sits on a line with no
+  code: "1 `// recorded-literal:` comment sits on a line with no code and exempts nothing, as a
+  marker exempts only the line it is on: src/port/jnum.rs:41". Before, a mark written above its
+  literal, or moved below a `{` by rustfmt, exempted nothing and the check failed as if there were
+  no mark.
+- `gate`'s `size`, the recording's fingerprint and coverage walk a TS/JS unit's imports the way
+  `record` resolves them: through the tsconfig `paths` it applies to every import (those nearest the
+  unit's files), the repository's workspace packages by name, and the files its resolve hook tries
+  (`./x.js` for `x.mts` or `x.tsx`, `./x.mjs` for `x.mts`, `./dir` for `dir/index.mts`, an absolute
+  path inside the repository), and list each file once by its real path. Before, they
+  followed relative imports only and kept each as spelled: two folders that import each other gave
+  809 entries for three files, so `size` counted their lines hundreds of times, and an adapter that
+  imports its library through `paths` (maskito's `@maskito/kit`) counted 462 lines against the
+  9,829 of its port, with the library outside the fingerprint. `recorded-from.json` now says which
+  walk made the fingerprint (`closure`); a recording made by 5.2 or earlier is checked with the walk
+  that made it, so it stands while what it covered is unchanged, and asks for `record`, naming the
+  files, when the unit imports files that walk never covered.
+- TS/JS `diff` stops a port that is still running one case after `RUST_ANYTHING_CASE_TIMEOUT`
+  seconds (10 by default) and names the case: "case 4211 of cases.jsonl (`name`) was still running
+  after 10s and diff was stopped", with the case's arguments. Before, `diff` waited for ever on a
+  port that looped on one case, with nothing to say which. The MCP server answers such a stop with
+  `case_timed_out`, which is not retryable, since a retry runs the same port on the same case. The
+  other languages' `diff` drivers have no such limit yet.
+- The binary wire of JS crates carries BigInt, `Date`, `Map`, `Set`, `Buffer` and `Uint8Array`
+  values both ways, as JSON text with the markers the JSON path uses, and an object shaped like a
+  marker (`{ $date: 'x' }`) crosses escaped, also in a crate where no export needs the JSON path,
+  and a typed result shaped like one (a map whose one key is `$date`) arrives as the plain object
+  the JSON path gives.
+  Before, a port's `{"$date": ...}` result reached JS as a plain object with a `$date` key, and the
+  app's `{ $date: 'x' }` was read in Rust as a date. Go,
+  Java and Kotlin crates keep the wire as it was.
+- `--batch` parameters other than the items cross as a plain call's do, and are read as a plain call
+  reads them (a typed one with `from_plain_json`, so `undefined` for an `Option<Opts>` is `None` and
+  an `$object` escape is unwrapped). Before, napi converted a `serde_json::Value` parameter itself:
+  a `Date` became `{}` and a BigInt threw "Unknown JS variables cannot be represented".
+- A `--batch` with `String` items refuses an item that holds a lone surrogate with a `TypeError`
+  naming its index, as a plain call refuses one, and so do the `String` parameters of `run`, `rank`
+  and `runJoined` (naming the method and the argument); a batch function that returns `Vec<u16>`
+  crosses as UTF-16, so a result with a lone surrogate (maskito's masks can cut an emoji in half)
+  arrives as JS made it (napi). Before, items and results went through UTF-8 and a lone surrogate
+  became U+FFFD without a word. `bridge --batch` says which Rust types items and results take.
+- `record` and `shadow` keep an error message that holds a lone surrogate (V8 quoting half an
+  emoji from `new RegExp(s)`) with U+FFFD in its place, and `record` and `diff` keep what a function
+  prints the same way, as Node prints it. Before, the text was written as `"\ud83d"` and every
+  reader of `cases.jsonl` failed with "unexpected end of hex escape".
+
 ## 5.2.0 (2026-12-06)
 
 - `app replay` and `app drift` on a folder that was never recorded name it and the command a

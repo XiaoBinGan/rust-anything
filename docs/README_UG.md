@@ -163,7 +163,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | تىل | ھالىتى | نېمىدە تەكشۈرۈلگەن |
 | --- | --- | --- |
-| TypeScript/JavaScript | دەلىللەنگەن | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | دەلىللەنگەن | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | دەلىللەنگەن | CPython نىڭ `colorsys` مودۇلى (2,400/2,400 ئەھۋال) |
 | Go | دەلىللەنگەن | Go نىڭ `path` بوغچىسى (2,642/2,642) |
 | Ruby | دەلىللەنگەن | Ruby 3.3 دىكى `shellwords` (1,617/1,617) |
@@ -186,6 +186,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | ھەقىقىي يۈك ئاستىدا قايسى قىسىم ئەڭ كۆپ ۋاقىت ئالىدۇ، نېمىنى كۆچۈرۈش ياكى توپلاش كېرەك |
 | `rust-anything bridge <repo> <unit>` | بىر بىرلىك ئۈچۈن باغلىنىشى بار Rust crate، stub لار `src/port.rs` دا |
 | `rust-anything record <crate>` | ئەسلىي پروگراممىنىڭ قايتۇرغىنى، تاشلىغىنى ۋە بېسىپ چىقارغىنىنى خاتىرىلەيدۇ (`--inputs`، `--from-tests`، `--pin-clock`) |
+| `rust-anything explore <crate>` | بىر class يېتىدىغان ھەر بىر ھالەت، ھەر بىرى ئەڭ قىسقا چاقىرىش تەرتىپى بىلەن (`--dot` گرافىكنى سىزىدۇ) |
 | `rust-anything diff <crate>` | خاتىرىلەنگەن ھەر بىر ئەھۋالنى Rust مودۇلىغا سېلىشتۇرۇپ قايتا ئىجرا قىلىدۇ |
 | `rust-anything bench <crate>` | خاتىرىلەنگەن ئەھۋاللاردا ئەسلىي پروگرامما بىلەن Rust نىڭ ۋاقتىنى ئۆلچەيدۇ، كۆۋرۈكنىمۇ قوشۇپ |
 | `rust-anything fuzz <crate>` | ئىككى تەرەپكە يېڭى كىرگۈزمىلەر: خاتىرە قاپلىمىغان نەرسىلەر |
@@ -195,6 +196,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` ۋە pull request ئۈچۈن كارتا |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | پۈتۈن بىر CLI ياكى مۇلازىمېتىرنى كۆچۈرىدۇ |
 | `rust-anything obligations <repo>` | ئەسلىي پروگرامما تەمىنلىگەن نەرسىلەر، `--check` بىلەن `app lift` نى يەنە نېمىنىڭ توسۇۋاتقانلىقى |
+| `rust-anything result <id>` | پۈتۈن بېرىشكە بەك چوڭ نەتىجىنىڭ بىر قىسمىنى ئوقۇيدۇ (`--detail summary` ياكى `auto` ئۇنى ساقلايدۇ)، JSON pointer، `--match` ۋە بەتلەر بىلەن |
 | `rust-anything rules <repo> --add "<rule>"` | سىز تۈزەتكەن ھەرىكەت، كېيىنكى ھەر بىر كۆچۈرمىدە ساقلىنىدۇ |
 | `rust-anything map <repo>` | ھەر بىر بىرلىك، ئۇنىڭ crate ى، ئەھۋاللىرى ۋە ئاخىرقى diff |
 | `rust-anything log <repo>` | ھەر بىر قوزغىتىش ياكى تاقاش، ھەر بىر wire، lift ۋە gate نەتىجىسى، `rust/audit.jsonl` دىن |

@@ -24,7 +24,7 @@ fn doctor_json_lists_every_check_with_a_fix_for_each_problem() {
     for c in checks {
         let status = c["status"].as_str().expect("a status");
         assert!(
-            ["ok", "missing", "outdated", "foreign"].contains(&status),
+            ["ok", "missing", "outdated", "foreign", "unknown"].contains(&status),
             "{c}"
         );
         assert!(c["name"].is_string() && c["detail"].is_string(), "{c}");

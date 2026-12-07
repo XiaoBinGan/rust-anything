@@ -27,7 +27,7 @@ pub fn shared_dir() -> PathBuf {
     user_cache().join("rust-anything").join("target")
 }
 
-fn user_cache() -> PathBuf {
+pub(crate) fn user_cache() -> PathBuf {
     let home = || {
         std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))

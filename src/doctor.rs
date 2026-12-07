@@ -24,6 +24,9 @@ pub enum Status {
     Outdated,
     /// Something named rust-anything is there, but it is not ours.
     Foreign,
+    /// It runs, but its version could not be read, so nothing says it is new enough. Not a pass:
+    /// a required check in this state fails `doctor` as `outdated` would.
+    Unknown,
 }
 
 impl Status {
@@ -33,6 +36,7 @@ impl Status {
             Status::Missing => "missing",
             Status::Outdated => "outdated",
             Status::Foreign => "foreign",
+            Status::Unknown => "unknown",
         }
     }
 }
@@ -115,11 +119,14 @@ pub fn parse_java_version(text: &str) -> Option<Version> {
     })
 }
 
-/// A runtime's status from whether it ran, its version and the oldest version that works.
+/// A runtime's status from whether it ran, its version and the oldest version that works. A
+/// runtime with a minimum whose version could not be read is `Unknown`, not `Ok`: that it runs
+/// does not say it is new enough.
 pub fn grade(ran: bool, version: Option<Version>, minimum: Option<Version>) -> Status {
     match (ran, version, minimum) {
         (false, _, _) => Status::Missing,
         (true, Some(v), Some(min)) if v < min => Status::Outdated,
+        (true, None, Some(_)) => Status::Unknown,
         _ => Status::Ok,
     }
 }
@@ -523,7 +530,7 @@ impl Platform {
 fn runtime_fix(r: &Runtime, status: Status, platform: Platform) -> Option<String> {
     let fix = match (status, r.name) {
         (Status::Ok, _) => return None,
-        (Status::Outdated, "cargo") => "rustup update stable".to_string(),
+        (Status::Outdated | Status::Unknown, "cargo") => "rustup update stable".to_string(),
         // rustup's script needs a Unix shell. winget runs `rustup-init -y`, which skips the Build
         // Tools with a warning, so they come first, on a line of their own: `cmd` does not split
         // commands at `;`.
@@ -543,19 +550,42 @@ fn runtime_fix(r: &Runtime, status: Status, platform: Platform) -> Option<String
 }
 
 /// The program's banner (stdout, else stderr), or `None` when it did not run.
-fn probe(program: &str, args: &[&str]) -> Option<String> {
+pub(crate) fn probe(program: &str, args: &[&str]) -> Option<String> {
     let out =
         crate::process::output(Command::new(program).args(args), crate::process::QUICK).ok()?;
     if !out.success() {
         return None;
     }
     let text = out.stdout_text();
-    let text = if text.trim().is_empty() {
+    let text = if banner_line(&text).is_empty() {
         out.stderr_text()
     } else {
         text
     };
-    Some(text.lines().next().unwrap_or_default().trim().to_string())
+    Some(banner_line(&text).to_string())
+}
+
+/// The first line of a version banner that the program wrote itself. A JVM started with
+/// `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS` or `JDK_JAVA_OPTIONS` set prints `Picked up ...: <the
+/// options>` first, and the options hold numbers (`-Dhttps.proxyHost=127.0.0.1`) that would be
+/// read as its version.
+pub(crate) fn banner_line(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !is_jvm_options_notice(line))
+        .unwrap_or_default()
+}
+
+/// A line the JVM prints about the options it took from the environment, before anything else.
+pub(crate) fn is_jvm_options_notice(line: &str) -> bool {
+    let line = line.trim_start();
+    let line = line.strip_prefix("NOTE: ").unwrap_or(line);
+    ["JAVA_TOOL_OPTIONS:", "_JAVA_OPTIONS:", "JDK_JAVA_OPTIONS:"]
+        .iter()
+        .any(|var| {
+            line.strip_prefix("Picked up ")
+                .is_some_and(|rest| rest.starts_with(var))
+        })
 }
 
 fn which(program: &str) -> Option<PathBuf> {
@@ -621,6 +651,19 @@ fn runtime_check(
         (Some(b), Some(min)) if status == Status::Outdated => {
             format!("{b}; rust-anything needs {}.{}+", min.0, min.1)
         }
+        (Some(b), Some(min)) if status == Status::Unknown => format!(
+            "`{} {}` printed {}, which holds no version: rust-anything needs {}.{}+ and could not \
+             check it",
+            r.program,
+            r.args.join(" "),
+            if b.is_empty() {
+                "nothing".to_string()
+            } else {
+                format!("`{b}`")
+            },
+            min.0,
+            min.1
+        ),
         (Some(b), _) => b.to_string(),
     };
     if r.name == "node" && status == Status::Ok && version.is_some_and(|v| v.0 < 24) {
@@ -1169,8 +1212,8 @@ pub fn text(r: &Report) -> String {
     if r.ok() {
         out.push_str("\nEverything required is in place. Language runtimes and wasm are optional: each matters only for the languages you port.\n");
     } else {
-        // A required check that is `outdated` or `foreign` is not missing: the row above says
-        // which it is, and the verdict has to read as true for all three statuses.
+        // A required check that is `outdated`, `foreign` or `unknown` is not missing: the row
+        // above says which it is, and the verdict has to read as true for every status.
         out.push_str(&format!(
             "\nSomething required is not in place: {}. Run the fix commands above.\n",
             r.missing_required().join(", ")
@@ -1274,7 +1317,9 @@ mod tests {
         assert_eq!(grade(true, Some(Version(2, 6, 10)), min), Status::Outdated);
         assert_eq!(grade(true, Some(Version(3, 0, 0)), min), Status::Ok);
         assert_eq!(grade(true, Some(Version(3, 4, 1)), min), Status::Ok);
-        assert_eq!(grade(true, None, min), Status::Ok);
+        // It runs, but nothing says it is new enough: not a pass.
+        assert_eq!(grade(true, None, min), Status::Unknown);
+        assert_eq!(grade(true, None, None), Status::Ok);
         assert_eq!(grade(true, Some(Version(1, 0, 0)), None), Status::Ok);
         assert!(Version(22, 6, 0) > Version(22, 5, 9));
     }
@@ -1687,6 +1732,79 @@ mod tests {
         let old = runtime_check(php, Some("PHP 7.4.33 (cli)"), None, Platform::Other);
         assert_eq!(old.status, Status::Outdated);
         assert!(old.detail.contains("needs 8.0+"));
+    }
+
+    #[test]
+    fn a_runtime_whose_version_cannot_be_read_is_unknown_not_ok() {
+        // A wrapper or a shim can answer `--version` with no number: it runs, but nothing says it
+        // is new enough, and a required one must not pass `doctor` on that.
+        let cargo = runtime_named("cargo");
+        let shim = runtime_check(cargo, Some("cargo (shim)"), None, Platform::Other);
+        assert_eq!(shim.status, Status::Unknown);
+        assert!(
+            shim.detail
+                .contains("`cargo --version` printed `cargo (shim)`, which holds no version")
+                && shim.detail.contains("needs 1.97+"),
+            "{}",
+            shim.detail
+        );
+        assert_eq!(shim.fix.as_deref(), Some("rustup update stable"));
+        let report = Report { checks: vec![shim] };
+        assert!(!report.ok(), "an unknown required runtime fails doctor");
+        assert_eq!(report.missing_required(), ["cargo"]);
+        assert!(
+            text(&report).starts_with("unknown   cargo"),
+            "{}",
+            text(&report)
+        );
+
+        let silent = runtime_check(runtime_named("node"), Some(""), None, Platform::Other);
+        assert_eq!(silent.status, Status::Unknown);
+        assert!(
+            silent.detail.contains("printed nothing"),
+            "{}",
+            silent.detail
+        );
+        assert!(silent.fix.is_some());
+        assert!(
+            Report {
+                checks: vec![silent]
+            }
+            .ok(),
+            "an unknown optional runtime is reported but does not fail doctor"
+        );
+    }
+
+    #[test]
+    fn a_jvm_options_notice_is_not_read_as_the_version() {
+        // `java -version` with JAVA_TOOL_OPTIONS set, as in a container behind a proxy: the first
+        // number of the first line is the proxy's address, 127, which passed the minimum of 17.
+        let stderr = "Picked up JAVA_TOOL_OPTIONS: -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=36049\n\
+                      Picked up _JAVA_OPTIONS: -XX:+UnlockDiagnosticVMOptions\n\
+                      NOTE: Picked up JDK_JAVA_OPTIONS: -Xss4m\n\
+                      openjdk version \"11.0.2\" 2019-01-15\n\
+                      OpenJDK Runtime Environment 18.9 (build 11.0.2+9)\n";
+        assert_eq!(banner_line(stderr), "openjdk version \"11.0.2\" 2019-01-15");
+        let java = runtime_check(
+            runtime_named("java"),
+            Some(banner_line(stderr)),
+            None,
+            Platform::Other,
+        );
+        assert_eq!(java.status, Status::Outdated, "{}", java.detail);
+        assert_eq!(
+            parse_java_version(banner_line(stderr)),
+            Some(Version(11, 0, 2))
+        );
+        // Only the JVM's own notices are passed over: a banner that happens to start with the
+        // words is still the banner, and a program that prints nothing else leaves nothing.
+        assert!(!is_jvm_options_notice("Picked up the pieces 2.0"));
+        assert_eq!(banner_line("\n  ruby 3.3.6\n"), "ruby 3.3.6");
+        assert_eq!(
+            banner_line("Picked up JAVA_TOOL_OPTIONS: -Dx=1\n"),
+            "",
+            "a notice alone holds no banner"
+        );
     }
     #[test]
     fn install_md_names_the_runtime_minimums_doctor_checks() {

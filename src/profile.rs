@@ -109,6 +109,28 @@ pub struct Report {
     /// Where the run waits on child processes, longest first (each at least 1% of the run).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub child_processes: Vec<ChildProcess>,
+    /// Compiled JavaScript the run executed that names a source map: the sources its functions
+    /// are reported at, or why they stay at the compiled file.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub source_maps: Vec<ScriptMap>,
+}
+
+/// A script the run executed that names a source map (`//# sourceMappingURL=`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct ScriptMap {
+    /// The script V8 ran, from the repository root.
+    pub script: String,
+    /// The sources its functions are reported at, from the repository root.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    /// Why its functions stay at the script: the map could not be read, or names no source on
+    /// disk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unmapped: Option<String>,
+    /// Sources whose text differs from the text the map holds for them: the script was built
+    /// from an older version, and the lines shown are that version's.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed_since_build: Vec<String>,
 }
 
 /// Hot functions in the report and in `--json`.
@@ -152,6 +174,46 @@ impl Report {
                  than it is."
                     .into(),
             );
+        }
+        let mapped: Vec<String> = self
+            .source_maps
+            .iter()
+            .filter(|m| !m.sources.is_empty())
+            .map(|m| format!("`{}` -> `{}`", m.script, m.sources.join("`, `")))
+            .collect();
+        if !mapped.is_empty() {
+            notes.push(format!(
+                "The run executed compiled JavaScript; its functions are shown at the source its \
+                 source map names ({}{}).",
+                mapped
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                if mapped.len() > 3 {
+                    format!("; {} more", mapped.len() - 3)
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        for m in &self.source_maps {
+            if let Some(why) = &m.unmapped {
+                notes.push(format!(
+                    "`{}` names a source map that was not used ({why}): its functions are shown in \
+                     the compiled file, outside the analyzed units.",
+                    m.script
+                ));
+            }
+            if !m.changed_since_build.is_empty() {
+                notes.push(format!(
+                    "`{}` changed since `{}` was built from it: the lines shown are those of the \
+                     version that ran. Rebuild and profile again before porting by them.",
+                    m.changed_since_build.join("`, `"),
+                    m.script
+                ));
+            }
         }
         let waiting = self
             .hot
@@ -375,8 +437,13 @@ pub fn profile_for(
     let lang = lang.unwrap_or_else(|| Lang::detect(&root));
     let work = work_dir()?;
     let no_waits = |(functions, total_ms)| (functions, 0.0, total_ms);
+    let mut source_maps = Vec::new();
     let (functions, unowned_ms, total_ms) = match lang {
-        Lang::Ts => node(&root, command, work.path(), caller)?,
+        Lang::Ts => {
+            let (waited, maps) = node(&root, command, work.path(), caller)?;
+            source_maps = maps;
+            waited
+        }
         Lang::Python => python(&root, command, work.path(), &rerun)?,
         Lang::Go => no_waits(go(&root, command, work.path(), &rerun)?),
         Lang::Java => no_waits(java(&root, command, work.path())?),
@@ -410,9 +477,9 @@ pub fn profile_for(
         ),
     };
     drop(work);
-    Ok(report(
-        &root, lang, command, functions, unowned_ms, total_ms,
-    ))
+    let mut r = report(&root, lang, command, functions, unowned_ms, total_ms);
+    r.source_maps = source_maps;
+    Ok(r)
 }
 
 /// An empty scratch folder of this call's own: two calls in one process (the MCP server runs
@@ -585,7 +652,12 @@ fn node_launch(
     })
 }
 
-fn node(root: &Path, command: &[String], work: &Path, caller: &str) -> Result<Waited> {
+fn node(
+    root: &Path,
+    command: &[String],
+    work: &Path,
+    caller: &str,
+) -> Result<(Waited, Vec<ScriptMap>)> {
     let dir = work.join("node");
     std::fs::create_dir_all(&dir)?;
     let probed = if is_node(&command[0]) {
@@ -611,14 +683,110 @@ fn node(root: &Path, command: &[String], work: &Path, caller: &str) -> Result<Wa
     let mut functions: HashMap<Key, Acc> = HashMap::new();
     let mut total = 0.0;
     let mut unowned = 0.0;
+    let mut maps = Maps::default();
     for entry in std::fs::read_dir(&dir)?.flatten() {
         let profile: Value = serde_json::from_str(&std::fs::read_to_string(entry.path())?)?;
-        total += merge_cpuprofile(root, &profile, &mut functions, &mut unowned);
+        total += merge_cpuprofile_mapped(root, &profile, &mut functions, &mut unowned, &mut maps);
     }
     if total == 0.0 {
         bail!("no CPU profile was written: is the workload a node process?");
     }
-    Ok((functions, unowned, total))
+    Ok(((functions, unowned, total), maps.summary()))
+}
+
+/// Where a frame of a script is reported.
+#[derive(Debug, PartialEq)]
+enum Placed {
+    /// At the script itself: it names no map, or the map gives no source for the frame.
+    AsRun,
+    /// At this file (from the root, as `relative` gives it) and 1-based line.
+    At(String, u32),
+    /// Its source is a library the script carries (bundled from `node_modules`, or on the map's
+    /// `ignoreList`): not the repository's code.
+    Library,
+}
+
+/// The source maps of the scripts a profile ran, each read once, and what they were used for.
+#[derive(Default)]
+struct Maps {
+    read: HashMap<String, Option<std::result::Result<crate::sourcemap::SourceMap, String>>>,
+    used: BTreeMap<String, ScriptMap>,
+}
+
+impl Maps {
+    /// Where to report the frame V8 gives at `line` and `column` (0-based) of `script` (from
+    /// the root, as `relative` gives it).
+    fn place(&mut self, root: &Path, script: &str, line: u32, column: u32) -> Placed {
+        if !matches!(
+            Path::new(script).extension().and_then(|e| e.to_str()),
+            Some("js" | "mjs" | "cjs")
+        ) {
+            return Placed::AsRun;
+        }
+        let map = self.read.entry(script.to_string()).or_insert_with(|| {
+            crate::sourcemap::SourceMap::for_script(&root.join(script)).transpose()
+        });
+        let Some(map) = map else {
+            return Placed::AsRun;
+        };
+        let used = self
+            .used
+            .entry(script.to_string())
+            .or_insert_with(|| ScriptMap {
+                script: script.to_string(),
+                ..ScriptMap::default()
+            });
+        let map = match map {
+            Ok(map) => map,
+            Err(why) => {
+                used.unmapped = Some(why.clone());
+                return Placed::AsRun;
+            }
+        };
+        // V8 puts a script's top level at its first position, which a compiler maps to no
+        // source; one script per source (tsc) gives it to that source.
+        let original = map.original(line, column).or_else(|| {
+            (line == 0 && column == 0)
+                .then(|| map.only_source())
+                .flatten()
+                .map(|(source, file)| crate::sourcemap::Original {
+                    file: file.to_path_buf(),
+                    line: 0,
+                    column: 0,
+                    source,
+                    ignored: false,
+                })
+        });
+        let Some(original) = original else {
+            return Placed::AsRun;
+        };
+        if original.ignored {
+            return Placed::Library;
+        }
+        if !original.file.is_file() {
+            used.unmapped.get_or_insert_with(|| {
+                format!(
+                    "it names `{}`, which is not on this machine",
+                    original.file.display()
+                )
+            });
+            return Placed::AsRun;
+        }
+        let Some(file) = relative(root, &original.file.to_string_lossy()) else {
+            return Placed::Library;
+        };
+        if !used.sources.contains(&file) {
+            used.sources.push(file.clone());
+            if map.changed(original.source) == Some(true) {
+                used.changed_since_build.push(file.clone());
+            }
+        }
+        Placed::At(file, original.line.saturating_add(1))
+    }
+
+    fn summary(self) -> Vec<ScriptMap> {
+        self.used.into_values().collect()
+    }
 }
 
 /// A `.cpuprofile` node: its frame when it is user code, its own time, its children.
@@ -635,11 +803,24 @@ const NODE_SPAWNS: [&str; 3] = ["execSync", "execFileSync", "spawnSync"];
 
 /// Adds one `.cpuprofile` to `functions`, and to `unowned` the waits on child processes with no
 /// user frame above them; returns its duration in ms.
+#[cfg(test)]
 fn merge_cpuprofile(
     root: &Path,
     profile: &Value,
     functions: &mut HashMap<Key, Acc>,
     unowned: &mut f64,
+) -> f64 {
+    merge_cpuprofile_mapped(root, profile, functions, unowned, &mut Maps::default())
+}
+
+/// [`merge_cpuprofile`], reporting the frames of compiled scripts at the sources their maps
+/// name.
+fn merge_cpuprofile_mapped(
+    root: &Path,
+    profile: &Value,
+    functions: &mut HashMap<Key, Acc>,
+    unowned: &mut f64,
+    maps: &mut Maps,
 ) -> f64 {
     let Some(nodes) = profile["nodes"].as_array() else {
         return 0.0;
@@ -656,14 +837,20 @@ fn merge_cpuprofile(
         let frame = &n["callFrame"];
         let name = frame["functionName"].as_str().unwrap_or("").to_string();
         let url = frame["url"].as_str().unwrap_or("");
-        let line = u32::try_from(frame["lineNumber"].as_i64().unwrap_or(0) + 1).unwrap_or(0);
-        let key = relative(root, url).map(|file| {
+        let at = |field: &str| u32::try_from(frame[field].as_i64().unwrap_or(0)).unwrap_or(0);
+        let key = relative(root, url).and_then(|file| {
+            let as_run = u32::try_from(frame["lineNumber"].as_i64().unwrap_or(0) + 1).unwrap_or(0);
+            let (file, line) = match maps.place(root, &file, at("lineNumber"), at("columnNumber")) {
+                Placed::AsRun => (file, as_run),
+                Placed::At(source, line) => (source, line),
+                Placed::Library => return None,
+            };
             let shown = if name.is_empty() {
                 format!("(anonymous):{line}")
             } else {
                 name.clone()
             };
-            (file, shown, line)
+            Some((file, shown, line))
         });
         let children: Vec<u64> = n["children"]
             .as_array()
@@ -2094,6 +2281,7 @@ fn report(
         hot,
         child_pct,
         child_processes,
+        source_maps: Vec::new(),
     }
 }
 
@@ -2935,7 +3123,113 @@ mod tests {
         let command = ["node".into(), "-e".into(), "console.log('workload')".into()];
         let result = super::node(&root, &command, &root, "profile");
         std::fs::remove_dir_all(dir).unwrap();
-        assert!(result.unwrap().2 > 0.0);
+        assert!(result.unwrap().0.2 > 0.0);
+    }
+
+    #[test]
+    fn compiled_frames_are_reported_at_the_source_their_map_names() {
+        let root = crate::app::temp_dir("profile-source-maps")
+            .unwrap()
+            .canonicalize()
+            .unwrap();
+        for dir in ["dist", "src", "vendor"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        // dist/a.js: one source, which changed since the build; line 1 of the script is line 2
+        // of src/a.ts (0-based).
+        std::fs::write(
+            root.join("dist/a.js"),
+            "\"use strict\";\nfunction f() {}\n//# sourceMappingURL=a.js.map\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("dist/a.js.map"),
+            r#"{"version":3,"sources":["../src/a.ts"],"sourcesContent":["// as built\n"],"mappings":";AAEA"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/a.ts"),
+            "// edited since\n\nexport function f() {}\n",
+        )
+        .unwrap();
+        // dist/bundle.js: its own source and a library on the ignore list.
+        std::fs::write(
+            root.join("dist/bundle.js"),
+            "function own() {}\nfunction lib() {}\n//# sourceMappingURL=bundle.js.map\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("dist/bundle.js.map"),
+            r#"{"version":3,"sources":["../src/b.ts","../vendor/lib.js"],"ignoreList":[1],"mappings":"AAAA;ACAA"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("src/b.ts"), "export function own() {}\n").unwrap();
+        std::fs::write(root.join("vendor/lib.js"), "function lib() {}\n").unwrap();
+        // dist/c.js names a map that is not there.
+        std::fs::write(
+            root.join("dist/c.js"),
+            "function c() {}\n//# sourceMappingURL=gone.map\n",
+        )
+        .unwrap();
+        let url = |f: &str| format!("file://{}/{f}", root.display());
+        let profile = json!({
+            "startTime": 0, "endTime": 5_000, "samples": vec![0; 5],
+            "nodes": [
+                node(1, "(root)", "", 0, 0, &[2, 4, 6]),
+                node(2, "", &url("dist/a.js"), 1, 0, &[3]),
+                node(3, "f", &url("dist/a.js"), 2, 2, &[]),
+                node(4, "own", &url("dist/bundle.js"), 1, 1, &[5]),
+                node(5, "lib", &url("dist/bundle.js"), 2, 1, &[]),
+                node(6, "c", &url("dist/c.js"), 1, 1, &[]),
+            ],
+        });
+        let mut functions = HashMap::new();
+        let mut maps = Maps::default();
+        merge_cpuprofile_mapped(&root, &profile, &mut functions, &mut 0.0, &mut maps);
+        let summary = maps.summary();
+        std::fs::remove_dir_all(&root).unwrap();
+        let mut keys: Vec<_> = functions.keys().cloned().collect();
+        keys.sort();
+        let key = |f: &str, n: &str, l: u32| (f.to_string(), n.to_string(), l);
+        assert_eq!(
+            keys,
+            [
+                key("dist/c.js", "c", 1),
+                key("src/a.ts", "(anonymous):1", 1),
+                key("src/a.ts", "f", 3),
+                key("src/b.ts", "own", 1),
+            ],
+            "the top level goes to the one source, the library is not the repository's code, and \
+             a script whose map is gone stays as it ran"
+        );
+        assert_eq!(functions[&key("src/b.ts", "own", 1)].self_ms, 1.0);
+        // The reason ends with the system's own words for a missing file.
+        let mut summary = summary;
+        let gone = summary[2].unmapped.take().unwrap_or_default();
+        assert!(
+            gone.starts_with("its map `gone.map` cannot be read: "),
+            "{gone}"
+        );
+        assert_eq!(
+            summary,
+            [
+                ScriptMap {
+                    script: "dist/a.js".into(),
+                    sources: vec!["src/a.ts".into()],
+                    unmapped: None,
+                    changed_since_build: vec!["src/a.ts".into()],
+                },
+                ScriptMap {
+                    script: "dist/bundle.js".into(),
+                    sources: vec!["src/b.ts".into()],
+                    ..ScriptMap::default()
+                },
+                ScriptMap {
+                    script: "dist/c.js".into(),
+                    ..ScriptMap::default()
+                },
+            ]
+        );
     }
 
     #[test]

@@ -72,6 +72,12 @@ enum Cmd {
         /// declared) with its crate, pieces in port order, and decisions for the user.
         #[arg(long)]
         whole_app: bool,
+        /// With `--json`: `complete` (the default here) prints everything; `summary` prints the
+        /// summary view and keeps the complete report for `rust-anything result`; `auto` does
+        /// what the MCP tool does, the complete report when its JSON fits the delivery budget
+        /// (32,768 bytes; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it) and the summary otherwise.
+        #[arg(long, value_enum, requires = "json")]
+        detail: Option<rust_anything::delivery::Detail>,
     },
     /// 2. Scaffold a Rust crate with bindings for one unit.
     Bridge {
@@ -96,7 +102,9 @@ enum Cmd {
         #[arg(long)]
         keep: Vec<String>,
         /// Add a batch class: `function:param` runs `function` over many `param` values kept in
-        /// Rust, on all cores (what `profile` recommends for leaves called in loops).
+        /// Rust, on all cores (what `profile` recommends for leaves called in loops). Items are
+        /// strings, numbers or booleans; results are numbers, booleans, `String` or `Vec<u16>`
+        /// (napi).
         #[arg(long)]
         batch: Vec<String>,
         /// TS/JS units: bridge a type parameter as JSON values (`--as-json T`) when the app only
@@ -119,7 +127,8 @@ enum Cmd {
         #[arg(default_value = ".", value_parser = absolute)]
         crate_dir: PathBuf,
         /// Add a batch class: `function:param` runs `function` over many `param` values kept in
-        /// Rust, on all cores. Repeat for more.
+        /// Rust, on all cores. Items are strings, numbers or booleans; results are numbers,
+        /// booleans, `String` or `Vec<u16>` (napi). Repeat for more.
         #[arg(long)]
         batch: Vec<String>,
     },
@@ -203,6 +212,17 @@ enum Cmd {
         /// the old recording; `gate` then needs `--accept-dropped N` for the ones that were left out.
         #[arg(long, value_name = "N")]
         allow_dropped: Option<usize>,
+        /// Explore the states of each class (TS/JS and Python), up to N distinct states a class:
+        /// from the constructor, every method is called in every state reached, each state by
+        /// the shortest call sequence that reaches it. A state is the instance's own fields and
+        /// what each call answers there. Every transition is recorded, followed by the calls that
+        /// tell the state it reaches from every other state, so a port that answers right but
+        /// lands in the wrong state fails `diff`. 0 explores nothing.
+        #[arg(long, value_name = "N", default_value_t = 100)]
+        explore_states: usize,
+        /// The longest call sequence state exploration follows.
+        #[arg(long, value_name = "N", default_value_t = 8)]
+        explore_depth: usize,
     },
     /// 3b. Build the crate's native module for its language (napi-rs `.node` or wasm-bindgen output
     /// for TS/JS, a PyO3 extension for Python, a shared library for the others) or, with
@@ -314,9 +334,54 @@ enum Cmd {
         /// `RUST_ANYTHING_CASES` set; a non-zero exit or a bad line fails the run.
         #[arg(long, value_name = "COMMAND")]
         generator: Option<String>,
+        /// Explore the states of each class (TS/JS and Python) in every round, as `record` does,
+        /// with argument values drawn from the round's seed, up to N distinct states a class.
+        /// Every transition is run followed by the calls that tell the state it reaches from
+        /// every other state. 0 explores nothing.
+        #[arg(long, value_name = "N", default_value_t = 100)]
+        explore_states: usize,
+        /// The longest call sequence state exploration follows.
+        #[arg(long, value_name = "N", default_value_t = 8)]
+        explore_depth: usize,
         /// Print the machine-readable report as JSON.
         #[arg(long)]
         json: bool,
+        /// Extra arguments for node, e.g. `--node-arg=--import=tsx`.
+        #[arg(long = "node-arg", allow_hyphen_values = true)]
+        node_args: Vec<String>,
+    },
+    /// Explore every state a class of the original reaches (TS/JS and Python): from the
+    /// constructor, call every method on small shared arguments in every state found, breadth
+    /// first, and list each state by its shortest call sequence, with its fields and how many
+    /// transitions each method has. Reads `explore.json` in the crate for chosen arguments and
+    /// bounds; changes nothing (`record` records every transition, followed by the calls that
+    /// tell the state it reaches from the others).
+    Explore {
+        /// Crate folder made by `bridge`.
+        #[arg(default_value = ".", value_parser = absolute)]
+        crate_dir: PathBuf,
+        /// Only this class.
+        #[arg(long)]
+        class: Option<String>,
+        /// Stop after this many distinct states of a class.
+        #[arg(long, value_name = "N", default_value_t = 100)]
+        states: usize,
+        /// The longest call sequence to follow.
+        #[arg(long, value_name = "N", default_value_t = 8)]
+        depth: usize,
+        /// Also write the state graph as Graphviz DOT to this new file, in a folder that exists
+        /// (an existing file is refused).
+        #[arg(long, value_name = "FILE")]
+        dot: Option<PathBuf>,
+        /// Print the states, transitions and calls as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Resolve npm packages the original imports from this folder's `node_modules`.
+        #[arg(long)]
+        resolve_from: Option<PathBuf>,
+        /// Run the original as `record --sandbox` does.
+        #[arg(long)]
+        sandbox: bool,
         /// Extra arguments for node, e.g. `--node-arg=--import=tsx`.
         #[arg(long = "node-arg", allow_hyphen_values = true)]
         node_args: Vec<String>,
@@ -633,6 +698,12 @@ enum Cmd {
         /// Print the machine-readable ledger (schema `rust-anything/obligations@1`).
         #[arg(long)]
         json: bool,
+        /// With `--json`: `complete` (the default here) prints everything; `summary` prints the
+        /// summary view and keeps the complete result for `rust-anything result`; `auto` does
+        /// what the MCP tools do, the complete result when its JSON fits the delivery budget
+        /// (32,768 bytes; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it) and the summary otherwise.
+        #[arg(long, value_enum, requires = "json", conflicts_with = "write")]
+        detail: Option<rust_anything::delivery::Detail>,
         /// Link each obligation to the recorded cases that exercise it, and list the ones with
         /// no case, each with a candidate input. With `--json` it prints the evidence (schema
         /// `rust-anything/evidence@1`); with `--write` it also writes
@@ -649,6 +720,29 @@ enum Cmd {
         /// others are listed in the notes with the reason; an explicit binding still holds.
         #[arg(long)]
         evidence: bool,
+    },
+    /// Read a part of a result that was too large to give whole: `analyze`, `obligations` and
+    /// `obligations --check` with `--detail summary` or `auto` keep the complete result (7 days,
+    /// in the user cache) and print its id as `delivery.result_id`. Prints JSON.
+    /// `rust-anything result <id> --pointer /obligations --match family=flag`
+    Result {
+        /// The 64 hexadecimal digits of `delivery.result_id`.
+        id: String,
+        /// JSON pointer (RFC 6901) into the result, such as `/units/12`; the whole result when
+        /// omitted. Every item of a summary list carries its own as `at`.
+        #[arg(long, default_value = "")]
+        pointer: String,
+        /// Keep the items of the selected list whose field has this value: `field=value`, the
+        /// value read as JSON when it is a number, a boolean, null or a quoted string. Repeatable.
+        #[arg(long = "match", value_name = "FIELD=VALUE", value_parser = parse_match)]
+        matches: Vec<(String, serde_json::Value)>,
+        /// The first item of the list to give (after `--match`): the previous answer's
+        /// `next_offset`.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// At most this many items, fewer when the delivery budget is reached first.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        limit: Option<u64>,
     },
     /// Check the language runtimes, the agent setup and the MCP server, with the command that
     /// fixes each problem. Exits 1 when something required is missing.
@@ -1373,6 +1467,7 @@ fn run() -> Result<ExitCode> {
             out,
             lang,
             whole_app,
+            detail,
         } => {
             // Said here, not under "analyzing X", so the path is named once (#267).
             if !root
@@ -1396,7 +1491,13 @@ fn run() -> Result<ExitCode> {
                 report.whole_app = if nothing_to_port { None } else { Some(planned) };
             }
             let mut text = if json {
-                serde_json::to_string_pretty(&report)? + "\n"
+                let delivered = rust_anything::delivery::deliver(
+                    "analyze",
+                    serde_json::to_value(&report)?,
+                    detail.unwrap_or(rust_anything::delivery::Detail::Complete),
+                    &rust_anything::delivery::Budget::from_env(),
+                );
+                serde_json::to_string_pretty(&delivered)? + "\n"
             } else {
                 let title = root
                     .canonical()
@@ -1480,6 +1581,8 @@ fn run() -> Result<ExitCode> {
             no_pin_clock,
             sandbox,
             allow_dropped,
+            explore_states,
+            explore_depth,
         } => {
             anyhow::ensure!(
                 profile != Profile::Host || device.is_none(),
@@ -1588,9 +1691,14 @@ fn run() -> Result<ExitCode> {
                     sandbox,
                 };
                 match profile {
-                    Profile::Host => {
-                        harness::record_allowing_dropped(&opts, allow_dropped.unwrap_or(0))
-                    }
+                    Profile::Host => harness::record_exploring(
+                        &opts,
+                        allow_dropped.unwrap_or(0),
+                        rust_anything::explore::Bounds {
+                            states: explore_states,
+                            depth: explore_depth,
+                        },
+                    ),
                     Profile::Android => harness::record_android(&opts, device.as_deref()),
                 }
             })();
@@ -1608,6 +1716,15 @@ fn run() -> Result<ExitCode> {
             );
             for (name, n) in &outcome.per_function {
                 say!("  {name}: {n}");
+            }
+            for explored in &outcome.explored {
+                say!(
+                    "Explored the states of {}",
+                    rust_anything::explore::summary_line(explored)
+                );
+            }
+            if let Some(why) = &outcome.explore_skipped {
+                say!("Not explored: {why}");
             }
             if let Some(warning) = outcome.mostly_threw() {
                 say!("Warning: {warning}.");
@@ -1797,7 +1914,10 @@ fn run() -> Result<ExitCode> {
                 Ok(m) => rust_anything::recording::verify(
                     &crate_dir,
                     &m,
-                    rust_anything::recording::VerifyOptions::default(),
+                    rust_anything::recording::VerifyOptions {
+                        runtime: true,
+                        ..Default::default()
+                    },
                 ),
                 // A manifest that cannot be read leaves nothing to check the recording against:
                 // that is a failure, not a pass.
@@ -1915,6 +2035,8 @@ fn run() -> Result<ExitCode> {
             resolve_from,
             sandbox,
             generator,
+            explore_states,
+            explore_depth,
             json,
             node_args,
         } => {
@@ -1942,6 +2064,10 @@ fn run() -> Result<ExitCode> {
                 node_args: &node_args,
                 sandbox,
                 generator: generator.as_deref(),
+                explore: rust_anything::explore::Bounds {
+                    states: explore_states,
+                    depth: explore_depth,
+                },
             })?;
             if json {
                 say!("{}", serde_json::to_string_pretty(&f)?);
@@ -1956,6 +2082,12 @@ fn run() -> Result<ExitCode> {
                     );
                 } else {
                     say!("{}/{} fresh cases match ({rounds})", f.passed, f.cases);
+                    if f.explored > 0 {
+                        say!(
+                            "{} of them explore each class's states with values from the seed",
+                            f.explored
+                        );
+                    }
                 }
                 if !f.missing.is_empty() {
                     say!("Missing exports: {}", f.missing.join(", "));
@@ -1974,6 +2106,44 @@ fn run() -> Result<ExitCode> {
             }
             if f.failed > 0 {
                 return Ok(ExitCode::FAILURE);
+            }
+        }
+        Cmd::Explore {
+            crate_dir,
+            class,
+            states,
+            depth,
+            dot,
+            json,
+            resolve_from,
+            sandbox,
+            node_args,
+        } => {
+            let graphs = rust_anything::explore::explore_crate(&rust_anything::explore::Options {
+                crate_dir: &crate_dir,
+                class: class.as_deref(),
+                bounds: rust_anything::explore::Bounds { states, depth },
+                resolve_from: resolve_from.as_deref(),
+                node_args: &node_args,
+                sandbox,
+                dot: dot.as_deref(),
+            })?;
+            if json {
+                say!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema": rust_anything::state::schema("explore"),
+                        "classes": graphs,
+                        "summaries": graphs.iter().map(rust_anything::explore::Graph::summary).collect::<Vec<_>>(),
+                    }))?
+                );
+            } else {
+                for graph in &graphs {
+                    say!("{}", graph.report().trim_end());
+                }
+                if let Some(path) = &dot {
+                    say!("Wrote the state graph to {}", path.display());
+                }
             }
         }
         Cmd::Bench {
@@ -2527,6 +2697,7 @@ fn run() -> Result<ExitCode> {
             check: true,
             json,
             lang,
+            detail,
             ..
         } => {
             if let Some(lang) = lang {
@@ -2548,7 +2719,13 @@ fn run() -> Result<ExitCode> {
             }
             let standing = rust_anything::obligations::standing::check(&repo)?;
             if json {
-                say!("{}", serde_json::to_string_pretty(&standing)?);
+                let delivered = rust_anything::delivery::deliver(
+                    "obligations_check",
+                    serde_json::to_value(&standing)?,
+                    detail.unwrap_or(rust_anything::delivery::Detail::Complete),
+                    &rust_anything::delivery::Budget::from_env(),
+                );
+                say!("{}", serde_json::to_string_pretty(&delivered)?);
             } else {
                 say_raw!(
                     "{}",
@@ -2567,7 +2744,16 @@ fn run() -> Result<ExitCode> {
             json,
             evidence,
             check: false,
+            detail,
         } => {
+            let deliver = |value: serde_json::Value| {
+                rust_anything::delivery::deliver(
+                    "obligations",
+                    value,
+                    detail.unwrap_or(rust_anything::delivery::Detail::Complete),
+                    &rust_anything::delivery::Budget::from_env(),
+                )
+            };
             let ledger = rust_anything::obligations::ledger(&repo, lang)?;
             if evidence {
                 let found = rust_anything::obligations::evidence::evidence(&repo, &ledger)?;
@@ -2577,7 +2763,8 @@ fn run() -> Result<ExitCode> {
                     let path = rust_anything::obligations::evidence::write_evidence(&repo, &found)?;
                     say!("Wrote {}", path.display());
                 } else if json {
-                    say!("{}", serde_json::to_string_pretty(&found)?);
+                    let delivered = deliver(serde_json::to_value(&found)?);
+                    say!("{}", serde_json::to_string_pretty(&delivered)?);
                 } else {
                     say_raw!(
                         "{}",
@@ -2587,13 +2774,34 @@ fn run() -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             if json {
-                say!("{}", serde_json::to_string_pretty(&ledger)?);
+                let delivered = deliver(serde_json::to_value(&ledger)?);
+                say!("{}", serde_json::to_string_pretty(&delivered)?);
             } else if write {
                 let path = rust_anything::obligations::write(&repo, &ledger)?;
                 say!("Wrote {}", path.display());
             } else {
                 say_raw!("{}", rust_anything::obligations::text(&ledger));
             }
+        }
+        Cmd::Result {
+            id,
+            pointer,
+            matches,
+            offset,
+            limit,
+        } => {
+            let select = rust_anything::delivery::Select {
+                id,
+                pointer,
+                matches,
+                offset,
+                limit: limit.map(usize::try_from).transpose()?,
+            };
+            let part = rust_anything::delivery::select(
+                &select,
+                &rust_anything::delivery::Budget::from_env(),
+            )?;
+            say!("{}", serde_json::to_string_pretty(&part)?);
         }
         Cmd::Doctor { json } => {
             let report = rust_anything::doctor::run();
@@ -3188,6 +3396,10 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
 
 /// A path argument made absolute: the tools run compilers and cargo from scratch folders, where
 /// a relative crate path points nowhere.
+fn parse_match(arg: &str) -> Result<(String, serde_json::Value), String> {
+    rust_anything::delivery::parse_match(arg).map_err(|e| e.to_string())
+}
+
 fn absolute(arg: &str) -> Result<PathBuf, String> {
     std::path::absolute(arg).map_err(|e| e.to_string())
 }
@@ -3263,6 +3475,7 @@ mod tests {
             kept: 0,
             recording: Path::new("cases.jsonl").to_path_buf(),
             dropped: 0,
+            explored: 0,
         }
         };
         let lines = fuzz_mismatch_lines(&outcome(20, 49));
@@ -3506,7 +3719,12 @@ mod tests {
                 "check,fmt",
             ],
         ] {
-            let cli = super::Cli::try_parse_from(argv).unwrap();
+            let cli = std::thread::Builder::new()
+                .stack_size(super::STACK_SIZE)
+                .spawn(move || super::Cli::try_parse_from(argv).unwrap())
+                .unwrap()
+                .join()
+                .unwrap();
             let super::Cmd::App { command } = cli.command else {
                 panic!("expected app");
             };

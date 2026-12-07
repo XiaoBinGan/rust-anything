@@ -100,7 +100,25 @@ pub(crate) fn is_copy(ty: &str) -> bool {
     )
 }
 
-const RESULTS: &[&str] = &["f64", "i64", "bool", "String"];
+const RESULTS: &[&str] = &["f64", "i64", "bool", "String", "Vec<u16>"];
+
+/// A result of JS string code units (lone surrogates kept): napi hands them back as they are;
+/// wasm and Python batches have no such string, so they refuse it.
+const UNITS: &str = "Vec<u16>";
+
+/// Why a batch over this result cannot be generated for `kind`, if it cannot.
+pub(crate) fn result_refused(ret: &str, kind: &str) -> Option<String> {
+    (ret == UNITS).then(|| {
+        format!("batch results of `Vec<u16>` (strings with lone surrogates) need a napi crate; this one is {kind}")
+    })
+}
+
+/// Whether a parameter crosses as JSON text through `index.cjs`'s codec, as it does in a plain
+/// call: napi's own conversion of a `serde_json::Value` turns a Date into `{}` and drops
+/// bigints, `undefined`, NaN and the other markers.
+fn as_json(ty: &str) -> bool {
+    crate::codegen::wire(ty) == crate::codegen::Wire::Json
+}
 
 /// `names` joined with commas, or `none`.
 fn listed<'a>(names: impl Iterator<Item = &'a str>) -> String {
@@ -167,7 +185,7 @@ pub(crate) fn spec_with<'a>(
     }
     if !RESULTS.contains(&f.ret.trim()) && !value(f.ret.trim()) {
         return Err(format!(
-            "batch results must be numbers, booleans or strings; `{}` returns `{}`",
+            "batch results must be numbers, booleans or strings (`String` or `Vec<u16>`); `{}` returns `{}`",
             b.function, f.ret
         ));
     }
@@ -275,6 +293,10 @@ fn napi_out(ret: &str) -> (&'static str, &'static str) {
             "napi::bindgen_prelude::Uint8Array",
             "napi::bindgen_prelude::Uint8Array::new(out.into_iter().map(u8::from).collect())",
         ),
+        UNITS => (
+            "Vec<napi::bindgen_prelude::Utf16String>",
+            "out.into_iter().map(napi::bindgen_prelude::Utf16String::from).collect()",
+        ),
         _ => ("Vec<String>", "out"),
     }
 }
@@ -354,24 +376,61 @@ pub fn js_rs(m: &Manifest, api: &PortApi) -> Result<String, String> {
     } else {
         Vec::new()
     };
-    let strings_out = fast.iter().any(|b| b.strings_out);
-    if strings_out {
+    if fast.iter().any(|b| b.strings_out) {
         out.push_str(JOINED_OUT_RS);
+    }
+    if fast.iter().any(|b| b.units_out) {
+        out.push_str(JOINED_UNITS_RS);
     }
     if fast.iter().any(|b| b.items == Items::Strings) {
         out.push_str(JOINED_IN_RS);
     }
     for b in &m.batches {
         let s = spec(b, api)?;
+        let ret = s.f.ret.trim();
+        if m.kind == Kind::Wasm
+            && let Some(why) = result_refused(ret, "wasm")
+        {
+            return Err(why);
+        }
         if !s.custom {
             out.push_str(&default_index(&s, parallel));
         }
         let fixed = fixed(&s);
-        let params: Vec<String> = fixed.iter().map(|(n, t)| format!("{n}: {t}")).collect();
+        let params: Vec<String> = fixed
+            .iter()
+            .map(|(n, t)| {
+                if as_json(t) {
+                    format!("{n}: String")
+                } else {
+                    format!("{n}: {t}")
+                }
+            })
+            .collect();
         let names: Vec<&str> = fixed.iter().map(|(n, _)| n.as_str()).collect();
-        let ret = s.f.ret.trim();
         let (out_ty, out_expr) = napi_out(ret);
         let wasm = m.kind == Kind::Wasm;
+        // Structured parameters arrive as JSON text and are read as a plain call reads them: a
+        // typed one with `from_plain_json`, which reads `undefined` as `null` and unwraps the
+        // `$object` escapes, unless the port takes `serde_json::Value` (`codegen::body`).
+        let decode: String = fixed
+            .iter()
+            .filter(|(_, t)| as_json(t))
+            .map(|(n, t)| {
+                let helper = if crate::codegen::uses_json_value(api, t) {
+                    "from_json"
+                } else {
+                    "from_plain_json"
+                };
+                if wasm {
+                    format!(
+                        "let {n}: {t} = crate::js::{helper}(&{n}).map_err(|e| JsError::new(&e))?;\n        "
+                    )
+                } else {
+                    format!("let {n}: {t} = crate::js::{helper}(&{n})?;\n            ")
+                }
+            })
+            .collect();
         let (attr, ctor_attr, err, res) = if wasm {
             (
                 "wasm_bindgen",
@@ -385,12 +444,17 @@ pub fn js_rs(m: &Manifest, api: &PortApi) -> Result<String, String> {
         let call = |body: &str| -> String {
             if wasm {
                 format!(
-                    "let out = self.inner.run({}){err}?;\n        {body}",
+                    "{decode}let out = self.inner.run({}){err}?;\n        {body}",
+                    names.join(", ")
+                )
+            } else if decode.is_empty() {
+                format!(
+                    "let out = run(|| self.inner.run({}))?;\n        {body}",
                     names.join(", ")
                 )
             } else {
                 format!(
-                    "let out = run(|| self.inner.run({}))?;\n        {body}",
+                    "let out = run(|| {{\n            {decode}self.inner.run({})\n        }})?;\n        {body}",
                     names.join(", ")
                 )
             }
@@ -414,8 +478,7 @@ pub fn js_rs(m: &Manifest, api: &PortApi) -> Result<String, String> {
         };
         let _ = write!(
             out,
-            "\n/// `{js}` over many `{param}` values kept in Rust: `run` maps them all in one call{cores};\n\
-             /// `rank` returns the indexes of results >= `min`, best first.\n\
+            "\n/// `{js}` over many `{param}` values kept in Rust: `run` maps them all in one call{cores}{rank_doc}.\n\
              #[{attr}(js_name = \"{class}\")]\npub struct {class} {{\n    inner: {index},\n}}\n\n\
              {impl_attr}\nimpl {class} {{\n    {ctor_attr}\n    pub fn new(items: Vec<{item}>) -> Self {{\n        Self {{ inner: {index}::new(items) }}\n    }}\n{from_joined}\n    \
              /// The result for every item, in order.\n    #[{attr}]\n    pub fn run(&self, {params}) -> {res_run} {{\n        {run_body}\n    }}\n{run_joined}",
@@ -427,6 +490,11 @@ pub fn js_rs(m: &Manifest, api: &PortApi) -> Result<String, String> {
             js = s.f.js_name,
             param = b.param,
             cores = if parallel { ", on all cores" } else { "" },
+            rank_doc = if ranked(ret) {
+                ";\n/// `rank` returns the indexes of results >= `min`, best first"
+            } else {
+                ""
+            },
             class = s.class,
             index = s.index,
             item = s.item_ty,
@@ -459,6 +527,14 @@ pub fn js_rs(m: &Manifest, api: &PortApi) -> Result<String, String> {
                      pub fn run_joined(&self, {}) -> napi::Result<JoinedStrings> {{\n        {}\n    }}\n",
                     params.join(", "),
                     call("Ok(joined(out))")
+                )
+            } else if parallel && ret == UNITS {
+                format!(
+                    "\n    /// `run` with the results joined into one string of code units and their end offsets.\n    \
+                     #[napi(js_name = \"runJoined\")]\n    \
+                     pub fn run_joined(&self, {}) -> napi::Result<JoinedUnits> {{\n        {}\n    }}\n",
+                    params.join(", "),
+                    call("Ok(joined_units(out))")
                 )
             } else {
                 String::new()
@@ -507,6 +583,8 @@ pub(crate) struct FastBatch {
     class: String,
     items: Items,
     strings_out: bool,
+    /// Results of code units (`Vec<u16>`), joined the same way.
+    units_out: bool,
 }
 
 /// The napi batches whose items or results cross in bulk. One JS value per item costs more than
@@ -527,8 +605,30 @@ pub(crate) fn fast_batches(m: &Manifest, api: &PortApi) -> Vec<FastBatch> {
                 _ => Items::Other,
             },
             strings_out: s.f.ret.trim() == "String",
+            units_out: s.f.ret.trim() == UNITS,
         })
-        .filter(|b| b.items != Items::Other || b.strings_out)
+        .filter(|b| b.items != Items::Other || b.strings_out || b.units_out)
+        .collect()
+}
+
+/// Batch classes whose `run` and `rank` take structured parameters, with their positions: JS
+/// encodes those as a plain call does, and the class reads them back.
+fn json_params(m: &Manifest, api: &PortApi) -> Vec<(String, Vec<usize>)> {
+    if !matches!(m.kind, Kind::Napi | Kind::Wasm) {
+        return Vec::new();
+    }
+    m.batches
+        .iter()
+        .filter_map(|b| spec(b, api).ok())
+        .filter_map(|s| {
+            let positions: Vec<usize> = fixed(&s)
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, t))| as_json(t))
+                .map(|(i, _)| i)
+                .collect();
+            (!positions.is_empty()).then(|| (s.class.clone(), positions))
+        })
         .collect()
 }
 
@@ -552,6 +652,29 @@ fn joined(out: Vec<String>) -> JoinedStrings {
     }
     JoinedStrings {
         text,
+        ends: napi::bindgen_prelude::Uint32Array::new(ends),
+    }
+}
+
+"#;
+
+const JOINED_UNITS_RS: &str = r#"
+/// Code-unit strings joined into one JS string (lone surrogates kept), with the end offset of each.
+#[napi(object)]
+pub struct JoinedUnits {
+    pub text: napi::bindgen_prelude::Utf16String,
+    pub ends: napi::bindgen_prelude::Uint32Array,
+}
+
+fn joined_units(out: Vec<Vec<u16>>) -> JoinedUnits {
+    let mut text = Vec::with_capacity(out.iter().map(Vec::len).sum());
+    let mut ends = Vec::with_capacity(out.len());
+    for s in &out {
+        text.extend_from_slice(s);
+        ends.push(u32::try_from(text.len()).unwrap_or(u32::MAX));
+    }
+    JoinedUnits {
+        text: napi::bindgen_prelude::Utf16String::from(text),
         ends: napi::bindgen_prelude::Uint32Array::new(ends),
     }
 }
@@ -588,8 +711,99 @@ fn split_joined(text: &str, ends: &[u32]) -> Vec<String> {
 }
 "#;
 
-/// The `index.cjs` part that sends and receives the values of [`fast_batches`] in bulk.
+/// The `index.cjs` part that sends and receives the values of [`fast_batches`] in bulk, and
+/// encodes the structured parameters of every batch's `run` and `rank`.
 pub fn index_cjs(m: &Manifest, api: &PortApi) -> String {
+    let mut out = String::new();
+    let json = json_params(m, api);
+    if !json.is_empty() {
+        out.push_str(ENCODE_PARAMS_CJS);
+        for (class, positions) in &json {
+            let list: Vec<String> = positions.iter().map(usize::to_string).collect();
+            let _ = writeln!(out, "encodeParams('{class}', [{}])", list.join(", "));
+        }
+    }
+    out.push_str(&fast_cjs(m, api));
+    // After `splitResults`, which replaces `run`, so a refusal names the method that was called.
+    let strings = string_params(m, api);
+    if !strings.is_empty() {
+        out.push_str(CHECK_STRINGS_CJS);
+        for (class, positions) in &strings {
+            let list: Vec<String> = positions.iter().map(usize::to_string).collect();
+            let _ = writeln!(out, "checkStrings('{class}', [{}])", list.join(", "));
+        }
+    }
+    out
+}
+
+/// For each batch class, the positions of the `run` and `rank` parameters a Rust `String` holds
+/// (`String`, `&str`, `Option<String>`, `Vec<String>`): napi and wasm-bindgen put U+FFFD in place
+/// of a lone surrogate there without a word, where a plain call refuses it
+/// (`codegen::string_params`).
+fn string_params(m: &Manifest, api: &PortApi) -> Vec<(String, Vec<usize>)> {
+    if !matches!(m.kind, Kind::Napi | Kind::Wasm) {
+        return Vec::new();
+    }
+    m.batches
+        .iter()
+        .filter_map(|b| spec(b, api).ok())
+        .filter_map(|s| {
+            let positions: Vec<usize> = fixed(&s)
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, t))| {
+                    let t: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+                    matches!(t.as_str(), "String" | "Option<String>" | "Vec<String>")
+                })
+                .map(|(i, _)| i)
+                .collect();
+            (!positions.is_empty()).then(|| (s.class.clone(), positions))
+        })
+        .collect()
+}
+
+const CHECK_STRINGS_CJS: &str = r#"
+// A batch's string parameters refuse a lone surrogate, as a plain call's do.
+const checkStrings = (name, positions) => {
+  const lone = v => typeof v === 'string' ? !v.isWellFormed() : Array.isArray(v) && v.some(lone)
+  const proto = native[name].prototype
+  for (const method of ['run', 'runJoined', 'rank']) {
+    const f = proto[method]
+    if (typeof f !== 'function') continue
+    Object.defineProperty(proto, method, {
+      value: function (...a) {
+        for (const i of positions) {
+          if (lone(a[i])) throw new TypeError(`${name}.${method}: argument ${i + 1} has a lone surrogate, which a Rust String cannot hold`)
+        }
+        return f.apply(this, a)
+      },
+      writable: true,
+      configurable: true,
+    })
+  }
+}
+"#;
+
+const ENCODE_PARAMS_CJS: &str = r#"
+// A batch's structured parameters cross as JSON text, as they do in a plain call.
+const encodeParams = (name, positions) => {
+  const proto = native[name].prototype
+  for (const method of ['run', 'runJoined', 'rank']) {
+    const f = proto[method]
+    if (typeof f !== 'function') continue
+    Object.defineProperty(proto, method, {
+      value: function (...a) {
+        for (const i of positions) a[i] = encode(a[i])
+        return f.apply(this, a)
+      },
+      writable: true,
+      configurable: true,
+    })
+  }
+}
+"#;
+
+fn fast_cjs(m: &Manifest, api: &PortApi) -> String {
     let batches = fast_batches(m, api);
     if batches.is_empty() {
         return String::new();
@@ -608,7 +822,7 @@ pub fn index_cjs(m: &Manifest, api: &PortApi) -> String {
          for (const name of [{}]) splitResults(name)\n",
         list(&|b| b.items == Items::Strings),
         list(&|b| b.items == Items::Numbers),
-        list(&|b| b.strings_out)
+        list(&|b| b.strings_out || b.units_out)
     )
 }
 
@@ -624,6 +838,7 @@ const joinItems = name => {
     let at = 0
     for (let i = 0; i < items.length; i++) {
       if (typeof items[i] !== 'string') throw new TypeError(`${name}: items must be an array of strings`)
+      if (!items[i].isWellFormed()) throw new TypeError(`${name}: item ${i} has a lone surrogate, which a Rust String cannot hold`)
       ends[i] = at += items[i].length
     }
     return Native.fromJoined(items.join(''), ends)
@@ -667,13 +882,16 @@ pub fn py_rs(m: &Manifest, api: &PortApi) -> Result<(String, Vec<String>), Strin
     let mut classes = Vec::new();
     for b in &m.batches {
         let s = spec(b, api)?;
+        let ret = s.f.ret.trim();
+        if let Some(why) = result_refused(ret, "a Python extension") {
+            return Err(why);
+        }
         if !s.custom {
             out.push_str(&default_index(&s, true));
         }
         let fixed = fixed(&s);
         let params: Vec<String> = fixed.iter().map(|(n, t)| format!("{n}: {t}")).collect();
         let names: Vec<&str> = fixed.iter().map(|(n, _)| n.as_str()).collect();
-        let ret = s.f.ret.trim();
         let sep = if params.is_empty() { "" } else { ", " };
         let _ = write!(
             out,
@@ -784,6 +1002,137 @@ mod tests {
             ignore_key_order: false,
             messages: false,
             end_state: None,
+        }
+    }
+
+    #[test]
+    fn code_unit_results_are_napi_only_and_structured_params_cross_as_json() {
+        let api = crate::codegen::parse_port(
+            "pub fn cut(s: String, opts: serde_json::Value) -> Result<Vec<u16>, String> {\n    Ok(Vec::new())\n}\n",
+        );
+        let mut m = manifest(vec![Batch::parse("cut:s").unwrap()]);
+        let js = js_rs(&m, &api).unwrap();
+        assert!(
+            js.contains("pub fn run_joined(&self, opts: String) -> napi::Result<JoinedUnits>"),
+            "{js}"
+        );
+        assert!(
+            js.contains("let opts: serde_json::Value = crate::js::from_json(&opts)?;"),
+            "{js}"
+        );
+        // Each helper only where a batch uses it: no string results here.
+        assert!(js.contains("fn joined_units("), "{js}");
+        assert!(!js.contains("fn joined("), "{js}");
+        // No `rank` for code units, and the doc does not promise one.
+        assert!(
+            !js.contains("pub fn rank(") && !js.contains("`rank`"),
+            "{js}"
+        );
+        let cjs = index_cjs(&m, &api);
+        assert!(cjs.contains("encodeParams('CutBatch', [0])"), "{cjs}");
+        assert!(
+            cjs.contains("for (const name of ['CutBatch']) splitResults(name)"),
+            "{cjs}"
+        );
+        assert!(cjs.contains("isWellFormed()"), "{cjs}");
+        m.kind = Kind::Wasm;
+        let err = js_rs(&m, &api).unwrap_err();
+        assert!(err.contains("need a napi crate; this one is wasm"), "{err}");
+        m.kind = Kind::Pyo3;
+        let err = py_rs(&m, &api).unwrap_err();
+        assert!(err.contains("need a napi crate"), "{err}");
+    }
+
+    /// Review of the Maskito port: a batch's `String` parameters other than the items went through
+    /// napi's conversion, which puts U+FFFD in place of a lone surrogate, while a plain call refuses
+    /// one with a `TypeError`.
+    #[test]
+    fn string_parameters_of_a_batch_refuse_a_lone_surrogate() {
+        let api = crate::codegen::parse_port(
+            "pub fn cut(s: String, sep: String, n: f64, more: Vec<String>) -> String {\n    s\n}\n",
+        );
+        let m = manifest(vec![Batch::parse("cut:s").unwrap()]);
+        let cjs = index_cjs(&m, &api);
+        assert!(cjs.contains("checkStrings('CutBatch', [0, 2])"), "{cjs}");
+        // The generated runtime, run over a stand-in for the native class.
+        let script = format!(
+            "const native = {{ CutBatch: class {{ constructor (items) {{ this.items = items }} \
+             run (sep, n, more) {{ return this.items.map(s => s + sep + more.join('')) }} \
+             runJoined (sep, n, more) {{ const t = this.items.map(s => s + sep + more.join('')); \
+             return {{ text: t.join(''), ends: t.map((_, i) => t.slice(0, i + 1).join('').length) }} }} \
+             static fromJoined (text, ends) {{ return new native.CutBatch([text]) }} }} }}\n\
+             const module = {{ exports: {{}} }}\n{cjs}\n\
+             const b = new native.CutBatch(['a'])\n\
+             const said = f => {{ try {{ return JSON.stringify(f()) }} catch (e) {{ return `${{e.constructor.name}}: ${{e.message}}` }} }}\n\
+             console.log(said(() => b.run('\\ud83d', 1, [])))\n\
+             console.log(said(() => b.run('-', 1, ['x', '\\udc00'])))\n\
+             console.log(said(() => b.run('\\ud83d\\ude00', 1, ['x'])))\n"
+        );
+        let Ok(out) = std::process::Command::new("node")
+            .args(["-e", &script])
+            .output()
+        else {
+            return;
+        };
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines: Vec<&str> = said.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "TypeError: CutBatch.run: argument 1 has a lone surrogate, which a Rust String cannot hold",
+                "TypeError: CutBatch.run: argument 3 has a lone surrogate, which a Rust String cannot hold",
+                "[\"a\u{1F600}x\"]",
+            ],
+            "{said}"
+        );
+    }
+
+    /// Review of the Maskito port: a batch read every structured parameter with `from_json`,
+    /// where a plain call reads a typed one with `from_plain_json`: `undefined` for an
+    /// `Option<Opts>` whose fields are all optional became `Some(Opts { .. })` in a batch and
+    /// `None` in a plain call, and an `$object` escape failed to read in a batch only.
+    #[test]
+    fn a_batch_reads_structured_parameters_as_a_plain_call_does() {
+        // A port that never names `serde_json::Value` reads typed parameters with
+        // `from_plain_json`; one that does reads every structured parameter with `from_json`.
+        for (port, helper) in [
+            (
+                "pub struct Opts {\n    pub sep: Option<String>,\n}\n\
+                 /// Port of `cut`\n\
+                 pub fn cut(s: String, opts: Option<Opts>) -> String {\n    s\n}\n",
+                "from_plain_json",
+            ),
+            (
+                "/// Port of `cut`\n\
+                 pub fn cut(s: String, opts: serde_json::Value) -> String {\n    s\n}\n",
+                "from_json",
+            ),
+        ] {
+            let api = crate::codegen::parse_port(port);
+            let mut m = manifest(vec![Batch::parse("cut:s").unwrap()]);
+            for kind in [Kind::Napi, Kind::Wasm] {
+                m.kind = kind;
+                let js = js_rs(&m, &api).unwrap();
+                let plain = crate::codegen::body(
+                    &api,
+                    &api.functions[0],
+                    "crate::port::cut",
+                    kind,
+                    false,
+                    false,
+                );
+                let call = format!("crate::js::{helper}(&opts)");
+                assert!(plain.contains(&call), "{kind:?} plain call: {plain}");
+                assert!(
+                    js.contains(&call),
+                    "{kind:?} batch reads opts otherwise: {js}"
+                );
+            }
         }
     }
 

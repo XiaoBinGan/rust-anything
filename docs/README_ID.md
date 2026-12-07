@@ -164,7 +164,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | Bahasa | Status | Diperiksa pada |
 | --- | --- | --- |
-| TypeScript/JavaScript | Terverifikasi | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Terverifikasi | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Terverifikasi | `colorsys` milik CPython (2,400/2,400 kasus) |
 | Go | Terverifikasi | `path` milik Go (2,642/2,642) |
 | Ruby | Terverifikasi | `shellwords` dari Ruby 3.3 (1,617/1,617) |
@@ -187,6 +187,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | Bagian mana yang panas di bawah beban kerja nyata, dan apa yang perlu di-port atau digabung |
 | `rust-anything bridge <repo> <unit>` | Crate Rust dengan binding untuk satu unit, stub di `src/port.rs` |
 | `rust-anything record <crate>` | Merekam apa yang dikembalikan, dilempar, dan dicetak versi asli (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | Setiap state yang dicapai sebuah class, masing-masing lewat urutan panggilan terpendeknya (`--dot` menggambar grafnya) |
 | `rust-anything diff <crate>` | Memutar ulang setiap kasus rekaman terhadap modul Rust |
 | `rust-anything bench <crate>` | Mengukur waktu versi asli dan Rust pada kasus rekaman, termasuk jembatannya |
 | `rust-anything fuzz <crate>` | Input baru melalui kedua sisi: apa yang tidak tercakup rekaman |
@@ -196,6 +197,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` dan kartu untuk pull request |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Mem-port seluruh CLI atau server |
 | `rust-anything obligations <repo>` | Apa yang ditawarkan versi asli, dan dengan `--check` apa yang masih memblokir `app lift` |
+| `rust-anything result <id>` | Membaca sebagian hasil yang terlalu besar untuk diberikan utuh (`--detail summary` atau `auto` menyimpannya), lewat JSON pointer, `--match` dan halaman |
 | `rust-anything rules <repo> --add "<rule>"` | Perilaku yang Anda koreksi, dipertahankan oleh setiap port berikutnya |
 | `rust-anything map <repo>` | Setiap unit, crate-nya, kasusnya, dan diff terakhirnya |
 | `rust-anything log <repo>` | Setiap pengaktifan atau penonaktifan, serta setiap hasil wire, lift, dan gate, dari `rust/audit.jsonl` |

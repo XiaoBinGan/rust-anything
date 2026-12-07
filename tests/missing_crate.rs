@@ -171,6 +171,15 @@ fn app_wire_and_lift_name_a_folder_with_no_front_door_once() {
     let dir = missing("no-front-door");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    // Recorded, so the front door is the step that comes next: with nothing recorded `app lift`
+    // names `app record` first (`a_lift_with_nothing_to_lift_names_the_step_that_comes_first`).
+    let cases = rust_anything::app::cases_dir(&dir);
+    std::fs::create_dir_all(&cases).unwrap();
+    std::fs::write(
+        cases.join(rust_anything::app::CONFIG_FILE),
+        serde_json::to_vec(&rust_anything::app::Config::new("tool")).unwrap(),
+    )
+    .unwrap();
     let path = dir.display().to_string();
     // The commands canonicalize the folder (macOS's temp folder sits behind a symlink).
     let real = rust_anything::walk::Canonical::canonical(dir.as_path()).unwrap();

@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | भाषा | स्थिति | किस पर जाँचा गया |
 | --- | --- | --- |
-| TypeScript/JavaScript | सत्यापित | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | सत्यापित | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | सत्यापित | CPython का `colorsys` (2,400/2,400 केस) |
 | Go | सत्यापित | Go का `path` (2,642/2,642) |
 | Ruby | सत्यापित | Ruby 3.3 का `shellwords` (1,617/1,617) |
@@ -185,6 +185,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | असली वर्कलोड में कौन सा हिस्सा सबसे ज़्यादा समय लेता है, और क्या पोर्ट या बैच करना है |
 | `rust-anything bridge <repo> <unit>` | एक यूनिट के लिए बाइंडिंग वाला Rust crate, स्टब `src/port.rs` में |
 | `rust-anything record <crate>` | मूल कोड जो लौटाता है, फेंकता है और प्रिंट करता है उसे रिकॉर्ड करता है (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | क्लास जिस भी स्थिति तक पहुँचती है, हर एक अपने सबसे छोटे कॉल क्रम से (`--dot` ग्राफ़ बनाता है) |
 | `rust-anything diff <crate>` | रिकॉर्ड किया गया हर केस Rust मॉड्यूल के सामने फिर से चलाता है |
 | `rust-anything bench <crate>` | रिकॉर्ड किए गए केस पर मूल कोड और Rust का समय मापता है, ब्रिज समेत |
 | `rust-anything fuzz <crate>` | दोनों तरफ़ नए इनपुट: जो रिकॉर्डिंग में नहीं आया |
@@ -194,6 +195,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` और pull request के लिए एक कार्ड |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | पूरी CLI या सर्वर पोर्ट करता है |
 | `rust-anything obligations <repo>` | मूल कोड क्या-क्या देता है, और `--check` के साथ `app lift` को अब भी क्या रोक रहा है |
+| `rust-anything result <id>` | इतने बड़े नतीजे का हिस्सा पढ़ता है जो पूरा नहीं दिया जा सकता (`--detail summary` या `auto` उसे रखता है), JSON pointer, `--match` और पेजों से |
 | `rust-anything rules <repo> --add "<rule>"` | आपका सुधारा हुआ व्यवहार, बाद के हर पोर्ट में रखा जाता है |
 | `rust-anything map <repo>` | हर यूनिट, उसका crate, केस और आख़िरी diff |
 | `rust-anything log <repo>` | हर चालू या बंद करना, हर wire, lift और gate नतीजा, `rust/audit.jsonl` से |

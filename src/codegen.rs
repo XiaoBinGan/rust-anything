@@ -819,7 +819,7 @@ pub(crate) fn uses_json_value(api: &PortApi, ty: &str) -> bool {
 }
 
 /// The body of a binding: decode structured arguments, call, encode the result.
-fn body(
+pub(crate) fn body(
     api: &PortApi,
     f: &PortFn,
     target: &str,
@@ -1422,6 +1422,13 @@ pub fn index_cjs(m: &Manifest, api: &PortApi) -> String {
         })
         .collect();
     if functions.is_empty() && classes.is_empty() && effects.is_empty() {
+        // The binary wire sends a BigInt, `Date`, `Map`, `Set` or bytes as the JSON text the JSON
+        // path would, through the codec's `enc`, `MARKERS` and `revive`: a crate whose exports all
+        // take native types still wires them, and a call with such a value threw
+        // `ReferenceError: enc is not defined` (review of the Maskito port).
+        if crate::codegen_tswire::uses_wire(m, api) {
+            return format!("{load}{CODEC_CJS}\nmodule.exports = native\n");
+        }
         return format!("{load}module.exports = native\n");
     }
     format!(

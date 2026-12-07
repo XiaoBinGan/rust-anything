@@ -162,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | Ngôn ngữ | Trạng thái | Kiểm tra trên |
 | --- | --- | --- |
-| TypeScript/JavaScript | Đã xác minh | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Đã xác minh | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Đã xác minh | `colorsys` của CPython (2,400/2,400 case) |
 | Go | Đã xác minh | `path` của Go (2,642/2,642) |
 | Ruby | Đã xác minh | `shellwords` từ Ruby 3.3 (1,617/1,617) |
@@ -185,6 +185,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | Phần nào nóng dưới tải thực, và nên port hoặc gộp gì |
 | `rust-anything bridge <repo> <unit>` | Crate Rust có binding cho một unit, stub trong `src/port.rs` |
 | `rust-anything record <crate>` | Ghi lại những gì bản gốc trả về, ném ra và in ra (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | Mọi trạng thái mà một class đạt tới, mỗi trạng thái bằng chuỗi lời gọi ngắn nhất (`--dot` vẽ đồ thị) |
 | `rust-anything diff <crate>` | Chạy lại mọi case đã ghi với module Rust |
 | `rust-anything bench <crate>` | Đo thời gian bản gốc và Rust trên các case đã ghi, tính cả cầu nối |
 | `rust-anything fuzz <crate>` | Input mới qua cả hai phía: những gì bản ghi chưa bao quát |
@@ -194,6 +195,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything report <crate>` | `REPORT.md` và một thẻ cho pull request |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Port cả một CLI hoặc server |
 | `rust-anything obligations <repo>` | Những gì bản gốc cung cấp, và với `--check` thì điều gì vẫn đang chặn `app lift` |
+| `rust-anything result <id>` | Đọc một phần của kết quả quá lớn để trả nguyên vẹn (`--detail summary` hoặc `auto` giữ lại), theo JSON pointer, `--match` và từng trang |
 | `rust-anything rules <repo> --add "<rule>"` | Hành vi bạn đã sửa, được giữ trong mọi bản port sau này |
 | `rust-anything map <repo>` | Mọi unit, crate của nó, các case và diff gần nhất |
 | `rust-anything log <repo>` | Mọi lần bật hoặc tắt, mọi kết quả wire, lift và gate, từ `rust/audit.jsonl` |
