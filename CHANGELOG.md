@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `diff` names a numeric mismatch as `float rounding` only when the values are within a few ULPs,
+  and never for two exact whole numbers below 2^53. Before, its relative `1e-9` threshold could
+  label an off-by-one timestamp, id or byte count as floating-point rounding (#2040).
 - `diff --redact` hides argument comments in fixed `known-failures.txt` entries in text,
   JSON and MCP output, and keeps the known-failure mark on remaining mismatches. Before,
   fixed entries could expose arguments and redacted mismatches lost their known-failure mark
