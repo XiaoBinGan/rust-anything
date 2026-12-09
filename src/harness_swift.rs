@@ -761,19 +761,34 @@ pub fn bench(crate_dir: &Path, m: &Manifest, min_ms: u64) -> Result<Vec<BenchRow
         } else {
             "bench-original.json"
         });
-        let mut cmd = Command::new(&driver.exe);
-        cmd.arg(&inputs).arg(&out).arg(min_ms.to_string());
-        let _scratch = crate::harness::scratch_cwd(&mut cmd)?;
-        let output = crate::process::output(&mut cmd, timeout)?;
-        succeeded("Swift driver (bench)", output.status, &output.stderr)?;
-        timings.push(serde_json::from_str::<serde_json::Value>(
-            &std::fs::read_to_string(&out)?,
-        )?);
+        // The driver truncates `out` before timing and writes it with `try?`, so a run that ends
+        // before the write exits 0 and leaves the file as it found it: the previous run's timings,
+        // which would be read as this one's (#2020). `harness_c::timings` removes the file for the
+        // other harnesses but ignores a failure, so the removal has to be checked here.
+        clear_timings(&out)?;
+        timings.push(crate::harness_c::timings(&out, || {
+            let mut cmd = Command::new(&driver.exe);
+            cmd.arg(&inputs).arg(&out).arg(min_ms.to_string());
+            let _scratch = crate::harness::scratch_cwd(&mut cmd)?;
+            let output = crate::process::output(&mut cmd, timeout)?;
+            succeeded("Swift driver (bench)", output.status, &output.stderr)
+        })?);
     }
-    let (Some(original), Some(rust)) = (timings[0].as_object(), timings[1].as_object()) else {
-        bail!("the Swift bench wrote something that is not a JSON object");
-    };
-    Ok(crate::harness::bench_rows(m, original, rust))
+    Ok(crate::harness::bench_rows(m, &timings[0], &timings[1]))
+}
+
+/// Removes the timings a previous run left at `out`, or stops the bench: a file that is still there
+/// after the driver exits (locked, owned by another user on a sticky folder, on a read-only mount)
+/// is a run that wrote nothing, and its numbers are not this run's.
+fn clear_timings(out: &Path) -> Result<()> {
+    match std::fs::remove_file(out) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => bail!(
+            "cannot remove the timings of an earlier run at {}: {e}",
+            out.display()
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -812,6 +827,23 @@ mod tests {
         assert_eq!(after_kill(true, 3, Some(3)), (false, 4));
         assert_eq!(after_kill(false, 4, Some(3)), (false, 4));
         assert_eq!(after_kill(false, 3, Some(3)), (true, 4));
+    }
+
+    #[test]
+    fn timings_of_an_earlier_run_are_removed_or_refused() {
+        let dir = crate::app::temp_dir("swift-stale-timings").unwrap();
+        let out = dir.join("bench-rust.json");
+        // A run that ended before writing leaves its timings behind, and they are not this run's.
+        std::fs::write(&out, r#"{"f": {"cases": 1, "ns": 5.0}}"#).unwrap();
+        clear_timings(&out).unwrap();
+        assert!(!out.exists());
+        // Nothing left to remove is not a failure.
+        clear_timings(&out).unwrap();
+        // A timings file that cannot be removed stops the bench: reading it would report the
+        // earlier run's numbers as this run's.
+        std::fs::create_dir(&out).unwrap();
+        assert!(clear_timings(&out).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
