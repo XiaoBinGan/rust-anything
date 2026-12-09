@@ -1348,6 +1348,16 @@ pub(crate) fn ensure_built(crate_dir: &Path, manifest: &Manifest) -> Result<()> 
             );
         }
         Kind::Ffi
+            if manifest.language == crate::lang::Lang::Ruby
+                && crate::harness_ruby::built_file(crate_dir, manifest).is_none() =>
+        {
+            bail!(
+                "no built library in {} (run `rust-anything build {}` first)",
+                crate_dir.join("ruby").display(),
+                crate::app::cli_path(crate_dir)
+            );
+        }
+        Kind::Ffi
             if manifest.language == crate::lang::Lang::Swift
                 && crate::harness_swift::built_file(crate_dir, manifest).is_none() =>
         {

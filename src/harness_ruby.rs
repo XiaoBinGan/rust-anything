@@ -194,20 +194,10 @@ pub fn native_file(crate_dir: &Path, m: &Manifest) -> PathBuf {
     crate_dir.join(format!("ruby/{}_native.{}", m.lib_name(), native_ext()))
 }
 
-/// The built extension, when there is one: the file [`build`] installs, or the other spelling
-/// Ruby also loads (a crate built on the other platform's convention and carried over).
+/// The built extension, when there is one: the file [`build`] installs. Only this platform's
+/// spelling counts, as the wrapper's extensionless `require_relative` loads no other.
 pub fn built_file(crate_dir: &Path, m: &Manifest) -> Option<PathBuf> {
-    let other = if native_ext() == "bundle" {
-        "so"
-    } else {
-        "bundle"
-    };
-    [
-        native_file(crate_dir, m),
-        native_file(crate_dir, m).with_extension(other),
-    ]
-    .into_iter()
-    .find(|p| p.exists())
+    Some(native_file(crate_dir, m)).filter(|p| p.exists())
 }
 
 /// Fails before the driver runs when the extension was never built. Without this, the wrapper
@@ -444,12 +434,19 @@ mod tests {
         );
         assert_eq!(diff(&root, &m).unwrap_err().to_string(), expected);
         assert_eq!(bench(&root, &m, 1).unwrap_err().to_string(), expected);
+        assert_eq!(
+            crate::harness::ensure_built(&root, &m)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
         // The file `build` installs is what the check looks for: with it there the driver is the
         // next thing to run, so the refusal is gone.
         std::fs::create_dir_all(root.join("ruby")).unwrap();
         std::fs::write(native_file(&root, &m), b"").unwrap();
         assert_eq!(built_file(&root, &m), Some(native_file(&root, &m)));
         assert!(need_built(&root, &m).is_ok());
+        assert!(crate::harness::ensure_built(&root, &m).is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
 
