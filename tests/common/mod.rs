@@ -99,6 +99,15 @@ pub fn mark_built(crate_dir: &std::path::Path) {
             };
             std::fs::write(package.join(native), "").unwrap();
         }
+        // Ruby and every other `Kind::Ffi` port puts its extension at `ruby/<lib>_native.<ext>`,
+        // and the spelling lives in one place: the same `native_file` `build` writes to. A test
+        // that means "this crate is built" has to write that path, or the refusal in
+        // `harness_ruby::need_built` fires before the driver it wanted to exercise (#2020).
+        Kind::Ffi if manifest.language == rust_anything::lang::Lang::Ruby => {
+            let file = rust_anything::harness_ruby::native_file(crate_dir, &manifest);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
         _ => {}
     }
 }
