@@ -1457,8 +1457,9 @@ fn replay_in_ci_detail(info: &ReplayInCi<'_>) -> String {
                 String::new()
             } else {
                 format!(
-                    ", and skips the {} cases a normalizer that spans lines rewrote{}",
+                    ", and skips the {} {} a normalizer that spans lines rewrote{}",
                     info.across_count,
+                    cases(info.across_count),
                     if !info.across_lines_tracked {
                         " (this recording did not keep which cases those are, so it skips every case with a `[..]`: record again to skip only them)"
                     } else {
@@ -1482,6 +1483,32 @@ fn replay_in_ci_detail(info: &ReplayInCi<'_>) -> String {
     } else {
         "rust/app/tests/app_cases.rs runs the recorded cases with trycmd on `cargo test`"
             .to_string()
+    }
+}
+
+/// The `replay` line: what passed against the lifted binary with the original hidden, what could
+/// be hidden, and how many cases still fell back to the original.
+fn replay_detail(passed: usize, total: usize, hidden: &[String], fell_back: usize) -> String {
+    format!(
+        "{}/{} cases pass against the lifted binary with the original hidden ({}); {} {} fell back to the original",
+        passed,
+        total,
+        if hidden.is_empty() {
+            "nothing in the repository was named by the recorded command, so nothing could be hidden".to_string()
+        } else {
+            format!("moved away for the run: {}", hidden.join(", "))
+        },
+        fell_back,
+        cases(fell_back)
+    )
+}
+
+/// The noun for a count of cases, chosen from the count itself: a line about one case says
+/// "1 case", and no count is ever left with the plural noun.
+fn cases(n: usize) -> &'static str {
+    match n {
+        1 => "case",
+        _ => "cases",
     }
 }
 
@@ -2004,17 +2031,7 @@ fn lift_app_dir(opts: &LiftOptions) -> Result<LiftOutcome> {
                 } else {
                     Mark::Pass
                 },
-                format!(
-                    "{}/{} cases pass against the lifted binary with the original hidden ({}); {} cases fell back to the original",
-                    replay.passed,
-                    replay.total,
-                    if names.is_empty() {
-                        "nothing in the repository was named by the recorded command, so nothing could be hidden".to_string()
-                    } else {
-                        format!("moved away for the run: {}", names.join(", "))
-                    },
-                    answered
-                ),
+                replay_detail(replay.passed, replay.total, &names, answered),
             ));
             Some(replay)
         }
@@ -3015,6 +3032,30 @@ mod tests {
             lines[0]
         );
         std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    /// One case is the whole count in both lines `app lift` prints about cases: the `replay` line
+    /// and the `replay in CI` line say "1 case", and neither leaves the plural noun behind.
+    #[test]
+    fn a_line_about_one_case_does_not_read_one_cases() {
+        let one_across = ReplayInCi {
+            kind: AppKind::Cli,
+            gaps: &["the float tolerance"],
+            across_count: 1,
+            across_lines_tracked: true,
+            has_reset: false,
+            has_unordered: false,
+            has_renamed: false,
+            key_order: false,
+        };
+        assert_eq!(
+            replay_in_ci_detail(&one_across),
+            "rust/app/tests/app_cases.rs runs the cases with trycmd on `cargo test`, which does not check the float tolerance, and skips the 1 case a normalizer that spans lines rewrote: run `rust-anything app replay <repo> --build <the binary>` in CI for those"
+        );
+        assert_eq!(
+            replay_detail(2, 3, &["tcli.py".to_string()], 1),
+            "2/3 cases pass against the lifted binary with the original hidden (moved away for the run: tcli.py); 1 case fell back to the original"
+        );
     }
 
     #[test]
