@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::bridge::Manifest;
@@ -1633,8 +1633,30 @@ fn save_baseline(
     let mut counts = test_counts(crate_dir);
     counts.known_diffs_accepted = accepted.filter(|n| *n > 0);
     counts.dropped_accepted = accepted_dropped.filter(|n| *n > 0);
-    std::fs::write(&path, serde_json::to_string_pretty(&counts)? + "\n")?;
+    write_whole(&path, &(serde_json::to_string_pretty(&counts)? + "\n"))
+        .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
+}
+
+/// `path` holding all of `text`, or still holding what it had.
+///
+/// Writing in place empties the file first: a gate stopped between that and the write (Ctrl-C, a
+/// CI timeout, a full disk) leaves `tests.json` empty, [`tests_baseline`] reads an empty file as
+/// no baseline at all, and the next gate reports the `tests` check as "saved as the baseline once
+/// gate passes" and saves the counts it finds then — so the tests removed since the stopped run
+/// are never reported, and the crate is left in the state the failure message tells a person to
+/// make by hand. The copy is renamed over `path` instead, as `state` writes `last-gate.json`.
+fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{seq}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// Fails when tests or assertions were removed, tests ignored, or a test newly marked
@@ -3483,6 +3505,73 @@ mod tests {
         unexcused_spawns, unsafe_blocks, unsafe_pass_detail,
     };
     use std::path::{Path, PathBuf};
+
+    /// A crate of the given test count: one `#[test]` and one assertion each.
+    fn crate_with_tests(tag: &str, tests: usize) -> PathBuf {
+        let dir = crate::app::temp_dir(tag).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/port.rs"), crate_tests(tests)).unwrap();
+        dir
+    }
+
+    fn crate_tests(tests: usize) -> String {
+        let mut text = String::from("pub fn one() -> u8 { 1 }\n");
+        for n in 1..=tests {
+            text.push_str(&format!(
+                "\n#[test]\nfn t{n}() {{\n    assert_eq!(one(), 1);\n}}\n"
+            ));
+        }
+        text
+    }
+
+    /// A run stopped between emptying `.rust-anything/tests.json` and writing it (Ctrl-C, a CI
+    /// timeout, a full disk) must keep the counts the last passing gate saved. Without them
+    /// [`tests_baseline`] reads no baseline at all, so the next gate reports the `tests` check as
+    /// "saved as the baseline once gate passes" and saves whatever counts it finds: the tests
+    /// removed since the interrupted run are never reported, and the way out the failure names
+    /// (delete `tests.json`) is what the crate now looks like. `ulimit -f 0` stops the write the
+    /// way a killed run does: the file is emptied first, then nothing can be written to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_baseline_stopped_mid_write_keeps_the_counts_the_last_gate_saved() {
+        // The other half: this test, run by the shell below with the folder to write into.
+        if let Some(dir) = std::env::var_os("RA_GATE_WRITE_INTO") {
+            let _ = save_tests_baseline(Path::new(&dir));
+            return;
+        }
+        let dir = crate_with_tests("gate-stopped", 3);
+        save_tests_baseline(&dir).unwrap();
+        let path = dir.join(TESTS_BASELINE);
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(tests_check(&dir).passed, "the baseline to start from");
+        let stopped = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "ulimit -f 0; exec \"$0\" --exact \
+                 gate::tests::a_baseline_stopped_mid_write_keeps_the_counts_the_last_gate_saved",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .env("RA_GATE_WRITE_INTO", &dir)
+            .output();
+        let Ok(stopped) = stopped else {
+            return;
+        };
+        assert!(
+            !stopped.status.success(),
+            "the shell did not stop the run (ulimit -f 0): {stopped:?}"
+        );
+        // One test removed since: the record of three has to fail the check.
+        std::fs::write(dir.join("src/port.rs"), crate_tests(2)).unwrap();
+        let check = tests_check(&dir);
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            !check.passed,
+            "a removed test passed the check: {}",
+            check.detail
+        );
+        assert_eq!(after, before, "the stopped run lost the counts");
+    }
 
     #[test]
     fn a_unit_lifted_into_the_app_is_known_by_its_crate_name() {
