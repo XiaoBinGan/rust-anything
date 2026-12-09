@@ -9,7 +9,7 @@ description: Һәр элемент өчен бер тапкыр чакырылг
 rust-anything bridge <repo> <unit> --batch fn:param    # яки: rust-anything refresh <crate> --batch fn:param
 ```
 
-`--batch` `param` кыйммәтләрен бер тапкыр алып, аларны Rust'та тотучы класс ясый: `new FnBatch(items)` (TS, Python, Java), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)` (Go). Һәр сорауга `run(<other args>)` һәр нәтиҗәне бер массив итеп кайтара, ә `rank(<other args>, min)` элемент индексларын, иң яхшысыннан башлап, кайтара. Ул барлык ядроларда эшли, һәм хаталар оригиналныкы. C'тан кала һәр тел batch'лар ала.
+`--batch` `param` кыйммәтләрен бер тапкыр алып, аларны Rust'та тотучы класс ясый: `new FnBatch(items)` (TS, Java), `FnBatch(items)` (Python, Kotlin), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)` (Go). Һәр сорауга `run(<other args>)` һәр нәтиҗәне бер массив итеп кайтара, ә `rank(<other args>, min)` элемент индексларын, иң яхшысыннан башлап, кайтара. Ул барлык ядроларда эшли, һәм хаталар оригиналныкы. C'тан кала һәр тел batch'лар ала.
 
 Һәр элемент өчен бер тапкыр чакырылган порт bridge өчен һәр элементка бер тапкыр түли һәм JIT'тан оттыра. Отыш бирә торганы
 циклны күчерү: `profile` аны таба, ә `--batch` элементларны бер тапкыр алып,

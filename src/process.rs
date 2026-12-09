@@ -49,6 +49,21 @@ pub fn seconds(v: f64) -> Option<Duration> {
     Duration::try_from_secs_f64(v).ok()
 }
 
+/// The limit in a message that names it: `1800` for half an hour, `1.5` for 1.5s, `0.3` for
+/// 300ms. `as_secs` alone names a limit the variable does not accept (`0` for 0.3s, which
+/// `RUST_ANYTHING_COMMAND_TIMEOUT` ignores) or one it was not (`1` for 1.5s).
+pub(crate) fn seconds_text(limit: Duration) -> String {
+    let (secs, nanos) = (limit.as_secs(), limit.subsec_nanos());
+    if nanos == 0 {
+        return secs.to_string();
+    }
+    let mut fraction = format!("{nanos:09}");
+    while fraction.ends_with('0') {
+        fraction.pop();
+    }
+    format!("{secs}.{fraction}")
+}
+
 pub const TESTS: Duration = Duration::from_secs(30 * 60);
 pub const BUILD: Duration = Duration::from_secs(30 * 60);
 pub const QUICK: Duration = Duration::from_secs(60);
@@ -74,6 +89,105 @@ pub fn output(cmd: &mut Command, default: Duration) -> Result<Output> {
         stdout: out.take(),
         stderr: err.take(),
     })
+}
+
+/// How a driver run under [`output_watched`] ended.
+pub(crate) enum Watched {
+    Done(Output),
+    /// The case with this index was still running at the time limit, and the driver was stopped.
+    Stuck(usize),
+}
+
+/// The progress line a driver writes after its last case, so that writing its summary is not
+/// timed as part of that case.
+pub(crate) const PROGRESS_END: &str = "end";
+
+/// Runs `cmd` like [`output`], with a watchdog on its progress: the driver appends the index of
+/// each case it starts to `progress` (one line each, [`PROGRESS_END`] after the last), and a case
+/// still running after `per_case` stops it. Before the first case it gets `per_case`, and at least
+/// 30 seconds, to load.
+pub(crate) fn output_watched(
+    cmd: &mut Command,
+    progress: &Path,
+    per_case: Duration,
+) -> Result<Watched> {
+    std::fs::write(progress, "")?;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let overall = limit(Duration::MAX);
+    let (mut child, _tracked) = spawn(cmd)?;
+    let out = Drain::start(child.stdout.take(), KEEP);
+    let err = Drain::start(child.stderr.take(), KEEP);
+    let start = Instant::now();
+    let mut current: Option<(String, Instant)> = None;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if start.elapsed() > overall {
+            kill(&mut child);
+            settle(&[&out, &err]);
+            bail!(
+                "`{}` was still running after {}s and was stopped (set RUST_ANYTHING_COMMAND_TIMEOUT to allow longer)",
+                shown(cmd),
+                seconds_text(overall)
+            );
+        }
+        if let Some(line) = last_line(progress)
+            && current.as_ref().is_none_or(|(seen, _)| *seen != line)
+        {
+            current = Some((line, Instant::now()));
+        }
+        let stuck = match &current {
+            Some((line, _)) if line == PROGRESS_END => None,
+            Some((line, since)) => (since.elapsed() > per_case)
+                .then(|| line.parse::<usize>().ok())
+                .flatten(),
+            None => None,
+        };
+        let loading = current.is_none() && start.elapsed() > per_case.max(Duration::from_secs(30));
+        if let Some(index) = stuck {
+            kill(&mut child);
+            settle(&[&out, &err]);
+            return Ok(Watched::Stuck(index));
+        }
+        if loading {
+            kill(&mut child);
+            settle(&[&out, &err]);
+            bail!(
+                "`{}` started no case in {}s and was stopped",
+                shown(cmd),
+                seconds_text(per_case.max(Duration::from_secs(30)))
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let grace = Instant::now() + Duration::from_millis(500);
+    while !(out.is_finished() && err.is_finished()) && Instant::now() < grace {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if !(out.is_finished() && err.is_finished()) {
+        kill_group(child.id());
+        settle(&[&out, &err]);
+    }
+    Ok(Watched::Done(Output {
+        status,
+        stdout: out.take(),
+        stderr: err.take(),
+    }))
+}
+
+/// The last complete line of a progress file, read from its end: a driver that has started
+/// thousands of cases has a long one.
+fn last_line(path: &Path) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(64))).ok()?;
+    let mut tail = String::new();
+    file.read_to_string(&mut tail).ok()?;
+    let complete = &tail[..tail.rfind('\n')?];
+    let line = complete.rsplit('\n').next()?.trim();
+    (!line.is_empty()).then(|| line.to_string())
 }
 
 /// Runs `cmd` with the output streams it was given.
@@ -381,7 +495,7 @@ fn wait(child: &mut Child, cmd: &Command, limit: Duration) -> Result<ExitStatus>
             bail!(
                 "`{}` was still running after {}s and was stopped (set RUST_ANYTHING_COMMAND_TIMEOUT to allow longer; a test runner in watch mode never ends, so run it once, e.g. `vitest run`)",
                 shown(cmd),
-                limit.as_secs()
+                seconds_text(limit)
             );
         }
         std::thread::sleep(pause);
@@ -878,6 +992,33 @@ mod tests {
         assert_eq!(seconds(-1.0), None);
         assert_eq!(seconds(0.0), None);
         assert_eq!(seconds(2.5), Some(Duration::from_secs_f64(2.5)));
+    }
+
+    #[test]
+    fn a_stopped_program_names_the_limit_that_was_applied() {
+        // The variable takes any number above zero, so a limit can be 0.3s: `as_secs` said "0",
+        // a limit the variable ignores, and said "1" for 1.5s. No clock here, so no flakes.
+        assert_eq!(seconds_text(Duration::from_millis(300)), "0.3");
+        assert_eq!(seconds_text(Duration::from_millis(1500)), "1.5");
+        assert_eq!(seconds_text(Duration::from_millis(1201)), "1.201");
+        assert_eq!(seconds_text(Duration::from_millis(250)), "0.25");
+        assert_eq!(seconds_text(Duration::from_nanos(5)), "0.000000005");
+        // A whole number of seconds reads as it did before.
+        assert_eq!(seconds_text(Duration::from_secs(60)), "60");
+        assert_eq!(seconds_text(TESTS), "1800");
+        // And the message a stopped program gets carries that, not `after 0s`.
+        #[cfg(unix)]
+        {
+            let err = output(
+                Command::new("sh").args(["-c", "sleep 5"]),
+                Duration::from_millis(300),
+            )
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+            assert!(err.contains("still running"), "{err}");
+            assert!(!err.contains("after 0s"), "{err}");
+        }
     }
 
     #[cfg(unix)]

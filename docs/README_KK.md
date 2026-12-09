@@ -21,8 +21,6 @@
 Қолданбаңызды Rust тілінде қайта жазып, оның бұрынғыдай жұмыс істейтінін дәлелдеңіз.
 </p>
 
-<p align="center">🚀 <b>Rust Anything бүгін Product Hunt-та.</b> Егер ол сізді қайта жазудан құтқарса, <a href="https://www.producthunt.com/products/rust-anything?launch=rust-anything">келіп сәлем беріңіз</a>.</p>
-
 <p align="center">
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/daily?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the day on Trendshift" width="250" height="55"/></a>
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/weekly?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the week on Trendshift" width="250" height="55"/></a>
@@ -117,7 +115,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 > [!WARNING]
 > Жазу түпнұсқаның нақты кодын іске қосады. Көшірмемен жұмыс істеңіз және серверді тест дерекқорына бағыттаңыз.
-> `record --sandbox` және `app record --sandbox` оны желісіз, репозиторийді тек оқуға арналған күйде және CPU мен жад шектеулерімен іске қосады (Linux-та bubblewrap, macOS-та sandbox-exec; `doctor` оның бар-жоғын тексереді).
+> `record --sandbox` және `app record --sandbox` оны желісіз, репозиторийді тек оқуға арналған күйде және CPU шектеуімен іске қосады (macOS-та sandbox-exec, Linux-та bubblewrap; `doctor` оның бар-жоғын тексереді). macOS-та жад шектеуі жоқ, ал Linux жолы әлі іске қосылмаған (қараңыз: [STATUS.md](STATUS.md)).
 
 > [!TIP]
 > **Агенттерге:** орнату қадамдары, барлық командалар және порттау тәртібі үшін [rustanything.ai/llms.txt](https://rustanything.ai/llms.txt) оқыңыз.
@@ -131,7 +129,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
   </picture>
 </p>
 
-**Не дайын деп саналады.** Сіздің тесттеріңіз емес, мінез-құлық. `record` түпнұсқаны генерацияланған және берілген кіріс деректерімен іске қосып, әр шақырудың нені қайтаратынын, лақтыратынын және шығаратынын сақтайды. Порт `gate` өткенде дайын: жазылған әр жағдай сәйкес келеді, сондай-ақ fmt, clippy, `cargo test`, `unsafe` тексерісі, stub тексерісі және портқа қойылған жазылған жауаптарды тексеру де өтеді. Өз тесттеріңіз де іске қосылады.
+**Не дайын деп саналады.** Сіздің тесттеріңіз емес, мінез-құлық. `record` түпнұсқаны генерацияланған және берілген кіріс деректерімен іске қосып, әр шақырудың нені қайтаратынын, лақтыратынын және шығаратынын сақтайды. Порт `gate` өткенде дайын: жазылған әр жағдай сәйкес келеді (қате түрлерін қоса), сондай-ақ fmt, clippy, `cargo test`, `unsafe` тексерісі, stub тексерісі және портқа қойылған жазылған жауаптарды тексеру де өтеді. Қате хабарлары әдепкі бойынша еленбейді. `record --messages` оларды кейінгі әрбір `diff` және `gate` кезінде салыстырады. Go мен Swift хабарларды `--messages` болса да, болмаса да салыстырады, тек Swift trap-тары бұған кірмейді. Өз тесттеріңіз де іске қосылады.
 
 **Тесттеріңіз жағдайларға айналады.** `record --from-tests -- npx jest` (немесе `pytest`) түпнұсқаның өз тест жиынын іске қосып, оның бірлікке жасайтын әр шақыруын жазады. `--pin-clock` екі жақта да сағат пен кездейсоқ сандарды бекітеді, сондықтан күнге тәуелді код та сәйкес келе алады.
 
@@ -152,7 +150,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 **Шешімді сіз қабылдайсыз.** Порттың мінез-құлқын түзеткенде, `rules --add "<rule>"` оны сақтайды, және кейінгі әр агент промпты оны қамтиды. rust-anything жазатын бәрі `<repo>/rust/` ішінде.
 
-**Есеп пе, көшіру ме, өзіңіз таңдайсыз.** `analyze` және `profile` тек есеп береді: нені порттау керектігінің реттелген жоспары және нақты жүктеме кезінде не ең көп уақыт алатыны. Бұлар қарапайым командалар, сондықтан есеп ешқандай токен жұмсамайды. `go` бір бірлікті көшіреді: ең қызу функцияға көпір жасайды, оны жазады, портты агентіңізге береді, содан кейін құрастырады, салыстырады және `gate` арқылы өткізеді, бәрі сәйкес келгенде ғана қосады (TS/JS, Python және PowerShell; `disable` қайта өшіреді).
+**Есеп пе, көшіру ме, өзіңіз таңдайсыз.** `analyze` және `profile` тек есеп береді: нені порттау керектігінің реттелген жоспары және нақты жүктеме кезінде не ең көп уақыт алатыны. Бұлар қарапайым командалар, сондықтан есеп ешқандай токен жұмсамайды. `go` бір бірлікті көшіреді: ең қызу функцияға көпір жасайды, оны жазады, портты агентіңізге береді, содан кейін құрастырады, салыстырады және `gate` арқылы өткізеді, бәрі сәйкес келгенде ғана қосады. `go` үшін `profile` керек, сондықтан ол TS/JS, Python, Go, Ruby және Java үшін жұмыс істейді; TS/JS пен Python-да бірлікті орнында қосады (`disable` қайта өшіреді), ал қалғандарында `gate` пен `bench`-тен кейін тоқтайды. PowerShell бірліктері `bridge`, `record`, `diff`, `gate` және `enable` қадамдарынан қолмен өтеді: `profile` PowerShell-ді іске қоспайды.
 
 **Бір іске қосу қанша уақыт алады.** Бір `go` іске қосуы бір бірлікті порттайды, ең көбі `--rounds` агент айналымымен (әдепкі бойынша 3): біреуі порт үшін, содан кейін әр сәтсіз diff немесе gate үшін біреуден. Бүкіл қолданба әр бірлікке бір іске қосудан тұрады, сондықтан кез келгенінен кейін тоқтай аласыз.
 
@@ -164,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | Тіл | Мәртебе | Немен тексерілді |
 | --- | --- | --- |
-| TypeScript/JavaScript | Расталған | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | Расталған | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | Расталған | CPython-ның `colorsys` модулі (2,400/2,400 жағдай) |
 | Go | Расталған | Go-ның `path` пакеті (2,642/2,642) |
 | Ruby | Расталған | Ruby 3.3-тің `shellwords` (1,617/1,617) |
@@ -172,7 +170,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | C | Расталған | ffmpeg-тің libavutil, glibc |
 | C# | Расталған | Google.Protobuf (2,941/2,941) |
 | PHP | Расталған | PEAR `XML_Util` (1,838/1,838) |
-| Kotlin | Тестіленген | осы репозиторийдің fixture-лері, Android-ты қоса |
+| Kotlin | Тестіленген | осы репозиторийдің fixture-лері; бір теледидардағы Android, 291 жағдайдың 279-ы сәйкес келді, 12-сі әлі зерттелмеген |
 | PowerShell | Тестіленген | осы репозиторийдің fixture-лері |
 | Swift | Тестіленген | осы репозиторийдің fixture-лері |
 
@@ -187,6 +185,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | Нақты жүктеме кезінде не ең қызу екені, нені порттау немесе топтау керек |
 | `rust-anything bridge <repo> <unit>` | Бір бірлікке арналған байланыстары бар Rust crate, stub-тар `src/port.rs` ішінде |
 | `rust-anything record <crate>` | Түпнұсқаның нені қайтаратынын, лақтыратынын және шығаратынын жазады (`--inputs`, `--from-tests`, `--pin-clock`) |
+| `rust-anything explore <crate>` | Класс жететін әр күй, әрқайсысы ең қысқа шақыру тізбегімен (`--dot` графты салады) |
 | `rust-anything diff <crate>` | Жазылған әр жағдайды Rust модулімен қайта ойнатады |
 | `rust-anything bench <crate>` | Жазылған жағдайларда түпнұсқа мен Rust уақытын өлшейді, көпірді қоса |
 | `rust-anything fuzz <crate>` | Екі жаққа да жаңа кіріс деректері: жазба қамтымаған нәрселер |
@@ -195,6 +194,8 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything enable` / `disable <crate>` | Шақырушыларды Rust-қа ауыстырады немесе кері қайтарады |
 | `rust-anything report <crate>` | `REPORT.md` және pull request үшін карта |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | Тұтас CLI-ды немесе серверді порттайды |
+| `rust-anything obligations <repo>` | Түпнұсқаның ұсынатыны, `--check` арқылы `app lift` алдында әлі не кедергі болып тұрғаны |
+| `rust-anything result <id>` | Толық беруге тым үлкен нәтиженің бір бөлігін оқиды (`--detail summary` не `auto` оны сақтайды): JSON pointer, `--match` және беттер арқылы |
 | `rust-anything rules <repo> --add "<rule>"` | Сіз түзеткен мінез-құлық, кейінгі әр порт сақтайды |
 | `rust-anything map <repo>` | Әр бірлік, оның crate-і, жағдайлары және соңғы diff |
 | `rust-anything log <repo>` | Әр қосу немесе өшіру, әр wire, lift және gate нәтижесі, `rust/audit.jsonl` ішінен |

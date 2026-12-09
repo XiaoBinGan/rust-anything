@@ -2,6 +2,858 @@
 
 ## Unreleased
 
+- TS/JS: an export that calls `process.getuid()`, `geteuid()`, `getgid()`, `getegid()` or
+  `getgroups()` stays in TypeScript, and `analyze` lists it as reading shared state. Before, such an
+  export came out ready and `bridge` scaffolded it, so the port would read the deploying machine's
+  ids (#2017 by @XiaoBinGan).
+- Go `record` writes a `float32` or `float64` field tagged `,string` that holds -0 as `"-0"`, as
+  `encoding/json` does. Before, the string held the JSON text of a `{"$num": "-0"}` marker (#1981 by
+  @m3lonxd).
+- Docs: the Simplified Chinese README is brought up to date with the English one (#2003 by
+  @chenhonggang-dev).
+- Java and Kotlin printing through method references such as `System.err::println` and
+  `Throwable::printStackTrace` keeps the function in its source language. `System.out::println` is
+  recognized as captured standard output (#1998, #1999 by @Edson-Edwin).
+- The effects scan (`bridge`, `analyze`, `profile`) reads a Swift raw string (`#"..."#`,
+  `##"""..."""##`) to the quote and `#`s that close it, and its `\#(...)` interpolation as code.
+  Before, a quote inside one, or a backslash before its end, left a string open to the end of the
+  line, so a `print` after it was not seen and the function was bridged; `\(...)` inside one, which
+  is text, was read as code (#1996, #1997 by @AyhamJo7).
+- The effects scan (`bridge`, `analyze`, `profile`) reads a Kotlin block comment that holds another
+  one to its own end, as Kotlin does. Before, the first `*/` ended it, and a print or environment
+  read after the inner comment was taken for code, so the function was kept in Kotlin (#1995 by
+  @AyhamJo7).
+- TS/JS: a parameter or field typed with a negative number, a bigint or a template literal
+  (`-1 | 0 | 1`, `-1n | 2n`, `` `v${number}` ``) keeps that type when `record`, `fuzz` and `explore`
+  generate values for it and when the binary wire picks its encoding. Before, such a type was read
+  as any value (#1994 by @m3lonxd).
+- `gate`'s runtime check refuses an `include_str!`, `include_bytes!`, `include!` or `#[path]` that
+  reaches outside the crate through two or more `..` (`src/../../../outside.txt`), or from a crate
+  given as `.`. Before, a run of `..` collapsed and such a file counted as inside the crate, and
+  with the crate at `.` every path did, `/etc/passwd` included (#1993 by @m3lonxd).
+- The MCP `fuzz`, `selftest`, `spec_check`, `app_front_door` and `app_wire` tools answer a failing
+  verdict with `isError: true`, as `gate`, `diff` and the other `app` tools do and as their commands
+  exit 1. Before, failing fuzz cases, a failed selftest, an unfinished spec or failed replays came
+  back as a successful call (#1992 by @m3lonxd).
+- A stale recording names a unit file given through two or more `..` (`../../x.ts`) by that path, in
+  its message and in the digests `recorded-from.json` keeps. Before, each `..` after the first
+  cancelled the one before it, so `../../x.ts` was named `x.ts` (#1991 by @m3lonxd).
+- The binary wire takes a port type for `serde_json::Value` only when `Value` is a whole name:
+  `KeyValue`, `Vec<MyValue>` and `Option<ValueWrapper>` keep the typed JSON bridge, where the
+  generated code read and wrote them as a `Value`. A float of a type of the port's own named `f64`
+  or `f32` (`my_mod::f64`) is written as it is read, through the dynamic path (#1989 by @m3lonxd).
+- Generated Ruby, Go and Java batch code builds when a fixed parameter of a batch has the name of
+  one of the crate's helpers (`run`, `error`, `fail`, `report` and others). Before, the parameter
+  hid the helper and the crate did not compile (#1988 by @m3lonxd).
+- Generated JS and Python batch code builds when a fixed parameter is named `run`, `joined`,
+  `joined_units`, `py` or `error`. Before, the parameter hid the helper or clashed with the
+  generated one, and the crate did not compile (#1987 by @m3lonxd).
+- Generated Python bindings keep a function's parameters apart from their own names: a `&mut`
+  parameter named `ret`, `out`, `stdout`, `after` or the like, and a parameter named after the inner
+  helper (`<name>_inner`). Before, the binding's own name hid the parameter, so the value reported
+  for a changed argument was wrong or the crate did not compile (#1986 by @m3lonxd).
+- Generated TS/JS bindings (napi and Wasm) keep a function's parameters apart from their own names:
+  a `&mut` parameter named `out`, `ret`, `error`, `after` or `stdout`, and a parameter named `run`,
+  `run_async`, `inner` or after a Wasm inner helper. Before, the binding's own name hid the
+  parameter, so the value reported for a changed argument was wrong or the crate did not compile
+  (#1985 by @m3lonxd).
+- Ruby: `require "../helper"` and `load "../helper"` resolve to the file in the parent folder.
+  Before, a path that starts with `../` was taken for a gem named `..` (#1984 by @m3lonxd).
+- `spec check`'s placeholder check reads Rust strings, raw strings, char literals and nested block
+  comments as Rust does: a `todo!()` after a `//` inside a string (`"https://..."`) on the same line
+  fails it, and a `todo!()` inside a string or a block comment does not. Before, the first `//` on a
+  line ended it wherever it was (#1983 by @m3lonxd).
+- C#: the import resolver matches a namespace to a project only at a whole name (a project `Acme` no
+  longer claims `AcmeTools`), and finds a `.cs` file that sits right in the project's folder (#1982
+  by @m3lonxd).
+- The binary wire of JS crates sends a `Date`, `Map`, `Set`, typed array or class instance given for
+  a `Record<string, ...>` or all-optional object parameter by the JSON path. Before, it was encoded
+  as an empty object, or as a typed array's indices (#1980 by @m3lonxd).
+- Generated Go and Java batch wrappers build when a port parameter has the name of one of their
+  locals (`b`, `res`, `buf`, `out`, `i`, `slot`, `handle` and others), and a Java parameter named
+  `state` or `count` no longer hides the wrapper's own field. Before, `go build` or `javac` refused
+  the wrapper, or the hidden value was passed (#1979 by @m3lonxd).
+- A batch whose function has a fixed parameter named `item` builds and passes that parameter.
+  Before, the generated closure's `item` hid it, so the crate did not compile or got the batch item
+  in its place (#1978 by @m3lonxd).
+- `gate`'s "error cases" check and `obligations` find a Go function that returns an error when a
+  comment in its multi-line signature holds a `{` or is a block comment, and `obligations` no longer
+  panics on a Go file shorter than an export's line (#1977 by @m3lonxd).
+- The library function `error_paths::panics` (the `panics` item of `error_paths::checks`) reads Rust
+  strings, raw strings, char literals and nested block comments as Rust does: an `unwrap()` after a
+  `//` inside a string (`"https://..."`) is found, a panic word inside a string or a comment is not,
+  and braces in them no longer move where a `#[cfg(test)]` block ends. `gate` runs its own panic
+  check and is unchanged (#1976 by @m3lonxd).
+- `result` writes its errors on stdout as a `rust-anything/error@1` envelope, as it writes its
+  answers in JSON, with the code `result_not_kept` when there is no kept result or it was changed,
+  as the MCP `result` tool does. Before, a usage error or a missing kept result printed nothing on
+  stdout (#1975 by @m3lonxd).
+- A C# repository with its `.csproj` at the root and `Program.cs` beside it is planned as one app by
+  `analyze --whole-app` and `app front-door`. Before, the `.csproj` and `Program.cs` were two entry
+  points (#1974 by @m3lonxd).
+- PHP: `analyze` reads the pattern of a `preg_*` call given as a named argument (`pattern: ...`, in
+  any order), does not count `preg_quote`, `preg_last_error` and `preg_last_error_msg` as dynamic
+  regexes, and does not take a `$` in a single-quoted pattern (`'/^[a-z]+$/'`) for interpolation.
+  Before, each of these gave a wrong dynamic-regex risk or hid one (#1973 by @m3lonxd).
+- C#: `analyze` finds unordered iteration and dynamic regexes written with full names and no `using`
+  (`System.Collections.Generic.Dictionary<...>`, `System.Collections.Generic.HashSet<...>`, `new
+  System.Text.RegularExpressions.Regex(...)`, and their `global::` forms). Before, it found only the
+  short names (#1971 by @m3lonxd).
+- Ruby: the effects scan (`bridge`, `analyze`) skips `=begin` ... `=end` comments, so an `ENV`,
+  `Time.now` or `puts` inside one no longer keeps a function in Ruby or counts as a risk (#1970 by
+  @m3lonxd).
+- The effects scan (`bridge`, `analyze`) no longer takes a longer name for a print or an environment
+  read: Ruby `STDOUT_PATH`, `$stdout_orig` and `SecureRandomHelper`, Swift `ProcessInfoHelper`, PHP
+  `$_ENV_CACHE` and `$_SERVER_URL`. Before, such a name kept the function in its language (#1969 by
+  @m3lonxd).
+- A UTF-8 byte order mark at the start of a `Gemfile`, `Package.swift`, `.psd1`, `.csproj`,
+  `pom.xml` or `build.gradle(.kts)`, or of a Swift file that imports SwiftUI, no longer hides its
+  first line: the gems of a leading `group` block stay development dependencies and the SwiftUI file
+  counts as UI (#1968 by @m3lonxd).
+- Go: a file's package name is read past a UTF-8 byte order mark and block comments (`/* ... */`
+  before `package`, `package/*x*/main`). Before, it was not found (#1967 by @m3lonxd).
+- Java and Kotlin: `analyze` counts `Clock.systemUTC()`, `Clock.systemDefaultZone()` and
+  `Clock.system(zone)`, also with `java.time.`, as reading the clock, as `bridge` already did (#1966
+  by @m3lonxd).
+- Python: `bridge` keeps a function that calls `datetime.datetime.now()`, `utcnow()`, `today()` or
+  `datetime.date.today()` through the module (`import datetime`) in Python, as `analyze` already
+  counted it. Before, it was bridged (#1964 by @m3lonxd).
+- Python: an import of a standard module removed in 3.8 to 3.12 (`asyncore`, `asynchat`,
+  `distutils`, `imp`, `smtpd`, `binhex`, `formatter`, `parser`, `symbol`, `macpath`,
+  `dummy_threading`, `_dummy_thread`) counts as the standard library, not as a dependency (#1961 by
+  @m3lonxd).
+- Swift: a function with typed throws (`throws(ParseError)`) stays in Swift ("typed throws
+  (`throws(ParseError)`): the wrapper throws its own error type"), and one with `throws(any Error)`
+  is bridged as a throwing function. Before, both were bridged as functions that do not throw (#1960
+  by @m3lonxd).
+- Java and Kotlin: `pom.xml` gives the project's own `artifactId` and dependencies, not those of
+  `<parent>`, `<dependencyManagement>` or a build plugin. Before, a parent's `artifactId` named the
+  package, and managed and plugin dependencies were listed as the project's (#1959 by @m3lonxd).
+- Go and Python: a UTF-8 byte order mark at the start of `go.mod`, `setup.cfg`, `setup.py` or a
+  requirements file no longer hides its first line, so the module path and the first requirement are
+  read (#1958 by @m3lonxd).
+- Kotlin: `bridge` keeps a function marked `@JvmOverloads` in Kotlin ("generates overloaded JVM
+  methods with `@JvmOverloads`"), as it does overloads written in source. Before, it was bridged,
+  and the Java driver kept only one of the JVM methods it compiles to (#1956 by @m3lonxd).
+- Ruby: `private_class_method :clamp_all` hides only `clamp_all`. Before, it also hid `clamp`, whose
+  name the symbol starts with (#1955 by @m3lonxd).
+- PHP: a function that reads or writes `$GLOBALS[...]` stays in PHP and counts as state outside the
+  arguments in `analyze`; a longer name such as `$GLOBALS_X` does not (#1928, #1954 by @m3lonxd).
+- PowerShell: `Get-Culture`, `Get-UICulture`, `Get-TimeZone`, `$PSCulture` and `$PSUICulture` count
+  as reading the environment in `bridge` and `analyze`; a longer name such as `$PSCultureName` does
+  not (#1926, #1953 by @m3lonxd).
+- C#: `Dns.GetHostName()`, `Process.GetCurrentProcess()` and `Path.GetFullPath()`, also written with
+  `System.`, count as reading the environment, as `Environment.MachineName` already did (#1925,
+  #1951 by @m3lonxd).
+- PowerShell: a function or cmdlet whose name only starts with one the effects scan knows
+  (`Get-DateFormat`, `Get-LocationLabel`, `Write-HostFile`) is no longer taken for it, so a function
+  that calls one is bridged. `Get-Date`, `Get-Date -Format o` and `(Get-Date).Year` still count
+  (#1924, #1949 by @m3lonxd).
+- Go: `slog.InfoContext`, `slog.WarnContext`, `slog.ErrorContext`, `slog.DebugContext` and
+  `slog.LogAttrs` count as printing, as `slog.Info` and the others already did (#1923, #1948 by
+  @m3lonxd).
+- `explore` on a Python class writes call sequences and arguments as Python, in its report and the
+  `--dot` graph: `Toggle(False)`, `name(None)`. Before, it wrote them as JS (`new Toggle(false)`,
+  `null`, `undefined`) (#1935, #1947 by @m3lonxd).
+- `app drift` on a server whose `rust/app-cases/http/` folder is missing says "no HTTP cases in ...:
+  run `rust-anything app record <repo> --http` first", and `--json` gives the code `failed`. Before,
+  the hint had neither the repository nor `--http`, it ended in "No such file or directory (os error
+  2)", and `--json` gave `not_found` (#1934, #1946 by @m3lonxd).
+- `app lift`'s "replay in CI" item says `rust-anything app replay <repo> --build <the binary>` for
+  unordered cases, cases with normalized file names and `--normalize key-order` too. Before, those
+  three left out `<repo> --build <the binary>`, and `app replay` without `--build` runs the
+  original, not the lifted binary (#1933, #1945 by @m3lonxd).
+- `app drift`'s report, where it says to record again, adds "pass the same `--inputs <file>` if the
+  recording used one, or the cases that came from it are removed", and so does the whole-apps guide
+  (#1932, #1943 by @m3lonxd).
+- `app shadow` on a repository with no server recording says to run `rust-anything app record <repo>
+  --http -- <command>`, with the repository, as `app replay` and `app drift` do. Before, it said
+  `rust-anything app record --http` (#1931, #1942 by @m3lonxd).
+- Ruby and PHP: a numeric default written with `_` separators or a radix prefix (`1_000`, `1_000.5`,
+  `0xff`, `-0b1010`, `0o17`) gives the parameter an integer or float type, and an optional parameter
+  such as `mask = 0xff` is a plain `i64` in the port. Before, such a default was of unknown type
+  (#1927, #1941 by @m3lonxd).
+- TS/JS: `analyze` counts `os.cpus()`, `os.availableParallelism()`, `process.pid` and `process.ppid`
+  as state outside the arguments, as `bridge` already did. Before, a unit that used them read 100
+  ready with no risk (#1922, #1940 by @m3lonxd).
+- Python: `analyze` counts `os.getpid`, `os.getlogin`, `os.getuid`, `os.getgid`, `os.cpu_count`,
+  `multiprocessing.cpu_count`, `getpass.getuser`, `tempfile.gettempdir`, `platform.node` and
+  `os.path.abspath` as state outside the arguments, and every `uuid.uuid*` call as random, as
+  `bridge` already did. Before, a unit that used them read 100 ready with no risk (#1921, #1939 by
+  @m3lonxd).
+- `explore` and the MCP `explore` tool name their own flags when a bound stops exploration: "stopped
+  at 3 states (`--states`)". Before, they named `record`'s `--explore-states` and `--explore-depth`,
+  which `explore` refuses (#1930, #1938 by @ifaizk5).
+- C: `getppid`, `geteuid`, `getgid` and `getegid` count as reading the process, as `getpid` and
+  `getuid` already did, in `analyze` and `bridge` (#1929, #1937 by @MannXo).
+- Go: `os.Geteuid` and `os.Getegid` count as reading the environment, as `os.Getuid` and `os.Getgid`
+  already did, so a function that calls one stays in Go and `analyze` counts it (#1936 by
+  @XiaoBinGan).
+- Python `record` keeps a call that writes an empty string (`sys.stdout.write("")`), alone or beside
+  printed text, as `stdout_empty` beside the printed text (an empty `stdout` when it printed
+  nothing). `diff` says how many cases made the write: a port's `stdout` string holds text, not the
+  calls that wrote it, so the write leaves nothing to compare and the generated wrapper does not
+  perform it for a caller whose replaced stream would see it; a stream that raises on the write
+  behaved differently from the original under a port, with no word. The generated Python shadow
+  counts the calls that made an empty write it could not compare in
+  `stats["uncompared_empty_writes"]` (one call counts once) and names the function on stderr. Make a
+  Python recording again to have the writes in it detected: one made before this can hold post-call
+  state yet omit them (#1907, #1919 by @SPD-RYUK).
+- `record` names a class scenario it left out for running past the per-case limit by its class,
+  constructor arguments and calls, as `diff` names a class case that differs:
+  `Spin([[],[{"method":"run","args":[123456789]}]])`. The MCP `record` tool's `timed_out` gives it
+  as `{"fn": "Spin", "args": [ctor, calls]}`. Before, it printed `?(null)` and gave `null` for both
+  (#1918 by @tridev-tej).
+- `result` and the MCP `result` tool keep a page of a kept list within the byte budget: each entry
+  counts with its `at` pointer and separator. Before, many small entries could take the first page
+  past the budget (#1917 by @tridev-tej).
+- `app replay` and the MCP `app_replay` tool refuse `--port` and `--timeout` for a library, as they
+  already refused `--build`: its cases replay through each unit's bindings, so neither applies.
+  Before, both were accepted and ignored, and the outcome was the one without them (#1916 by
+  @tridev-tej).
+- Tests: the C HTTP server fixture declares `strcasestr`, so it builds on Linux and the `c_server`
+  test records requests that carry a `Content-Length` (#1915 by @tridev-tej).
+- `app record` and `obligations --evidence` on a repository whose ledger lists no obligation point
+  to the ledger of that repository, quoted when its path has a space: "run `rust-anything
+  obligations '../my app'` to see which families could not be enumerated". `obligations --evidence
+  --lang python` also keeps `--lang python` in that command, so it shows the Python ledger the
+  report was built from, not the one detection or rust/obligations-source.toml picks. Before, they
+  said "run `rust-anything obligations`", which showed the ledger of the current folder. Rust
+  callers name the repository and the language with `evidence_text_for(&evidence, repo, lang)`;
+  `evidence_text(&evidence)` is unchanged (#1914 by @tridev-tej).
+- Python `record` keeps stdout with a lone surrogate as U+FFFD, as the JS recorder does, so the call
+  is not dropped and a port's Rust `String` can match it; literal text such as `\udfff` remains
+  distinct (#1906, #1913 by @leninworld).
+- The MCP `new` tool with `dir` `.` or `./` names the app after the folder the server runs in, as
+  `rust-anything new .` does. Before, it refused an empty folder with "`` is not a crate name" and
+  wrote nothing (#1912 by @tridev-tej).
+- Python: a dict that reads like a recording marker, such as the MongoDB update `{"$set": {"name":
+  "x"}}` or a dict `{"$tuple": [1, 2]}`, stays a dict. `record` wrote it as it was, then read it
+  back as the value the marker stands for: a recorded call got a set where the caller passed the
+  dict, the bridge gave the app `set()` for a correct port's `{"$set": {...}}`, and a port whose
+  bridged function returned the tuple `(1, 2)` matched a recorded dict. Such a dict is now written
+  under `{"$object": ...}` in the recording and on the bridge, both ways; a port that takes or
+  returns `serde_json::Value` sees it so; a type of the port's own (a struct, a `BTreeMap`) is read
+  and written as before. Re-record Python units whose values hold such dicts, and escape such a dict
+  in a hand-written `--inputs` file (#1910, #1911 by @l1ve709).
+- The library function `tolerance::apply` compares `panic` fields as plain strings again, as
+  documented. Since #1699 it counted two different panic messages as a match for every language;
+  that relaxation now applies only to Go replay (`tolerance::apply_go`), where `diff` and `gate`
+  behave as before (#1908, #1909 by @l1ve709).
+- The library function `walk::ignored_files` counts the same files when the root sits under a folder
+  named `build`, `dist`, `vendor`, `target` or `node_modules` as anywhere else. Before, every file
+  under such a root counted as ignored (#1904 by @XiaoBinGan).
+- C#: a method that reads or writes a mutable static field of its class stays in C# ("reads app
+  state (the static field `n`)"), as in Java and Kotlin; a `const` or `static readonly` field, or a
+  parameter or local with the field's name, does not count. Before, it was bridged, and the port
+  kept its own copy of the state, which `record` and `diff` could not tell apart (#1903 by
+  @XiaoBinGan).
+- `doctor` checks that `rust-anything` is on PATH, where the plugin's MCP config
+  (`plugin/.mcp.json`) starts it, and says to `npm install -g rust-anything` when it is not; the
+  install docs say to put that line in a cloud environment's setup script. On Windows it points to
+  Scoop or Cargo, since the plugin cannot start npm's `.cmd` shim, and a file on PATH that is not
+  executable does not count (#1883, #1901 by @kolinabir).
+- `cases <crate>` and the MCP `cases` tool summarize a recording per function: cases, how many
+  threw, the kinds of value each parameter took (string, number, bool, null, array with its item
+  kinds, object, or a marker such as `$utf16`, `$bigint`, `$date`) and the kinds of result, with a
+  `Class.method` entry for each method of a class and `--json` (#1883, #1900 by @kolinabir).
+- Python `record` keeps an exception message that holds a lone surrogate (`ValueError("bad " +
+  chr(0xdfff))`) under the `$utf16` or `$codepoints` marker, apart from the literal text `\udfff`,
+  and the generated PyO3 binding raises the same exception with that message. Before, the call was
+  not recorded: writing the message failed with a `UnicodeEncodeError`. Generated Python crates
+  depend on `serde_json` for this (#1894, #1899 by @rjaysolamo).
+- `diff` keeps the first 20 mismatches in `.rust-anything/last-diff.json` and enough more that every
+  difference group has up to 3, so a group the first 20 do not reach can be read from the file.
+  Before, it kept the first 20 mismatches only (#1883, #1898 by @kolinabir).
+- `analyze`, `obligations` and `map` on a Java repository are 2.9 to 8x faster, with the same
+  output: an import that names no file no longer scans every path of the workspace for its
+  folder's first file; a table built once answers it. Guava (median of 3, busy macOS machine):
+  `analyze --json` 19.4 s to 6.7 s, `obligations --json` 32.2 s to 6.4 s, `map --json` 40.7 s to
+  4.9 s, byte-identical output (#1897 by @kolinabir).
+- `refresh --no-batch` drops a crate's batches and regenerates its bindings without them, where a
+  refused batch needed a hand edit of `rust-anything.json`. The refusal "batch results must be
+  numbers, booleans or strings" now says how to drop the batch. The MCP `refresh` tool drops them
+  with `batch: []`. Dropping says that the global allocator batches install goes too, and removes
+  the Java and Kotlin batch classes the batches wrote (#1883, #1896 by @kolinabir).
+- `bench` names the load average and, for TS/JS, the Node version it ran under, below its table, and
+  warns when the load is at least the core count (the timings include other work) or when `node` is
+  outside `engines.node` in the original's `package.json` (else `.nvmrc`), since the original's time
+  then is not what the project sees. A range it cannot read, such as `lts/*`, gets no warning
+  (#1883, #1895 by @kolinabir).
+- `map` shows the last gate outcome for every port in its Markdown report and marks
+  results from an earlier port version (#1893 by @jakezwang).
+- `spec check` and the MCP `spec_check` tool report the path when `spec/SPEC.md`
+  cannot be read, including invalid UTF-8. The CLI exits with status 2 (#1875 by @tridev-tej).
+- `analyze` names source of another language that ignore rules exclude, such as an ignored
+  `tool.py` in a folder analyzed as TypeScript: "no TypeScript/JavaScript source file was
+  analyzed, and 1 file of Python under . is excluded by ignore rules (...)". Before, it said the
+  folder had no source of a supported language, and `obligations attest`, `waive`, `--check` and
+  `--write`, the MCP `obligations_check` and `map --write` refused it; now they decide or write as
+  for any folder with source. Ignored source is what a language's own discovery finds once ignore
+  rules are off, still skipping dependencies and build output, so an ignored `venv/`, C# `obj/` or
+  Go `_tools/` holds none. This also applies to the analyzed language. C's discovery skips
+  `CMakeFiles/`, whose compiler probe `CMakeCCompilerId.c` counted as C source. A folder with
+  ignored source of another language no longer gets the warning for a compiled app as well
+  (#1758, #1874 by @Plastic-time).
+- `obligations` on a Python repository is 11 to 20% faster, with the same ledger: each file is
+  parsed once and the facts, the surface and the imports read from that tree, instead of four
+  times, and the tree walks no longer allocate a list per node. django 6.1.4 and sympy 1.14.0 give
+  byte-identical `obligations --json` and `--evidence` output (#1878 by @kolinabir).
+- `record` saves the time zone the original ran in (`time_zone` in `recorded-from.json`): `TZ` as
+  the environment held it (unset, empty or a value), `UTC` for a crate whose clock is pinned, and,
+  where `TZ` is unset, the zone `/etc/localtime` sets. `diff`, `gate`, `enable` and `report` say,
+  without failing, when they replay a recording in another zone, naming both and the `TZ` to
+  compare like with like (`TZ=UTC` and a machine set to `Etc/UTC` are one zone), and when a
+  recording does not say (one made before this, or on an Android device). `gate` also says when a
+  TS/JS unit reads local time, since every recorded case then ran in one zone and a port that
+  ignores the zone matches them all.
+- Crates with batches build mimalloc with its `local_dynamic_tls` feature, and `refresh` adds it to
+  a crate bridged before. mimalloc's C code took the initial-exec TLS model, so each napi or PyO3
+  module needed static TLS, of which glibc sets aside little for libraries loaded at run time: a
+  second such module in one process failed to load ("cannot allocate memory in static TLS block"),
+  and the block `enable` writes ran the original in its place without a word. In the Maskito port,
+  timed against the build without the feature in one process, the batch and single-call rows took
+  0.99x to 1.16x the time, 1.045x at the median. On Apple systems they build mimalloc v2 (its `v2`
+  feature, from the mimalloc crate 0.1.49), and `refresh` adds that too: v3 keeps a thread's heap in
+  two thread slots that every copy in the process shares, and on macOS a Node process that loaded
+  two such modules printed nothing, not even an error.
+- The binary wire of JS crates carries a `Date` as its time value, both ways, and the port sees the
+  marker the JSON path gives it (`{"$date": "2024-01-01T00:00:00.000Z"}`, or `"Invalid"`); a `Date`
+  whose `getTime` or `toISOString` was replaced still goes as JSON text. Before, every `Date` went as
+  JSON text through `enc` and `revive`. In the Maskito port, built both ways and timed in one
+  process, a call that moves one `Date` takes 0.55 to 0.83 µs less, and `parseDate` with `min` and
+  `max`, which moves three, 3.32 to 3.41 µs instead of 5.29 to 5.53 µs. Go, Java and Kotlin crates
+  keep the wire as it was.
+- Maskito case study: the port follows the local time zone as V8 does, with ICU's zone data and
+  rules and the host's zone found as ICU finds it, where it read local time as UTC and matched
+  Maskito only with `TZ=UTC`. Checked against Node 24.22.3 on Linux x86_64: V8's offsets and local
+  times for the 639 zone IDs ICU knows and 13 other `TZ` values, 1,193,600 probes with 0
+  differences, 13 setups of `/etc/localtime`, Maskito recorded and replayed in 28 `TZ` settings with
+  inputs at each change of offset (617,128 of 617,157 cases the same; the 29 others are V8's offset
+  cache in Noronha's week of summer time of 2000, not copied), and the dates Maskito makes when its
+  module loads kept in that zone after `process.env.TZ` changes (56,480 calls).
+- `analyze` no longer runs files in languages other than TypeScript through the TypeScript type
+  scanner, and on a Python project it reads each unit's exports on up to 8 threads. The output is
+  byte-identical. Median of 5 runs: on django `analyze` went from 1.27 s to 0.85 s, on sympy from
+  3.15 s to 1.60 s (#1871 by @kolinabir).
+- `analyze`, `obligations` and `bridge` are faster on large C repositories, with the same output.
+  The typedefs and structs of the project were read by parsing every `.c` and `.h` file one after
+  the other before the scan; they are now parsed on up to 8 threads and applied in the same order.
+  Median of 3 runs on redis: `obligations` 5.4 s to 3.5 s, `analyze --whole-app` 3.3 s to 1.6 s
+  (#1870 by @kolinabir).
+- The MCP tools `analyze`, `obligations` and `obligations_check` answer with their summary view
+  when the complete result's compact JSON is over 32,768 bytes, with `delivery` facts: the sizes,
+  what each list left out (`omitted`, every listed item carrying `at`, its JSON pointer), the
+  `result_id` and `next`, the call that reads the rest. The complete result is kept in the user
+  cache for 7 days, and the new `result` tool and `rust-anything result <id>` read any part of it
+  (`pointer`, `match`, `offset`, `limit`). `detail: "complete"` (CLI `--detail complete`, the CLI's
+  default) gives everything at once; `RUST_ANYTHING_RESULT_BUDGET_BYTES` sets the budget, `0` turns
+  it off. Before, on REA's repository (310 units, 25,148 obligations) they answered with 792,878,
+  7,556,188 and 7,379,362 bytes, which an agent's client moves out of the model's context; now with
+  23,431, 27,038 and 29,123.
+- `profile` reports compiled JavaScript at the source its source map names: a `tsc` build run as
+  `node dist/main.js` shows `scoreAll` at `src/score.ts:11`, in unit `src/score.ts`, with "port
+  it". A source in the map's `ignoreList` counts as a library; a map that cannot be used (missing,
+  on the network, an index map) leaves the frame at the compiled file, and `source_maps` in the
+  JSON says why; a source edited since the build is named, since the lines shown are those that
+  ran. Before, the time sat in `dist/`, outside every unit, and nothing was "port it".
+- `go` on a workload that runs compiled JavaScript says why it captured no calls (they are captured
+  in the TypeScript source, which the workload never loads) and how to capture them, and when Node
+  cannot load the source as a module it suggests `record --module` with the compiled script.
+  Before, it went on with generated cases only and said nothing.
+- A stale recording names its files: "src/a.ts changed since it was recorded (changed: util.ts
+  (imported); added: src/c.ts; removed: src/b.ts)". `recorded-from.json` keeps the SHA-256 of each
+  file next to the fingerprint, and a change the 64-bit fingerprint misses is still stale.
+  Recordings made before keep working, judged by their fingerprint. Before, it said only that the
+  unit changed.
+- `doctor` grades a runtime that runs but prints no version it can read as `unknown`, quoting what
+  it printed; for `cargo`, which is required, the report fails with `rustup update stable` as the
+  fix. Before, it was `ok`, past the minimum-version check it could not make.
+- `doctor` reads Java's version from the JVM's own banner when `JAVA_TOOL_OPTIONS`,
+  `_JAVA_OPTIONS` or `JDK_JAVA_OPTIONS` is set. Before, it read the first number of the JVM's
+  "Picked up JAVA_TOOL_OPTIONS: ..." line, so behind a proxy (`-Dhttps.proxyHost=127.0.0.1`) every
+  Java was version 127 and passed the minimum of 17.
+- `record` saves the runtime it ran the original under (`node` and its version, `python3`, `java`,
+  the C compiler, ...) in `recorded-from.json`, and `diff` and `gate` add a note when they run under
+  another one: "the recording was made under `node` (v22.11.0) and this run uses `node` (v24.1.0):
+  a mismatch may come from the runtime rather than the port". It is a note, not a failure.
+- The MCP `bridge` answer lists the exports kept in the original as `kept`, each with its file,
+  line and reason. Before, the reasons were only in `notes`, as sentences.
+- `docs/research/rea-comparison.md` compares rust-anything with REA area by area, lists what was
+  taken from it and why, and ranks thirteen follow-ups with the REA files they come from.
+- `record` explores the states of every TS/JS and Python class it records, as a model checker explores a spec
+  (after [everystate](https://github.com/mattzcarey/everystate), rebuilt here): from each constructor it calls
+  every method on small shared arguments in every state found, breadth first, so each state is reached by its
+  shortest call sequence. A state is the instance's own fields plus what every call answers there. Every
+  transition is recorded, followed by the calls that tell the state it reaches from every other state, so a port
+  that answers each call right but keeps the wrong state fails `diff`: an LRU cache whose `get` forgot to mark the
+  key as recently used passed all 356 cases recorded when each transition was taken once, and fails 22 of the
+  1,163 recorded now. `--explore-states N` (default 100, 0 turns it off) and `--explore-depth N` (default 8) bound the search, the
+  output names the bound that stopped it, and `explore.json` in the crate sets the arguments, fields to ignore and
+  bounds per class. `record` prints a line per class, `recorded-from.json` keeps it, and `gate` and the
+  `report` card repeat it as a note. The new `explore` command (and MCP tool) lists each state by its shortest call sequence with its fields,
+  transitions per method, states where every call throws and states no call tells apart, and writes the
+  graph as Graphviz DOT to a new file with `--dot`. Every `fuzz` round and `gate`'s held-out check explore each class again
+  with argument values drawn from their seed and run what the recording does not hold through the original and
+  the port, so a class recorded without exploration, or a state only other values reach, is checked too
+  (`fuzz --explore-states`, `--explore-depth`) (#1228).
+- Case study: [Maskito](https://github.com/taiga-family/maskito)'s `@maskito/core` and
+  `@maskito/kit` behind a plain-data adapter, with a JS regular expression engine written for the
+  port: 16,256/16,256 recorded cases, the batch's index 3,347/3,347, gate passes; the number mask 8x
+  faster per call and 30x in batches on 4 cores, a phone pattern and `parseDate` slower per call
+  (0.54x and 0.59x) (`demo/real-world/maskito-rs`, `docs/real-world.md#maskito`). The engine's
+  differential test against V8, 657,180 generated cases with 0 differences, is in
+  `demo/real-world/maskito-rs-regex-oracle`, a crate whose library is the port's copy of the engine.
+- The batch check compares every recorded result of a `--batch` whose function returns `Vec<u16>`
+  (a TS recording holds the result as a string, or as `{"$utf16": [...]}`), and counts the recorded
+  cases whose values the batch's Rust types cannot hold: the verdict names the count, and more than
+  a tenth of the cases left out fails the check. Before, such a case was skipped without a word, so
+  Maskito's `TransformIndex` compared its 80 error cases of 3,347 and said "80/80 cases match"; it
+  now compares 3,347 of 3,347.
+- `gate`'s `literals` line names each `// recorded-literal:` comment that sits on a line with no
+  code: "1 `// recorded-literal:` comment sits on a line with no code and exempts nothing, as a
+  marker exempts only the line it is on: src/port/jnum.rs:41". Before, a mark written above its
+  literal, or moved below a `{` by rustfmt, exempted nothing and the check failed as if there were
+  no mark.
+- `gate`'s `size`, the recording's fingerprint and coverage walk a TS/JS unit's imports the way
+  `record` resolves them: through the tsconfig `paths` it applies to every import (those nearest the
+  unit's files), the repository's workspace packages by name, and the files its resolve hook tries
+  (`./x.js` for `x.mts` or `x.tsx`, `./x.mjs` for `x.mts`, `./dir` for `dir/index.mts`, an absolute
+  path inside the repository), and list each file once by its real path. Before, they
+  followed relative imports only and kept each as spelled: two folders that import each other gave
+  809 entries for three files, so `size` counted their lines hundreds of times, and an adapter that
+  imports its library through `paths` (maskito's `@maskito/kit`) counted 462 lines against the
+  9,829 of its port, with the library outside the fingerprint. `recorded-from.json` now says which
+  walk made the fingerprint (`closure`); a recording made by 5.2 or earlier is checked with the walk
+  that made it, so it stands while what it covered is unchanged, and asks for `record`, naming the
+  files, when the unit imports files that walk never covered.
+- TS/JS `diff` stops a port that is still running one case after `RUST_ANYTHING_CASE_TIMEOUT`
+  seconds (10 by default) and names the case: "case 4211 of cases.jsonl (`name`) was still running
+  after 10s and diff was stopped", with the case's arguments. Before, `diff` waited for ever on a
+  port that looped on one case, with nothing to say which. The MCP server answers such a stop with
+  `case_timed_out`, which is not retryable, since a retry runs the same port on the same case. The
+  other languages' `diff` drivers have no such limit yet.
+- The binary wire of JS crates carries BigInt, `Date`, `Map`, `Set`, `Buffer` and `Uint8Array`
+  values both ways, as JSON text with the markers the JSON path uses, and an object shaped like a
+  marker (`{ $date: 'x' }`) crosses escaped, also in a crate where no export needs the JSON path,
+  and a typed result shaped like one (a map whose one key is `$date`) arrives as the plain object
+  the JSON path gives.
+  Before, a port's `{"$date": ...}` result reached JS as a plain object with a `$date` key, and the
+  app's `{ $date: 'x' }` was read in Rust as a date. Go,
+  Java and Kotlin crates keep the wire as it was.
+- `--batch` parameters other than the items cross as a plain call's do, and are read as a plain call
+  reads them (a typed one with `from_plain_json`, so `undefined` for an `Option<Opts>` is `None` and
+  an `$object` escape is unwrapped). Before, napi converted a `serde_json::Value` parameter itself:
+  a `Date` became `{}` and a BigInt threw "Unknown JS variables cannot be represented".
+- A `--batch` with `String` items refuses an item that holds a lone surrogate with a `TypeError`
+  naming its index, as a plain call refuses one, and so do the `String` parameters of `run`, `rank`
+  and `runJoined` (naming the method and the argument); a batch function that returns `Vec<u16>`
+  crosses as UTF-16, so a result with a lone surrogate (maskito's masks can cut an emoji in half)
+  arrives as JS made it (napi). Before, items and results went through UTF-8 and a lone surrogate
+  became U+FFFD without a word. `bridge --batch` says which Rust types items and results take.
+- `record` and `shadow` keep an error message that holds a lone surrogate (V8 quoting half an
+  emoji from `new RegExp(s)`) with U+FFFD in its place, and `record` and `diff` keep what a function
+  prints the same way, as Node prints it. Before, the text was written as `"\ud83d"` and every
+  reader of `cases.jsonl` failed with "unexpected end of hex escape".
+- `app wire` and `app lift` in a folder with nothing recorded name its cases folder and the command
+  a first recording needs, as `app replay` and `app drift` do: "no recorded cases in
+  /work/hello/rust/app-cases: run `rust-anything app record hello -- <command>` first". Before,
+  `app lift` said "run `app record` first", with no folder, and `app wire` said to run
+  `app front-door`, which then sent you back to `app record`. A folder that reads as a library
+  still names `app front-door`, which builds a library's front door without a recording.
+
+## 5.2.0 (2026-12-06)
+
+- `app replay` and `app drift` on a folder that was never recorded name it and the command a
+  first recording needs: "run `rust-anything app record norec -- <command>` first", and the MCP
+  `app_replay` and `app_drift` tools answer `no_recording` with its next step. `app record` ends with
+  "run `rust-anything obligations cli --evidence` for candidates". Before, they said "run
+  `rust-anything app record` first" and "run `rust-anything obligations --evidence`", which ran on
+  the current folder, and the MCP tools answered `failed` with no next step (#1315).
+- `app drift` writes commands that run on the repository into `drift-report.md`: `rust-anything app
+  record cli`, `rust-anything app front-door cli` and `rust-anything app drift cli`, with the
+  repository as it was given (quoted when it has a space). Before, the report said `rust-anything app
+  record`, `app front-door` and `app drift`, which ran on the current folder, so copying them from
+  anywhere but the repository failed (#1322).
+- `bridge --batch` and `refresh --batch` on a Python unit refuse a batch that names a missing
+  function or parameter, with "`add` has no parameter `zz` (parameters: a, b)", as they do for
+  TS/JS, Go and Java: `bridge` writes nothing and `refresh` leaves `rust-anything.json` as it was.
+  Before, they said "Created" and "Regenerated", kept the batch in the manifest and wrote a
+  `compile_error!` into `src/lib.rs`, so the mistake only showed up in `cargo build` (#1611).
+- `record` on Swift sends values above `i64::MAX` (`2^63`, `2^63 + 1`, `u64::MAX` and others) to
+  each `UInt` and `UInt64` parameter, one parameter at a time and then all of them at once, so the
+  recording holds the upper half of their range and a port that works in `i64` inside fails
+  `diff`. Before, record drew only `i64` values, and a port that turned its `u64` arguments into
+  `i64` matched every case (#1045).
+- `bridge` on Kotlin bridges a function that takes or returns `ArrayList`, `HashMap` (string keys)
+  or `LinkedHashSet`, as Java does, and the generated Java wrapper keeps the concrete types
+  (`ArrayList<Integer>`, `HashMap<String, Integer>`, `LinkedHashSet<String>`). The binary wire's
+  reader now hands back an `ArrayList` and a `LinkedHashMap`, so a Java or Kotlin function that
+  returns `ArrayList` or `HashMap` gets a native class that compiles. `HashSet` and `MutableSet`
+  still stay in Kotlin as unordered collections. Before, `total(xs: ArrayList<Int>)` stayed in
+  Kotlin with "uses the class `ArrayList`", and a Java `HashMap<String, Integer>` result failed
+  `javac` with "incompatible types" (#1318).
+- `bridge` on Swift keeps a function whose default is not a literal in Swift, with the reason "has
+  a default that names `defaultWidth`, which the wrapper cannot see" (or "has a default
+  (`Double.pi * 2`) that is not a literal, which the wrapper cannot copy"), as C# does. Numbers,
+  strings without interpolation, `true`, `false`, `nil`, `[]` and `[:]` are still bridged. Before,
+  `pad(_ s: String, width: Int = defaultWidth)` was bridged and the wrapper, which copies the
+  prototype in place of the original file, failed with "cannot find 'defaultWidth' in scope" (#1628).
+- `shadow` on Ruby names its own locals `ra_copies`, `ra_printed`, `ra_raised`, `ra_expected` and
+  `ra_actual`, so a method with a parameter named `expected`, `actual`, `printed`, `raised` or
+  `copies` runs the original and the port on the arguments the caller passed. Before, a printing
+  `Check.report(expected, actual)` had its `expected` set to `nil` before the bare `super`, so with
+  the shadow loaded it printed "want , got 1" and returned `false`, even under
+  `RUST_ANYTHING_MODE=old`, and a method without output passed its own result to the port in
+  place of an `expected` argument (#1624).
+- `shadow` on Go names each function's parameters `raArg0`, `raArg1`, ... as the wrapper does,
+  so a parameter named `port`, `orig` or `mode` no longer hides the shadow's own names. Before,
+  `Join(host string, port int)` gave a shadow package that did not build ("port.Join undefined"),
+  and `Label(mode string, ...)` built but read its argument as the switch, so `Label("new", x)` ran
+  only the port whatever `RUST_ANYTHING_MODE` said (#1626).
+- `app record` publishes a recording in one step: it writes the case files, `rust-anything.json`,
+  the `--fresh` snapshot and the case metadata into a copy of the cases folder, then swaps that copy
+  in. A failure on the way (a full disk, a file it cannot write) leaves the previous recording as it
+  was, a failed refresh of the lifted app's test puts the previous recording back, and if that fails
+  too the error names the folder that holds each recording. Before, each part was published on its
+  own, so a failure between them left a recording that mixed two runs (#1118, #1290, #1637 by
+  @XiaoBinGan).
+- Tests: the Python import resolver's speed test counts the paths it scans instead of timing
+  itself, at 250 and 1,000 files, so a loaded machine cannot fail it and a resolver that scans every
+  path per import still does. Before, it failed whenever 10,000 imports took more than 5 s (#1058).
+- `record` on TS/JS passes only dates, sets and maps to a parameter typed `Date`, `Set` or `Map`
+  (or one of them or `null`): `year(d: Date)` records its 5 dates and no case throws. Before, one
+  generated value in seven was random JSON, and once the 5 dates were used up the rest of the
+  recording was too, so 9 of 14 cases were "d.getUTCFullYear is not a function" and a `Set`
+  parameter got arrays whose `.size` is `undefined` (#1735, #1736).
+- Docs: the website has Kotlin, PowerShell and Swift pages under Languages (unit, bridge, what
+  works today and status, then what `analyze` and the bridge do), listed after C# in the sidebar
+  and linked from the overview's status table, the C# page and the Bridge page's per-language
+  table, which now has a row for every bridged language. Before, the C# page said these pages
+  existed when the site had none (#1604).
+- Docs: the example on the website's Diff page (in every language) shows what `diff` prints, in
+  its order: the `comparison:` line, the count, the distinct differences with a count and a short
+  id each, and the mismatch with its `at` line, and a sentence says what the last two are. Before,
+  it showed only the count and the mismatch (#1601).
+- Docs: the website's Doctor page names every runtime `doctor` checks, with the same minimums as
+  the install guide: `kotlinc` for Kotlin, PHP 8+ with the FFI extension, the .NET SDK (`dotnet`)
+  for C#, PowerShell 7.4+ (`pwsh`) and Swift 5.9+ (`swiftc`), and gives the install guide's
+  `profile` wording for Node. The translated Doctor pages list the five runtimes too. Before, it
+  stopped at the first six languages. A test keeps the page's paragraph equal to the install
+  guide's (#1332).
+- Docs: the Record page (in every language) and the limits list in how-it-works say unit `record`
+  runs each case once, so a result that depends on the clock or on random numbers is pinned with
+  `record --pin-clock` (TS/JS with the napi bridge, and Python) or passed in as a parameter, and
+  that running each case twice and turning what differs into wildcards is `app record`. Before,
+  they said `record` runs the original twice and turns changed values into wildcards (#1330).
+- Docs: the website's Lift page (in every language) says `app lift` also refuses while an
+  obligation of the original is undecided, what an obligation is, and the commands that decide
+  one: `obligations waive`, `obligations attest`, and `obligations <repo> --check` to list what is
+  left. Before, it listed only the cases falling back, glue still a stub and units failing gate,
+  while the obligation lines are the first a fresh recording meets (#1331).
+- Docs: the website's "Record and replay" page (in every language) lists the `<case>.removed`
+  (paths the case deleted) and `<case>.effects` (what reached the `--effects` sinks) case files,
+  names the `"remove"` field of an `--inputs` line, and says `app record` works for an app in any
+  language. Before, it left out the two files and the field and spoke of "six languages" (#1377).
+- Docs: the install guide (and the website's Install page) names `new-app.md` with `SKILL.md`,
+  `whole-app.md` and the `languages/` files, both where it says what the skill is made of and
+  among what the MCP server's `resources/read` returns, and the agents page says the skill follows
+  `new-app.md` for a new app. Before, both left out the file `setup` has copied since #1153. A test
+  checks that the install guide names every top-level file of the skill (#1598).
+- Docs: the translated Diff, Record, Limits and "The loop" pages say `diff` reports a stale
+  recording and exits 1, even when every case matches, as the English pages do since #1801.
+  Before, they said `diff` only warns. A test runs `diff` after the original changed and checks
+  the exit code and the `Recording problem:` line (#1599).
+- Docs: the types guide, the website's PHP page and the skill's PHP notes say a PHP parameter
+  taken by reference (`int &$n`) is bridged, and the port takes it as `&mut`. Before, they said a
+  function with one stays in PHP, which `bridge` has not done since #1079 (#1600).
+- Docs: the Batches page (in every language) and the skill say a batch is built with
+  `new FnBatch(items)` in TS and Java and with `FnBatch(items)` in Python and Kotlin. Before, they
+  gave `new FnBatch(items)` for Python, a syntax error, and left Kotlin out (#1602).
+- `analyze` on PHP, Ruby and PowerShell words "Insertion-ordered maps and object keys" for the
+  language's own ordered type and remove: PHP arrays and `unset($a[$k])`, a Ruby `Hash` and
+  `Hash#delete`, a PowerShell `[ordered]` table and `.Remove(key)`, each with `shift_remove`.
+  Before, it spoke of JS `Map`, JS `delete`, `js::sort` and V8's sort (#1346).
+- `analyze` on Go, Ruby, Java, Kotlin, C, C#, PHP, PowerShell and Swift gives "Clock and random
+  numbers" its own text: `bridge` keeps a function that takes nothing and reads the clock or
+  randomness in the source language, and the fix is to pass the time and the seed in as
+  parameters. Before, it told every language to record with `record --pin-clock`, which refuses
+  anything but TS/JS with the napi bridge and Python, and named `Date.now()` and `time.time`
+  (#1345).
+- Source: the doc comment of `observes` in `src/lang/effects.rs` names both places a no-op port
+  of a mutator and of a printer is planted: `tests/post_call_state.rs` for TS, Python and Ruby,
+  and the `*_changes_the_callers_*` tests in `tests/native.rs` for Go, Java, PHP, C# and Kotlin.
+  Before, it named `tests/post_call_state.rs` only, which has no test for the native bridges
+  (#1445).
+- Docs: the switch table in how-it-works (and the website's "Switch on and off" page) says the
+  `<NAME>` of `RUST_ANYTHING_UNIT_<NAME>` writes `-` and any other character that is not a letter
+  or digit as `_`, so `fast-slug-rs` gives `RUST_ANYTHING_UNIT_FAST_SLUG`. Before, it said only
+  "the crate name without `-rs`, upper case", which gave a name no shell can set (#1603).
+- The MCP `shadow` tool describes `out` as the module's file, with each language's default file
+  name (`<crate>/shadow/<name>_shadow.py` for Python), and a folder only for Java and Kotlin, as
+  `shadow --help` does; `docs/tools.md` says the same. Before, it called `out` a folder for every
+  language, so a client that passed one got "No such file or directory" or a module with no file
+  extension (#1328).
+- The MCP `app_front_door` tool description says a CLI or server needs `app_record` first and a
+  library does not, and `docs/tools.md` says the same. Before, it said every front door needs
+  `app_record` first, so a client porting a library recorded something with no command to run
+  (#1620).
+- The MCP `app_front_door` tool names its own argument when it refuses `commands`: "`commands`
+  `add now` must be a word" and "`commands` only applies to CLI front doors, not libraries" (or
+  "not HTTP servers"), and `commands` with a library or a server recording is `code:
+  invalid_arguments`. Before, all three named `--command`, a flag the tool does not have, and the
+  last two came back as `code: failed`. The CLI keeps `--command` (#1618).
+- The MCP `bridge` and `refresh` tools refuse a `batch` they cannot take as `code:
+  invalid_arguments`, naming their own argument: "`batch` `Add` must be written as
+  function:param" and "`batch` is not available for PHP units yet". Before, both came back as
+  `code: failed` and named `--batch`, a flag the tools do not have. The CLI keeps `--batch`, and
+  says "`--batch` `Add` must be written as function:param" where it said "`--batch Add`: write it
+  as function:param" (#1619).
+- The MCP `record` tool refuses `sandbox` with `test_command`, and `pin_clock` on a crate it
+  does not cover, as `code: invalid_arguments`, naming its own arguments: "`sandbox` does not
+  combine with `test_command`" and "`pin_clock` covers TS/JS units with the napi bridge and Python
+  units". Before, both came back as `code: failed` and named the CLI flags `--sandbox`,
+  `--from-tests` and `--pin-clock`, which the tool does not have. The CLI keeps its flag names
+  (#1587).
+- The MCP `diff`, `fuzz` and `bench` tools on a crate that was never built answer `code:
+  not_built` with `next: "rust-anything build <crate>"`, as they do for a build older than the
+  sources. Before, they answered `code: failed` with no next step (#1616).
+- `diff --json` on a build older than the crate's sources reports `"code": "stale_build"`, the
+  code the MCP `diff` tool gives the same failure, so a script can tell "rebuild and run again"
+  from a real failure. Before, it reported `"code": "failed"` (#1607).
+- `analyze` on PowerShell lists a time-only `[datetime]::Parse(` or `ParseExact(` whose string is
+  on a later line under "Clock and random numbers", on the line of `[datetime]`, as `bridge`
+  already kept the function. Before, `analyze` read one line at a time and missed it (#1450).
+- `bridge` on Ruby gives a function that calls `printf`, `putc` or `p` a `stdout` parameter, as it
+  does for `puts`, with or without parentheses. `p` counts only as a call (`p x`, `p(x)`): a local
+  named `p` (`p = 1`, `p.name`, `p == q`, `for p in ps`) is not a print. Before, the port of such a
+  function had nowhere to write what the original printed (#1568).
+- `bridge` and `analyze` on Swift keep a function that reads `TimeZone.current`,
+  `Locale.current` or `Calendar.current` (or their `autoupdatingCurrent` forms) in Swift, as
+  Java's `TimeZone.getDefault(` and `Locale.getDefault(` are. Before, such a function was bridged
+  and its recording held this machine's UTC offset, locale or first weekday (#1746, #1781 by
+  @jakalijey).
+- Python bridge: float defaults written without a leading zero (`.5`, `-.5`) now become
+  `0.5` and `-0.5` in PyO3 signatures, so the generated crate compiles (#1622, #1793 by
+  @RubenPanero).
+- `enable` on a Java or Kotlin crate says to run `rust-anything shadow` and call the generated
+  `<Class>Shadow` classes in place of the originals, switching with
+  `-Drust-anything.mode=old|shadow|new`, and on a Ruby crate says to run the command and require the
+  shadow file after the original files. Before, one sentence told every language it cannot switch in
+  place to set `RUST_ANYTHING_MODE`, which neither the Java nor the Kotlin shadow reads and which is
+  not how a Ruby shadow is installed (#1714, #1784 by @Bindles).
+- `spec check` reads a SPEC.md question written `* [ ]` or `+ [ ]` as open, as it reads `- [ ]`:
+  Markdown writes an unchecked task item with any of the three. Before, an app with a question
+  written `* [ ]` was reported done and `spec check` exited 0 (#1764, #1783 by @jakalijey).
+- `bridge` and `analyze` on Ruby read `rand` without parentheses as randomness: `rand 1..6`,
+  `rand < 0.5`, `rand * 10` and a bare `rand`, as `rand(1..6)` was. A longer name (`brand`,
+  `rand_seed`), another receiver (`x.rand`, `Foo.rand 6`), a `rand:` keyword, a `:rand` symbol and
+  `def rand` are still not it. Before, a function that called `rand 1..6` was bridged and its
+  recording held one roll (#1748, #1782 by @jakalijey).
+- `bridge` and `analyze` on C# keep a function that reads `TimeZoneInfo.Local`,
+  `CultureInfo.CurrentCulture` or `CultureInfo.CurrentUICulture` in C#, also written in full
+  (`System.Globalization.CultureInfo.CurrentCulture`), as Java's `TimeZone.getDefault(` and
+  `Locale.getDefault(` are. Before, such a function was bridged and its recording held this
+  machine's UTC offset, currency format or UI language (#1747, #1780 by @jakalijey).
+- `bridge` and `analyze` on C# no longer read a name that starts with `Random` (`RandomSeed`,
+  `Randomized`, `RandomPick`) as a random number read. The list now has `Random(`, `Random.` and
+  `RandomNumberGenerator.`, so `new Random()`, `new System.Random()`, `Random.Shared` and
+  `RandomNumberGenerator.GetInt32` are still found. Before, a method that took nothing and read
+  `RandomSeed` stayed in C# for "reads the clock or randomness" (#1759, #1779 by @jakalijey).
+- `bridge` on Java and Kotlin keeps a function that calls `e.printStackTrace()` with no argument
+  in the original: it prints to standard error, as `System.err.println(e)` does. Before, a `catch`
+  that printed this way was bridged, and a port that printed nothing passed `diff`.
+  `e.printStackTrace(new PrintWriter(sw))` still prints nothing (#1755, #1778 by @jakalijey).
+- `record`, `gate`, `diff` and the other crate commands, run in a folder with crates under
+  `rust/` (the repository root, where `bridge` ran), name those crates and the command to rerun:
+  "no rust-anything.json in .../tally; the crate here is rust/tally-rs: pass the crate folder, as
+  in `rust-anything gate rust/tally-rs`". Before, they said "run `rust-anything bridge` first",
+  which would make a second crate. The error keeps the `not_bridged` code; over MCP its `next` is
+  left empty rather than `bridge` (#1590, #1852 by @ifaizk5).
+- Without cargo on PATH, `spec check`, `app front-door`, `app wire`, `app lift` and `app drift`
+  say "`cargo` not found on PATH" with how to install it, like the other commands, and `spec
+  check`'s next step is to install cargo or run `rust-anything doctor` rather than "fix the
+  build". Before, the build said only "running cargo: No such file or directory (os error 2)".
+  The front door's build also gets the same time limit as other builds (#1585, #1849 by @ifaizk5).
+- The website's Gate page lists the `batch` check (a custom `<Fn>Index` must match the recorded
+  cases through `run` and `rank`) and the `lifted` check (after `app lift`, gate skips `build`,
+  `api` and `behavior`). The Batches page says gate runs the index against the recording (#1588,
+  #1838 by @ifaizk5).
+- `bridge` names the language's bridge for Go, Ruby, Java and Kotlin in its `Created ...` line and
+  in the generated crate README (`cgo`, `magnus`, `JNI`) instead of only "a JSON dispatcher"
+  (#1311, #1834 by @StatTark).
+- `record` generates BigInt arguments for TypeScript `bigint` parameters, including zero,
+  negative values and integers beyond 53 and 64 bits. Before, every call to a function such as
+  `double(x: bigint) { return x * 2n }` threw because its generated arguments were ordinary JSON
+  values (#1734, #1829 by @Erfouni).
+- `bridge` on TS/JS sees `console.dir` and `console.dirxml` as printing to standard output, so
+  the port gets the `stdout` parameter, and `console.count`, `console.group`,
+  `console.groupCollapsed`, `console.timeEnd`, `console.timeLog`, `console.trace` and
+  `console.assert` as printing a port cannot repeat (a counter, an indentation, a timing, standard
+  error), so the function stays in TypeScript. Before, a function that called one was bridged as if
+  it printed nothing, with neither the parameter nor a reason (#1566, #1827 by @luciertanner).
+- `app wire` and `app lift` in a folder where `app front-door` has not run say "no front door in
+  hello/rust/app: run `rust-anything app front-door hello` first", and `--json` gives `code: failed`.
+  Before, the line ended in "No such file or directory (os error 2)", `--json` gave `not_found`,
+  and the hint left out the folder, so it scaffolded the wrong one (#1721, #1826 by @luciertanner).
+- MCP `record` with `count: 0` and neither `inputs` nor `test_command` is refused as
+  `invalid_arguments` before anything runs, with a message that names `count`, `inputs` and
+  `test_command`. Before, it came back as `failed` and told the client to pass `--count`,
+  `--inputs` or `--from-tests`, which an MCP client does not have (#1615, #1825 by @luciertanner).
+- `app replay` writes each failing case's arguments in `replay-report.md` as one code span that a
+  backtick in an argument cannot close, as `app drift` does in `drift-report.md`, and both reports
+  say "Arguments: none" for a case with no arguments. Before, `replay-report.md` ended the span at
+  the backtick, and both reports printed an empty "``" (#1609, #1824 by @luciertanner).
+- `bridge` on PHP keeps a function that calls `strftime()`, `gmstrftime()`,
+  `openssl_random_pseudo_bytes()` or `new \Random\Randomizer()` in PHP when it takes nothing,
+  as it does for `date()` and `random_bytes()`. Before, such a function was bridged and its one
+  recorded case was one moment (#1572, #1823 by @luciertanner).
+- `spec check` names a failing stdout or stderr by where it first differs ("at stdout, line 2
+  (lines missing), ..."), on the failing line and in `Next:`. Before, it showed the first line of
+  the diff, which could be a line the app printed right, so the reader could not tell what was
+  wrong (#1718, #1821 by @luciertanner).
+- `obligations waive` and `obligations attest` write the ADR in the singular for one item and in the
+  plural for two or more: "no longer stops on it ... make it block again", "this family", and "the
+  families as they are listed today ... the ledger of any of them". Before, a waive of one
+  obligation said "them" and an attest of one family said "these families", while an attest of two
+  or more said "the family" (#1724, #1820 by @luciertanner).
+- `shadow` on a Java or Kotlin crate tells you to compile the shadow classes with the originals and
+  `<crate>/java/rustanything`, the folder `bridge` wrote. Before, it said `java/rust-anything`,
+  which does not exist (#1715, #1819 by @luciertanner).
+- `spec check` speaks of one case when one is removed or not approved: "the approved case `bye` was
+  removed. Put it back, or ask the user to approve the spec without it" and "`bye` is not approved:
+  ..., or delete it if they reject it". Before, it said "approved cases were removed: bye. Put them
+  back" and "delete the ones they reject" for a single case (#1722, #1818 by @luciertanner).
+- The MCP `enable` tool names its own argument when a failing check stops it: "`force` switches
+  it on anyway". Before, it was told about `--force`, a flag the tool does not have. The CLI
+  keeps `--force` (#1617, #1817 by @luciertanner).
+- `obligations` counts the files it does not read with the right verb: "1 .pyx file is not read" and
+  "2 .pyx files are not read", the same for symlinked, UI, other-language and `testing/` files, and
+  "holds 1 file" for a folder skipped by name. Before, it said "1 .pyx file(s) are not read" and
+  "1 files are not read". The attestation of a family is tied to this text, so a family attested
+  over a site whose text changed (a count of one, or an old "file(s)") needs `obligations attest`
+  again (#1654, #1816 by @luciertanner).
+- `bridge` on Java and Kotlin keeps a method that reads `Year.now()`, `YearMonth.now()`,
+  `MonthDay.now()`, `OffsetTime.now()`, `Clock.systemDefaultZone()` or `Clock.system(zone)` in
+  Java or Kotlin, with the reason "reads the clock", as it does for `LocalDate.now()`. Before, a
+  method with a parameter that read one of them was bridged, and a port that hard-coded the year
+  passed `diff` until New Year (#1580, #1815 by @luciertanner).
+- `record` names the full command when it refuses inputs it could not record, as in `rust-anything
+  record rust/calc-rs --allow-dropped 14`, and says "The previous cases.jsonl was kept." only when
+  there was one; on a first recording it says no `cases.jsonl` was written. With `--allow-dropped`
+  the refusal text is no longer printed, since the "Left out ..." list says what was dropped.
+  Before, it always said "run `record --allow-dropped N`" and "The previous cases.jsonl was kept",
+  even on a first recording and right before "Recorded 11 cases" (#1717, #1814 by @luciertanner).
+- `bridge` on PHP gives a function that calls `vprintf(` a `stdout` parameter, and keeps in PHP one that
+  writes with `fwrite(STDOUT, ...)`, `fputs(STDERR, ...)` or `fprintf(STDOUT, ...)`, since the recording
+  does not see those streams. A write to a file handle such as `fwrite($fh, ...)` is not a print.
+  Before, none of them was seen as printing, so the port had no `stdout` and `diff` failed
+  (#1570, #1813 by @luciertanner).
+- `gate` says "1 known difference" for a single accepted case on the `behavior` row, the
+  `accepted diffs` row and the `--accept-known-diffs` note, as the `comparison loosened` line does.
+  Before, those three lines said "1 more accepted as known differences", "1 of 215 cases accepted
+  as known differences" and "1 known differences accepted" (#1710, #1812 by @luciertanner).
+- Comparison notes say whether object key order is ignored by this run's `--ignore-key-order`
+  or the choice saved by `record --ignore-key-order` (#1606, #1862 by @tridev-tej).
+- `go` says "1 of 225 cases is accepted as a known difference" and "1 accepted as a known
+  difference" for one case, and its stop message gives the crate folder in the commands to run:
+  `rust-anything gate rust/score-rs --accept-known-diffs 1` and
+  `rust-anything enable rust/score-rs`. Before, both lines kept the plural, and the commands had
+  no folder, so copied from the repository root they failed with "run `rust-anything bridge`
+  first" (#1711, #1811 by @luciertanner).
+- `go` names the caller in its advice when the port matches but is slower as its caller calls it:
+  "run the same `rust-anything go` with `--function BenchmarkScore`". Before, it said
+  `rust-anything go --function <name>`, with a placeholder for a name it already had and no
+  workload, which is a usage error as written (#1723, #1810 by @luciertanner).
+- `profile` ends its advice for a hot exported function with `rust-anything bench <repo>/rust/<crate>`,
+  the folder `bridge` creates for that unit (also the `advice` of `profile --json`). Before, it
+  said a bare `rust-anything bench`, which looks for a crate in the current folder and fails with
+  `no rust-anything.json` (#1610, #1809 by @luciertanner).
+- `diff` says "1 more accepted as a known difference" for one accepted case and keeps "2 more
+  accepted as known differences" for two. Before, it said "1 more accepted as known differences"
+  (#1709, #1808 by @luciertanner).
+- `enable` notes "1 of 215 cases accepted as a known difference" when one case is accepted
+  through `known-diffs.jsonl`, and keeps "known differences" for two or more. Before, it said
+  "known differences" for one case on the terminal, in `enable --json`'s `notes` and in
+  `rust/audit.jsonl` (#1712, #1805 by @Alkhanizi-hashem).
+- `record`'s message for generated inputs missing from the recording reads "so no port is ever
+  checked against them:" with one space. Before, ten spaces sat in the middle of the sentence, in
+  the error and in the `--allow-dropped` warning (#1716, #1804 by @Alkhanizi-hashem).
+- PowerShell: `$HOME`, `$PWD` and `$PSHOME` match whole variable names, so longer names such
+  as `$homeScore`, `$pwdLength` and `$pshomeBackup` no longer count as reading the environment.
+  Pure functions using these parameters can be bridged, and `analyze` no longer reports a
+  false state risk for them (#1745, #1803 by @alexgdemier).
+- `shadow` names the folder it could not create and the file it could not write, as
+  `analyze -o` does: `--out notes.txt/shout_shadow.py` under a file now says
+  `creating notes.txt: File exists (os error 17)`. Before, it printed the OS error alone, which
+  read as if the shadow module were already there (#1749, #1802 by @Alkhanizi-hashem).
+- `bridge` on C keeps an export that prints through a non-`static` helper of the same file in C
+  (``prints through helper `<name>` ``), as it already did for `static` helpers (#1727, #1797 by
+  @GGGODLIN).
+- `record`, `diff`, `fuzz`, `bench`, `report` and `gate` now refuse `--node-arg` on non-TS/JS
+  crates before running, and `record`, `fuzz`, `bench` and `report` refuse `--resolve-from` the
+  same way, matching `--module` (#1661, #1796 by @GGGODLIN).
+- `analyze` on a mixed folder counts only the files of another language that that language's own
+  discovery finds, so it no longer points to `--lang` for Go files under a `_` folder, C# files
+  under `obj/` or Kotlin files under `build/`. Before, it counted every file with the extension,
+  and `--lang` then found no source (#1771).
+- The Port and Diff pages, the FAQ and the skill say that in a Swift crate a panic is a trap and
+  matches a recorded trap, and only a trap. Before, they said a Rust panic never matches a
+  recorded error, which is not what Swift crates do (#1655).
+- `bridge` on PHP keeps a function whose default names a constant of its file (`$max = LIMIT`)
+  or an imported one in PHP, and names the constant in the reason. Before, it was bridged and the
+  wrapper threw "Undefined constant" when the argument was left out (#1657).
+- `record` on Swift counts inputs that do not fit a `UInt8`, `Int8`, `Int16` or `UInt32`
+  parameter as not applicable, as Go, Java and C# do. Before, it counted them as dropped and
+  `record` failed (#1662).
+- `record` on Swift reads a left-out item inside an `[Int?]` as `nil`. Before, the item did not
+  decode and `record` failed with dropped inputs (#1726).
+- `record` on C# reads a left-out item inside a `List<int?>` as `null`. Before, every generated
+  list with one was skipped as "do not fit", so a null item was never recorded (#1733).
+- `record` on Ruby passes `nil` to a required parameter typed `[Integer, nil]` where the input
+  leaves it out, and leaves out only optional ones. Before, it left the argument out and recorded
+  an `ArgumentError` (#1731).
+- `record` on PHP passes `null` to a required nullable parameter (`?int $x`) where the input
+  leaves it out, and leaves out only optional ones. Before, it left the argument out and recorded
+  an `ArgumentCountError` (#1729).
+- `enable` on a crate with no `cases.jsonl` refuses with "no cases.jsonl: nothing was recorded",
+  and `enable --force` logs that as the check it went past. Before, a crate that was never
+  recorded said only "the recorded cases were not diffed first" (#1720).
+- `bridge` on Kotlin keeps a function with a `vararg` parameter in Kotlin, as the types guide says.
+  Before, it read the modifier from the wrong node and bridged `vararg tags: String` as a single
+  value (#1652).
+- `bridge` on TS/JS keeps a function or arrow function with a rest parameter (`...xs`) in
+  TypeScript/JavaScript with the reason "takes a rest parameter", as it does for a class method.
+  Before, it was bridged, `record` passed whole arrays as single items, and the built port threw on
+  `total(1, 2, 3)` (#1653).
+- `bridge` on TS/JS maps a template literal type such as `` `user-${number}` `` to `String`, as it
+  does for a quoted string literal. Before, the port took a `serde_json::Value` and `record` passed
+  it objects and arrays, never a string (#1739).
+- `record` on TS/JS passes a `Set` to a parameter typed `Set`/`ReadonlySet` and a `Map` to one
+  typed `Map`/`ReadonlyMap`, without duplicate items or keys. Before, a `Set<string>` got arrays
+  and a `Map<string, number>` got plain objects (#1735).
+- `record` on TS/JS passes a `Date` to a parameter typed `Date`: the epoch, 1969-07-20, a leap
+  day, a time with milliseconds and an invalid date. Before, it passed random JSON, so the
+  recorded cases were "d.getUTCFullYear is not a function" (#1736).
+- `record` on TS/JS passes the literals of a parameter typed as a union of string literals
+  (`'kb' | 'mb'`) most of the time, and an ordinary string the rest, so the error path is still
+  recorded. Before, it drew random strings and almost never passed `'kb'` or `'mb'` (#1737).
+- `diff` on a crate with batch indexes writes its generated batch test as one function per group
+  of cases instead of one function for all of them. Before, a large recording (8,832 cases) gave a
+  17 MB test with two giant functions, and rustc stalled on it for more than 11 minutes.
+- `bridge` on Swift keeps a function that takes no arguments in Swift when it reads the clock
+  through `Date(timeIntervalSinceNow:)`, `Date.timeIntervalSinceReferenceDate`,
+  `ContinuousClock.now` (also written `ContinuousClock().now`), `SuspendingClock.now` (also
+  written `SuspendingClock().now`) or `time(nil)`. Before, only `Date()` and a few other calls
+  counted, so these were bridged with one recorded moment (#1578, #1828 by @luciertanner).
+- `enable` prints a loosened comparison once in its text output. The same line is still kept in
+  the notes `--json`, `rust/audit.jsonl` and `log` report (#1713, #1799 by @sanketpatel32).
+- `setup --remove` says `rust-anything is not set up for <agents>` when every removal result is
+  `absent`, including a dry run, instead of `Removed rust-anything from <agents>`; a run that
+  removes at least one file still says `Removed ...` (#1659, #1772 by @sanketpatel32).
+- PowerShell: `bridge` keeps parameterless functions that generate a GUID, create an unseeded
+  `System.Random`, or read a `Stopwatch` timestamp in PowerShell. `analyze` flags those same .NET
+  calls as clock or randomness reads (#1577, #1794 by @zy19940510).
 - `bridge` on Ruby gives `bool` to a parameter or return typed the YARD way as `[true, false]` or
   `[TrueClass, FalseClass]`, as it does for `[Boolean]`, and `record` calls it with `true` and
   `false` only. Before, the parts mapped to `boolean | boolean`, the port took a
@@ -55,48 +907,62 @@
   return, an effectful port, or one returning a native `Option` such as `Option<String>`, now gives
   `null`, not `undefined` (#1663, #1701, #1708 by @AyhamJo7).
 - CLI: `-V --json` and `--json -V` now print the same version and schemas as `--version --json`
-  (#1664).
+  (#1664, #1682 by @GGGODLIN).
+- `map --crates` names a missing folder and the flag that supplied it. JSON errors still use
+  `not_found` (#1750, #1789 by @jakezwang).
 - `map --write` (also with `--check`) refuses a folder with nothing to map (no source of a
   supported language and nothing else to list) and exits 2, instead of creating
   `rust/PORT_MAP.md` that holds only the "Nothing to map" line. A map written before is left as
   it was, and the error says so (#1707 by @Plastic-time).
 - `--float-tolerance` compares a float with a whole value, which Python records as
   `{"$float": "1.0"}`, like any other float. Before, `1.0` against `0.9999999999999999` failed
-  while `0.6000000000000001` against `0.6` passed (#1669).
+  while `0.6000000000000001` against `0.6` passed (#1669, #1673 by @AyhamJo7).
 - `record --inputs` and `fuzz --generator` refuse a line with an integer that neither `i64` nor
   `u64` holds, naming `{"$int": "digits"}` for Python and Ruby. Before, it was read as the nearest
-  float without a word, and the original's answer to that float was recorded (#1666).
+  float without a word, and the original's answer to that float was recorded (#1666, #1672 by
+  @AyhamJo7).
 - Go: `record` keeps argument mutations and stdout from calls that panic, and `diff` checks
   both even when the port also panics. Re-record older Go cases that include panics to capture
-  these effects (#1698).
+  these effects (#1698, #1699 by @l1ve709).
 - Go: the built-in `print(` and `log/slog`'s top-level `slog.Info(`, `slog.Warn(`,
   `slog.Error(`, `slog.Debug(` and `slog.Log(` count as printing, like `println(` and
-  `log.Print`, so `bridge` keeps a function that writes to standard error in Go (#1564).
+  `log.Print`, so `bridge` keeps a function that writes to standard error in Go (#1564, #1689 by
+  @sanketpatel32).
 - TS/JS: `process.pid`, `process.ppid`, `os.cpus(` and `os.availableParallelism(` count as
   reading the environment, like `os.hostname(`, so `bridge` keeps a function that uses one in
-  TypeScript. `process.pid` is read as a whole member, so `process.pidfd` does not count (#1565).
+  TypeScript. `process.pid` is read as a whole member, so `process.pidfd` does not count (#1565,
+  #1684 by @breachato).
 - Ruby: `Kernel.rand(` and `Kernel.puts` count as the global calls, as `Kernel::rand(` and
   `Kernel::puts` already did, so `bridge` keeps a function that rolls `Kernel.rand` in Ruby and
   gives one that prints with `Kernel.puts` a `stdout` parameter. `x.rand(`, `Foo.rand(` and
-  `MyKernel.rand(` still do not count (#1569).
+  `MyKernel.rand(` still do not count (#1569, #1683 by @breachato).
 - Java: a method that takes or returns `java.math.BigDecimal` or `BigInteger` still stays in Java,
   but its reason now calls it an immutable JDK value, suggests a `public static` seam that takes and
   returns its `toString()` text, and is no longer passed to its callers, so such a seam over money
   code can be bridged. A method that also reads a singleton, a static field, the clock or the
-  default locale keeps that reason, and callers inherit it as before.
+  default locale, or also takes or returns a project class, keeps that reason, and callers inherit
+  it as before; so does a `BigDecimal` imported from the project's own package (#1674, #1677 by
+  @bhesaniaaarish).
 - `obligations --write` (also with `--evidence`) refuses a folder where `analyze` finds no
   source of a supported language and nothing is listed (no obligation, no open site), and exits
   2, instead of creating `rust/OBLIGATIONS.json` with empty families in a docs folder or a
   mistyped path. A ledger written before is left as it was, and the error says so. A language
   given with `--lang` or in `rust/obligations-source.toml` is listed as before (#1740 by
   @Plastic-time).
-- `obligations attest`, `obligations waive` and `obligations --check` (and the MCP
-  `obligations_check`) refuse a folder where `analyze` finds no source of a supported language,
-  nothing is listed and no case is recorded, such as an empty folder or a mistyped `--repo`, and
-  exit 2. Before, `attest` signed an ADR for code that does not exist and `--check` printed the
-  command that attests every family; `waive` refused every id there, but created
-  `rust/.rust-anything/obligations.lock`. Now nothing is written. An original with recorded cases
-  and no source, such as a binary, is decided as before (#1321, #1758 by @Plastic-time).
+- `obligations attest`, `obligations waive` and `obligations --check` refuse a folder where
+  `analyze` finds no source of a supported language, nothing is listed and nothing is recorded
+  (no case, no stored fallback and no bindings file), such as an empty folder or a mistyped
+  `--repo`, and exit 2; the MCP `obligations_check` returns an error. Before, `attest` signed an
+  ADR for code that does not exist and `--check` printed the command that attests every family;
+  `waive` refused every id there, but created `rust/.rust-anything/obligations.lock`. Now nothing
+  is written. The one exception is `attest` and `waive` where `rust/.rust-anything/` is already
+  there: they refuse under the lock and leave its empty file. An original with recorded cases and
+  no source, such as a binary, is decided as before. `attest` and `waive` read the source once
+  they hold the lock, so one that waited for it records the source as it is then (#1321, #1758,
+  #1768 by @Plastic-time).
+- `spec approve --json` includes the `rust-anything/spec-approve@1` schema, also listed by
+  `--version --json`. The saved `spec/approved.json` still uses `spec-approved@1` (#1614, #1791 by
+  @jakezwang).
 - `spec check`: an approved case that was edited since its approval but still passes counts as
   passing in "approved cases: N of M pass". Before, it counted in the total only, so the line named
   a failure that no `failing` line showed (#1671 by @XiaoBinGan).
@@ -124,7 +990,7 @@
   a missing recording. `docs/tools.md` says the same (#1645 by @XiaoBinGan).
 - C bridge: the link note goes on with the crate folder's own separator, so an `--out` given as
   `rust\add` or an extended-length `\\?\C:\...` path names files Windows can open (follow-up to
-  #1643).
+  #1643, #1651 by @ifaizk5).
 - `map` given a crate folder made by `bridge` maps the crate's repository, as `log` and `rules` do:
   before, it mapped the generated crate, listed its `python/<name>_rs/` wrapper as a unit not
   ported yet, and `--write` put a `rust/PORT_MAP.md` inside the crate. The MCP `map` tool does the
@@ -141,52 +1007,52 @@
   `Character.digit` and `new BigDecimal(String)` take Unicode digits up to U+FFFF, `String.trim()`
   and `Character.isWhitespace` leave out U+00A0, `split` drops trailing empty strings,
   `Math.abs(Integer.MIN_VALUE)` stays negative, and `gate` has no held-out step for Java (#1678 by
-  default locale, or also takes or returns a project class, keeps that reason, and callers inherit
-  it as before; so does a `BigDecimal` imported from the project's own package (#1674, #1677 by
   @bhesaniaaarish).
 - PHP: `realpath(`, `posix_getpid(`, `posix_getppid(`, `posix_getuid(`, `posix_geteuid(`,
   `posix_getgid(`, `posix_getlogin(`, `posix_uname(`, `getmygid(` and `date_default_timezone_get(`
   count as reading the environment, like `getmypid(` and `php_uname(`, so `bridge` keeps a function
-  that uses one in PHP. `$path->realpath(` and `Foo::realpath(` still do not count (#1571).
+  that uses one in PHP. `$path->realpath(` and `Foo::realpath(` still do not count (#1571, #1649 by
+  @breachato).
 - C#: `Environment.ExpandEnvironmentVariables`, `Environment.CommandLine`,
   `Environment.SystemDirectory`, `Environment.Is64BitProcess` and `Environment.GetLogicalDrives`
   count as reading the environment, like `Environment.GetEnvironmentVariable` and
-  `Environment.GetCommandLineArgs`, so `bridge` keeps a method that uses one in C# (#1574).
+  `Environment.GetCommandLineArgs`, so `bridge` keeps a method that uses one in C# (#1574, #1648 by
+  @breachato).
 - Java and Kotlin: `Runtime.getRuntime(` and `ProcessHandle.current(` count as reading the
   environment, like `System.getenv(`, so `bridge` keeps a method that asks for the core count,
   memory or process id in the source language. Before, it was bridged and the recording held this
-  machine's values (#1579).
+  machine's values (#1579, #1647 by @breachato).
 - Go: `user.Current(`, `user.LookupId(` (`os/user`), `runtime.NumCPU(` and `runtime.GOMAXPROCS(`
   count as reading the environment, like `os.Getpid(` and `os.Hostname(`, so `bridge` keeps a
   function that uses one in Go. Before, it was bridged and the recording held this machine's user
-  or core count (#1563).
+  or core count (#1563, #1646 by @breachato).
 - Docs: the risk table in how-it-works (and the website's Analyze page) names C in "Clock and
   random numbers" (`time`, `rand`, `clock_gettime`) and among the environment reads of "State
-  outside the arguments", which `analyze` already reports for C (#1584).
+  outside the arguments", which `analyze` already reports for C (#1584, #1644 by @ifaizk5).
 - C bridge: the note after `bridge` names the library and header under the crate folder
   (`rust/add/target/release/libadd_rs.a`, `rust/add/include/add_rs.h`) instead of paths
   relative to a folder the user is not in, and names the shared library this platform builds:
   `.so`, `.dylib`, or `.dll` with its `.dll.lib` on Windows, where the static library is
-  `add_rs.lib` (#1586).
+  `add_rs.lib` (#1586, #1643 by @ifaizk5).
 - C: `write(1, ...)`, `write(STDOUT_FILENO, ...)` (and `2` / `STDERR_FILENO`) and the
   `<wchar.h>` prints (`wprintf`, `fwprintf`, `vwprintf`, `vfwprintf`, `putwchar`, `putwc`,
   `fputwc`, `fputws`) are seen as printing, so a function that calls them stays in C instead of
-  being bridged. `write` to any other descriptor is not a print (#1582).
+  being bridged. `write` to any other descriptor is not a print (#1582, #1642 by @ifaizk5).
 - C exports that reach printing through same-file static helpers stay in C. The recording cannot
-  compare their output (#1640).
+  compare their output (#1640, #1650 by @l1ve709).
 - Python: `os.getlogin(`, `os.getuid(`, `os.getgid(`, `os.cpu_count(`,
   `multiprocessing.cpu_count(` and `platform.node(` count as reading the environment, like
   `getpass.getuser(`, `os.getpid(` and `socket.gethostname(`, so `bridge` keeps a function that
   uses one in Python. Before, it was bridged and the recording held this machine's login name,
-  user id, core count or host name (#1567).
+  user id, core count or host name (#1567, #1639 by @breachato).
 - C# bridge: captures `Console.Out.Write` and `Console.Out.WriteLine` in recorded cases just
   like `Console.WriteLine`. Functions that use `Console.OpenStandardOutput` stay in C# because
-  the raw stream bypasses the recorder's writer (#1573).
+  the raw stream bypasses the recorder's writer (#1573, #1632 by @zy19940510).
 - C: when every export of a unit stays in C, `analyze` names the first one and the reason
   `bridge` gives, as for the other languages, if its signature crosses the C ABI fine: `int
   home_len(int x)` that reads `getenv` is told to pass what it reads in as a parameter, not to
   bridge a wrapper with plain arguments. The C ABI note stays for exports that take a function
-  pointer, a pointer or a struct by value (#1583).
+  pointer, a pointer or a struct by value (#1583, #1630 by @ifaizk5).
 - `obligations` is faster on large repositories, with the same ledger. For Python and TypeScript it
   reads the files of the inventory on up to 8 threads and applies them in the same order. For the
   languages with a line-based error-path reader, the error paths of all the functions of a file
@@ -201,7 +1067,7 @@
   parses it for the regexes that need `fancy-regex`, instead of the text being searched for the
   shapes a file might use. Before, `/\w/` in a `case` pattern left the port's `\w` untested
   (ASCII in Ruby, Unicode in Rust), so such a port could pass `diff` and `gate` while answering
-  differently on `ſ` or `K`.
+  differently on `ſ` or `K` (#1636 by @XiaoBinGan).
 - Obligations: a Python class that a package's `__init__.py` re-exports under its own name is
   listed once, at the file that defines it (`export:src/textkit/stack.py#Stack`), the id `gate`'s
   coverage check prints, so `obligations waive` accepts that id. Waivers and case bindings saved
@@ -232,47 +1098,48 @@
 - TS/JS bridge: a class named `Box`, `String`, `Result`, `Vec`, `Option`, `JsError` or `JsValue`
   gives a crate that builds. The Rust struct would hide the standard or wasm-bindgen type for the
   rest of `port.rs` and `lib.rs`, so it is written as `BoxClass` and so on. JavaScript still sees
-  `Box` through `js_name`, and the doc comment still says ``Port of class `Box` `` (#1495, #1511 by @kolinabir).
+  `Box` through `js_name`, and the doc comment still says ``Port of class `Box` `` (#1495, #1511 by
+  @kolinabir).
 - Python: a function with no return annotation that returns a `lambda` or a `def` of its own
   (`return add`, `return (lambda x: x * k)`) stays in Python with "returns a function", as it
   does with `-> Callable[...]`. Before, every case recorded the same `{"$object": "function"}`
   and a port returning that constant passed `diff` and `gate`. A function that only calls a
   `lambda` (`return sorted(xs, key=lambda x: -x)`) is still bridged (#1484, #1536 by @SPD-RYUK).
 - `app record` and `app drift` recognize documented invocations of the configured script,
-  such as `python3 cli.py hello` or `node cli.js hello` (#1325).
+  such as `python3 cli.py hello` or `node cli.js hello` (#1325, #1558 by @l1ve709).
 - The commands printed by `obligations <repo> --check` now target the repository you checked,
-  including when its path contains spaces (#1305). Rust callers must now pass that path to
-  `standing_text(&standing, repo)`. Use `standing_text(&standing, ".")` for the current directory.
-
+  including when its path contains spaces. Rust callers must now pass that path to
+  `standing_text(&standing, repo)`. Use `standing_text(&standing, ".")` for the current directory
+  (#1305, #1638 by @gezerui888).
 - Python bridge: a top-level `async def` stays in Python (`async: calling it returns a coroutine,
   not its result`, or the async-generator form) instead of being scaffolded into a crate that
   cannot build; a unit whose exports are all async is refused, and the TypeScript async note no
-  longer appears for Python units (#1481).
+  longer appears for Python units (#1481, #1540 by @sanketpatel32).
 - Python: a class constructor or method parameter the binding renamed to snake_case (`maxLen`
   -> `max_len`) is accepted under the original's keyword name in the generated package, whether
   the class otherwise uses the plain native alias or the wrapper written for structured values.
-  Giving one parameter under both names still raises `TypeError` (#1443).
+  Giving one parameter under both names still raises `TypeError` (#1443, #1547 by @sanketpatel32).
 - Python: `analyze` lists "State outside the arguments" for any use of `os.environ`, and for
   `Path.home`, `Path.cwd`, `os.path.expanduser` and `socket.gethostname`, however they were
   imported. `bridge` already kept such functions in Python, while `analyze` could call the unit
-  ready with readiness 100 (#1453 by @AyhamJo7).
+  ready with readiness 100 (#1453, #1550 by @AyhamJo7).
 - Swift: `analyze` no longer counts a string join (`"a" + name`, `dir + "/" + file`) or
   arithmetic with a float literal (`x / 2.0`) as a runtime trap, since neither can trap, so such
-  a unit's readiness no longer drops for them (#1454 by @AyhamJo7).
+  a unit's readiness no longer drops for them (#1454, #1549 by @AyhamJo7).
 - C#: `analyze` flags target-typed collection construction (`HashSet<string> seen = new();` and
   field declarations such as `private readonly Dictionary<string, int> counts = new();`) under
   hash iteration order, as it already does for `new HashSet<string>()` and
-  `new Dictionary<string, int>()` (#1301).
-- `new` rejects the Cargo-reserved binary names `deps`, `examples`, `build` and `incremental` (as the folder name or `--name`) before writing a scaffold (#1537, #1538 by @isnaenihidayat).
+  `new Dictionary<string, int>()` (#1301, #1562 by @sanketpatel32).
+- `new` rejects the Cargo-reserved binary names `deps`, `examples`, `build` and `incremental` (as
+  the folder name or `--name`) before writing a scaffold (#1537, #1538 by @isnaenihidayat).
 - `app replay` tells you to record cases first when the case directory is missing or empty.
-  It suggests `--build` when cases exist without a saved command (#1589).
-
-- `app wire` now identifies unsupported PHP, C#, PowerShell and Swift library units before running the gate and explains how to use the wrapper (#1467).
-
+  It suggests `--build` when cases exist without a saved command (#1589, #1591 by @zy19940510).
+- `app wire` now identifies unsupported PHP, C#, PowerShell and Swift library units before running
+  the gate and explains how to use the wrapper (#1467, #1543 by @gezerui888).
 - Ruby: `DateTime.now`, `Time.current` and `Process.clock_gettime` count as clock reads, also
   written from the root (`::DateTime.now`), so `bridge` keeps a function that uses one in Ruby and
   `analyze` lists it. Longer names (`Time.current_offset`, `DateTime.now?`) and calls on another
-  owner (`Foo::DateTime.now`, `MyTime.current`) do not count (#1307 by @brixtonpham).
+  owner (`Foo::DateTime.now`, `MyTime.current`) do not count (#1307, #1546 by @brixtonpham).
 - C#: `DateTime.Parse("09:00")`, `DateTimeOffset.Parse` and a `ParseExact` whose format has a time
   and no date (`"HHmm"`) count as clock reads, since .NET fills in today's date, so `bridge` keeps
   such a function in C# and `analyze` lists it. A string or format with a date, and
@@ -280,7 +1147,8 @@
   (#1560 by @XiaoBinGan).
 - C#: `TimeProvider.System` counts as reading the clock, so `bridge` keeps a function that takes
   nothing and calls `GetUtcNow`, `GetLocalNow`, `GetTimestamp` or `LocalTimeZone` on it, and
-  `analyze` lists it. A `TimeProvider` passed in as a parameter still does not count (#1575).
+  `analyze` lists it. A `TimeProvider` passed in as a parameter still does not count (#1575, #1670
+  by @Ilhan-separ).
 - `gate`'s `error cases` line says what it counts and names it: "the 1 function that raises an
   error on purpose (`chunk`) has a recorded failing case", and up to three names, then "and N
   more", when there are several. It no longer reads as if only one function can fail next to a
@@ -289,18 +1157,18 @@
   `loop`, gives a crate that builds. napi-derive builds helper names from the binding's Rust name,
   and `r#move_c_callback` is not an identifier, so the binding is now written as `move_` in Rust.
   JavaScript still calls `move`, through the unchanged `#[napi(js_name = "move")]`, and the
-  binding still calls `port::r#move` (#1483).
+  binding still calls `port::r#move` (#1483, #1505 by @ifaizk5).
 - `analyze`, `map` and `obligations` scan the files of a repository on up to 8 threads instead of
   one, and the results come back in the same order. On django, `analyze` went from 2.3 s to 1.0 s
   and `obligations` from 5.9 s to 4.6 s; on redis, `analyze` went from 3.7 s to 2.3 s, and
   `analyze` on typeorm is 14 to 17% faster.
   Each thread gets the stack `obligations` gives the biggest file. `app` shares the same helper
-  for its parallel runs.
+  for its parallel runs (#1514 by @kolinabir).
 - Python bridge: a class method or constructor helper can no longer clash with a top-level function
   or another class (`Square.area` next to `square_area`, `Square.__init__` next to `square_new`,
   `Grid.cell_count` next to `GridCell.count`, or `Box.area` next to `box_area`). Class helpers now
   live as associated functions inside an `impl <Class>` block instead of top-level functions; Python
-  callers stay unchanged (#1502).
+  callers stay unchanged (#1502, #1517 by @brixtonpham).
 - The website's `go` page says `go` runs `enable` only for TS/JS and Python ports. For Go, Java
   and Ruby it stops once every case matches and the gate passes, and names `rust-anything shadow`
   to switch the port in. Its `report` example names the report inside the crate,
@@ -309,29 +1177,31 @@
   `bridge` does (`` `walk` stays in Python: generator: returns a lazy iterator ``), and says "Pass
   what it reads in as a parameter" only when the export is kept for what it reads: the clock, the
   environment, app state. One kept for its shape, such as a generator or a function that calls its
-  parameter, is told that porting it means adding a data-only function (#1461).
+  parameter, is told that porting it means adding a data-only function (#1461, #1554 by @ifaizk5).
 - Python: `diff` compares a mutated keyword argument under its original name. A port that
-  sorts the same list passed as `itemList` now matches even when the binding calls it `item_list`.
-
+  sorts the same list passed as `itemList` now matches even when the binding calls it `item_list`
+  (#1556 by @l1ve709).
 - Python recording and replay detect mutations that replace an integer with an equal boolean,
   such as changing a list element from `1` to `True`. Re-record Python cases that may have missed
-  this change before comparing them with a port.
-
+  this change before comparing them with a port (#1557 by @l1ve709).
 - PowerShell: `[datetime]::Parse('9 AM')` (an hour with AM or PM and no colon) and a `ParseExact`
   whose format has a time field but no date field (`'mm:ss'`, `'ss.fff'`) count as clock reads,
   since both take today's date, so `bridge` keeps such a function in PowerShell and `analyze` lists
-  it (#1456 by @XiaoBinGan).
+  it (#1456, #1555 by @XiaoBinGan).
 - Python: `record` adds the Unicode regex traps to a file that imports `re` or `regex` in any
   form: with CRLF line endings, in a list (`import os, re`), under an alias (`import re as rx`),
   on the last line with no newline, or inside parentheses. `import requests`, `import result`,
   `from re_utils import x` and imports written in comments or strings still do not count (#1306,
   #1545 by @brixtonpham).
-- MCP `fuzz`, `go`, `bench` and `report` now validate zero numeric arguments before resolving paths, and report the tool argument name and value (for example, `` `cases` must be at least 1, not 0 ``) instead of CLI flags. `go` also reports a missing `agent` for `rounds` as `invalid_arguments` (#1310).
+- MCP `fuzz`, `go`, `bench` and `report` now validate zero numeric arguments before resolving paths,
+  and report the tool argument name and value (for example, `` `cases` must be at least 1, not 0 ``)
+  instead of CLI flags. `go` also reports a missing `agent` for `rounds` as `invalid_arguments`
+  (#1310, #1520 by @jwalith4418-Mj).
 - The tools reference no longer says `build`, `diff`, `shadow` and `spec_check` run the
   original's code: each open-world tool now names what it actually runs. `build` runs
   cargo, `diff` replays recorded cases against the built port, `shadow` runs `gofmt` for
   generated Go modules, and `spec_check` runs cargo and the built app against spec cases
-  (#1353).
+  (#1353, #1528 by @zichen0116).
 - `docs/faq.md`, `docs/STATUS.md`, `docs/languages.md`, their Tamil copies and the skill's Swift
   notes (`languages/swift.md`) no longer list `bench` among what Swift lacks: `bench` has timed
   Swift crates since #1052. The Swift row of `docs/STATUS.md` names `bench` among what was tested in
@@ -340,15 +1210,17 @@
   tables now name the switch each language reads: `RUST_ANYTHING_MODE=old|shadow|new` for TS,
   Python, Go and Ruby, `-Drust-anything.mode=old|shadow|new` (a JVM property) for Java and Kotlin,
   and no switch for C, whose shadow always returns the original's result. The per-unit
-  `RUST_ANYTHING_UNIT_<NAME>=original` is documented for every shadow but C (#1465).
+  `RUST_ANYTHING_UNIT_<NAME>=original` is documented for every shadow but C (#1465, #1542 by
+  @Bindles).
 - Ruby: `Dir.getwd`, `File.expand_path(`, `File.absolute_path(` and `$$` count as reading the
   environment, like `Dir.pwd` and `Process.pid`, so `bridge` keeps a function that uses one in
   Ruby and `analyze` lists it under "State outside the arguments". Before, such a function was
-  bridged and the recording held this machine's directory or process id (#1447).
+  bridged and the recording held this machine's directory or process id (#1447, #1519 by
+  @breachato).
 - A mutator written with a space before its parenthesis (`Collections.sort (xs)`,
   `xs.sort (null)`, C# `xs.Sort ()`) counts as changing its argument, as the same
   spacing already counts for `getenv ('HOME')` and `time (NULL)` (#1503), so `bridge` keeps such a
-  function instead of bridging a port whose recording never compares the argument (#1499 by
+  function instead of bridging a port whose recording never compares the argument (#1499, #1541 by
   @Bindles).
 - `app wire` and `app lift` say that a CLI unit is reached through whole commands: `app wire`
   refuses a `rust/app/src/main.rs` that never calls `units::dispatch` (a command answered in Rust
@@ -385,7 +1257,8 @@
 - C#: `Environment.ProcessId`, `Environment.ProcessorCount`, `Environment.OSVersion`,
   `Environment.UserDomainName`, `Environment.GetCommandLineArgs` and `AppContext.BaseDirectory`
   count as reading the environment, as `Environment.CurrentDirectory` does, so `bridge` keeps a
-  method that reads one in C# and `analyze` lists it under "State outside the arguments" (#1449).
+  method that reads one in C# and `analyze` lists it under "State outside the arguments" (#1449,
+  #1492 by @Alkhanizi-hashem).
 - `app front-door`, when it reads a folder as a library and finds no export, gives the full server
   command, `` `rust-anything app record <repo> --http -- <command>` ``, and says that requests its
   docs do not show go in `--inputs <requests.jsonl>` before `--`. Before, it said to add `--http
@@ -421,19 +1294,21 @@
 - Python bridge: a function named `error`, `port`, `native_module` or `unpickled_error`, or two
   named `area` and `area_inner`, gives a PyO3 crate that builds. Each `#[pyfunction]` wrapper and
   method is written as `<name>_py` in Rust, so it no longer clashes with the crate's own items;
-  Python still calls `shapes.error(3)`, through the unchanged `#[pyo3(name = "error")]` (#1482).
+  Python still calls `shapes.error(3)`, through the unchanged `#[pyo3(name = "error")]` (#1482,
+  #1489 by @badrisatyam1-ctrl).
 - `analyze` maps `laravel/framework` to Laravel Rust (`laravel-rust`, beta), with fit `partial`.
   Units that import `Illuminate\...` are no longer Blocked with "`laravel/framework` has no Rust
   equivalent". `analyze --whole-app` on an app whose `composer.json` requires `laravel/framework`
   asks whether to port to Laravel Rust or to a plain axum app, and recommends Laravel Rust, pinned
   to an exact 0.x version, with every route recorded first. Slim, Symfony, Laminas, CakePHP and Yii
-  still map to axum with fit `none` (#1486).
+  still map to axum with fit `none` (#1486, #1488 by @boracomet).
 - PHP: `sys_get_temp_dir()`, `getmypid()`, `getmyuid()`, `get_current_user()` and `php_uname()`
   count as reading the environment, as `getcwd()` and `gethostname()` do, so `bridge` keeps a
-  function that calls one in PHP and `analyze` lists it under "State outside the arguments" (#1448).
+  function that calls one in PHP and `analyze` lists it under "State outside the arguments" (#1448,
+  #1478 by @Alkhanizi-hashem).
 - Go: `os.Getpid()`, `os.Getppid()`, `os.Getuid()` and `os.Getgid()` count as reading the
   environment, and `time.Until()` as reading the clock, the mirror of `time.Since()`, so `bridge`
-  keeps a function that calls one in Go and `analyze` counts it (#1455).
+  keeps a function that calls one in Go and `analyze` counts it (#1455, #1479 by @Alkhanizi-hashem).
 - On Windows, usage lines and errors name `rust-anything`, not `rust-anything.exe`, so
   `website_cli_help_matches_the_binary` passes there and `UPDATE_CLI_HELP=1` or `npm run cli-help`
   no longer writes `.exe` into `website/content/cli-help.json`. `npm run cli-help` finds the built
@@ -441,7 +1316,7 @@
 - Swift: `FileManager.default.temporaryDirectory`, `NSUserName()` and `NSFullUserName()` count as
   reading the environment, as `NSTemporaryDirectory()` and `NSHomeDirectory()` do, so `bridge` keeps
   a function that calls one in Swift and `analyze` lists it under "State outside the arguments"
-  (#1457).
+  (#1457, #1491 by @Alkhanizi-hashem).
 - npm: `rust-anything` no longer bundles the binaries of all five platforms (210 MB unpacked). Each
   platform's binary is its own package (`rust-anything-darwin-arm64`, `-darwin-x64`, `-linux-arm64`,
   `-linux-x64`, `-win32-x64`), listed as an optional dependency, so `npm install` and `npx` fetch only
@@ -453,51 +1328,58 @@
   with cargo-deb and updates the Homebrew formula; the Scoop manifest updates itself (#1285).
 - `app replay`'s note about cases missing from `rust-anything.cases.json` says `1 case is not` and
   `its` for one case, and names the cases (up to five, then `and N more`), where it said
-  `1 cases are not` and gave nothing to find them by (#1312).
+  `1 cases are not` and gave nothing to find them by (#1312, #1442 by @Alkhanizi-hashem).
 - `gate`'s `coverage` check says `1 of the unit's exports has no recorded case` when a single
   export has none, instead of `have`; two or more keep `have` (#1302, #1441 by @MannXo).
 - `bridge` on a C function named like a Rust keyword (`mod`, `match`, `where`) writes `r#mod` in
   `port.rs`, in the `port::` calls and for the exported function in `lib.rs`, so the crate builds
-  and still exports the symbol `mod`; it used to write `fn mod` and fail to compile.
+  and still exports the symbol `mod`; it used to write `fn mod` and fail to compile (#1333, #1427 by
+  @nmnhut0208).
 - The MCP `port_unit` prompt takes `"language": "ts"`, the name `analyze --json` reports and every
   tool's `lang` takes, and adds the TypeScript notes; `typescript` still works. Its argument
-  description and its error list `ts`. Before, `ts` was refused as an invalid parameter.
-- `bench` mixed verdicts now recommend `rust-anything enable <crate> --only <faster>` for languages that `enable` switches (instead of `bridge --keep`, which refuses an existing crate) and pass the crate folder to `rust-anything diff <crate>` hints (#1356 by @m3lonxd).
+  description and its error list `ts`. Before, `ts` was refused as an invalid parameter (#1329,
+  #1426 by @nmnhut0208).
 - PowerShell keeps functions with `[char]`, `[System.Char]`, or character array parameters in
-  PowerShell. Bridging those parameters as strings produced inputs that failed to bind (#1342).
+  PowerShell. Bridging those parameters as strings produced inputs that failed to bind (#1342, #1440
+  by @athrvd77).
 - Recorded SMTP attachments preserve literal percent escapes in plain pieces of a split filename
-  (#1314).
-- C# wrapper headers, generated `README.md`, and `shadow` refusals now name the unit's actual `<namespace>.Rust` namespace(s) and first real class alias instead of `<namespace>.Rust` and `Acme.Text.Rust.Slug` (#1381 by @m3lonxd).
-- `gate`'s `accepted diffs` check now prints a single `--accept-known-diffs <N>` command when both rules fail (naming the count that clears both), and updates `fix:`, `gate --help`, and MCP tool documentation to clarify entries vs. accepted cases (#1349 by @m3lonxd).
-- `profile` and `go` on a C repository say they do not run C workloads yet and name Instruments' Time Profiler on macOS alongside `perf record -g` on Linux, matching other unsupported languages (#1398 by @m3lonxd).
+  (#1314, #1439 by @athrvd77).
+- C# wrapper headers, generated `README.md`, and `shadow` refusals now name the unit's actual
+  `<namespace>.Rust` namespace(s) and first real class alias instead of `<namespace>.Rust` and
+  `Acme.Text.Rust.Slug` (#1381, #1434 by @m3lonxd).
+- `gate`'s `accepted diffs` check now prints a single `--accept-known-diffs <N>` command when both
+  rules fail (naming the count that clears both), and updates `fix:`, `gate --help`, and MCP tool
+  documentation to clarify entries vs. accepted cases (#1349, #1432 by @m3lonxd).
+- `profile` and `go` on a C repository say they do not run C workloads yet and name Instruments'
+  Time Profiler on macOS alongside `perf record -g` on Linux, matching other unsupported languages
+  (#1398, #1430 by @m3lonxd).
 - Python: `time.localtime()`, `time.gmtime()`, `time.strftime()`, `time.ctime()`,
   `time.asctime()` and `datetime.today()` count as reading the clock in `bridge` and `analyze`.
   `analyze` also counts `datetime.today()` after `from datetime import datetime`, which resolves to
-  `datetime.datetime.today`. Before, a function that called them was bridged as pure (#1403).
+  `datetime.datetime.today`. Before, a function that called them was bridged as pure (#1403, #1420
+  by @Alkhanizi-hashem).
 - PHP: `gmdate()`, `idate()`, `getdate()`, `localtime()`, `mktime()`, `gmmktime()`, `strtotime()`
   and `gettimeofday()` count as reading the clock, as `date()` and `time()` do. Before, a function
   that called them was bridged as pure, and `analyze` left them out of "Clock and random numbers"
-  (#1407).
+  (#1407, #1419 by @Alkhanizi-hashem).
 - CONTRIBUTING's "Set up" table has a Kotlin row (`kotlinc` and a JDK 17+), and its C row says
   the C tests also need Python 3.9+, which calls the library through ctypes. A test checks that
   the table has a row for every language (#1352, #1395 by @iyazici00).
 - `bench` mixed verdicts now recommend `rust-anything enable <crate> --only <faster>` for TS/JS and
   Python units, the ones `enable` can switch on in part, and tell other languages to keep calling
   the original for the slower functions, instead of `bridge --keep`, which refuses an existing
-  crate. Its `diff` hints name the crate: `rust-anything diff <crate>` (#1356 by @m3lonxd).
-  description and its error list `ts`. Before, `ts` was refused as an invalid parameter (#1329 by
-  and still exports the symbol `mod`; it used to write `fn mod` and fail to compile (#1333 by
-  @nmnhut0208).
+  crate. Its `diff` hints name the crate: `rust-anything diff <crate>` (#1356, #1431 by @m3lonxd).
 - `obligations --evidence` ends with `1 of 3 obligations has no recorded case` for a single
   one. With no obligations at all, it and `app record` say that none were listed and point to
   `rust-anything obligations` for the families it could not enumerate, instead of `0 of 0`, which
-  read like a pass; the extra blank line before that line is gone (#1374).
+  read like a pass; the extra blank line before that line is gone (#1374, #1394 by
+  @Alkhanizi-hashem).
 - The `Arguments:` line of `drift-report.md` stays one code span when an argument holds a
   backtick: it opens and closes with more backticks than any run inside, as CommonMark asks, where
-  a single backtick used to end the span early (#1323).
+  a single backtick used to end the span early (#1323, #1393 by @Alkhanizi-hashem).
 - `setup --dry-run` and `setup --remove --dry-run` list each file as `would add`, `would update` or
   `would remove`, instead of `added`, `updated` or `removed` as if it had been written; the real
-  run and `--json` are unchanged (#1371).
+  run and `--json` are unchanged (#1371, #1392 by @Alkhanizi-hashem).
 - Every command that takes a crate folder (`diff`, `gate`, `record`, `build`, `fuzz`, `bench`,
   `report`, `shadow`, `enable`, `disable`, `refresh` and `package`) says ``no folder <path> (run
   `rust-anything bridge` first)`` for a folder that is not there and ``no rust-anything.json in
@@ -505,37 +1387,41 @@
   operating system error. A manifest that exists but cannot be read keeps its error. Before, they
   said ``reading <path>/rust-anything.json (run `rust-anything bridge` first): No such file or
   directory (os error 2)`` or ``resolving <path> (...): No such file or directory (os error 2)``
-  (#1355 by @kolinabir).
+  (#1355, #1361 by @kolinabir).
 - PHP: `shuffle()`, `str_shuffle()`, `array_rand()`, `random_bytes()` and `lcg_value()` count as
   randomness, as `rand()` does. Before, a function that picked or shuffled with them was bridged as
-  pure, and each recorded case was one draw no port could repeat (#1340 by @Alkhanizi-hashem).
+  pure, and each recorded case was one draw no port could repeat (#1340, #1360 by
+  @Alkhanizi-hashem).
 - A usage error under `--json` (a bad flag value, an unknown option, a missing argument) prints
   the error JSON on stdout with code `usage` and clap's first line as the message, like every other
   failure. Before, clap exited before `run()` and stdout stayed empty. `--help`, `--version` and
-  runs without `--json` print what they did before (#1351 by @zichen0116).
+  runs without `--json` print what they did before (#1351, #1369 by @zichen0116).
 - `--version --json` lists the schemas for `analyze`, `profile`, `obligations`, and the
-  evidence, standing and fallbacks reports (#1350 by @stack-rishi).
+  evidence, standing and fallbacks reports (#1350, #1386 by @stack-rishi).
 - Picking at random from a collection counts as randomness: Swift `.shuffled()` and
   `.randomElement()` (the entries never matched, since a name after `.` is skipped), Ruby `.shuffle`
   and `.sample`, and Java and Kotlin `.shuffled()`, `.random()` and `Collections.shuffle(`. Before,
-  such a function was bridged with one recorded case the port could never match again (#1257 by
-  @jakalijey).
+  such a function was bridged with one recorded case the port could never match again (#1257, #1276
+  by @jakalijey).
 - The website home page lists Swift: in the language grid (Tested), the hero animation's "also"
   line, the page description and the languages without batches, and the stat says 11 languages
-  (#1265 by @jakalijey).
+  (#1265, #1275 by @jakalijey).
 - `map --help` and `docs/how-it-works.md` say that `map --check` also exits 1 when a recording
   cannot be trusted (fingerprint missing, cases edited, removed or dropped), not only when an
-  original changed (#1252 by @jakalijey).
+  original changed (#1252, #1273 by @jakalijey).
 - `fuzz` ends its list of mismatches with `- ... and N more` when more cases failed than it shows,
-  as `app replay` does. Before, the first 20 read as all of them (#1261 by @jakalijey).
+  as `app replay` does. Before, the first 20 read as all of them (#1261, #1272 by @jakalijey).
 - Go: a `range` is a hash iteration order risk only over a map literal, a `maps.` call or a name
   declared as a map. Before, any operand with `map` in its text counted, so ranging over a slice
-  named `bitmap`, `roadmap` or `mapping` was reported as a high-severity risk (#1255 by @jakalijey).
+  named `bitmap`, `roadmap` or `mapping` was reported as a high-severity risk (#1255, #1271 by
+  @jakalijey).
 - C#: `DateTimeOffset.Now` and `DateTimeOffset.UtcNow` count as reading the clock, as `DateTime.Now`
   does. Before, a function that read the clock through `DateTimeOffset` was bridged as pure, and its
-  one recorded case was one moment that `diff` never matched again (#1256 by @jakalijey).
+  one recorded case was one moment that `diff` never matched again (#1256, #1270 by @jakalijey).
+- `bridge -o` and `package -o` name the output directory when it cannot be read or created.
+  The error also includes the underlying filesystem error (#1756, #1790 by @jakezwang).
 - `package` takes `-o` for `--out`, as `analyze` and `bridge` do. Before, `package -o dir` was
-  refused as an unknown argument (#1249 by @jakalijey).
+  refused as an unknown argument (#1249, #1269 by @jakalijey).
 - PHP, Swift and C: when a unit has functions that stay in the original language (a variadic one,
   one with a pointer parameter, one named with `--keep`), the cut-over advice names them and says
   to move them out of the original file first: in the crate's README and the wrapper's header for
@@ -546,49 +1432,51 @@
 - On Linux, checking whether a port is free no longer opens a listener. While another thread was
   starting a process, such a listener could stay open after the check, so the server then started
   on that port failed with `Address already in use`, or a client got `Connection reset by peer`
-  (#1239).
+  (#1239, #1241 by @AyhamJo7).
 - `analyze` no longer reports "Hash iteration order" for a Python set that is tested where it
   is written (`c in {'a', 'b'}`, `c not in set(x)`): no code can see its order. A set held by a
-  name is reported as before (#1235).
+  name is reported as before (part of #1235, #1236 by @AyhamJo7).
 - `bridge --as-json` explains its TS/JS scope when used on another language. The CLI and MCP help
   name that scope as well (#1201, #1226 by @Plastic-time).
 - `app drift` lists a case whose recording was edited, marked skipped or removed under "Recording
   changed" (verdict `recording edited`, `recording skipped` or `recording removed`, and `recording`
   in `--json`), not as "original changed": it says to record again or restore the files, and
-  `drifted` stays true (#1258 by @jakalijey).
+  `drifted` stays true (#1258, #1289 by @jakalijey).
 - When cases do not answer, `app record` says "The 1 that did is written" for one case, and says
   "the cases recorded before were kept" only when the folder had a recording before this run
-  (#1259 by @jakalijey).
+  (#1259, #1284 by @jakalijey).
 - `app record --timeout` help and the MCP `app_record` tool say the timeout is saved with the cases
-  and kept by a later record, 30 seconds unless it was changed, instead of "default 30" (#1251 by
-  @jakalijey).
+  and kept by a later record, 30 seconds unless it was changed, instead of "default 30" (#1251,
+  #1283 by @jakalijey).
 - `doctor --json` has a top-level `"ok"` that matches the exit code, and the text verdict names the
   required checks that failed (`Something required is missing: Claude Code mcp, Claude Code skill.`)
-  instead of listing cargo, the MCP server and agent setup whichever one failed (#1262 by @jakalijey).
+  instead of listing cargo, the MCP server and agent setup whichever one failed (#1262, #1281 by
+  @jakalijey).
 - `gate` refuses `--held-out-seed` together with `--held-out-cases 0` before running any check
   (the MCP `gate` tool too), instead of passing and ignoring the seed, and `--held-out-cases 0`
-  says the check is off once, in its `held-out` row, not also in a note above the table (#1250 by
-  @jakalijey).
+  says the check is off once, in its `held-out` row, not also in a note above the table (#1250,
+  #1282 by @jakalijey).
 - The website's Coverage and Gate pages say `record` measures lines for Python too, and that gate's
   `coverage` check fails for an export with no recorded case unless it is waived; the line count
-  stays information only (#1263 by @jakalijey).
+  stays information only (#1263, #1286 by @jakalijey).
 - The website's agent setup and quick start pages name OpenCode with the other four agents, the
   "Works with" table has an OpenCode row, and the MCP server paragraph names every tool
-  `rust-anything mcp` lists, which `tests/skill.rs` now checks (#1264 by @jakalijey).
+  `rust-anything mcp` lists, which `tests/skill.rs` now checks (#1264, #1288 by @jakalijey).
 - `llms.txt` and the "What is rust-anything" page name all eleven languages, split into Verified
   and Tested as the README does, with no "preview", and the page lists OpenCode with the other
-  agents (#1266 by @jakalijey).
+  agents (#1266, #1294 by @jakalijey).
 - Java `record`, `diff` and the other commands that compile the driver pass javac the source
   files in an argument file instead of on the command line, so a project with hundreds of
-  sources no longer fails on Windows with `os error 206` (#1292 by @jakalijey).
+  sources no longer fails on Windows with `os error 206` (#1292, #1295 by @jakalijey).
 - Java and Kotlin bridges use positional parameter names inside generated JNI glue, and the
   wrapper and `<Class>Shadow` methods name their own locals `raFx`, `raAfter`, `raExpected`,
   `raActual` and `raErr`. Source parameters such as `env`, `e`, `slot`, `fx` or `expected` no
-  longer collide with generated bindings, so the crate builds and javac compiles the Java (#1334).
+  longer collide with generated bindings, so the crate builds and javac compiles the Java (#1334,
+  #1593 by @athrvd77).
 - `diff` no longer calls a library stale on a file system that keeps only whole seconds (a crate
   on a Windows drive under WSL): a library dated on a whole second is compared with the sources
-  by seconds, so the `Cargo.lock` its build wrote earlier in that second is not newer (#1293 by
-  @jakalijey).
+  by seconds, so the `Cargo.lock` its build wrote earlier in that second is not newer (#1293, #1296
+  by @jakalijey).
 - Java: a string with a lone UTF-16 surrogate (such as `substring` cutting an emoji in half) is
   now written as `{"$utf16": [code units]}`, as the other languages do, and the driver accepts
   that marker as a `String` argument. Before, the driver wrote `\ud83d` on its own, which a strict
@@ -596,7 +1484,7 @@
   `gate` could not read the recording back. This covers a `String`, a `char`, and values inside
   lists and maps (Kotlin and Android use the same driver). An exception message and a map key
   stay text, with a lone surrogate replaced by U+FFFD. A recording made before this change still
-  holds the old escapes: record it again (#1291).
+  holds the old escapes: record it again (#1291, #1298 by @alex00010).
 - `app record` on a server refuses a case whose body the two runs share nothing of, and names
   it. Another program can take the port after the check and before the server listens, so one
   run talks to it; the two answers then differed everywhere and the case was saved as `[..]`,
@@ -613,35 +1501,35 @@
   imported magnus's `Object` and `method`, which only the batch classes use, so clippy with
   `-D warnings` failed on `unused imports: Object and method` in generated code the port's author
   cannot edit. They are now imported only when the crate has a batch class (found porting the
-  `text` gem's `soundex.rb` and `levenshtein.rb`, by @cfreyes7).
+  `text` gem's `soundex.rb` and `levenshtein.rb`, #1246 by @cfreyes7).
 - Ruby: `bridge` no longer stops with "`soundex` is defined twice" on a module that declares
   `module_function :soundex` and then `module_function :soundex_str`. A `module_function` call
   now matches the symbols it names exactly, `?`, `!` and `=` suffixes and operator names
   included (`:save!` names `save!`, not `save`; `:+` and `:[]=` stay listed); before,
   `:soundex_str` also matched `soundex` as a substring, so the export was listed twice (found
-  porting the `text` gem's `soundex.rb`, by @cfreyes7).
+  porting the `text` gem's `soundex.rb`, #1245 by @cfreyes7).
 - `app record --http` says "nothing checks what it shows" for one README `curl` line it cannot read,
-  not "what it show" (#1260 by @jakalijey).
+  not "what it show" (#1260, #1280 by @jakalijey).
 - Kotlin: a call of `HashMap(...)`, `HashSet(...)`, `hashMapOf(...)` or `hashSetOf(...)` is a hash
   iteration order risk, with no import needed, and only `java.util.HashMap`/`HashSet` and
   `kotlin.collections.HashMap`/`HashSet` imports count. Before, only an import line was read, so
-  `hashSetOf()` went unseen while `import java.util.LinkedHashMap` was reported (#1254 by @jakalijey).
+  `hashSetOf()` went unseen while `import java.util.LinkedHashMap` was reported (#1254, #1274 by
+  @jakalijey).
 - The website's Shadow page names Kotlin with Java and says what PHP, C#, PowerShell and Swift do
   instead of a shadow module, and the Analyze page says which languages `profile` runs and the
-  profiler to use for the others. `tests/skill.rs` checks both pages (#1267 by @jakalijey).
+  profiler to use for the others. `tests/skill.rs` checks both pages (#1267, #1277 by @jakalijey).
 - Every `app` subcommand, `spec`, `map` and the `obligations` commands say `no folder <path>` for a
   folder that does not exist, with no operating system error after it, as `analyze` does. They
   check through `walk::resolve_root`, so a folder that exists but cannot be read is no longer
-  called missing (#1248 by @jakalijey).
+  called missing (#1248, #1279 by @jakalijey).
 - Java: the wrapper and shadow classes import `ArrayList`, `LinkedList`, `HashMap`, `LinkedHashMap`,
   `TreeMap`, `OptionalInt`, `OptionalLong` and `OptionalDouble` when a signature uses them. Before,
-  `bridge` accepted those types and generated a wrapper `javac` refused (#1253 by @jakalijey).
+  `bridge` accepted those types and generated a wrapper `javac` refused (#1253, #1278 by
+  @jakalijey).
 - The Claude directory copy of the plugin (`directory/`) no longer tells Claude to add the local MCP
   server (`rust-anything mcp`, `rust-anything setup`), which the directory refuses for plugins
   that are not from a Verified organization. It uses the CLI only; the plugin in `plugin/` keeps
   the MCP server. A test keeps the two skills the same apart from that paragraph.
-- `book/`: *Rust for Everyone*, a free beginner Rust book, as Markdown in 15 languages (English and 14 draft
-  translations), licensed CC BY 4.0. It is not part of the crate or the npm package (`exclude` in `Cargo.toml`).
 - `app record --normalize name=regex` refuses, before it runs the app, a pattern that matches the
   empty string (`id=`, as from an unset `$PATTERN`, or `id=\d*`), an empty name (`=abc`) and the
   name of a built-in normalizer (`timestamps=x`). Before, the pattern was saved as given and
@@ -676,15 +1564,15 @@
   now part of the bridged API; make it private (`fn`) if it is a helper". The MCP `refresh` result
   lists them in `not_exports`. In a Python or Ruby crate such a function keeps its Rust name,
   `helper_extra`. Before, it was bound as `helperExtra`, a name no Python or Ruby caller writes,
-  and showed up only in the "Regenerated ... for ..." list (#1200, #1232 by @og-orca).
+  and showed up only in the "Regenerated ... for ..." list (#1200, #1232 by @o-gojayev).
 - `docs/STATUS.md`, `CONTRIBUTING.md` and the site's PHP and C# pages say the macOS CI job
   installs and requires PHP, .NET and Kotlin, so their tests run in CI there and skip on Linux and
   Windows. Before, they said no CI job installed them (#1209, #1219 by @Alkhanizi-hashem).
 - The risk guide under `analyze` words "Division and modulo" and "Number semantics" for the
   language analyzed: the floor fix is for Python and Ruby only, and C# `decimal`, PHP `/` and
   Python bitwise operators get their own advice. Before, every language read Python's `//` advice
-  and the JS number advice, so a Go user who followed it broke a port that was right (#1197 by
-  @og-orca).
+  and the JS number advice, so a Go user who followed it broke a port that was right (#1197, #1234
+  by @o-gojayev).
 - The contributor guide lists every integration suite. A test checks the list for missing entries
   (#1193, #1224 by @Plastic-time).
 - `gate`'s `size` check can allow one unit more than 3x the original's lines, with a reason a
@@ -695,129 +1583,305 @@
   reproduces, could only meet the cap by dropping behavior. The skill and TASK.md tell the agent
   to ask the user instead of writing one (#1189 by @sungkilhan221).
 - Java: `Set.of`, `Set.copyOf`, `Map.of`, `Map.ofEntries`, `Map.copyOf`, `Collectors.toSet`,
-  `Collectors.toMap` and `Collectors.groupingBy` (with or without their package) are a hash iteration
-  order risk, as `new HashSet` already was. `Set.of` and `Map.of` order their elements differently
-  from one JVM start to the next. `List.of` and `Collectors.toList` are not (#1343 by @jakalijey).
-- Ruby: `Time.new` counts as reading the clock only with no arguments (`Time.new`, `Time.new()`,
-  `Time.new.year`). `Time.new(2000, 1, 1)` builds a fixed date, so a function that calls it is
-  bridged, and `analyze` no longer counts it as a clock risk (#1337 by @jakalijey).
-- Java and Kotlin: `ThreadLocalRandom.`, `SecureRandom(` and a full `new java.util.Random(` count
-  as randomness, so `bridge` keeps a function that rolls with one of them and `analyze` lists it as
-  a clock and random risk. Before, only `new Random(` and `Random.` were seen (#1339 by @jakalijey).
+  `Collectors.toMap` and `Collectors.groupingBy` (with or without their package) are a hash
+  iteration order risk, as `new HashSet` already was. `Set.of` and `Map.of` order their elements
+  differently from one JVM start to the next. `List.of`, `Collectors.toList`, and a `toMap` or
+  `groupingBy` given a `TreeMap` or `LinkedHashMap` supplier are not (#1343, #1367 by @jakalijey).
 - Swift: `NSHomeDirectory()`, `NSTemporaryDirectory()`, `getenv()` and
   `FileManager.default.homeDirectoryForCurrentUser` count as reading the environment, so `bridge`
   keeps a function that reads one in Swift and `analyze` lists it. Before, only `ProcessInfo` and
   the current directory were seen, and the recording held this machine's folders and variables
-  (#1348 by @jakalijey).
+  (#1348, #1365 by @jakalijey).
 - C#: `Directory.GetCurrentDirectory()` and `Path.GetTempPath()` count as reading the environment,
-  as `Environment.CurrentDirectory` already did, so `bridge` keeps a function that builds a path from
-  one in C# and `analyze` lists it. Before, its recording held this machine's folders (#1347 by
-  @jakalijey).
+  as `Environment.CurrentDirectory` already did, so `bridge` keeps a function that builds a path
+  from one in C# and `analyze` lists it. Before, its recording held this machine's folders (#1347,
+  #1364 by @jakalijey).
 - Java and Kotlin: `ThreadLocalRandom.` and `SecureRandom(`, with or without their package, and a
   full `new java.util.Random(` count as randomness, so `bridge` keeps a function that rolls with one
   of them and `analyze` lists it as a clock and random risk. Before, only `new Random(` and
-  `Random.` were seen (#1339 by @jakalijey).
+  `Random.` were seen (#1339, #1363 by @jakalijey).
 - Ruby: `Time.new` counts as reading the clock only with no arguments or a zone alone (`Time.new`,
   `Time.new()`, `Time.new.year`, `Time.new(in: "+09:00")`). `Time.new(2000, 1, 1)` builds a fixed
   date, so a function that calls it is bridged, and `analyze` no longer counts it as a clock risk
-  (#1337 by @jakalijey).
-  from one JVM start to the next. `List.of`, `Collectors.toList`, and a `toMap` or `groupingBy`
-  given a `TreeMap` or `LinkedHashMap` supplier are not (#1343 by @jakalijey).
+  (#1337, #1366 by @jakalijey).
 - C#: a clock or environment call written with its `System` namespace in full
   (`System.DateTime.Now`, `System.Environment.GetEnvironmentVariable`,
   `System.IO.Directory.GetCurrentDirectory()`, `global::System.IO.Path.GetTempPath()`) is found
-  like the short spelling, in `analyze` and `bridge` (#1373 by @jakalijey).
+  like the short spelling, in `analyze` and `bridge` (#1373, #1391 by @jakalijey).
 - TS/JS: `process.hrtime()`, `process.hrtime.bigint()` and `crypto.randomInt()` count as reading
   the clock or randomness in `analyze` and `bridge`, and `analyze` now counts `crypto.randomBytes()`
-  too, which only `bridge` did (#1376 by @jakalijey).
+  too, which only `bridge` did (#1376, #1390 by @jakalijey).
 - C: `random`, `arc4random`, `arc4random_uniform`, `arc4random_buf`, `drand48`, `erand48`,
   `lrand48`, `nrand48`, `mrand48`, `jrand48` and `rand_r` count as reading randomness, as `rand`
-  already did, in `analyze` and `bridge` (#1372 by @jakalijey).
+  already did, in `analyze` and `bridge` (#1372, #1389 by @jakalijey).
 - C#: a method whose parameter default is not a literal (`int width = Width`, `Pad.Width`,
   `Width * 2`) stays in C# with the reason, as PHP does for a class constant: the wrapper is another
   class, so the name did not compile there. Numbers, strings, chars, `true`, `false`, `null` and
-  `default` are still copied (#1335 by @jakalijey).
+  `default` are still copied (#1335, #1387 by @jakalijey).
 - Swift: `Set<String>`, `Dictionary<String, Int>` and `Swift.Set<Int>`, and a set or dictionary
   built by a call (`Set(words)`, `Set<String>(...)`, `Dictionary(grouping:by:)`), are a hash
-  iteration order risk, as a bare `Set`, `Dictionary` or `[K: V]` already were (#1344 by @jakalijey).
+  iteration order risk, as a bare `Set`, `Dictionary` or `[K: V]` already were (#1344, #1382 by
+  @jakalijey).
 - PowerShell: only `[datetime]::Now`, `UtcNow` and `Today`, and `[datetimeoffset]::Now` and
   `UtcNow` (with or without `System.`), count as reading the clock. `[datetime]::IsLeapYear`,
   `DaysInMonth`, `Parse` and the other static members compute from their arguments, so a function
-  that calls one is bridged and `analyze` no longer counts it (#1338 by @jakalijey).
+  that calls one is bridged and `analyze` no longer counts it (#1338, #1383 by @jakalijey).
 - `app front-door` on a CLI whose recorded cases name no command says which name answers the
   root (`commands: none (the root command is `cli`)`) and ends with the `app wire ... --command cli`
   that works, where it said `--command <name>` and `app wire` refused every name but that one.
-  With recorded commands, and under `--json`, nothing changes (#1357 by @jakalijey).
+  With recorded commands, and under `--json`, nothing changes (#1357, #1388 by @jakalijey).
 - `new` ends with a `spec approve` command that names the app's folder, quoted when it needs to
   be, and with the paths of `spec/SPEC.md` and `spec/cases` in that folder, so the printed command
-  works from where `new` was run (#1358 by @jakalijey).
+  works from where `new` was run (#1358, #1375 by @jakalijey).
 - PowerShell: a parameter typed `[decimal]`, `[uint64]` or `[ulong]` keeps its function in
   PowerShell, with the reasons C# gives for the same types, instead of bridging it as `f64` or
-  `i64`. `[uint32]`, `[double]` and `[single]` bridge as before (#1341 by @jakalijey).
+  `i64`. `[uint32]`, `[double]` and `[single]` bridge as before (#1341, #1370 by @jakalijey).
 - PowerShell: `[datetime]::Parse('09:00')`, `ParseExact` and a `[datetime]'17:30'` cast of a string
   with a time and no date count as clock reads, since they take today's date, and `[datetime]:: Now`
   with a space after `::` is matched like `[datetime]::Now`, in `analyze` and `bridge`
-  (#1404 by @jakalijey).
+  (#1404, #1428 by @jakalijey).
 - PHP and C: a method reached through `->` or `::` (`$request->date()`, `$config->getenv()`,
   `Calendar::time()`, `ops->time(0)`) is no longer taken for the global function of that name in
-  `analyze` and `bridge` (#1397 by @jakalijey).
+  `analyze` and `bridge` (#1397, #1429 by @jakalijey).
 - `analyze` counts a Swift or PowerShell clock call once: `Date()`, `.random`, `Get-Date`,
   `Get-Random` and `New-Guid` were counted by both the syntax scan and the text list, which made
-  one call read "Clock and random numbers (2)" (#1401 by @jakalijey).
+  one call read "Clock and random numbers (2)" (#1401, #1425 by @jakalijey).
 - TS/JS: `bridge` keeps a function that calls `os.tmpdir()` or `os.userInfo()`, and `analyze` flags
   `process.cwd()`, `os.homedir()`, `os.hostname()`, `os.tmpdir()` and `os.userInfo()` as state
-  outside the arguments, as it did `process.env` (#1408 by @jakalijey).
+  outside the arguments, as it did `process.env` (#1408, #1424 by @jakalijey).
 - Kotlin: a function that calls `Locale.getDefault`, `TimeZone.getDefault`, `ZoneId.systemDefault`
   or `Charset.defaultCharset` stays in Kotlin with the reason Java gives, and `analyze` flags those
-  calls as state outside the arguments in Java and Kotlin (#1409 by @jakalijey).
+  calls as state outside the arguments in Java and Kotlin (#1409, #1423 by @jakalijey).
 - Swift: `arc4random`, `arc4random_uniform`, `arc4random_buf`, `drand48`,
   `CFAbsoluteTimeGetCurrent`, `DispatchTime.now` and `mach_absolute_time` count as clock and
   randomness reads in `analyze` and `bridge`, as `Date()` and `.random` already did
-  (#1400 by @jakalijey).
+  (#1400, #1421 by @jakalijey).
 - C: `clock_gettime`, `gettimeofday` and `timespec_get` count as clock reads in `analyze` and
-  `bridge`, as `time` and `clock` already did (#1319 by @jakalijey).
+  `bridge`, as `time` and `clock` already did (#1319, #1437 by @jakalijey).
 - `analyze` no longer calls a Python, Go, Java or other non-JS unit "JS-shaped" when every export
   stays in its language for another reason: the note gives the reason `bridge` gives for the first
   kept export (`stamp` reads the clock, ...), and "Start here" no longer says such units expose
-  nothing a port could call (#1402 by @jakalijey).
+  nothing a port could call (#1402, #1436 by @jakalijey).
 - Ruby: `Dir.tmpdir`, `Dir.mktmpdir`, `Socket.gethostname`, `Process.pid`, `Process.uid` and
   `Gem.user_home` count as reading the environment, as `Dir.home` already did, in `analyze` and
-  `bridge` (#1411 by @jakalijey).
+  `bridge` (#1411, #1417 by @jakalijey).
 - Go: `os.ExpandEnv`, `os.TempDir`, `os.UserConfigDir`, `os.UserCacheDir` and `os.Executable`
   count as reading the environment, as `os.Getenv` and `os.UserHomeDir` already did, in `analyze`
-  and `bridge` (#1405 by @jakalijey).
+  and `bridge` (#1405, #1416 by @jakalijey).
 - C#: `Environment.TickCount`, `Environment.TickCount64`, `Stopwatch.GetTimestamp()`,
   `Stopwatch.StartNew()` and `Stopwatch.GetElapsedTime()` count as reading the clock, also written
-  with `System.Diagnostics.` in full (#1399 by @jakalijey).
+  with `System.Diagnostics.` in full (#1399, #1415 by @jakalijey).
 - C: `secure_getenv`, `gethostname`, `getlogin`, `getlogin_r`, `getpid`, `getuid` and `uname`
   count as reading the machine or the process, as `getenv` and `getcwd` already did, in `analyze`
-  and `bridge` (#1406 by @jakalijey).
+  and `bridge` (#1406, #1413 by @jakalijey).
 - Python: a port takes each keyword argument under its name in the original. The package maps
   `maxLen=5` and `N=2` to the binding's `max_len` and `n` before calling the native function,
   where it raised `TypeError` in `shadow` and `new` mode. Parameters already in snake_case
-  generate the same code (#1379 by @jakalijey).
+  generate the same code (#1379, #1412 by @jakalijey).
 - Ruby: a method whose default names a constant (`sep = SEP`, `Core::SEP`, `DEFAULTS[:sep]`)
   stays in Ruby with the reason, as PHP does: the wrapper and the shadow define the method outside
   the original's module, where the constant raised `NameError`. Literal defaults are bridged as
-  before (#1380 by @jakalijey).
-- TS/JS: `bridge` keeps a function that takes nothing and calls `Date()` without `new`, and `bridge` and `analyze` count `process.uptime()` as reading the clock (#1451 by @jakalijey).
-- Python: `bridge` and `analyze` treat `os.path.expanduser`, `os.path.abspath`, `os.getpid`, `getpass.getuser` and `tempfile.gettempdir` as reads of the environment, so a function that calls one stays in Python (#1452 by @jakalijey).
+  before (#1380, #1396 by @jakalijey).
+- TS/JS: `bridge` keeps a function that takes nothing and calls `Date()` without `new`, and `bridge`
+  and `analyze` count `process.uptime()` as reading the clock (#1451, #1532 by @jakalijey).
 - Kotlin functions that read the clock stay in Kotlin, even when they take parameters. The bridge
-  reports the clock call, as it does for Java (#1581).
-- Java and Kotlin: `bridge` and `analyze` count `new Date()`, `new java.util.Date()` and Kotlin's `Date()` as reading the clock, so a method that takes nothing and calls one stays in the original (#1446 by @jakalijey).
-- PHP: `bridge` and `analyze` count `new DateTime()`, `new DateTimeImmutable()` (also with a leading `\`), `date_create()`, `date_create_immutable()` and `hrtime()` as reading the clock (#1308 by @jakalijey).
-- Python: `bridge` counts `time.time_ns`, `time.monotonic_ns`, `time.perf_counter`, `time.perf_counter_ns` and `os.urandom` as clock or randomness reads, and `analyze` counts `time.monotonic`, `time.monotonic_ns`, `time.perf_counter` and `time.perf_counter_ns`, so both now name these `time` and `os` calls (#1320 by @jakalijey).
-- Python: `bridge` treats `os.path.expanduser`, `os.path.abspath`, `os.getpid`, `getpass.getuser` and `tempfile.gettempdir` as reads of the environment, so a function that calls one stays in Python (#1452 by @jakalijey).
+  reports the clock call, as it does for Java (#1581, #1592 by @athrvd77).
+- Java and Kotlin: `bridge` and `analyze` count `new Date()`, `new java.util.Date()` and Kotlin's
+  `Date()` as reading the clock, so a method that takes nothing and calls one stays in the original
+  (#1446, #1530 by @jakalijey).
+- PHP: `bridge` and `analyze` count `new DateTime()`, `new DateTimeImmutable()` (also with a leading
+  `\`), `date_create()`, `date_create_immutable()` and `hrtime()` as reading the clock (#1308, #1533
+  by @jakalijey).
+- Python: `bridge` counts `time.time_ns`, `time.monotonic_ns`, `time.perf_counter`,
+  `time.perf_counter_ns` and `os.urandom` as clock or randomness reads, and `analyze` counts
+  `time.monotonic`, `time.monotonic_ns`, `time.perf_counter` and `time.perf_counter_ns`, so both now
+  name these `time` and `os` calls (#1320, #1534 by @jakalijey).
+- Python: `bridge` treats `os.path.expanduser`, `os.path.abspath`, `os.getpid`, `getpass.getuser`
+  and `tempfile.gettempdir` as reads of the environment, so a function that calls one stays in
+  Python (#1452, #1529 by @jakalijey).
 - Swift: a function that writes through `FileHandle.standardOutput` or `FileHandle.standardError`
   counts as printing, like `print(` and `fputs(`, so `bridge` keeps it in Swift: the recording
-  holds only the return value, and a port that writes nothing passed (#1507 by @lnuxe).
-- TS/JS: `bridge` keeps a function that takes nothing and calls `Date()` without `new`, and `bridge` and `analyze` count `process.uptime()` as reading the clock (#1451 by @jakalijey).
+  holds only the return value, and a port that writes nothing passed (#1507, #1509 by @lnuxe).
 - C, PHP and the other languages read by name: a call written with spaces or tabs before its `(`
   (`getenv ('HOME')`, `time (NULL)`, `printf ("%d", x)`) counts as the call, in `bridge` and
-  `analyze`, and a Python `print (x, file=sys.stderr)` still counts as writing elsewhere (#1499 by
-  @iyazici00).
+  `analyze`, and a Python `print (x, file=sys.stderr)` still counts as writing elsewhere (#1499,
+  #1503 by @iyazici00).
 - Python replay observes changes to dictionary insertion order in arguments. Re-record Python
-  cases that only changed key order. `--ignore-key-order` still permits a different order.
+  cases that only changed key order. `--ignore-key-order` still permits a different order (#1641 by
+  @l1ve709).
+- A Python bridge raises a port's `Err("KeyError: 'D'")` as `KeyError('D')`, so its message is
+  `'D'`, as the original's is. Before, the bridge passed the quoted text on and Python quoted it
+  again, so after `record --messages` every recorded `KeyError` failed `diff` with `"'D'"`
+  (#1859).
+- A Python bridge raises a port's `Err("KeyError: 5")` with the key the text is the repr of
+  (`5`, `(1, 'a')`, `None`, `b'x'`), and `Err("KeyError: ")` as a bare `KeyError()`, so `args`
+  and the message are the original's. Before, only a str key's repr was read back, and any other
+  key was quoted again (`'5'`) (#1861).
+- A Python bridge raises a port's `Err("KeyError: Point(1, 2)")`, whose text is not a literal,
+  with a str key that prints as that text, so `str(e)` is `Point(1, 2)` as the original's is.
+  Before, the text was quoted again (`'Point(1, 2)'`).
+- The website's install and agent pages, in every language, give the Claude Code plugin commands
+  that work: `/plugin marketplace add erkamyaman/rust-anything`, then `/plugin install
+  rust-anything@rust-anything`. Before, they said `/plugin install rust-anything --marketplace
+  erkamyaman/rust-anything`, which is not a valid command. A test checks every page (#1303, #1316 by
+  @iyazici00).
+- The website's Gate page lists every check `gate` runs, adding `held-out`, `literals`, `spawns`,
+  `runtime`, `tests` and the `lockfile` and `advisories` warnings. A test checks that the page names
+  each one (#1313, #1359 by @iyazici00).
+- `docs/how-it-works.md` says `diff` compares the arguments after the call and what a call printed
+  in all eight languages `record` keeps them for (TS/JS, Python, Ruby, Go, Java, Kotlin, PHP and
+  C#), not only TS/JS and Python (#1468, #1474 by @attilayener).
+- `spec check` with every approved case removed from `spec/cases` says `approved cases: none yet`
+  and tells you to put them back, or write new cases and ask the user to approve them. Before, it
+  said `0 of 0 pass` and advised `spec approve`, which refuses an empty folder (#1490, #1506 by
+  @XiaoBinGan).
+- `enable --json` refused because not every recorded case matches reports `cases_mismatch` also when
+  the message holds the note about a custom batch index. Before, the note hid the code and it said
+  `failed` (#1497, #1510 by @lnuxe).
+- The MCP server answers a folder that does not exist with `not_found`, and a port whose recording
+  no longer matches with `cases_mismatch` and a `next` of `rust-anything diff <crate>`. Before, both
+  came back as `failed`, the code a crash gets (#1470, #1513 by @XiaoBinGan).
+- The MCP server answers an argument combination it refuses (`partial` with `only` or `force`, the
+  device flags without the `android` profile) with `invalid_arguments`, which is not retryable.
+  Before, it said `failed`, so a client that retries failed calls looped on it (#1471, #1516 by
+  @XiaoBinGan).
+- `spec check` words its next step for one case in the singular: "the approved case `x` changed
+  since the user approved it", "the approved case fails" and "1 of 3 approved cases fails". Before,
+  it read `1 of 1 approved cases fail` (#1498, #1535 by @SPD-RYUK).
+- The whole-app overview and the FAQ say `app lift` removes the front door's fallback to the
+  original, not the original, whose source stays. The FAQ also says when error messages are
+  compared: after `record --messages`, always in Go, where the error is the string, and in Swift
+  unless the error is a trap. Before, it said the message was never compared (#1463, #1466, #1551 by
+  @XiaoBinGan).
+- The MCP `bench`, `report` and `refresh` tools answer `not_bridged` for a crate that was never
+  bridged, as the CLI's `--json` does. Before, they said `not_found` or `failed` with no next step
+  (#1561 by @XiaoBinGan).
+- The MCP `go` tool's description no longer has a broken sentence (`stop it at gate_failed;, the
+  speedup`), and it and `docs/tools.md` say what each stage means, `passed` and `slower` included
+  (#1621, #1633 by @omkar31official-stack).
+- `new --name 2fast`, `package --name Calc` and `package --version 2.0` say "`--name 2fast` is not a
+  crate name: ..." without telling you to pass the flag you just passed. A name `new` took from the
+  folder still ends with "(pass --name)" (#1612, #1635 by @omkar31official-stack).
+- `log` on an audit log whose lines all fail to parse says "No entry in <file> could be read: 1 line
+  was skipped." Before, it printed "No changes logged yet" above the skipped-line notice (#1753,
+  #1761 by @brixtonpham).
+- `gate`'s `error cases` check reads a TS/JS original without the block `enable` adds, so an enabled
+  unit no longer fails it on that block's `throw e`, and a throwing export keeps its line (#1719,
+  #1762 by @brixtonpham).
+- TS/JS: `bridge` keeps a function that takes or returns a `symbol` (also `unique symbol`, `Symbol`
+  and `symbol[]`) in the original, since its identity does not survive the bridge. Before, it was
+  bridged and the recording held `{"$symbol": ...}` markers no port could return. A property named
+  `symbol` is still bridged (#1738, #1765 by @Sinfinal).
+- `analyze` on a crate folder (`rust/util-rs`) plans the repository its manifest names, as `map`,
+  `rules` and `log` do. Before, it planned the generated wrapper (#1766 by @XiaoBinGan).
+- `app lift` with nothing recorded says "no recorded cases: run `app record` first". Before, it said
+  to run `app front-door`, which then sent you back to `app record` (#1767 by @XiaoBinGan).
+- The TS/JS shadow module loads when the original exports a function named `enc`, `same`, `check` or
+  another name the shadow uses for itself: its codec and helpers now live inside one `raShadow`
+  object. Before, the module declared the name twice (#1725, #1770 by @jay23606).
+- `obligations --check` and the MCP `obligations_check` tool count a family whose attestation no
+  longer matches among the families the ledger cannot prove complete, not among those nobody
+  attested (#1773 by @XiaoBinGan).
+- C#: `bridge` writes a wrapper that compiles when a method with effects has a parameter named `fx`,
+  `after` or `error` (#1775 by @XiaoBinGan).
+- `obligations` with no front door names the folder and the repository: "no front door in
+  <repo>/rust/app: run `rust-anything app front-door <repo>` first" (#1752, #1776 by @Ryuto-dev).
+- `doctor` says "Something required is not in place" when a required check is `outdated` or
+  `foreign`. Before, it called them missing, which sent you to install what you had (#1785 by
+  @XiaoBinGan).
+- `bridge` on a language that uses the shared FFI dispatcher (all but Ruby, C and TS/JS) gives a
+  crate that builds when a parameter is named `args`, `arg`, `num`, `num_vec` or `opt_num` (#1786 by
+  @XiaoBinGan).
+- Ruby: `bridge` gives a crate that builds when a parameter is named `ruby`, `result`, `guard`,
+  `caught`, `error` or `stdout`, and a parameter named `after` no longer makes the call raise
+  `SystemStackError` (#1788 by @XiaoBinGan).
+- Ruby: a changed argument named `after` is written back to the caller. Before, the wrapper wrote it
+  into its own local, so `diff` failed on the arguments after the call (#1795 by @XiaoBinGan).
+- `bridge --batch` gives a crate that builds when a batched function has a parameter named `index`,
+  `total`, `slot` or `rb_self` (#1798 by @XiaoBinGan).
+- `bridge --batch` gives a crate that builds in every language when a parameter is named `min`: the
+  `rank` threshold is then named `min_` (#1806 by @XiaoBinGan).
+- `spec approve` quotes each argument it prints, so `["a b"]` shows as `'a b'` and `[""]` as `''`,
+  and a case with no arguments says `(no arguments)`. Before, `["a b"]` and `["a", "b"]` both showed
+  as `a b` (#1763, #1800 by @openagents-bot).
+- The docs say only Python and Ruby take an untyped parameter used as a number for one, and list the
+  uses that count. Python skips `x * 2`, since `"ab" * 2` repeats a string. Before, they said every
+  language did (#1665, #1792 by @openagents-bot).
+- The README says when error messages are compared: by default only the error type, the message too
+  once cases are recorded with `--messages`, and always in Go and in Swift, except for a Swift trap
+  (#1605, #1807 by @hunkyukang).
+- PHP: `record` finds the project's other classes, as `diff` already did. Before, without a Composer
+  autoloader, the first call to another class threw `Class "..." not found` and was recorded as the
+  original's behavior (#1822 by @XiaoBinGan).
+- Swift: a function that takes or returns `ContiguousArray` gets a wrapper and driver that compile,
+  so `record` and `diff` run on it (#1830 by @XiaoBinGan).
+- TS/JS: `bridge` gives a crate that compiles when a parameter is named `r` or `w`, which the wire
+  function binds as `r_` or `w_` (#1831 by @XiaoBinGan).
+- `refresh` refuses a `rust-anything.json` whose crate name would write outside the crate folder
+  (`../../../OUTSIDE`), as `bridge --name` does. Before, it wrote `include/<name>.h` or
+  `python/<name>/__init__.py` above the crate (#1832 by @XiaoBinGan).
+- `gate`'s `tests` check fails when more tests are marked `#[should_panic]` than at the last passing
+  gate, as it does for more ignored tests. Before, marking a failing test `should_panic` made it
+  pass (#1833 by @XiaoBinGan).
+- TS/JS: `record` leaves out a case whose result it cannot encode (a getter that throws, a tree too
+  deep), as the other languages do. Before, it recorded the original as throwing, so a port that
+  threw there matched (#1835 by @XiaoBinGan).
+- `analyze`'s note about files with parse errors says units that hold one have partial results and
+  are marked caution unless they were already blocked or kept. Before, it said every such unit was
+  marked caution (#1836 by @XiaoBinGan).
+- `map` says "1 of these units has no port on purpose", not "1 of these unit has" (#1839 by
+  @XiaoBinGan).
+- `analyze --whole-app` on a repository with no entry point, dependency or unit to order says
+  "Nothing to port" instead of an empty table, a heading with nothing under it and a sentence with
+  an empty slot (#1840 by @XiaoBinGan).
+- A command stopped at its time limit names the limit that was applied (`0.05s`, `1.5s`), not its
+  whole seconds (`0s`, `1s`) (#1842 by @XiaoBinGan).
+- `log` reads an audit log whose last line was cut inside a character: it skips that line and says
+  so. Before, the whole log failed with "stream did not contain valid UTF-8", and `map` dropped the
+  port's last change (#1844 by @XiaoBinGan).
+- `obligations --evidence` names a unit manifest it cannot read under "Not read", and in
+  `sources.refused` under `--json`. Before, the unit was left out without a word (#1845 by
+  @XiaoBinGan).
+- TS/JS: a port that takes a float through an untyped parameter can be called with `NaN`,
+  `Infinity`, `-Infinity` and `-0`. Before, the call failed with "invalid type: map, expected f64"
+  (#1846 by @XiaoBinGan).
+- `analyze`'s warning about a file that is not UTF-8 says "units that hold one have partial
+  results", not "results for their units are partial", which read wrong for one file (#1847 by
+  @XiaoBinGan).
+- `app replay` counts a recorded HTTP case whose `.toml` or `.body` file is gone as removed, and
+  fails. Before, a missing case dropped out of the count and a missing body was not compared, so the
+  run passed (#1848 by @XiaoBinGan).
+- `record --pin-clock` writes `pinned.json` and `src/port/pinned.rs` whole, so a stopped run leaves
+  them as they were. Before, it could leave an empty `pinned.json` that made every later command
+  fail (#1850 by @XiaoBinGan).
+- `clean --json` has `dry_run`, and a refusal to remove a `CARGO_TARGET_DIR` folder has `next:
+  "rust-anything clean --force"`. Before, a refusal and a `--dry-run` gave the same document (#1851
+  by @XiaoBinGan).
+- `gate` and `diff` write `last-gate.json` and `last-diff.json` whole, so a stopped run keeps the
+  previous record. Before, it could leave an empty file, and `map --json` dropped `last_gate`
+  without a word (#1853 by @XiaoBinGan).
+- Java: a method that takes or returns `java.util.Optional` written with its package gets a wrapper
+  that compiles. Before, `javac` refused it with "incompatible types" (#1854 by @XiaoBinGan).
+- Ruby: `record`, `diff` and `bench` stop early with "needs Ruby 3.0+" and the fix when the `ruby`
+  on `PATH` is older, as `build` does, and keep the existing recording. Before, macOS's Ruby 2.6
+  recorded every call as an `ArgumentError` (#1730, #1855 by @brixtonpham).
+- `diff` writes `.rust-anything/diff-history.jsonl` whole, so a stopped run keeps the history and
+  the stall warning still fires (#1856 by @XiaoBinGan).
+- PHP: `diff` compares what a call printed only for a case that recorded it. Before, a recording
+  made before post-call state failed on printing, which the legacy-recording note says is not
+  compared (#1857 by @XiaoBinGan).
+- PowerShell: `record` fails, naming the function, when the unit calls one the recording did not
+  load, and keeps the previous recording. Before, every case recorded a `CommandNotFoundException`
+  as the function's behavior (#1858 by @XiaoBinGan).
+- C: the shadow wrapper compiles when a parameter is named `differ`, `expected`, `actual`, `len_<p>`
+  or `copy_<p>` (#1860 by @XiaoBinGan).
+- Kotlin: `record`, `diff` and `bench` read `CLASSPATH` for the classes a unit imports from outside
+  its tree, as Java does, and a failed compile says to set it (#1865 by @XiaoBinGan).
+- Python: `bridge` gives a crate that builds when a parameter is named `py`, `inner` or `error`. The
+  Python signature is unchanged (#1866 by @XiaoBinGan).
+- `diff` and `bench` on a C# or Swift crate whose wrapper file is missing name the file and the
+  crate ("the C# wrapper cs/CalcRs.cs is missing (run `rust-anything refresh <crate>`)") without the
+  OS error, and `--json` says `failed`, not `not_found` (#1608, #1867 by @jay23606).
 
 ## 5.1.1 (2026-12-02)
 

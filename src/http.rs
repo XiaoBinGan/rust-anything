@@ -2001,6 +2001,7 @@ pub(crate) fn record(
     norm: &Normalizers,
     opts: &RecordOptions,
     files: Option<&Path>,
+    cases: &Path,
 ) -> Result<RecordOutcome> {
     let skipped_lines = std::cell::RefCell::new(Vec::new());
     let examples = app::scan_examples(repo, |line, doc_dir| {
@@ -2093,7 +2094,7 @@ pub(crate) fn record(
     let one = run_all(&config.run, &launch, repo, fixed, &reqs, timeout)?;
     let two = run_all(&config.run, &launch, repo, fixed, &reqs, timeout)?;
 
-    let dir = app::cases_dir(repo).join(HTTP_DIR);
+    let dir = cases.join(HTTP_DIR);
     let mut outcome = RecordOutcome {
         trycmd_test: None,
         dir: dir.clone(),
@@ -2537,11 +2538,15 @@ pub(crate) fn response_is_binary(doc: &DocumentMut) -> bool {
         .unwrap_or(false)
 }
 
+fn record_hint(repo: &Path) -> String {
+    format!("rust-anything app record {} --http", app::cli_path(repo))
+}
+
 /// The recorded requests, as `METHOD /path` without the query, in case order.
-pub(crate) fn recorded_routes(repo: &Path) -> Result<Vec<String>> {
+pub(crate) fn recorded_routes(repo: &Path, repo_arg: &Path) -> Result<Vec<String>> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for spec in load_specs(&app::cases_dir(repo).join(HTTP_DIR))? {
+    for spec in load_specs(&app::cases_dir(repo).join(HTTP_DIR), &record_hint(repo_arg))? {
         let path = spec
             .recorded_path
             .split('?')
@@ -2557,11 +2562,12 @@ pub(crate) fn recorded_routes(repo: &Path) -> Result<Vec<String>> {
 }
 
 /// The curl examples in the docs no recorded case sends, as `METHOD /path`.
-pub(crate) fn unrecorded_examples(repo: &Path) -> Result<Vec<String>> {
-    let recorded: BTreeSet<String> = load_specs(&app::cases_dir(repo).join(HTTP_DIR))?
-        .iter()
-        .map(|s| req_key(&s.req))
-        .collect();
+pub(crate) fn unrecorded_examples(repo: &Path, repo_arg: &Path) -> Result<Vec<String>> {
+    let recorded: BTreeSet<String> =
+        load_specs(&app::cases_dir(repo).join(HTTP_DIR), &record_hint(repo_arg))?
+            .iter()
+            .map(|s| req_key(&s.req))
+            .collect();
     let mut seen = BTreeSet::new();
     Ok(
         app::scan_examples(repo, |line, doc_dir| parse_curl(line, repo, doc_dir))
@@ -2574,7 +2580,7 @@ pub(crate) fn unrecorded_examples(repo: &Path) -> Result<Vec<String>> {
 
 /// Response headers whose value differed between the original's own runs in some recorded case.
 pub(crate) fn noisy_headers(repo: &Path) -> BTreeSet<String> {
-    load_specs(&app::cases_dir(repo).join(HTTP_DIR))
+    load_specs(&app::cases_dir(repo).join(HTTP_DIR), &record_hint(repo))
         .unwrap_or_default()
         .iter()
         .flat_map(|spec| &spec.headers)
@@ -2643,14 +2649,16 @@ pub(crate) fn read_inputs_for_test(path: &Path) -> Result<Vec<(Option<String>, R
     )
 }
 
-fn load_specs(dir: &Path) -> Result<Vec<Spec>> {
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
-        .with_context(|| {
-            format!(
-                "no HTTP cases in {}: run `rust-anything app record` first",
-                dir.display()
-            )
-        })?
+fn load_specs(dir: &Path, record: &str) -> Result<Vec<Spec>> {
+    let no_cases = || format!("no HTTP cases in {}: run `{record}` first", dir.display());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => bail!("{}", no_cases()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading HTTP cases in {}", dir.display()));
+        }
+    };
+    let mut paths: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "toml"))
@@ -2662,7 +2670,7 @@ fn load_specs(dir: &Path) -> Result<Vec<Spec>> {
         .iter()
         .map(|p| load_spec(dir, p))
         .collect::<Result<Vec<_>>>()?;
-    ensure!(!specs.is_empty(), "no HTTP cases in {}", dir.display());
+    ensure!(!specs.is_empty(), "{}", no_cases());
     Ok(specs)
 }
 
@@ -2676,7 +2684,15 @@ pub(crate) fn replay(
     timeout: Duration,
 ) -> Result<ReplayOutcome> {
     let dir = app::cases_dir(repo);
-    let mut specs = load_specs(&dir.join(HTTP_DIR))?;
+    // A recording whose every `.toml` is gone has no specs at all, and `load_specs` refuses an
+    // empty folder before the recorded-name check below can count them; with names on record the
+    // empty list is what it should be, and each name is counted as a case that did not pass
+    // (review of #1848).
+    let mut specs = match load_specs(&dir.join(HTTP_DIR), &record_hint(repo)) {
+        Ok(specs) => specs,
+        Err(error) if config.recorded.is_empty() => return Err(error),
+        Err(_) => Vec::new(),
+    };
     if let Some(name) = case
         && let Some(index) = specs
             .iter()
@@ -2722,6 +2738,22 @@ pub(crate) fn replay(
             fell_back.push(spec.name.clone());
         }
         let mut problems = Vec::new();
+        // `app record` writes a `.body` for every case it records, even an empty one: without it
+        // the expected body is read as "compare nothing", so a build that answers anything there
+        // passed. A case added by hand is not in `recorded` and may leave the body out.
+        if config.recorded.contains(&spec.name) && spec.body.is_none() {
+            problems.push(
+                Problem::new(
+                    "recording",
+                    format!(
+                        "the recording wrote `http/{}.body` and it is gone, so the response body was not compared: record again, or delete its entry from `recorded` in {} to drop it\n",
+                        spec.name,
+                        app::CONFIG_FILE
+                    ),
+                )
+                .at(crate::mismatch::At::new("removed")),
+            );
+        }
         match answer {
             Err(e) => problems.push(
                 Problem::new("response", format!("no response: {e}\n"))
@@ -2822,6 +2854,32 @@ pub(crate) fn replay(
                 case: spec.name.clone(),
                 args: vec![spec.req.method.clone(), spec.req.path.clone()],
                 problems,
+            });
+        }
+    }
+    // A case the recording wrote whose `.toml` is gone does not reach `specs` at all, so it used
+    // to leave both counts: a build that only failed there read as `5/5 passed`. `app replay`
+    // counts a case it cannot find as one that did not pass, as a CLI recording's gone case is
+    // counted; `--case` asks for one case, so it asks about no other.
+    if case.is_none() {
+        for name in &config.recorded {
+            if specs.iter().any(|s| &s.name == name) {
+                continue;
+            }
+            outcome.total += 1;
+            outcome.failures.push(Failure {
+                case: name.clone(),
+                args: Vec::new(),
+                problems: vec![
+                    Problem::new(
+                        "recording",
+                        format!(
+                            "the recording wrote `http/{name}.toml` and it is gone: record again, or delete its entry from `recorded` in {} to drop it\n",
+                            app::CONFIG_FILE
+                        ),
+                    )
+                    .at(crate::mismatch::At::new("removed")),
+                ],
             });
         }
     }

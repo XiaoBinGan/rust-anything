@@ -16,7 +16,7 @@ rust-anything doctor --json
 
 ## ஒவ்வொரு மொழிக்கும் என்ன தேவை
 
-`record`, `diff` மற்றும் `bench` original code-ஐ அதோட சொந்த runtime-ல run பண்ணும்: TS-க்கு Node 22.6+ (இது `.ts` sources-ஐ நேரடியா run பண்ணும்), Python மற்றும் C (ctypes)-க்கு Python 3.9+, Go 1.22+, Ruby 3+, JDK 17+ (`javac` மற்றும் `java`). Node-ல `profile` பண்ண `NODE_OPTIONS`-ல `--cpu-prof`-ஐ அனுமதிக்கிற Node 24+ தேவை. C-க்கு ஒரு C compiler-உம் தேவை. wasm bridges-க்கு `rustup target add wasm32-unknown-unknown` மற்றும் அதுக்குப் பொருந்தற `wasm-bindgen-cli` தேவை; சரியான version-ஐ `build` சொல்லும்.
+`record`, `diff` மற்றும் `bench` original code-ஐ அதோட சொந்த runtime-ல run பண்ணும்: TS-க்கு Node 22.6+ (இது `.ts` sources-ஐ நேரடியா run பண்ணும்), Python மற்றும் C (ctypes)-க்கு Python 3.9+, Go 1.22+, Ruby 3+, JDK 17+ (`javac` மற்றும் `java`), `kotlinc` (Kotlin), PHP 8+ (`ext-ffi`), .NET SDK (`dotnet`, C#), PowerShell 7.4+ (`pwsh`), Swift 5.9+ (`swiftc`). Node-ல `profile` பண்ண `NODE_OPTIONS`-ல `--cpu-prof`-ஐ அனுமதிக்கிற Node 24+ தேவை. C-க்கு ஒரு C compiler-உம் தேவை. wasm bridges-க்கு `rustup target add wasm32-unknown-unknown` மற்றும் அதுக்குப் பொருந்தற `wasm-bindgen-cli` தேவை; சரியான version-ஐ `build` சொல்லும்.
 
 ## Contributors-க்கு
 

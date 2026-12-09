@@ -96,6 +96,9 @@ export const en = {
       '/docs/languages/java': 'Java',
       '/docs/languages/php': 'PHP',
       '/docs/languages/csharp': 'C#',
+      '/docs/languages/kotlin': 'Kotlin',
+      '/docs/languages/powershell': 'PowerShell',
+      '/docs/languages/swift': 'Swift',
       '/docs/whole-apps/overview': 'Port a whole app',
       '/docs/whole-apps/record-replay': 'Record and replay',
       '/docs/whole-apps/front-door': 'Front door and wire',
@@ -117,6 +120,7 @@ export const en = {
     } as Record<string, string>,
   },
   hero: {
+    announce: 'Waitlist open: private skills and a hosted crate index',
     title1: 'Rewrite your app in Rust.',
     title2: 'Prove it behaves the same.',
     sub: 'Rust Anything records what your code does, then replays every recorded case against the Rust port. Your agent writes the Rust. Nothing ships until the outputs match.',

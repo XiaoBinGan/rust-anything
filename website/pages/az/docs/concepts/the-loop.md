@@ -149,7 +149,7 @@ zərər verən şey adətən qeydin xaricində olur, buna görə sərhədlərin 
   (`record --from-tests`) və sizin öz `--inputs` girişləriniz tavandır. Real girişlər əlavə edin (production
   nümunələri, xəta hesabatları); prod-u sındıran istifadəçi girişi nadir hallarda generatorun ağlına gələn olur.
 - **İrəliləmiş orijinal.** `record` vahidin fayllarının barmaq izini saxlayır
-  (`recorded-from.json`); orijinal sonradan dəyişəndə `diff` xəbərdarlıq edir, `gate` isə siz yenidən
+  (`recorded-from.json`); orijinal sonradan dəyişəndə `diff` köhnəlmiş qeydi bildirir və 1 kodu ilə çıxır (bütün hallar uyğun gəlsə belə), `gate` isə siz yenidən
   qeydə alana qədər uğursuz olur, orijinalın əvvəllər etdiyinə qarşı keçmək əvəzinə.
 - **Regex-lər.** `regex` crate-ində lookaround və backreference yoxdur, hətta kompilyasiya olunan
   pattern belə ASCII olmayan mətndə `\w`, `\b`, `\d` və hərf registrindən asılı olmayan uyğunluğu
@@ -157,10 +157,10 @@ zərər verən şey adətən qeydin xaricində olur, buna görə sərhədlərin 
   hər haldan keçə və yenə də türk nöqtəsiz `ı`-sında və ya zero-width joiner-də fərqlənə bilər. `record`
   regex istifadə edən fayldakı hər funksiyaya regex tələləri (bunlar, Kelvin işarəsi, uzun s, ərəb-hind rəqəmləri,
   sətir ayırıcıları, son sigma) əlavə edir, amma real pattern-lərinizi real mətnə qarşı da fuzz edin.
-- **İşləmələr arasında dəyişənlər.** `record` orijinalı iki dəfə işə salır və fərqlənəni ayırır:
+- **İşləmələr arasında dəyişənlər.** `app record` orijinalı iki dəfə işə salır və fərqlənəni ayırır:
   dəyişən dəyərlər (vaxtlar, id-lər) wildcard-a çevrilir; başqa ardıcıllıqdakı eyni sətirlər (hash map-lər,
   paralellik) istənilən ardıcıllıqla müqayisə olunur, buna görə port yenə də məhz həmin sətirləri çıxarmalıdır;
-  fərqli sayda sətir isə istənilən şeyə uyğun gələn `...`-a çevrilir. `record` hər növü siyahıya alır:
+  fərqli sayda sətir isə istənilən şeyə uyğun gələn `...`-a çevrilir. `app record` hər növü siyahıya alır:
   hər birinə baxın, çünki hash ardıcıllığı və ya paralellik fərqi məhz portda həqiqətən dəyişə bilən şeydir.
 - **Float-lar.** Rəqəmdən mətnə formatlama dillər arasında fərqlənir (`1e21`, `-0`, rəqəm sayları).
   Tələlər bu dəyərləri əhatə edir və onlar dəqiq uyğun gəlməlidir; `--float-tolerance` yalnız

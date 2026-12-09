@@ -203,6 +203,36 @@ fn pcre_body(literal: &str) -> Option<&str> {
     (end > 0).then(|| &s[open.len_utf8()..end])
 }
 
+fn argument_name_and_value<'t>(
+    arg: Node<'t>,
+    source: &'t str,
+) -> (Option<&'t str>, Option<Node<'t>>) {
+    let mut children = named_children(arg);
+    if let Some(name) = arg.child_by_field_name("name") {
+        let val = children.into_iter().find(|c| c.id() != name.id());
+        return (Some(text(name, source)), val);
+    }
+    if children.len() == 2 && children[0].kind() == "name" {
+        let val = children.pop();
+        return (Some(text(children[0], source)), val);
+    }
+    (None, children.into_iter().last())
+}
+
+fn preg_pattern<'t>(node: Node<'t>, source: &'t str) -> Option<Node<'t>> {
+    let args = named_children(node.child_by_field_name("arguments")?);
+    let parsed: Vec<(Option<&str>, Option<Node>)> = args
+        .into_iter()
+        .map(|arg| argument_name_and_value(arg, source))
+        .collect();
+    if let Some((_, val)) = parsed.iter().find(|(name, _)| *name == Some("pattern")) {
+        return *val;
+    }
+    parsed
+        .first()
+        .and_then(|(name, val)| name.is_none().then_some(*val).flatten())
+}
+
 /// The path a `require`/`include` names: `'x.php'` or `__DIR__ . '/x.php'`.
 fn include_target(arg: Node, source: &str) -> Option<String> {
     let literal = |n: Node| -> Option<String> {
@@ -322,13 +352,14 @@ pub fn scan(source: &str) -> FileFacts {
             match callee {
                 "eval" | "create_function" | "assert" => add(&mut facts, Risk::DynamicCode, node),
                 c if REFLECTION.contains(&c) => add(&mut facts, Risk::Reflection, node),
-                c if c.starts_with("preg_") => {
-                    let pattern = node
-                        .child_by_field_name("arguments")
-                        .and_then(|a| named_children(a).into_iter().next())
-                        .and_then(|a| a.named_child(0));
+                c if c.starts_with("preg_")
+                    && !matches!(c, "preg_last_error" | "preg_last_error_msg" | "preg_quote") =>
+                {
+                    let pattern = preg_pattern(node, source);
                     match pattern.filter(|p| matches!(p.kind(), "string" | "encapsed_string")) {
-                        Some(p) if text(p, source).contains('$') => {
+                        Some(p)
+                            if p.kind() == "encapsed_string" && text(p, source).contains('$') =>
+                        {
                             add(&mut facts, Risk::DynamicRegex, node)
                         }
                         Some(p) => {
@@ -675,21 +706,17 @@ fn phpdoc(node: Node, source: &str) -> Vec<String> {
         .collect()
 }
 
-/// The dialect type of a literal default (`'-'`, `0`, `1.5`, `true`, `[]`).
+/// The dialect type of a literal default (`'-'`, `0`, `1_000`, `0xff`, `1.5`, `true`, `[]`).
 fn literal_type(value: &str) -> Option<&'static str> {
     let v = value.trim();
     if v.starts_with('"') || v.starts_with('\'') {
         Some("string")
     } else if v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("false") {
         Some("boolean")
-    } else if v.parse::<i64>().is_ok() {
-        Some("int")
-    } else if v.parse::<f64>().is_ok() {
-        Some("number")
     } else if v.starts_with('[') {
         Some("unknown[]")
     } else {
-        None
+        super::numeric_literal_type(v)
     }
 }
 
@@ -997,6 +1024,58 @@ fn imported_constants(root: Node, source: &str) -> Vec<String> {
     out
 }
 
+fn declared_constants(root: Node, source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in named_children(root) {
+        let items = if item.kind() == "namespace_definition" {
+            item.child_by_field_name("body")
+                .map(named_children)
+                .unwrap_or_default()
+        } else {
+            vec![item]
+        };
+        for c in items
+            .into_iter()
+            .filter(|c| c.kind() == "const_declaration")
+        {
+            out.extend(
+                named_children(c)
+                    .into_iter()
+                    .filter(|e| e.kind() == "const_element")
+                    .filter_map(|e| e.named_child(0))
+                    .map(|n| text(n, source).to_string()),
+            );
+        }
+    }
+    out
+}
+
+fn constant_default(f: &ExportedFn, declared: &[String], imported: &[String]) -> Option<String> {
+    f.params.iter().find_map(|p| {
+        let code = super::effects::blank(super::Lang::Php, p.default.as_deref()?);
+        declared
+            .iter()
+            .find(|name| mentions_identifier(&code, name))
+            .map(|name| {
+                format!(
+                    "has a default that names a constant of its file (`{name}`), which the \
+                     wrapper does not copy"
+                )
+            })
+            .or_else(|| {
+                imported
+                    .iter()
+                    .find(|name| mentions_identifier(&code, name))
+                    .map(|name| {
+                        format!(
+                            "has a default that names an imported constant (`{name}`), which \
+                             the wrapper does not copy"
+                        )
+                    })
+            })
+    })
+}
+
 /// Whether a default expression mentions `name` as a whole identifier (not inside a string).
 fn mentions_identifier(code: &str, name: &str) -> bool {
     code.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\\'))
@@ -1159,6 +1238,7 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
     };
     let file_reason = file_class_reason(tree.root_node());
     let imported_consts = imported_constants(tree.root_node(), source);
+    let declared_consts = declared_constants(tree.root_node(), source);
     let mut out = Vec::new();
     let mut namespace = String::new();
     let visit = |items: Vec<Node>, namespace: &mut String, out: &mut Vec<ExportedFn>| {
@@ -1171,7 +1251,16 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
                         .unwrap_or_default();
                 }
                 "function_definition" => {
-                    out.extend(function_fn(path, namespace, "\\", item, source));
+                    out.extend(
+                        function_fn(path, namespace, "\\", item, source).map(|mut f| {
+                            if let Some(reason) =
+                                constant_default(&f, &declared_consts, &imported_consts)
+                            {
+                                f.blocker.get_or_insert(reason);
+                            }
+                            f
+                        }),
+                    );
                 }
                 "class_declaration" => {
                     if named_children(item)
@@ -1457,6 +1546,21 @@ eval('1;');
             "{:?}",
             fns[3].blocker
         );
+    }
+
+    #[test]
+    fn a_parameter_by_reference_is_bridged_as_a_changed_argument() {
+        let fns = exports(
+            "lib.php",
+            "<?php\nfunction bump(int &$n): int { $n += 1; return $n; }\n\
+             function push_one(array &$xs): int { $xs[] = 1; return count($xs); }\n",
+        );
+        assert_eq!(fns.len(), 2);
+        assert_eq!(fns[0].name, "bump");
+        assert!(fns[0].blocker.is_none(), "{:?}", fns[0].blocker);
+        assert_eq!(fns[0].mutates, ["n"]);
+        assert!(fns[1].blocker.is_none(), "{:?}", fns[1].blocker);
+        assert_eq!(fns[1].mutates, ["xs"]);
     }
 
     #[test]
@@ -1863,6 +1967,40 @@ class Extensible {
     }
 
     #[test]
+    fn a_function_default_that_names_a_constant_of_its_file_keeps_the_function() {
+        for (src, reason) in [
+            (
+                "<?php\nnamespace App\\Text;\nconst LIMIT = 5;\nfunction cap(int $x, int $max = LIMIT): int { return min($x, $max); }",
+                "constant of its file (`LIMIT`)",
+            ),
+            (
+                "<?php\nnamespace App\\Text {\nconst A = 1, LIMIT = 5;\nfunction cap(int $x, int $max = LIMIT + 1): int { return min($x, $max); }\n}",
+                "constant of its file (`LIMIT`)",
+            ),
+            (
+                "<?php\nnamespace App\\Text;\nuse const PHP_INT_MAX as BIG;\nfunction cap(int $x, int $max = BIG): int { return min($x, $max); }",
+                "imported constant (`BIG`)",
+            ),
+        ] {
+            let fns = exports("src/limits.php", src);
+            assert!(
+                fns[0]
+                    .blocker
+                    .as_deref()
+                    .is_some_and(|b| b.contains(reason)),
+                "{src}: {fns:?}"
+            );
+        }
+        for src in [
+            "<?php\nnamespace App\\Text;\nconst LIMIT = 5;\nfunction cap(int $x, int $max = PHP_INT_MAX): int { return min($x, $max); }",
+            "<?php\nnamespace App\\Text;\nconst LIMIT = 5;\nfunction cap(int $x, string $max = 'LIMIT'): string { return $max; }",
+        ] {
+            let fns = exports("src/limits.php", src);
+            assert!(fns[0].blocker.is_none(), "{src}: {fns:?}");
+        }
+    }
+
+    #[test]
     fn a_class_file_must_be_replaceable_as_a_whole() {
         let kept = [
             "<?php final class A { public static function a(): int { return 1; } } final class B { public function b(): int { return 2; } }",
@@ -2033,11 +2171,24 @@ use Other\Three;
         assert_eq!(literal_type("false"), Some("boolean"));
         assert_eq!(literal_type("0"), Some("int"));
         assert_eq!(literal_type("-3"), Some("int"));
+        assert_eq!(literal_type("1_000"), Some("int"));
+        assert_eq!(literal_type("-1_000"), Some("int"));
+        assert_eq!(literal_type("0xff"), Some("int"));
+        assert_eq!(literal_type("0xFF_00"), Some("int"));
+        assert_eq!(literal_type("-0b11"), Some("int"));
+        assert_eq!(literal_type("0o17"), Some("int"));
         assert_eq!(literal_type("1.5"), Some("number"));
+        assert_eq!(literal_type("1_000.5"), Some("number"));
+        assert_eq!(literal_type("-1_000.5"), Some("number"));
         assert_eq!(literal_type("[]"), Some("unknown[]"));
-        // A class constant, a global constant or a bare name is not a literal default.
+        // A class constant, a global constant, a bare name or malformed underscores are not literals.
         assert_eq!(literal_type("self::X"), None);
         assert_eq!(literal_type("PHP_EOL"), None);
+        assert_eq!(literal_type("_100"), None);
+        assert_eq!(literal_type("100_"), None);
+        assert_eq!(literal_type("0x_ff"), None);
+        assert_eq!(literal_type("1__0"), None);
+        assert_eq!(literal_type("inf"), None);
     }
 
     #[test]
@@ -2084,6 +2235,47 @@ use Other\Three;
         assert_eq!(
             mixed.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
             ["normalize", "Text::normalize"]
+        );
+    }
+
+    #[test]
+    fn preg_calls_with_named_pattern_or_no_pattern_classify_regex_risks() {
+        let plain = scan(
+            r#"<?php
+$ok1 = preg_match(pattern: '/^[a-z]+$/', subject: $s);
+$ok2 = preg_match(subject: $s, pattern: '/[a-z]+/');
+$err = preg_last_error();
+$msg = preg_last_error_msg();
+$esc = preg_quote($s, '/');
+"#,
+        );
+        assert!(
+            !plain.risks.contains_key(&Risk::DynamicRegex)
+                && !plain.risks.contains_key(&Risk::RegexSyntax),
+            "{:?}",
+            plain.risks
+        );
+
+        let named_risks = scan(
+            r#"<?php
+$fancy = preg_match(subject: $s, pattern: '/(?<=a)b/');
+$dyn = preg_match(pattern: "/$re/", subject: $s);
+"#,
+        );
+        assert_eq!(
+            named_risks.risks.get(&Risk::RegexSyntax).map(Vec::as_slice),
+            Some(&[2][..]),
+            "{:?}",
+            named_risks.risks
+        );
+        assert_eq!(
+            named_risks
+                .risks
+                .get(&Risk::DynamicRegex)
+                .map(Vec::as_slice),
+            Some(&[3][..]),
+            "{:?}",
+            named_risks.risks
         );
     }
 }

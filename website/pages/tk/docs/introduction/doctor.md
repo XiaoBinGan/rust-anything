@@ -16,7 +16,7 @@ Runtime, agent sazlamasy ýa-da MCP serwer ýok ýa-da köne bolany sebäpli bir
 
 ## Her dile näme gerek
 
-`record`, `diff` we `bench` asyl nusgany onuň öz runtime-ynda işledýär: TS üçin Node 22.6+ (ol `.ts` çeşme faýllaryny göni işledýär), Python we C (ctypes) üçin Python 3.9+, Go 1.21+, Ruby 3+, JDK 17+ (`javac` we `java`). Node-da `profile` üçin Node 24+ gerek, ol `NODE_OPTIONS` içinde `--cpu-prof` ulanmaga rugsat berýär. C üçin şeýle hem C kompilýatory gerek. wasm bridge-leri üçin goşmaça `rustup target add wasm32-unknown-unknown` we oňa laýyk `wasm-bindgen-cli` gerek; takyk wersiýany `build` aýdýar.
+`record`, `diff` we `bench` asyl nusgany onuň öz runtime-ynda işledýär: TS üçin Node 22.6+ (ol `.ts` çeşme faýllaryny göni işledýär), Python we C (ctypes) üçin Python 3.9+, Go 1.21+, Ruby 3+, JDK 17+ (`javac` we `java`), `kotlinc` (Kotlin), PHP 8+ (`ext-ffi`), .NET SDK (`dotnet`, C#), PowerShell 7.4+ (`pwsh`), Swift 5.9+ (`swiftc`). Node-da `profile` üçin Node 24+ gerek, ol `NODE_OPTIONS` içinde `--cpu-prof` ulanmaga rugsat berýär. C üçin şeýle hem C kompilýatory gerek. wasm bridge-leri üçin goşmaça `rustup target add wasm32-unknown-unknown` we oňa laýyk `wasm-bindgen-cli` gerek; takyk wersiýany `build` aýdýar.
 
 ## Goşant goşýanlar üçin
 

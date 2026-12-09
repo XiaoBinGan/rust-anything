@@ -63,11 +63,15 @@ impl PortFn {
             .any(|(_, t)| t.trim_start().starts_with("&mut "))
     }
 
+    /// Whether a `(name, type)` pair is the sink the port writes what the original prints to.
+    /// It is the port's parameter, not the caller's: the bindings fill it themselves.
+    pub fn is_stdout_sink(name: &str, ty: &str) -> bool {
+        name == "stdout" && ty.trim() == "&mut String"
+    }
+
     /// The port writes what the original prints to `stdout: &mut String`.
     pub fn prints(&self) -> bool {
-        self.params
-            .iter()
-            .any(|(n, t)| n == "stdout" && t.trim() == "&mut String")
+        self.params.iter().any(|(n, t)| Self::is_stdout_sink(n, t))
     }
 
     /// The parameters the caller passes, as `(name, type without `&mut`, changed in place)`:
@@ -75,7 +79,7 @@ impl PortFn {
     pub fn visible(&self) -> Vec<(&str, &str, bool)> {
         self.params
             .iter()
-            .filter(|(n, t)| !(n == "stdout" && t.trim() == "&mut String"))
+            .filter(|(n, t)| !Self::is_stdout_sink(n, t))
             .map(|(n, t)| match t.trim_start().strip_prefix("&mut ") {
                 Some(inner) => (n.as_str(), inner.trim(), true),
                 None => (n.as_str(), t.as_str(), false),
@@ -674,22 +678,39 @@ fn class_rust_name(m: &Manifest, js: &str) -> String {
     rust
 }
 
-/// The Rust name of an export's binding. `lib.rs` has helpers of its own (`run`, `panic_message`,
-/// `wire_io`) and, for every export `x`, `x_wire` and (wasm) `x_inner`; a binding that would repeat
-/// one of them, or another export's name, gets a trailing `_`. `js_name` keeps the JavaScript name.
-fn binding_name(api: &PortApi, kind: Kind, f: &PortFn) -> String {
+/// The `fn`s `lib.rs` defines next to the bindings: the panic and run helpers `codegen.rs` writes
+/// (`run`, `run_async`, `panic_message`) and the binary wire `codegen_tswire` appends
+/// (`rust_anything_wire_init`/`_flush` for napi, `rust_anything_wire_memory`/`_in`/`_out` for
+/// wasm, and `wire_io` for both). Read out of the very text that goes into `lib.rs`, so a helper
+/// added there is reserved without a second list to keep in sync.
+fn runtime_fn_names(runtime: &str) -> Vec<&str> {
+    runtime
+        .lines()
+        .filter_map(|line| {
+            let line = line.strip_prefix("pub ").unwrap_or(line);
+            let line = line.strip_prefix("async ").unwrap_or(line);
+            // `fn run<T>(` and `fn wire_io(f: …` alike; a nested `fn` is indented, so it does
+            // not reach this.
+            let rest = line.strip_prefix("fn ")?;
+            Some(&rest[..rest.find(['<', '(']).unwrap_or(rest.len())])
+        })
+        .collect()
+}
+
+/// The Rust name of an export's binding. `lib.rs` has helpers of its own (see `runtime_fn_names`)
+/// and, for every export `x`, `x_wire` and (wasm) `x_inner`; a binding that would repeat one of
+/// them, or another export's name, gets a trailing `_`. `js_name` keeps the JavaScript name.
+fn binding_name(api: &PortApi, kind: Kind, f: &PortFn, runtime: &[&str]) -> String {
     let others = || api.functions.iter().filter(|g| g.rust_name != f.rust_name);
     let taken = |n: &str| {
-        n == "wire_io"
-            || (kind == Kind::Napi && matches!(n, "run" | "run_async" | "panic_message"))
+        let n = n.trim_start_matches("r#");
+        runtime.contains(&n)
             || others().any(|g| {
                 let base = g.rust_name.trim_start_matches("r#");
-                n.trim_start_matches("r#") == base
-                    || n.trim_start_matches("r#")
-                        .strip_prefix(base)
-                        .is_some_and(|rest| {
-                            rest == "_wire" || (kind != Kind::Napi && rest == "_inner")
-                        })
+                n == base
+                    || n.strip_prefix(base).is_some_and(|rest| {
+                        rest == "_wire" || (kind != Kind::Napi && rest == "_inner")
+                    })
             })
     };
     let mut name = if kind == Kind::Napi {
@@ -728,9 +749,6 @@ pub struct Modules {
 }
 
 pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
-    if m.kind == Kind::Pyo3 {
-        return crate::codegen_py::lib_rs(m, api, modules);
-    }
     let mut out = format!(
         "//! JS bindings for `{}`: generated from the signatures in `port.rs` by rust-anything.\n\
          //! Regenerate with `rust-anything refresh` after changing them.\n\n",
@@ -747,12 +765,22 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
     if modules.utf16 {
         out.push_str("pub mod utf16;\n");
     }
+    let mut runtime = String::new();
     if m.kind == Kind::Napi {
-        out.push_str(NAPI_RUN);
+        runtime.push_str(NAPI_RUN);
         if api.all().any(|f| f.is_async) {
-            out.push_str(NAPI_RUN_ASYNC);
+            runtime.push_str(NAPI_RUN_ASYNC);
         }
     }
+    out.push_str(&runtime);
+    // `bridge.rs` appends the wire runtime after the bindings, in this same module: its
+    // functions are reserved too. Only read here; appending it twice would repeat them.
+    let wire = match m.kind {
+        Kind::Napi | Kind::Wasm => crate::codegen_tswire::napi_rs(m, api),
+        _ => String::new(),
+    };
+    let mut reserved = runtime_fn_names(&runtime);
+    reserved.extend(runtime_fn_names(&wire));
     let mut scopes: std::collections::HashMap<&str, Vec<LocalType>> =
         std::collections::HashMap::new();
     for f in &api.functions {
@@ -768,7 +796,7 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
                     .or_insert_with(|| crate::codegen_tswire::types_for(m, &e.file));
                 none_is_null(Some(&e.returns), types)
             });
-        bind(&mut out, api, m.kind, f, null);
+        bind(&mut out, api, m.kind, f, null, &reserved);
     }
     for c in &api.classes {
         bind_class(&mut out, api, m.kind, c);
@@ -818,7 +846,7 @@ pub(crate) fn uses_json_value(api: &PortApi, ty: &str) -> bool {
 }
 
 /// The body of a binding: decode structured arguments, call, encode the result.
-fn body(
+pub(crate) fn body(
     api: &PortApi,
     f: &PortFn,
     target: &str,
@@ -932,7 +960,7 @@ fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass) {
             );
             let _ = writeln!(
                 out,
-                "        run(move || {{\n{}        }})\n    }}",
+                "        crate::run(move || {{\n{}        }})\n    }}",
                 indent(&body(
                     api,
                     &c.constructor,
@@ -962,14 +990,16 @@ fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass) {
                 } else {
                     "&self.inner"
                 };
-                let _ = writeln!(out, "        let inner = {borrow};");
+                let mut taken: Vec<String> = m.params.iter().map(|(n, _)| n.clone()).collect();
+                let target = fresh_local(&mut taken, "inner");
+                let _ = writeln!(out, "        let {target} = {borrow};");
                 let _ = writeln!(
                     out,
-                    "        run(move || {{\n{}        }})\n    }}",
+                    "        crate::run(move || {{\n{}        }})\n    }}",
                     indent(&body(
                         api,
                         m,
-                        &format!("inner.{}", m.rust_name),
+                        &format!("{target}.{}", m.rust_name),
                         kind,
                         false,
                         false
@@ -994,10 +1024,12 @@ fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass) {
             );
             for (m, mutable) in &c.methods {
                 let params = binding_params(m);
+                let mut taken: Vec<String> = m.params.iter().map(|(n, _)| n.clone()).collect();
+                let target = fresh_local(&mut taken, "inner");
                 let receiver = if *mutable {
-                    format!("inner: &mut port::{name}")
+                    format!("{target}: &mut port::{name}")
                 } else {
-                    format!("inner: &port::{name}")
+                    format!("{target}: &port::{name}")
                 };
                 let sig = std::iter::once(receiver)
                     .chain(params)
@@ -1011,7 +1043,7 @@ fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass) {
                     dedent(&body(
                         api,
                         m,
-                        &format!("inner.{}", m.rust_name),
+                        &format!("{target}.{}", m.rust_name),
                         kind,
                         false,
                         false
@@ -1029,7 +1061,7 @@ fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass) {
             );
             let _ = writeln!(
                 out,
-                "        let inner = {snake}_new_inner({}).map_err(|e| JsError::new(&e))?;\n        Ok(Self {{ inner }})\n    }}",
+                "        let inner = crate::{snake}_new_inner({}).map_err(|e| JsError::new(&e))?;\n        Ok(Self {{ inner }})\n    }}",
                 ctor_args.join(", ")
             );
             for (m, mutable) in &c.methods {
@@ -1059,7 +1091,7 @@ fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass) {
                 );
                 let _ = writeln!(
                     out,
-                    "        {snake}_{}_inner({call_args}).map_err(|e| JsError::new(&e))\n    }}",
+                    "        crate::{snake}_{}_inner({call_args}).map_err(|e| JsError::new(&e))\n    }}",
                     m.rust_name.trim_start_matches("r#")
                 );
             }
@@ -1103,6 +1135,15 @@ fn js_value(ty: &str, x: &str, none_is_null: bool) -> String {
     }
 }
 
+fn fresh_local(taken: &mut Vec<String>, want: &str) -> String {
+    let mut name = want.to_string();
+    while taken.iter().any(|used| used == &name) {
+        name.push('_');
+    }
+    taken.push(name.clone());
+    name
+}
+
 /// The binding of a function whose port changes arguments in place or prints. Every argument
 /// comes in as it would for a plain function; the result is one JSON text,
 /// `{"ret": .., "after": {"<position>": ..}, "error": null | "..", "stdout": ".."}`, which
@@ -1110,6 +1151,17 @@ fn js_value(ty: &str, x: &str, none_is_null: bool) -> String {
 /// `stdout`, then returns `ret` or throws `error`.
 fn bind_effects(out: &mut String, kind: Kind, f: &PortFn, name: &str, none_is_null: bool) {
     let visible = f.visible();
+    let mut taken: Vec<String> = visible.iter().map(|(n, _, _)| (*n).to_string()).collect();
+    let stdout_var = if f.prints() {
+        fresh_local(&mut taken, "stdout")
+    } else {
+        String::new()
+    };
+    let out_var = fresh_local(&mut taken, "out");
+    let ret_var = fresh_local(&mut taken, "ret");
+    let error_var = fresh_local(&mut taken, "error");
+    let after_var = fresh_local(&mut taken, "after");
+    let err_var = fresh_local(&mut taken, "e");
     let params: Vec<String> = visible
         .iter()
         .map(|(n, t, _)| match wire(t) {
@@ -1130,13 +1182,15 @@ fn bind_effects(out: &mut String, kind: Kind, f: &PortFn, name: &str, none_is_nu
         }
     }
     if f.prints() {
-        body.push_str("        let mut stdout = String::new();\n");
+        let _ = writeln!(body, "        let mut {stdout_var} = String::new();");
     }
     let args: Vec<String> = f
         .params
         .iter()
         .map(|(n, t)| {
-            if t.trim_start().starts_with("&mut ") {
+            if PortFn::is_stdout_sink(n, t) {
+                format!("&mut {stdout_var}")
+            } else if t.trim_start().starts_with("&mut ") {
                 format!("&mut {n}")
             } else {
                 n.clone()
@@ -1153,45 +1207,49 @@ fn bind_effects(out: &mut String, kind: Kind, f: &PortFn, name: &str, none_is_nu
     let ok = if ret == "()" {
         "crate::js::undefined()".to_string()
     } else {
-        js_value(ret, "out", none_is_null)
+        js_value(ret, &out_var, none_is_null)
     };
     if f.fallible {
         let _ = writeln!(
             body,
-            "        let (ret, error): (serde_json::Value, Option<String>) = match {call} {{\n            \
-             Ok({}) => ({ok}, None),\n            Err(e) => (crate::js::undefined(), Some(e)),\n        }};",
-            if ret == "()" { "_" } else { "out" }
+            "        let ({ret_var}, {error_var}): (serde_json::Value, Option<String>) = match {call} {{\n            \
+             Ok({bound}) => ({ok}, None),\n            Err({err_var}) => (crate::js::undefined(), Some({err_var})),\n        }};",
+            bound = if ret == "()" { "_" } else { out_var.as_str() }
         );
     } else if ret == "()" {
         let _ = writeln!(body, "        {call};");
-        body.push_str(
-            "        let (ret, error): (serde_json::Value, Option<String>) = (crate::js::undefined(), None);\n",
-        );
-    } else {
-        let _ = writeln!(body, "        let out = {call};");
         let _ = writeln!(
             body,
-            "        let (ret, error): (serde_json::Value, Option<String>) = ({ok}, None);"
+            "        let ({ret_var}, {error_var}): (serde_json::Value, Option<String>) = (crate::js::undefined(), None);"
+        );
+    } else {
+        let _ = writeln!(body, "        let {out_var} = {call};");
+        let _ = writeln!(
+            body,
+            "        let ({ret_var}, {error_var}): (serde_json::Value, Option<String>) = ({ok}, None);"
         );
     }
-    body.push_str("        let mut after = serde_json::Map::new();\n");
+    let _ = writeln!(
+        body,
+        "        let mut {after_var} = serde_json::Map::new();"
+    );
     for (i, (n, t, mutable)) in visible.iter().enumerate() {
         if *mutable {
             let _ = writeln!(
                 body,
-                "        after.insert(\"{i}\".to_string(), {});",
+                "        {after_var}.insert(\"{i}\".to_string(), {});",
                 js_value(t, n, false)
             );
         }
     }
     let stdout = if f.prints() {
-        "stdout"
+        stdout_var.as_str()
     } else {
         "String::new()"
     };
     let _ = writeln!(
         body,
-        "        crate::js::to_json(&serde_json::json!({{ \"ret\": ret, \"after\": after, \"error\": error, \"stdout\": {stdout} }}))"
+        "        crate::js::to_json(&serde_json::json!({{ \"ret\": {ret_var}, \"after\": {after_var}, \"error\": {error_var}, \"stdout\": {stdout} }}))"
     );
     let asyncness = if f.is_async { "async " } else { "" };
     match kind {
@@ -1205,10 +1263,10 @@ fn bind_effects(out: &mut String, kind: Kind, f: &PortFn, name: &str, none_is_nu
             if f.is_async {
                 let _ = writeln!(
                     out,
-                    "    run_async(async move {{\n{body}    }})\n    .await"
+                    "    crate::run_async(async move {{\n{body}    }})\n    .await"
                 );
             } else {
-                let _ = writeln!(out, "    run(move || {{\n{body}    }})");
+                let _ = writeln!(out, "    crate::run(move || {{\n{body}    }})");
             }
             out.push_str("}\n");
         }
@@ -1229,7 +1287,7 @@ fn bind_effects(out: &mut String, kind: Kind, f: &PortFn, name: &str, none_is_nu
             let names: Vec<&str> = visible.iter().map(|(n, _, _)| *n).collect();
             let _ = writeln!(
                 out,
-                "    {inner}({}){}.map_err(|e| JsError::new(&e))",
+                "    crate::{inner}({}){}.map_err(|e| JsError::new(&e))",
                 names.join(", "),
                 if f.is_async { ".await" } else { "" }
             );
@@ -1238,8 +1296,15 @@ fn bind_effects(out: &mut String, kind: Kind, f: &PortFn, name: &str, none_is_nu
     }
 }
 
-fn bind(out: &mut String, api: &PortApi, kind: Kind, f: &PortFn, none_is_null: bool) {
-    let name = binding_name(api, kind, f);
+fn bind(
+    out: &mut String,
+    api: &PortApi,
+    kind: Kind,
+    f: &PortFn,
+    none_is_null: bool,
+    runtime: &[&str],
+) {
+    let name = binding_name(api, kind, f, runtime);
     if f.has_effects() {
         bind_effects(out, kind, f, &name, none_is_null);
         return;
@@ -1266,10 +1331,10 @@ fn bind(out: &mut String, api: &PortApi, kind: Kind, f: &PortFn, none_is_null: b
             if f.is_async {
                 let _ = writeln!(
                     out,
-                    "    run_async(async move {{\n{body}    }})\n    .await"
+                    "    crate::run_async(async move {{\n{body}    }})\n    .await"
                 );
             } else {
-                let _ = writeln!(out, "    run(move || {{\n{body}    }})");
+                let _ = writeln!(out, "    crate::run(move || {{\n{body}    }})");
             }
             out.push_str("}\n");
         }
@@ -1289,7 +1354,7 @@ fn bind(out: &mut String, api: &PortApi, kind: Kind, f: &PortFn, none_is_null: b
             );
             let _ = writeln!(
                 out,
-                "    {inner}({}){}.map_err(|e| JsError::new(&e))",
+                "    crate::{inner}({}){}.map_err(|e| JsError::new(&e))",
                 args.join(", "),
                 if f.is_async { ".await" } else { "" }
             );
@@ -1421,6 +1486,13 @@ pub fn index_cjs(m: &Manifest, api: &PortApi) -> String {
         })
         .collect();
     if functions.is_empty() && classes.is_empty() && effects.is_empty() {
+        // The binary wire sends a BigInt, `Map`, `Set`, bytes or a `Date` whose methods were
+        // replaced as the JSON text the JSON path would, through the codec's `enc`, `MARKERS` and
+        // `revive`: a crate whose exports all take native types still wires them, and a call with
+        // such a value threw `ReferenceError: enc is not defined` (review of the Maskito port).
+        if crate::codegen_tswire::uses_wire(m, api) {
+            return format!("{load}{CODEC_CJS}\nmodule.exports = native\n");
+        }
         return format!("{load}module.exports = native\n");
     }
     format!(
@@ -2042,7 +2114,8 @@ pub fn as_number(value: &serde_json::Value) -> Option<f64> {
 /// `src/js.rs`: `bridge` writes it when a function takes JSON, and keeps one that is already there.
 pub fn required_deps(kind: Kind, api: &PortApi, js: bool) -> Vec<(&'static str, String)> {
     let wire = kind == Kind::Napi && api.functions.iter().any(|f| !f.is_async);
-    let json = api.needs_json() || wire || js;
+    // PyO3 uses the record codec for exception messages too, even when the port only uses Strings.
+    let json = api.needs_json() || wire || js || kind == Kind::Pyo3;
     let any_async = api.all().any(|f| f.is_async);
     let mut deps = Vec::new();
     match kind {
@@ -2297,21 +2370,129 @@ mod tests {
         }
     }
 
+    /// Every `fn` at the top level of `lib.rs`, in order.
+    fn top_level_fns(lib: &str) -> Vec<String> {
+        lib.lines()
+            .filter_map(|line| {
+                let rest = line.strip_prefix("pub ").unwrap_or(line);
+                let rest = rest.strip_prefix("async ").unwrap_or(rest);
+                let rest = rest.strip_prefix("fn ")?;
+                Some(
+                    rest.chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
     /// Every `fn` at the top level of `lib.rs` twice is a compile error.
     fn assert_no_fn_defined_twice(lib: &str) {
         let mut seen = std::collections::HashSet::new();
-        for line in lib.lines() {
-            let rest = line.strip_prefix("pub ").unwrap_or(line);
-            let rest = rest.strip_prefix("async ").unwrap_or(rest);
-            let Some(rest) = rest.strip_prefix("fn ") else {
-                continue;
-            };
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect();
+        for name in top_level_fns(lib) {
             assert!(seen.insert(name.clone()), "`{name}` twice in\n{lib}");
         }
+    }
+
+    /// The binary wire is appended to `lib.rs` after the bindings, in the same module: an export
+    /// named like one of its functions must not repeat it (`E0428` twice, then `E0061`).
+    #[test]
+    fn a_binding_does_not_take_the_name_of_a_wire_runtime_function() {
+        // The `fn`s `lib.rs` defines beside the bindings, per kind, as `NAPI_RUN`,
+        // `NAPI_RUN_ASYNC` and `codegen_tswire`'s `WIRE_NAPI_RS`/`WIRE_WASM_RS` declare them.
+        let runtime: [(Kind, &[&str], &str); 2] = [
+            (
+                Kind::Napi,
+                &[
+                    "run",
+                    "panic_message",
+                    "wire_io",
+                    "rust_anything_wire_init",
+                    "rust_anything_wire_flush",
+                ],
+                "number",
+            ),
+            // wasm gets the wire only for a structured argument or result.
+            (
+                Kind::Wasm,
+                &[
+                    "wire_io",
+                    "rust_anything_wire_memory",
+                    "rust_anything_wire_in",
+                    "rust_anything_wire_out",
+                ],
+                "Record<string, number>",
+            ),
+        ];
+        for (kind, names, ts) in runtime {
+            let js: Vec<String> = names.iter().map(|name| camel_case(name)).collect();
+            let exports = js
+                .iter()
+                .map(|name| ExportedFn {
+                    name: name.clone(),
+                    file: "a.ts".into(),
+                    line: 1,
+                    params: vec![Param {
+                        name: "n".into(),
+                        ts_type: ts.into(),
+                        ..Default::default()
+                    }],
+                    returns: ts.into(),
+                    ..Default::default()
+                })
+                .collect();
+            let m = manifest(kind, exports, Vec::new());
+            let api = parse_port(&port_rs(&m));
+            let modules = Modules {
+                utf16: false,
+                js: false,
+            };
+            let lib = lib_rs(&m, &api, &modules) + &crate::codegen_tswire::napi_rs(&m, &api);
+            assert_no_fn_defined_twice(&lib);
+            let fns = top_level_fns(&lib);
+            for (rust, js) in names.iter().zip(&js) {
+                assert!(
+                    fns.contains(&format!("{rust}_")),
+                    "`{rust}` not renamed in\n{lib}"
+                );
+                assert!(
+                    fns.contains(&rust.to_string()),
+                    "the runtime's `{rust}` gone from\n{lib}"
+                );
+                assert!(
+                    lib.contains(&format!("js_name = \"{js}\")]")),
+                    "`{js}` not kept for `{rust}` in\n{lib}"
+                );
+            }
+        }
+        // `run_async` is written only for a crate with an async export, so only that crate
+        // reserves it.
+        let api = parse_port(
+            "/// Port of `runAsync`.\npub async fn run_async() -> Result<f64, String> {\n    Ok(0.0)\n}\n",
+        );
+        let m = fn_manifest(Kind::Napi, &[]);
+        let modules = Modules {
+            utf16: false,
+            js: false,
+        };
+        let lib = lib_rs(&m, &api, &modules) + &crate::codegen_tswire::napi_rs(&m, &api);
+        assert_no_fn_defined_twice(&lib);
+        assert!(
+            top_level_fns(&lib).contains(&"run_async_".to_string()),
+            "`run_async` not renamed in\n{lib}"
+        );
+        // Negative control: an ordinary export keeps its name.
+        let lib = bindings(Kind::Napi, &["call", "fetch"]);
+        assert!(
+            lib.contains("#[napi(js_name = \"call\")]\npub fn call("),
+            "{lib}"
+        );
+        assert!(
+            lib.contains("#[napi(js_name = \"fetch\")]\npub fn fetch("),
+            "{lib}"
+        );
+        assert!(!lib.contains("fn call_("), "{lib}");
+        assert!(!lib.contains("fn fetch_("), "{lib}");
     }
 
     #[test]
@@ -2466,8 +2647,8 @@ mod tests {
         );
         let f = &api.functions[0];
         let (mut null, mut undefined) = (String::new(), String::new());
-        bind(&mut null, &api, Kind::Napi, f, true);
-        bind(&mut undefined, &api, Kind::Napi, f, false);
+        bind(&mut null, &api, Kind::Napi, f, true, &[]);
+        bind(&mut undefined, &api, Kind::Napi, f, false, &[]);
         assert!(null.contains("-> napi::Result<Option<String>>"), "{null}");
         assert!(!null.contains("Either"), "{null}");
         assert!(undefined.contains("Either<String, ()>"), "{undefined}");
@@ -2664,6 +2845,20 @@ mod tests {
     }
 
     #[test]
+    fn a_pyo3_crate_gets_serde_json_for_surrogate_exception_messages() {
+        let api = parse_port(
+            "/// Port of advertised.\npub fn advertised(effort: String) -> Result<String, String> {\n    Ok(effort)\n}\n",
+        );
+        assert!(!api.needs_json());
+        let names: Vec<&str> = required_deps(Kind::Pyo3, &api, false)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert!(names.contains(&"serde_json"), "{names:?}");
+        assert!(!names.contains(&"serde"), "{names:?}");
+    }
+
+    #[test]
     fn camel_case_joins_snake_case_words() {
         assert_eq!(camel_case("a_b_c"), "aBC");
         assert_eq!(camel_case("snake_case_name"), "snakeCaseName");
@@ -2804,6 +2999,182 @@ assert(Buffer.isBuffer(round(Buffer.from('hi'))) && round(Buffer.from('hi')).toS
             );
             assert!(raw.contains("crate::js::from_json("), "{raw}");
             assert!(raw.contains("crate::js::to_json(&out)"), "{raw}");
+        }
+    }
+
+    #[test]
+    fn bindings_do_not_collide_with_runtime_helpers_or_effects_locals() {
+        let port_src = "\
+/// Port of `effectParams`.
+pub fn effect_params(
+    ret: &mut i32,
+    error: &mut i32,
+    after: &mut i32,
+    out: &mut i32,
+    run: i32,
+    stdout: &mut String,
+) -> i32 {
+    *ret += run;
+    *error += 1;
+    *after += 2;
+    *out += 3;
+    stdout.push_str(\"ok\");
+    99
+}
+
+/// Port of `asyncEffects`.
+pub async fn async_effects(run_async: i32, ret: &mut i32) -> Result<i32, String> {
+    *ret += run_async;
+    Ok(7)
+}
+
+/// Port of `plainRun`.
+pub fn plain_run(run: f64) -> f64 {
+    run
+}
+
+/// Port of `plainAsyncRun`.
+pub async fn plain_async_run(run_async: f64) -> f64 {
+    run_async
+}
+
+/// Port of `helperCollide`.
+pub fn helper_collide(helper_collide_inner: f64) -> f64 {
+    helper_collide_inner
+}
+
+/// Port of `normalEffect`.
+pub fn normal_effect(x: &mut i32, stdout: &mut String) -> i32 {
+    *x += 1;
+    stdout.push_str(\"hi\");
+    *x
+}
+
+/// Port of class `Holder`.
+pub struct Holder {
+    value: f64,
+}
+
+impl Holder {
+    pub fn new(run: f64) -> Self {
+        Self { value: run }
+    }
+
+    pub fn merge(&mut self, inner: f64, run: f64) -> f64 {
+        self.value + inner + run
+    }
+}
+";
+        let api = parse_port(port_src);
+        let modules = Modules {
+            utf16: false,
+            js: true,
+        };
+        for kind in [Kind::Napi, Kind::Wasm] {
+            let m = manifest(kind, Vec::new(), Vec::new());
+            let lib = lib_rs(&m, &api, &modules);
+
+            // Effects locals must never shadow caller parameters (`ret`, `error`, `after`, `out`).
+            let effect_block = lib
+                .split("/// `effectParams`.")
+                .nth(1)
+                .and_then(|s| s.split("/// `asyncEffects`.").next())
+                .expect("effect_params in lib");
+            assert!(
+                !effect_block.contains("let (ret, error):"),
+                "{effect_block}"
+            );
+            assert!(
+                !effect_block.contains("let mut after = serde_json::Map::new();"),
+                "{effect_block}"
+            );
+            assert!(
+                !effect_block.contains("let out = port::effect_params("),
+                "{effect_block}"
+            );
+            assert!(
+                effect_block.contains("let mut after_ = serde_json::Map::new();"),
+                "{effect_block}"
+            );
+            assert!(
+                effect_block
+                    .contains("after_.insert(\"0\".to_string(), serde_json::to_value(&ret)"),
+                "{effect_block}"
+            );
+            assert!(
+                effect_block
+                    .contains("after_.insert(\"1\".to_string(), serde_json::to_value(&error)"),
+                "{effect_block}"
+            );
+            assert!(
+                effect_block
+                    .contains("after_.insert(\"2\".to_string(), serde_json::to_value(&after)"),
+                "{effect_block}"
+            );
+            assert!(
+                effect_block
+                    .contains("after_.insert(\"3\".to_string(), serde_json::to_value(&out)"),
+                "{effect_block}"
+            );
+            assert!(
+                effect_block.contains(
+                    "\"ret\": ret_, \"after\": after_, \"error\": error_, \"stdout\": stdout"
+                ),
+                "{effect_block}"
+            );
+
+            // Non-colliding effects keep ordinary local names.
+            let normal_block = lib
+                .split("/// `normalEffect`.")
+                .nth(1)
+                .and_then(|s| s.split("/// Class `Holder`.").next())
+                .expect("normal_effect in lib");
+            assert!(normal_block.contains("let (ret, error):"), "{normal_block}");
+            assert!(
+                normal_block.contains("let mut after = serde_json::Map::new();"),
+                "{normal_block}"
+            );
+
+            // Generated class method receiver must not shadow or duplicate a parameter named `inner`.
+            assert!(!lib.contains("let inner = &mut self.inner;"), "{lib}");
+            assert!(!lib.contains("(inner: &mut port::Holder, inner:"), "{lib}");
+            if kind == Kind::Napi {
+                assert!(lib.contains("let inner_ = &mut self.inner;"), "{lib}");
+                assert!(lib.contains("let out = inner_.merge(inner, run);"), "{lib}");
+                assert!(lib.contains("crate::run(move ||"), "{lib}");
+                assert!(lib.contains("crate::run_async(async move"), "{lib}");
+                assert!(!lib.contains("\n    run(move ||"), "{lib}");
+                assert!(!lib.contains("\n        run(move ||"), "{lib}");
+                assert!(!lib.contains("\n    run_async(async move"), "{lib}");
+            } else {
+                assert!(
+                    lib.contains(
+                        "fn holder_merge_inner(inner_: &mut port::Holder, inner: f64, run: f64)"
+                    ),
+                    "{lib}"
+                );
+                assert!(lib.contains("let out = inner_.merge(inner, run);"), "{lib}");
+                assert!(
+                    lib.contains("crate::helper_collide_inner(helper_collide_inner)"),
+                    "{lib}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ruby_and_php_radix_defaults_keep_plain_i64_port_type() {
+        let param = Param {
+            name: "mask".into(),
+            ts_type: "int".into(),
+            optional: true,
+            default: Some("0xff".into()),
+            ..Default::default()
+        };
+        for lang in [crate::lang::Lang::Ruby, crate::lang::Lang::Php] {
+            let mut m = manifest(Kind::Napi, Vec::new(), Vec::new());
+            m.language = lang;
+            assert_eq!(port_param_type(&m, &param).rust(), "i64", "{lang:?}");
         }
     }
 }

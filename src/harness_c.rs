@@ -31,7 +31,7 @@ fn run(cmd: &mut Command, what: &str) -> Result<()> {
     Ok(())
 }
 
-fn compiler() -> &'static str {
+pub(crate) fn compiler() -> &'static str {
     if Command::new("cc").arg("--version").output().is_ok() {
         "cc"
     } else {

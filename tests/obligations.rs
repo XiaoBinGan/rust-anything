@@ -433,7 +433,9 @@ fn write_refuses_a_folder_with_nothing_to_list() {
     );
 
     // No source either, but the language is declared, or something is listed: a command declared
-    // by hand (an obligation) or an entry with no extension (sites left open). All are written.
+    // by hand (an obligation) or an entry with no extension (sites left open). Or the only source
+    // is ignored, in another language than the detected one: `analyze` names it as ignored, not
+    // missing. All are written.
     let lang = folder(
         "lang",
         &[
@@ -455,7 +457,14 @@ fn write_refuses_a_folder_with_nothing_to_list() {
             ("rust/obligations-source.toml", "entry = [\"bin/tool\"]\n"),
         ],
     );
-    for dir in [&lang, &declared, &entry] {
+    let ignored = folder(
+        "ignored",
+        &[
+            (".ignore", "tool.py\n"),
+            ("tool.py", "def tool():\n    return 1\n"),
+        ],
+    );
+    for dir in [&lang, &declared, &entry, &ignored] {
         let (code, stderr) = run(dir, &["--write"]);
         assert_eq!(code, Some(0), "{}: {stderr}", dir.display());
         assert!(

@@ -5,7 +5,7 @@ description: app record uygulamanın tamamını belgelenmiş örnekleri, sizin g
 
 # Kaydetme ve yeniden oynatma
 
-`record` ve `diff` tek bir birimi kanıtlar; `app record` ve `app replay` ise altı dilin herhangi birindeki CLI'lar ve sunucular için uygulamayı kanıtlar. Uygulama bir kara kutudur.
+`record` ve `diff` tek bir birimi kanıtlar; `app record` ve `app replay` ise herhangi bir dildeki CLI'lar ve sunucular için uygulamayı kanıtlar: uygulama, kendi komutuyla çalıştırılan bir kara kutudur.
 
 ```sh
 rust-anything app record . -- python3 cli.py          # orijinali çalıştıran komut
@@ -18,7 +18,7 @@ rust-anything app replay . --build "target/release/mytool"
 `app record` orijinali şunlarla çalıştırır:
 
 - uygulamanın kendi belgelenmiş örnekleri: Markdown ve shell dosyalarındaki `$ mytool ...` satırları, adını verdikleri dosyalarla birlikte;
-- satır başına bir `{"name", "args", "stdin", "env", "files"}` içeren bir `--inputs` JSONL dosyası;
+- satır başına bir `{"name", "args", "stdin", "env", "files", "remove"}` içeren bir `--inputs` JSONL dosyası; `"remove"`, durum çalışmadan önce `--fresh` kopyasından yolları siler;
 - bu vakalardan türetilen anlamsal tuzaklar: ASCII olmayan ve emoji içeren string'ler, negatif bölme ve mod alma, taşma, çok büyük ve çok küçük float'lar, map sırası, eksik dosyalar.
 
 Her vaka iki kez çalışır; iki çalıştırma arasında farklı olan şey bir `[..]` jokeri olur. `--normalize timestamps|uuids|key-order` ya da `--normalize name=regex`, vakalarla birlikte kaydedilen normalleştiriciler ekler. `app record` farklı olanları türüne göre raporlar: değerler (artık joker), sıra (satırlar herhangi bir sırada karşılaştırılır) ve satırlar (her şeyle eşleşen bir `...`). Her birine bakın.
@@ -34,6 +34,8 @@ Vakalar `rust/app-cases/` içindeki [trycmd](https://docs.rs/trycmd) dosyalarıd
 | `<case>.stdout`, `<case>.stderr` | orijinalin yazdırdıkları |
 | `<case>.in/` | giren dosyalar |
 | `<case>.out/` | yazılan dosyalar |
+| `<case>.removed` | durumun sildiği yollar, satır başına bir tane |
+| `<case>.effects` | `--effects` alıcılarına ulaşanlar |
 
 Onları elle okuyup düzenleyin; port bir binary'ye sahip olduğunda bir Rust testi onları `trycmd` ile çalıştırabilir.
 

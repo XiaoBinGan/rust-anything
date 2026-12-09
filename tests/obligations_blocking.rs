@@ -321,6 +321,60 @@ fn a_second_decision_gets_the_next_adr_number() {
 }
 
 #[test]
+fn an_adr_speaks_of_one_item_in_the_singular_and_of_two_in_the_plural() {
+    let root = repo("ts-cli", "adr-number-words");
+    waive(&root, &["env:PORT".to_string()], "one").unwrap();
+    waive(
+        &root,
+        &["command:src/cli.ts#serve".to_string(), BUILD.to_string()],
+        "two",
+    )
+    .unwrap();
+    attest(&root, &[Family::Flag], "one family").unwrap();
+    attest(&root, &[Family::Env, Family::Command], "two families").unwrap();
+    let adr = get(&root, ADR_FILE);
+    let consequences = |n: usize| -> String {
+        let section = adr.split("## ADR-").nth(n).unwrap();
+        section
+            .lines()
+            .find(|l| l.contains("Consequences"))
+            .unwrap()
+            .to_string()
+    };
+    let one = consequences(1);
+    assert!(
+        one.contains("no longer stops on it,") && one.contains("reproduces it;"),
+        "{adr}"
+    );
+    assert!(
+        one.contains("make it block again") && !one.contains("them"),
+        "{adr}"
+    );
+    let two = consequences(2);
+    assert!(
+        two.contains("no longer stops on them,") && two.contains("make them block again"),
+        "{adr}"
+    );
+    assert!(adr.contains("cannot prove this family complete"), "{adr}");
+    assert!(
+        adr.contains("cannot prove these families complete"),
+        "{adr}"
+    );
+    let one = consequences(3);
+    assert!(
+        one.contains("accepts the family as it is listed today"),
+        "{adr}"
+    );
+    assert!(one.contains("ledger of the family changes"), "{adr}");
+    let two = consequences(4);
+    assert!(
+        two.contains("accepts the families as they are listed today"),
+        "{adr}"
+    );
+    assert!(two.contains("ledger of any of them changes"), "{adr}");
+}
+
+#[test]
 fn an_adr_cites_at_most_ten_ids() {
     let root = repo("ts-cli", "adr-ten");
     let all: Vec<String> = standing(&root)
@@ -430,13 +484,7 @@ fn an_attestation_goes_stale_when_the_source_changes() {
     assert!(standing(&root).unwrap().blocking.families.is_empty());
 
     // One more flag: the flags family is no longer the one that was attested.
-    let path = root.join("src/cli.ts");
-    let text = std::fs::read_to_string(&path).unwrap().replace(
-        "build.option(\"--out <dir>\");",
-        "build.option(\"--out <dir>\");\nbuild.option(\"--extra\");",
-    );
-    assert!(text.contains("--extra"));
-    std::fs::write(&path, text).unwrap();
+    add_flag(&root);
     let s = standing(&root).unwrap();
     let flag = family(&s, Family::Flag).unwrap_or_else(|| panic!("{s:#?}"));
     let stale = flag.stale.as_ref().expect("a stale attestation");
@@ -459,6 +507,70 @@ fn an_attestation_goes_stale_when_the_source_changes() {
     assert!(standing(&root).unwrap().blocking.families.is_empty());
     let toml = get(&root, DECISIONS_FILE);
     assert_eq!(toml.matches("family = \"flag\"").count(), 2, "{toml}");
+}
+
+/// Adds `--extra` to the flags of the `ts-cli` fixture.
+fn add_flag(root: &Path) {
+    let path = root.join("src/cli.ts");
+    let text = std::fs::read_to_string(&path).unwrap().replace(
+        "build.option(\"--out <dir>\");",
+        "build.option(\"--out <dir>\");\nbuild.option(\"--extra\");",
+    );
+    assert!(text.contains("--extra"));
+    std::fs::write(&path, text).unwrap();
+}
+
+/// Runs `decide` on `root` while another `waive` or `attest` holds the lock, adds a flag while it
+/// waits, then releases the lock and returns what `decide` returned.
+fn after_a_wait<T: Send + 'static>(
+    root: &Path,
+    decide: impl FnOnce(&Path) -> T + Send + 'static,
+) -> T {
+    let path = root.join("rust/.rust-anything/obligations.lock");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    held.lock().unwrap();
+    let waiting = {
+        let root = root.to_path_buf();
+        std::thread::spawn(move || decide(&root))
+    };
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(
+        !waiting.is_finished(),
+        "the decision did not wait for the lock"
+    );
+    add_flag(root);
+    drop(held);
+    waiting.join().unwrap()
+}
+
+#[test]
+fn a_decision_that_waits_for_the_lock_sees_the_source_as_it_is_then() {
+    // The attestation holds the flags as they are once the lock is free.
+    let root = repo("ts-cli", "lock-attest");
+    after_a_wait(&root, |root| {
+        attest(root, &[Family::Flag], "read by hand").map(drop)
+    })
+    .unwrap();
+    let s = standing(&root).unwrap();
+    assert!(family(&s, Family::Flag).is_none(), "{s:#?}");
+
+    // A pattern expands into the ids that block once the lock is free, the new flag included.
+    let root = repo("ts-cli", "lock-waive");
+    let done = after_a_wait(&root, |root| {
+        waive(root, &["flag:*extra*".to_string()], "built by hand")
+    })
+    .unwrap();
+    assert!(
+        done.items.iter().any(|id| id.contains("extra")),
+        "{:?}",
+        done.items
+    );
 }
 
 #[test]
@@ -530,7 +642,8 @@ fn a_folder_with_no_source_cannot_be_attested_waived_or_checked() {
     let refused = |verb: &str, err: &str| {
         assert!(
             err.contains(&format!("nothing to {verb} under `"))
-                && err.contains(rust_anything::analyze::NO_SOURCE),
+                && err.contains(rust_anything::analyze::NO_SOURCE)
+                && err.contains("nothing recorded: no case, no stored fallback"),
             "{verb}: {err}"
         );
     };
@@ -573,6 +686,28 @@ fn a_folder_with_no_source_cannot_be_attested_waived_or_checked() {
     assert_eq!(answer["isError"], true, "{answer}");
     refused("check", &answer.to_string());
     assert!(!root.join("rust").exists());
+
+    // A lock folder an earlier run left: the refusal holds under the lock too, and the empty lock
+    // file is all that is left.
+    let lock_dir = root.join("rust/.rust-anything");
+    std::fs::create_dir_all(&lock_dir).unwrap();
+    let err = attest(&root, &[Family::Env], "x").unwrap_err();
+    refused("attest", &format!("{err:#}"));
+    let err = waive(&root, &["env:HOME".to_string()], "x").unwrap_err();
+    refused("waive", &format!("{err:#}"));
+    nothing_written(&root);
+    let left: Vec<_> = std::fs::read_dir(&lock_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["obligations.lock"], "{left:?}");
+    assert_eq!(get(&root, "rust/.rust-anything/obligations.lock"), "");
+    let mut rust: Vec<_> = std::fs::read_dir(root.join("rust"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    rust.sort();
+    assert_eq!(rust, [".rust-anything"], "{rust:?}");
 
     // The language declared: `analyze` does not call the folder source-less, so a person may
     // still attest what they know, and `--check` lists the families.

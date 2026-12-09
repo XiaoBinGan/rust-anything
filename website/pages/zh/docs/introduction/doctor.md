@@ -16,7 +16,7 @@ rust-anything doctor --json
 
 ## 每种语言需要什么
 
-`record`、`diff` 和 `bench` 会在原实现自己的运行时中运行它：TS 需要 Node 22.6+（它直接运行 `.ts` 源码），Python 和 C（ctypes）需要 Python 3.9+，Go 需要 1.21+，Ruby 需要 3+，Java 需要 JDK 17+（`javac` 和 `java`）。在 Node 上使用 `profile` 需要 Node 24+，它允许在 `NODE_OPTIONS` 中使用 `--cpu-prof`。C 还需要 C 编译器。wasm 桥接层还需要 `rustup target add wasm32-unknown-unknown` 和对应版本的 `wasm-bindgen-cli`；`build` 会给出确切的版本号。
+`record`、`diff` 和 `bench` 会在原实现自己的运行时中运行它：TS 需要 Node 22.6+（它直接运行 `.ts` 源码），Python 和 C（ctypes）需要 Python 3.9+，Go 需要 1.21+，Ruby 需要 3+，Java 需要 JDK 17+（`javac` 和 `java`）、`kotlinc` (Kotlin)、PHP 8+ (`ext-ffi`)、.NET SDK (`dotnet`, C#)、PowerShell 7.4+ (`pwsh`)、Swift 5.9+ (`swiftc`)。在 Node 上使用 `profile` 需要 Node 24+，它允许在 `NODE_OPTIONS` 中使用 `--cpu-prof`。C 还需要 C 编译器。wasm 桥接层还需要 `rustup target add wasm32-unknown-unknown` 和对应版本的 `wasm-bindgen-cli`；`build` 会给出确切的版本号。
 
 ## 面向贡献者
 

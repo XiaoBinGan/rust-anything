@@ -69,6 +69,7 @@ const UI_MODULES: &[&str] = &["SwiftUI", "UIKit", "AppKit", "WatchKit"];
 
 /// Package names from `.package(url: ...)` and `.package(name: ...)` in a `Package.swift`.
 pub fn package_dependencies(manifest: &str) -> Vec<String> {
+    let manifest = super::without_bom(manifest);
     let mut out = Vec::new();
     for (i, _) in manifest.match_indices(".package(") {
         let rest = &manifest[i + ".package(".len()..];
@@ -101,8 +102,8 @@ fn is_test(rel: &str, name: &str) -> bool {
 }
 
 fn imports_ui(path: &Path) -> bool {
-    std::fs::read_to_string(path).is_ok_and(|text| {
-        text.lines().any(|l| {
+    std::fs::read_to_string(path).is_ok_and(|raw| {
+        super::without_bom(&raw).lines().any(|l| {
             let l = l.trim();
             l.strip_prefix("import ")
                 .or_else(|| l.strip_prefix("@testable import "))
@@ -580,6 +581,7 @@ pub struct SwiftSig {
     pub params: Vec<SwiftParam>,
     pub throws: bool,
     pub rethrows: bool,
+    pub thrown_type: Option<String>,
     pub is_async: bool,
     pub generic: bool,
     /// The result type as written; `Void` when there is none.
@@ -591,6 +593,7 @@ fn read_signature(function: Node, source: &str) -> Option<SwiftSig> {
     let mut params = Vec::new();
     let mut throws = false;
     let mut rethrows = false;
+    let mut thrown_type = None;
     let mut is_async = false;
     let mut generic = false;
     let mut ret = None;
@@ -657,6 +660,21 @@ fn read_signature(function: Node, source: &str) -> Option<SwiftSig> {
                     throws = true;
                 }
             }
+            "throws_clause" => {
+                throws = true;
+                let ty = child
+                    .child_by_field_name("type")
+                    .map(|t| {
+                        text(t, source)
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                if !ty.is_empty() {
+                    thrown_type = Some(ty);
+                }
+            }
             "->" => after_arrow = true,
             "type_constraints" => generic = true,
             _ if after_arrow && ret.is_none() && field == Some("name") => {
@@ -670,6 +688,7 @@ fn read_signature(function: Node, source: &str) -> Option<SwiftSig> {
         params,
         throws,
         rethrows,
+        thrown_type,
         is_async,
         generic,
         ret: ret.unwrap_or_else(|| "Void".into()),
@@ -731,6 +750,28 @@ fn calls(function: Node, source: &str) -> Vec<String> {
     out
 }
 
+fn literal_default(d: &str) -> bool {
+    let number = d.strip_prefix(['-', '+']).unwrap_or(d);
+    let numeric = number.starts_with(|c: char| c.is_ascii_digit())
+        && number.chars().all(|c| {
+            c.is_ascii_hexdigit()
+                || matches!(c, 'x' | 'X' | 'o' | 'p' | 'P' | '_' | '.' | '+' | '-')
+        });
+    let string = d.len() >= 2
+        && d.starts_with('"')
+        && d.ends_with('"')
+        && !d.starts_with("\"\"\"")
+        && !d.contains("\\(");
+    numeric || string || matches!(d, "true" | "false" | "nil" | "[]" | "[:]")
+}
+
+fn is_name_path(d: &str) -> bool {
+    d.split('.').all(|part| {
+        part.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+    })
+}
+
 fn function_export(path: &str, function: Node, source: &str) -> Option<ExportedFn> {
     let vis = visibility(function, source);
     if matches!(vis.as_deref(), Some("private" | "fileprivate")) {
@@ -747,8 +788,25 @@ fn function_export(path: &str, function: Node, source: &str) -> Option<ExportedF
     if sig.rethrows {
         blocker.get_or_insert_with(|| "rethrows: takes a throwing closure".into());
     }
+    if let Some(err) = sig
+        .thrown_type
+        .as_deref()
+        .filter(|t| !matches!(*t, "any Error" | "any Swift.Error"))
+    {
+        blocker.get_or_insert_with(|| {
+            format!("typed throws (`throws({err})`): the wrapper throws its own error type")
+        });
+    }
     if has_attribute(function, source, "@objc") {
         blocker.get_or_insert_with(|| "is `@objc`: Objective-C callers bind it by selector".into());
+    }
+    // The driver that records a unit calls every function from a plain `fileprivate func`, which is
+    // nonisolated and synchronous: `swiftc` refuses to call a main-actor function from there, and the
+    // whole driver stops compiling, taking the unit's other functions with it.
+    if has_attribute(function, source, "@MainActor") {
+        blocker.get_or_insert_with(|| {
+            "is `@MainActor`: the driver calls a function from a synchronous, nonisolated context".into()
+        });
     }
     let mut params = Vec::new();
     for p in &sig.params {
@@ -759,6 +817,19 @@ fn function_export(path: &str, function: Node, source: &str) -> Option<ExportedF
             blocker.get_or_insert(reason);
             "unknown".into()
         });
+        if let Some(d) = p.default.as_deref().map(str::trim)
+            && !literal_default(d)
+        {
+            blocker.get_or_insert_with(|| {
+                if is_name_path(d) {
+                    format!("has a default that names `{d}`, which the wrapper cannot see")
+                } else {
+                    format!(
+                        "has a default (`{d}`) that is not a literal, which the wrapper cannot copy"
+                    )
+                }
+            });
+        }
         params.push(Param {
             name: p.name.clone(),
             ts_type,
@@ -939,6 +1010,13 @@ func twice(_ x: Double) -> Double { x }
 @objc public func legacy() -> Int { 0 }
 struct S { func method() {} }
 extension S { func more() {} }
+let defaultWidth = 8
+public enum Fill { public static let dash = "-" }
+public func pad(_ s: String, width: Int = defaultWidth, fill: String = Fill.dash) -> String { s }
+func fill(_ s: String, fill: String = Fill.dash) -> String { s }
+func join(_ xs: [String], sep: String = ", ", width: Int = 8, neg: Int = -1, big: Int = 0x1_F, on: Bool = true, tag: String? = nil, more: [Int] = [], seen: [String: Int] = [:], k: Double = 1.5e3) -> String { sep }
+func scaled(by k: Double = Double.pi * 2) -> Double { k }
+func greet(_ name: String, note: String = "hi \(defaultWidth)") -> String { note }
 "#;
         let out = exports("Sources/Lib/Text.swift", src);
         let got: Vec<(&str, Option<&str>)> = out
@@ -960,6 +1038,27 @@ extension S { func more() {} }
                     "legacy",
                     Some("is `@objc`: Objective-C callers bind it by selector")
                 ),
+                (
+                    "pad",
+                    Some("has a default that names `defaultWidth`, which the wrapper cannot see")
+                ),
+                (
+                    "fill",
+                    Some("has a default that names `Fill.dash`, which the wrapper cannot see")
+                ),
+                ("join", None),
+                (
+                    "scaled",
+                    Some(
+                        "has a default (`Double.pi * 2`) that is not a literal, which the wrapper cannot copy"
+                    )
+                ),
+                (
+                    "greet",
+                    Some(
+                        "has a default (`\"hi \\(defaultWidth)\"`) that is not a literal, which the wrapper cannot copy"
+                    )
+                ),
             ]
         );
         assert_eq!(
@@ -973,6 +1072,84 @@ extension S { func more() {} }
             Some("func shout(word w: String) -> String")
         );
         assert_eq!(out[1].params[0].name, "w");
+    }
+
+    #[test]
+    fn a_main_actor_function_stays_in_swift() {
+        // The driver that records a unit calls each function from a `fileprivate func` of its own,
+        // which is nonisolated and synchronous. `swiftc` refuses to call a main-actor function from
+        // there, so a unit holding one did not record at all: the driver failed to compile and took
+        // the unit's other functions with it.
+        let src = "@MainActor\npublic func bump() -> Int { 1 }\n\n\
+                   @MainActor public func reset(_ to: Int) -> Int { to }\n\n\
+                   public func plain(_ x: Int) -> Int { x }\n";
+        let out = exports("Sources/Cache/Cache.swift", src);
+        let got: Vec<(&str, Option<&str>)> = out
+            .iter()
+            .map(|f| (f.name.as_str(), f.blocker.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (
+                    "bump",
+                    Some(
+                        "is `@MainActor`: the driver calls a function from a synchronous, nonisolated context"
+                    )
+                ),
+                (
+                    "reset",
+                    Some(
+                        "is `@MainActor`: the driver calls a function from a synchronous, nonisolated context"
+                    )
+                ),
+                ("plain", None),
+            ]
+        );
+        // The attribute is on its own line above one function and on the same line as the other, as
+        // both are written in the wild.
+        assert_eq!(
+            out[2].prototype.as_deref(),
+            Some("public func plain(_ x: Int) -> Int")
+        );
+    }
+
+    #[test]
+    fn blocks_typed_throws_functions() {
+        let src = "public enum ParseError: Error { case bad }\n\
+                   public func parse(_ text: String) throws(ParseError) -> Int { 1 }\n\
+                   public func genericErr(_ text: String) throws(any Error) -> Int { 1 }\n\
+                   public func qualifiedGenericErr(_ text: String) throws(any Swift.Error) -> Int { 1 }\n\
+                   public func untyped(_ text: String) throws -> Int { 1 }\n";
+        let out = exports("Sources/Lib/Parse.swift", src);
+        let parse_fn = out.iter().find(|f| f.name == "parse").unwrap();
+        assert!(
+            parse_fn
+                .blocker
+                .as_deref()
+                .is_some_and(|b| b.contains("throws(ParseError)")),
+            "{parse_fn:?}"
+        );
+        let sig = signature(parse_fn.prototype.as_deref().unwrap()).unwrap();
+        assert!(sig.throws);
+        assert_eq!(sig.thrown_type.as_deref(), Some("ParseError"));
+        assert_eq!(sig.ret, "Int");
+
+        let generic_err = out.iter().find(|f| f.name == "genericErr").unwrap();
+        assert_eq!(generic_err.blocker, None);
+        let generic_sig = signature(generic_err.prototype.as_deref().unwrap()).unwrap();
+        assert!(generic_sig.throws);
+
+        let qualified_err = out
+            .iter()
+            .find(|f| f.name == "qualifiedGenericErr")
+            .unwrap();
+        assert_eq!(qualified_err.blocker, None);
+        let qualified_sig = signature(qualified_err.prototype.as_deref().unwrap()).unwrap();
+        assert!(qualified_sig.throws);
+
+        let untyped = out.iter().find(|f| f.name == "untyped").unwrap();
+        assert_eq!(untyped.blocker, None);
     }
 
     #[test]
@@ -1098,5 +1275,29 @@ extension S { func more() {} }
             package_dependencies(manifest),
             ["swift-argument-parser", "swift-collections", "Local"]
         );
+    }
+
+    #[test]
+    fn discovers_ui_file_and_package_manifest_with_utf8_bom() {
+        let dir =
+            std::env::temp_dir().join(format!("rust-anything-swift-bom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Sources")).unwrap();
+        std::fs::write(
+            dir.join("Package.swift"),
+            "\u{feff}let package = Package(name: \"Demo\", dependencies: [.package(name: \"Local\", path: \"../Local\")])",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("Sources/Screen.swift"),
+            "\u{feff}import SwiftUI\nstruct Screen {}\n",
+        )
+        .unwrap();
+
+        let ws = discover(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(ws.packages[0].deps, ["Local"]);
+        assert_eq!(ws.files[0].kind, FileKind::Ui);
     }
 }

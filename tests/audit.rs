@@ -196,6 +196,27 @@ fn log_reads_an_empty_repository_without_writing_anything() {
 }
 
 #[test]
+fn log_with_only_a_torn_line_does_not_say_no_changes_logged_yet() {
+    let repo = temp("torn-only");
+    let log_path = repo.join(audit::FILE);
+    std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+    std::fs::write(&log_path, "{\"time\": \"2026-").unwrap();
+
+    let json: Value = serde_json::from_str(&cli(&["log", "--json"], &repo)).unwrap();
+    assert_eq!(json["entries"], serde_json::json!([]));
+    assert_eq!(json["unreadable"], 1);
+
+    let text = cli(&["log"], &repo);
+    assert!(!text.contains("No changes logged yet"), "{text}");
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(
+        text.contains("could be read: 1 line was skipped."),
+        "{text}"
+    );
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
 fn log_shows_forced_switches_and_map_shows_the_last_switch_per_port() {
     if !common::have("node") {
         return;

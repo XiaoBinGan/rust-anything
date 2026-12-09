@@ -793,13 +793,73 @@ fn enable_on_a_go_crate_says_use_the_shadow_module_before_any_build() {
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(!out.status.success(), "{stderr}");
         assert!(stderr.contains("for Go use the shadow module"), "{stderr}");
+        // The issue asks that Go keeps today's sentence, so pin its tail too.
         assert!(
-            stderr.contains("RUST_ANYTHING_MODE=old|shadow|new"),
+            stderr.contains("original, and RUST_ANYTHING_MODE=old|shadow|new"),
             "{stderr}"
         );
         assert!(!stderr.contains("recorded cases match"), "{stderr}");
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn enable_on_a_java_kotlin_or_ruby_crate_names_the_switch_its_shadow_reads() {
+    let refusal = |dir: &Path| {
+        let out = common::cli().arg("enable").arg(dir).output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+
+    let java_root = scratch("java-enable", "java");
+    let java = bridged(
+        &java_root,
+        "src/main/java/com/example/text/",
+        "text-rs",
+        &[],
+    );
+    let stderr = refusal(&java);
+    assert!(stderr.contains("run `rust-anything shadow`"), "{stderr}");
+    assert!(
+        stderr.contains("`<Class>Shadow` classes in place of the originals"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("`-Drust-anything.mode=old|shadow|new`"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("RUST_ANYTHING_MODE"), "{stderr}");
+
+    let kotlin_root = scratch("kotlin-enable", "kotlin");
+    let kotlin = bridged(
+        &kotlin_root,
+        "src/main/kotlin/com/example/text/",
+        "text-rs",
+        &[],
+    );
+    let stderr = refusal(&kotlin);
+    assert!(
+        stderr.contains("for Kotlin run `rust-anything shadow`"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("RUST_ANYTHING_MODE"), "{stderr}");
+
+    let ruby_root = scratch("ruby-enable", "ruby");
+    let ruby = bridged(&ruby_root, "lib/textkit/", "textkit-rs", &[]);
+    let stderr = refusal(&ruby);
+    assert!(stderr.contains("run `rust-anything shadow`"), "{stderr}");
+    assert!(
+        stderr.contains("require the shadow file after the original files"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("`RUST_ANYTHING_MODE=old|shadow|new`"),
+        "{stderr}"
+    );
+
+    for dir in [java_root, kotlin_root, ruby_root] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[test]
@@ -840,6 +900,122 @@ fn the_python_shadow_reports_the_keyword_arguments_of_a_mismatching_call() {
     // Called by position: no `kwargs` key at all.
     assert_eq!(reports[1]["args"], serde_json::json!([["ab", "ac"], 1]));
     assert!(reports[1].get("kwargs").is_none(), "{:?}", reports[1]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_python_shadow_counts_an_empty_write_it_cannot_compare() {
+    let Some(python) = common::python() else {
+        return;
+    };
+    let root = scratch("shadow-empty-write", "python");
+    std::fs::write(
+        root.join("quiet.py"),
+        "import sys\n\n\ndef whisper(s: str) -> str:\n    sys.stdout.write('')\n    return s\n",
+    )
+    .unwrap();
+    let crate_dir = bridged(&root, "quiet.py", "quiet-rs", &[]);
+    let package = crate_dir.join("python/quiet_rs");
+    std::fs::create_dir_all(&package).unwrap();
+    // The port writes nothing, so the text matches; the empty write a caller's replaced
+    // stream would see cannot be compared, and the shadow counts it instead of passing it
+    // in silence.
+    std::fs::write(
+        package.join("__init__.py"),
+        "def whisper(s):\n    return s\n",
+    )
+    .unwrap();
+    let shadow = rust_anything::shadow::shadow(&crate_dir, None).unwrap();
+    let script = "import json, sys\n\
+                  sys.path.insert(0, sys.argv[1])\n\
+                  import quiet_shadow as s\n\
+                  print(json.dumps({'out': s.whisper('x'), 'stats': s.stats}))\n";
+    let mut cmd = Command::new(python);
+    cmd.args(["-c", script])
+        .arg(shadow.path.parent().unwrap())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env_remove("RUST_ANYTHING_MODE");
+    let report: serde_json::Value = serde_json::from_str(&run(&mut cmd)).unwrap();
+    assert_eq!(report["out"], "x");
+    assert_eq!(report["stats"]["mismatches"], 0, "{report}");
+    assert_eq!(report["stats"]["uncompared_empty_writes"], 1, "{report}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_python_shadow_counts_an_empty_write_when_the_arguments_cannot_be_copied() {
+    let Some(python) = common::python() else {
+        return;
+    };
+    let root = scratch("shadow-empty-write-nocopy", "python");
+    // Two empty writes in one call: the statistic counts the call once. The argument refuses
+    // deepcopy, so the port is never run on it — but the empty write was still captured.
+    std::fs::write(
+        root.join("quiet.py"),
+        "import sys\n\n\nclass Bad(str):\n    def __deepcopy__(self, memo):\n        raise RuntimeError('no copy')\n\n\ndef whisper(s: str) -> str:\n    sys.stdout.write('')\n    sys.stdout.write('')\n    return s\n",
+    )
+    .unwrap();
+    let crate_dir = bridged(&root, "quiet.py", "quiet-rs", &[]);
+    let package = crate_dir.join("python/quiet_rs");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("__init__.py"),
+        "def whisper(s):\n    return s\n",
+    )
+    .unwrap();
+    let shadow = rust_anything::shadow::shadow(&crate_dir, None).unwrap();
+    let script = "import json, sys\n\
+                  sys.path.insert(0, sys.argv[1])\n\
+                  import quiet_shadow as s\n\
+                  from quiet import Bad\n\
+                  print(json.dumps({'out': s.whisper(Bad('x')), 'stats': s.stats}))\n";
+    let mut cmd = Command::new(python);
+    cmd.args(["-c", script])
+        .arg(shadow.path.parent().unwrap())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env_remove("RUST_ANYTHING_MODE");
+    let report: serde_json::Value = serde_json::from_str(&run(&mut cmd)).unwrap();
+    assert_eq!(report["out"], "x");
+    assert_eq!(report["stats"]["calls"], 0, "{report}");
+    assert_eq!(report["stats"]["uncompared_empty_writes"], 1, "{report}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_python_shadow_empty_write_warning_survives_a_closed_stderr() {
+    let Some(python) = common::python() else {
+        return;
+    };
+    let root = scratch("shadow-empty-write-closed-stderr", "python");
+    std::fs::write(
+        root.join("quiet.py"),
+        "import sys\n\n\ndef whisper(s: str) -> str:\n    sys.stdout.write('')\n    return s\n",
+    )
+    .unwrap();
+    let crate_dir = bridged(&root, "quiet.py", "quiet-rs", &[]);
+    let package = crate_dir.join("python/quiet_rs");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("__init__.py"),
+        "def whisper(s):\n    return s\n",
+    )
+    .unwrap();
+    let shadow = rust_anything::shadow::shadow(&crate_dir, None).unwrap();
+    // Writing the warning to a closed sys.stderr fails; the call still answers and compares.
+    let script = "import json, sys\n\
+                  sys.path.insert(0, sys.argv[1])\n\
+                  import quiet_shadow as s\n\
+                  sys.stderr.close()\n\
+                  print(json.dumps({'out': s.whisper('x'), 'stats': s.stats}))\n";
+    let mut cmd = Command::new(python);
+    cmd.args(["-c", script])
+        .arg(shadow.path.parent().unwrap())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env_remove("RUST_ANYTHING_MODE");
+    let report: serde_json::Value = serde_json::from_str(&run(&mut cmd)).unwrap();
+    assert_eq!(report["out"], "x");
+    assert_eq!(report["stats"]["mismatches"], 0, "{report}");
+    assert_eq!(report["stats"]["uncompared_empty_writes"], 1, "{report}");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1142,6 +1318,75 @@ fn enable_checks_the_recording_before_it_edits_a_source_file() {
     let log = common::cli().arg("log").arg(&root).output().unwrap();
     let log = String::from_utf8_lossy(&log.stdout).into_owned();
     assert!(log.contains("note: FORCED past a failing check"), "{log}");
+
+    enable::disable(&crate_dir).unwrap();
+    std::fs::remove_file(crate_dir.join("cases.jsonl")).unwrap();
+    let out = enable_cli(&crate_dir, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("no cases.jsonl: nothing was recorded"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(root.join("fuzzy.py")).unwrap(), original);
+    let out = enable_cli(&crate_dir, &["--force"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("FORCED past a failing check: no cases.jsonl"),
+        "{stdout}"
+    );
+    let log = common::cli().arg("log").arg(&root).output().unwrap();
+    let log = String::from_utf8_lossy(&log.stdout).into_owned();
+    assert!(
+        log.contains("note: FORCED past a failing check: no cases.jsonl"),
+        "{log}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn enable_prints_a_loosened_comparison_once_and_keeps_it_in_json() {
+    if common::python().is_none() {
+        return;
+    }
+    let (root, crate_dir) = recorded_unit("enable-loosened-output");
+    std::fs::write(
+        crate_dir.join("known-diffs.jsonl"),
+        "{\"fn\":\"dedupe\",\"args\":[[\"ab\",\"ac\"],1],\"actual\":{\"ok\":[]},\"reason\":\"demo\"}\n",
+    )
+    .unwrap();
+    let line = "comparison loosened: 1 known difference in known-diffs.jsonl";
+
+    let out = enable_cli(&crate_dir, &["--force"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout.matches(line).count(), 1, "{stdout}");
+
+    let out = enable_cli(&crate_dir, &["--force", "--json"]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        json["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note == line),
+        "{stdout}"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1210,6 +1455,68 @@ fn switching_a_unit_on_does_not_make_its_recording_look_stale() {
         .expect("still the recording of this original");
     enable::disable(&crate_dir).unwrap();
     assert_eq!(rust_anything::recording::stale(&crate_dir, &manifest), None);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn switching_a_ts_unit_on_does_not_create_error_paths_from_the_enable_block() {
+    if !common::have("node") {
+        return;
+    }
+    let root = scratch("enable-error-paths", "mini");
+    let crate_dir = bridged(&root, "packages/a/src/util.ts", "util-rs", &[]);
+    let manifest = bridge::Manifest::load(&crate_dir).unwrap();
+    stand_in_node(&crate_dir, &["rangeOf", "words", "count"]);
+    enable::enable(&crate_dir).unwrap();
+    assert!(enable::is_enabled(&crate_dir).unwrap());
+
+    let exports: Vec<(String, String, u32)> = manifest
+        .exports
+        .iter()
+        .map(|f| (f.name.clone(), f.file.clone(), f.line))
+        .collect();
+    let raised = rust_anything::error_paths::raises(manifest.language, &manifest.root, &exports);
+    assert!(
+        raised.is_empty(),
+        "enable block should not look like an export error path: {raised:?}"
+    );
+    let sites =
+        rust_anything::error_paths::raise_sites(manifest.language, &manifest.root, &exports);
+    assert!(
+        sites.is_empty(),
+        "enable block should not produce raise sites: {sites:?}"
+    );
+
+    enable::disable(&crate_dir).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn bridging_an_already_enabled_ts_file_records_original_export_lines() {
+    if !common::have("node") {
+        return;
+    }
+    let root = scratch("bridge-enabled-lines", "mini");
+    let first_dir = bridged(&root, "packages/a/src/util.ts", "util-rs", &[]);
+    let first = bridge::Manifest::load(&first_dir).unwrap();
+    stand_in_node(&first_dir, &["rangeOf", "words", "count"]);
+    enable::enable(&first_dir).unwrap();
+
+    let second_dir = bridged(&root, "packages/a/src/util.ts", "util-rs-2", &[]);
+    let second = bridge::Manifest::load(&second_dir).unwrap();
+    let first_lines: Vec<(String, u32)> = first
+        .exports
+        .iter()
+        .map(|f| (f.name.clone(), f.line))
+        .collect();
+    let second_lines: Vec<(String, u32)> = second
+        .exports
+        .iter()
+        .map(|f| (f.name.clone(), f.line))
+        .collect();
+    assert_eq!(second_lines, first_lines);
+
+    enable::disable(&first_dir).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1494,4 +1801,46 @@ fn enable_on_a_c_crate_says_how_c_switches_not_import_or_mode() {
     assert!(!stderr.contains("RUST_ANYTHING_MODE"), "{stderr}");
     assert!(!stderr.contains("import"), "{stderr}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_java_shadow_names_the_support_folder_that_bridge_wrote() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/java");
+    let dir = common::Scratch::new(std::env::temp_dir().join(format!(
+        "rust-anything-switch-java-support-{}",
+        std::process::id()
+    )));
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/main/java/com/example/text/Strings.java",
+        kind: None,
+        out: Some(dir.join("strings-rs")),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let crate_dir = dir.join("strings-rs");
+    let out = common::cli()
+        .arg("shadow")
+        .arg(&crate_dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{stdout}{:?}", out.stderr);
+
+    let support = crate_dir.join("java").join("rustanything");
+    assert!(support.is_dir(), "missing {}", support.display());
+    assert!(
+        stdout.contains(&format!(
+            "originals and {}.",
+            rust_anything::app::cli_path(&support)
+        )),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("java/rust-anything"), "{stdout}");
 }

@@ -9,7 +9,7 @@ description: Un portage appelé une fois par élément perd face à un JIT. Les 
 rust-anything bridge <repo> <unit> --batch fn:param    # ou : rust-anything refresh <crate> --batch fn:param
 ```
 
-`--batch` génère une classe qui reçoit les valeurs de `param` une seule fois et les garde en Rust : `new FnBatch(items)` (TS, Python, Java), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)` (Go). Par requête, `run(<other args>)` renvoie tous les résultats dans un seul tableau, et `rank(<other args>, min)` renvoie les index des éléments, les meilleurs d'abord. Il s'exécute sur tous les cœurs, et les erreurs sont celles de l'original. Tous les langages sauf C ont les lots.
+`--batch` génère une classe qui reçoit les valeurs de `param` une seule fois et les garde en Rust : `new FnBatch(items)` (TS, Java), `FnBatch(items)` (Python, Kotlin), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)` (Go). Par requête, `run(<other args>)` renvoie tous les résultats dans un seul tableau, et `rank(<other args>, min)` renvoie les index des éléments, les meilleurs d'abord. Il s'exécute sur tous les cœurs, et les erreurs sont celles de l'original. Tous les langages sauf C ont les lots.
 
 Un portage appelé une fois par élément paie le bridge une fois par élément, et perd face à un JIT. Ce qui gagne, c'est
 de déplacer la boucle : `profile` la trouve, et `--batch` génère une classe qui reçoit les éléments une seule fois

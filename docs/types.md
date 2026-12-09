@@ -40,7 +40,7 @@ Types are read from the annotations. Local type aliases are resolved first.
 | `Iterator<number>`, `Generator<number>` | refused | a lazy iterator |
 
 A parameter with no annotation takes its JSDoc type, else the type of its default, else
-`serde_json::Value`. A rest parameter (`...xs: string[]`) is `Option<Vec<String>>`. A type whose members include a method, and a function's own type parameter
+`serde_json::Value`. A function with a rest parameter (`...xs: string[]`) is kept in TypeScript/JavaScript. A type whose members include a method, and a function's own type parameter
 that is not limited to data, are refused too.
 
 ## JavaScript
@@ -56,7 +56,7 @@ source.
 | `{string[]}`, `{Array<string>}`, `{Array.<string>}` | `Vec<String>` | |
 | `{?number}` | `Option<f64>` | |
 | `{number=}` | `Option<f64>` | an optional parameter |
-| `{...string}` | `Option<Vec<String>>` | a rest parameter, which may be left out |
+| `{...string}` | refused | takes a rest parameter |
 | `{Object.<string, number>}`, `{Object}`, `{*}` | `serde_json::Value` | |
 | `{function(string): number}` | `serde_json::Value` | not read: the parameter counts as untyped |
 | `{RegExp}` | refused | takes or returns a RegExp |
@@ -88,9 +88,21 @@ Types are read from the hints. `typing.` and quotes around a forward reference a
 | `Callable[[int], int]` | refused | takes or returns a function |
 | `Iterator[int]`, `Generator[int, None, None]` | refused | a lazy iterator |
 
-A parameter with no hint takes the type of its default, else `f64` if the body does arithmetic
-with it, else `serde_json::Value`. `*args`, `**kwargs`, generators and decorators other than `@cache` and
+A parameter with no hint takes the type of its default, else `f64` if the body uses it as a number,
+else `serde_json::Value`. These count: `-`, `/`, `//` and `**` with it; a comparison with a number
+literal (`x < 1`); `min`, `max`, `abs`, `round`, `divmod` and `math.*` calls; `*` next to a float
+literal (`x * 0.5`); `+` next to a number literal; `%` after one. `x * 2` does not, since `"ab" * 2`
+repeats a string. Only a plain parameter name as an operand or call argument counts: `(x) - 1`, `-x` and
+`abs(f(x))` do not. `*args`, `**kwargs`, generators and decorators other than `@cache` and
 `@lru_cache` are refused.
+
+A `serde_json::Value` holds what JSON cannot as one-key markers, the ones recordings use:
+`{"$tuple": [1, 2]}` is the tuple `(1, 2)`, `{"$set": [...]}` a set, `{"$bytes": [...]}` bytes. A
+dict that reads like a marker, such as the MongoDB update `{"$set": {"name": "x"}}`, crosses under
+`$object` both ways: the port gets and returns `{"$object": {"$set": {"name": "x"}}}`, and Python
+sees the dict. A type of the port's own (a struct, a `BTreeMap`) is read and written as before: a
+parameter gets the dict without the escape, and a map it returns with a marker key, such as
+`{"$set": ...}`, still reaches Python as that marker.
 
 ## Go
 
@@ -216,18 +228,19 @@ static field, the clock or the default locale keeps that reason, and a project c
 | `Boolean` | `bool` | |
 | `Unit` | refused | returns nothing: the recording only compares return values, so a port that does nothing would pass |
 | `String?` | `Option<String>` | |
-| `List<Int>`, `MutableList<Int>`, `Array<Int>`, `IntArray`, `LongArray` | `Vec<i64>` | |
+| `List<Int>`, `MutableList<Int>`, `ArrayList<Int>`, `Array<Int>`, `IntArray`, `LongArray` | `Vec<i64>` | |
 | `List<Int?>` | `Vec<Option<i64>>` | |
 | `DoubleArray` | `Vec<f64>` | |
 | `BooleanArray` | `Vec<bool>` | |
-| `Map<String, Int>` | `serde_json::Value` | |
+| `Map<String, Int>`, `HashMap<String, Int>` | `serde_json::Value` | |
+| `LinkedHashSet<String>` | `Vec<String>` | in the set's order; repeated elements are a mismatch |
 | `List<out CharSequence>` | `Vec<String>` | in a parameter; refused in a result |
 | `List<in String>` | refused | uses a projection |
 | `UInt`, `ULong` | refused | uses the class |
 | `ByteArray`, `ShortArray`, `FloatArray` | refused | which the Java wire cannot carry yet |
 | `Char`, `CharArray` | refused | UTF-16 code unit |
 | `Any` | refused | values of any type |
-| `Set<String>`, `MutableSet<String>` | refused | an unordered collection |
+| `Set<String>`, `MutableSet<String>`, `HashSet<String>` | refused | an unordered collection |
 | `Pair<Int, Int>` | refused | no tuple in the dialect |
 | `(Int) -> Int` | refused | takes or returns a function |
 | `Sequence<Int>` | refused | a lazy sequence |
@@ -319,8 +332,11 @@ A declared type wins, except `array` and `mixed`, where a phpdoc type is used wh
 | `int\|string` | `serde_json::Value` | |
 | `array{a: int}` | `serde_json::Value` | a shape is not read |
 
-A parameter with no type takes the type of its default, else `serde_json::Value`. A declared
-`callable` or class type, a parameter by reference, `...$args` and generators are refused.
+A parameter with no type takes the type of its default, else `serde_json::Value`. A parameter
+taken by reference (`int &$n`) becomes `&mut T` in the port, and `record` keeps its value after the
+call. A declared `callable` or class type, `...$args` and generators are refused. A
+function whose default names a constant the file declares with `const`, or one imported with
+`use const`, stays in PHP: the wrapper copies neither.
 
 A public static method of a class crosses the bridge like a function only when the wrapper can
 replace the class's file: one declaration, no top-level code (a `define`, a `require` or a side

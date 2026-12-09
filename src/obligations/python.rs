@@ -177,8 +177,12 @@ const ROUTE_MODULES: &[&str] = &[
 
 /// The surface declared by a Python file (`path` relative to the repository, `/` separators).
 pub(super) fn surface(path: &str, source: &str) -> Surface {
-    let language = tree_sitter_python::LANGUAGE.into();
-    let Some(tree) = syntax::parse(&language, source) else {
+    surface_in(path, source, crate::lang::python::parse(source).as_ref())
+}
+
+/// `surface` on a tree the caller already parsed from `source`.
+pub(super) fn surface_in(path: &str, source: &str, tree: Option<&tree_sitter::Tree>) -> Surface {
+    let Some(tree) = tree else {
         return Surface::default();
     };
     let root = tree.root_node();

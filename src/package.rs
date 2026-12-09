@@ -354,7 +354,12 @@ fn write(
             }
         }
         listed = old.files;
-    } else if out.exists() && std::fs::read_dir(out)?.next().is_some() {
+    } else if out.exists()
+        && std::fs::read_dir(out)
+            .with_context(|| format!("reading {}", out.display()))?
+            .next()
+            .is_some()
+    {
         bail!(
             "{} is not empty and was not written by `rust-anything package`; pass --out with an \
              empty or new folder",
@@ -375,7 +380,7 @@ fn write(
             version: version.into(),
             files,
         };
-        std::fs::create_dir_all(out)?;
+        std::fs::create_dir_all(out).with_context(|| format!("creating {}", out.display()))?;
         std::fs::write(&stamp_path, serde_json::to_string_pretty(&stamp)? + "\n")?;
         Ok(())
     };
@@ -383,7 +388,8 @@ fn write(
     for (path, content) in &files {
         let target = out.join(path);
         if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
         }
         match content {
             Content::Text(text) => std::fs::write(&target, text),
@@ -467,21 +473,30 @@ pub fn original_version(manifest: &Manifest) -> Option<String> {
     let unit = root.join(manifest.unit.trim_end_matches('/'));
     match manifest.language {
         crate::lang::Lang::Python => python_version(root, &unit),
-        _ => {
-            let mut dir = unit.parent()?.to_path_buf();
-            loop {
-                let pkg = dir.join("package.json");
-                if let Ok(text) = std::fs::read_to_string(&pkg)
-                    && let Ok(value) =
-                        serde_json::from_str::<serde_json::Value>(crate::lang::without_bom(&text))
-                    && let Some(v) = value["version"].as_str()
-                {
-                    return Some(v.to_string());
-                }
-                if dir == *root || !dir.pop() || !dir.starts_with(root) {
-                    return None;
-                }
-            }
+        _ => package_json_field(root, unit.parent()?, |v| {
+            v["version"].as_str().map(str::to_string)
+        }),
+    }
+}
+
+/// What `read` takes from the nearest `package.json` that holds it, walking up from `start` to
+/// `root`.
+pub fn package_json_field(
+    root: &Path,
+    start: &Path,
+    read: impl Fn(&serde_json::Value) -> Option<String>,
+) -> Option<String> {
+    let mut dir = start.to_path_buf();
+    loop {
+        if let Ok(text) = std::fs::read_to_string(dir.join("package.json"))
+            && let Ok(value) =
+                serde_json::from_str::<serde_json::Value>(crate::lang::without_bom(&text))
+            && let Some(v) = read(&value)
+        {
+            return Some(v);
+        }
+        if dir == *root || !dir.pop() || !dir.starts_with(root) {
+            return None;
         }
     }
 }
@@ -1290,6 +1305,28 @@ mod tests {
         write(&out, Layout::Napi, "x", "1.0.0", files("lib.rs")).unwrap();
         assert!(out.join("mine.txt").is_file());
         std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn package_names_an_output_path_blocked_by_a_file() {
+        let dir = crate::app::temp_dir("package-blocked-output").unwrap();
+        let file = dir.join("notes.txt");
+        std::fs::write(&file, "notes\n").unwrap();
+        let child = file.join("pkg");
+        let read = write(&file, Layout::Napi, "x", "1.0.0", vec![]).unwrap_err();
+        let create = write(&child, Layout::Napi, "x", "1.0.0", vec![]).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            read.to_string()
+                .contains(&format!("reading {}", file.display())),
+            "{read:#}"
+        );
+        assert!(
+            create
+                .to_string()
+                .contains(&format!("creating {}", child.display())),
+            "{create:#}"
+        );
     }
 
     #[test]

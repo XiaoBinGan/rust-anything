@@ -204,6 +204,115 @@ fn python_ports_are_held_to_the_recorded_message_only_with_messages() {
     );
 }
 
+#[test]
+fn python_key_error_messages_are_not_quoted_twice() {
+    let Some(python) = common::python() else {
+        return;
+    };
+    let root = project(
+        "pyo3-key-error",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"keys\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "keys/__init__.py",
+                "def lookup(key: str) -> str:\n    return {\"A\": \"apple\"}[key]\n\n\n\
+                 class Point:\n    def __repr__(self):\n        return \"Point(1, 2)\"\n\n\n\
+                 def pick(n: int) -> str:\n    \
+                 keys = [5, (1, \"a\"), None, 1.5, b\"x\", -3, True, frozenset({1}), Point()]\n    \
+                 if 0 <= n < len(keys):\n        raise KeyError(keys[n])\n    \
+                 if n == len(keys):\n        raise KeyError()\n    return \"none\"\n",
+            ),
+        ],
+    );
+    let dir = bridged(&root, "keys/", Kind::Pyo3, "keys-messages-pyo3-rs");
+    let inputs = root.join("inputs.jsonl");
+    std::fs::write(
+        &inputs,
+        "{\"fn\": \"lookup\", \"args\": [\"A\"]}\n{\"fn\": \"lookup\", \"args\": [\"D\"]}\n\
+         {\"fn\": \"lookup\", \"args\": [\"it's\"]}\n{\"fn\": \"lookup\", \"args\": [\"a\\tb\\\\c\"]}\n\
+         {\"fn\": \"lookup\", \"args\": [\"\\u0001\u{e9}\"]}\n"
+            .to_string()
+            + &(0..11)
+                .map(|n| format!("{{\"fn\": \"pick\", \"args\": [{n}]}}\n"))
+                .collect::<String>(),
+    )
+    .unwrap();
+    port_with(
+        &dir,
+        "unimplemented!(\"port `lookup` from keys/__init__.py\")",
+        "match key.as_str() {\n        \
+         \"A\" => Ok(\"apple\".into()),\n        \
+         \"D\" => Err(\"KeyError: 'D'\".into()),\n        \
+         \"it's\" => Err(\"KeyError: \\\"it's\\\"\".into()),\n        \
+         \"a\\tb\\\\c\" => Err(r\"KeyError: 'a\\tb\\\\c'\".into()),\n        \
+         \"\\u{1}\u{e9}\" => Err(r\"KeyError: '\\x01\u{e9}'\".into()),\n        \
+         _ => Err(\"KeyError: not a repr\".into()),\n    }",
+    );
+    port_with(
+        &dir,
+        "unimplemented!(\"port `pick` from keys/__init__.py\")",
+        "match n {\n        \
+         0 => Err(\"KeyError: 5\".into()),\n        \
+         1 => Err(\"KeyError: (1, 'a')\".into()),\n        \
+         2 => Err(\"KeyError: None\".into()),\n        \
+         3 => Err(\"KeyError: 1.5\".into()),\n        \
+         4 => Err(\"KeyError: b'x'\".into()),\n        \
+         5 => Err(\"KeyError: -3\".into()),\n        \
+         6 => Err(\"KeyError: True\".into()),\n        \
+         7 => Err(\"KeyError: frozenset({1})\".into()),\n        \
+         8 => Err(\"KeyError: Point(1, 2)\".into()),\n        \
+         9 => Err(\"KeyError: \".into()),\n        \
+         _ => Ok(\"none\".into()),\n    }",
+    );
+    record(&dir, &inputs, &["--messages"]);
+    let (report, _) = diff(&dir);
+    assert_eq!(
+        (report["passed"].as_u64(), report["failed"].as_u64()),
+        (Some(16), Some(0)),
+        "{report:#}"
+    );
+    assert_eq!(report["comparison"]["messages"], true, "{report:#}");
+    let script = r#"
+import sys
+sys.path[:0] = [sys.argv[1] + "/python", sys.argv[2]]
+from keys_messages_pyo3_rs import lookup, pick
+import pickle
+for f, arg in [(lookup, "D"), (lookup, "other")] + [(pick, n) for n in range(10)]:
+    try:
+        f(arg)
+    except KeyError as e:
+        print(ascii(e.args), ascii(str(e)), ascii(pickle.loads(pickle.dumps(e)).args))
+"#;
+    let output = Command::new(python)
+        .args(["-c", script])
+        .arg(&dir)
+        .arg(&*root)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .replace("\r\n", "\n")
+            .trim(),
+        "('D',) \"'D'\" ('D',)\n\
+         (not a repr,) 'not a repr' ('not a repr',)\n\
+         (5,) '5' (5,)\n\
+         ((1, 'a'),) \"(1, 'a')\" ((1, 'a'),)\n\
+         (None,) 'None' (None,)\n\
+         (1.5,) '1.5' (1.5,)\n\
+         (b'x',) \"b'x'\" (b'x',)\n\
+         (-3,) '-3' (-3,)\n\
+         (True,) 'True' (True,)\n\
+         (frozenset({1}),) 'frozenset({1})' ('frozenset({1})',)\n\
+         (Point(1, 2),) 'Point(1, 2)' ('Point(1, 2)',)\n\
+         () '' ()",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Two recorded errors of one class, the port throwing it with the first case's message: every
 /// case passes on the class alone, the second fails once messages count.
 const CASES: &str = "{\"fn\":\"check\",\"args\":[1],\"error\":\"right text\",\"error_type\":\"TYPE\"}\n\
@@ -496,4 +605,91 @@ fn the_csharp_driver_compares_messages_when_asked() {
         &out,
     );
     assert_eq!(counts, ((2, 0), (1, 1)));
+}
+
+#[test]
+fn python_exception_messages_keep_lone_surrogates_distinct_from_literal_text() {
+    if common::python().is_none() {
+        return;
+    }
+    let root = project(
+        "pyo3-lone-surrogate",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"toy\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "toy.py",
+                r#"def advertised(effort: str) -> str:
+    if effort == "raw":
+        raise ValueError("unsupported " + chr(0xdfff))
+    if effort == "literal":
+        raise ValueError(r"unsupported \udfff")
+    return "advertised"
+"#,
+            ),
+        ],
+    );
+    let dir = bridged(&root, "toy.py", Kind::Pyo3, "toy-surrogate-pyo3-rs");
+    let inputs = root.join("inputs.jsonl");
+    std::fs::write(
+        &inputs,
+        "{\"fn\":\"advertised\",\"args\":[\"literal\"]}\n{\"fn\":\"advertised\",\"args\":[\"raw\"]}\n",
+    )
+    .unwrap();
+
+    let encoded = r#"{"$error":{"type":"ValueError","message":{"$utf16":[117,110,115,117,112,112,111,114,116,101,100,32,57343]}}}"#;
+    let body = format!(
+        r#"match effort.as_str() {{
+            "literal" => Err(r"ValueError: unsupported \udfff".into()),
+            "raw" => Err({encoded:?}.into()),
+            _ => Ok("advertised".into()),
+        }}"#
+    );
+    port_with(
+        &dir,
+        "unimplemented!(\"port `advertised` from toy.py\")",
+        &body,
+    );
+    record(&dir, &inputs, &["--messages"]);
+
+    let recorded = std::fs::read_to_string(dir.join(harness::CASES)).unwrap();
+    let lines: Vec<serde_json::Value> = recorded
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(lines.len(), 2, "{recorded}");
+    assert!(lines[0]["error"].is_string(), "{recorded}");
+    assert_eq!(
+        lines[1]["error"],
+        serde_json::json!({
+            "$error": {
+                "type": "ValueError",
+                "message": {"$utf16": [117, 110, 115, 117, 112, 112, 111, 114, 116, 101, 100, 32, 57343]}
+            }
+        }),
+        "{recorded}"
+    );
+
+    let (report, _) = diff(&dir);
+    assert_eq!(
+        (report["passed"].as_u64(), report["failed"].as_u64()),
+        (Some(2), Some(0)),
+        "{report:#}"
+    );
+
+    let wrong = r#"match effort.as_str() {
+        "literal" => Err(r"ValueError: unsupported \udfff".into()),
+        "raw" => Err(r"ValueError: unsupported \udfff".into()),
+        _ => Ok("advertised".into()),
+    }"#;
+    port_with(&dir, &body, wrong);
+    let (report, _) = diff(&dir);
+    assert_eq!(
+        (report["passed"].as_u64(), report["failed"].as_u64()),
+        (Some(1), Some(1)),
+        "{report:#}"
+    );
 }

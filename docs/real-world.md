@@ -718,6 +718,240 @@ What it does not cover: config files, plugins and custom parsers (TypeScript, Ba
 line (ignore files, caching, suppressions, `--fix` writing files), and parse error messages. The
 front door is not lifted: ESLint stays installed and answers those runs.
 
+## Maskito
+
+[Maskito](https://github.com/taiga-family/maskito) (Apache-2.0, `@maskito/core` and `@maskito/kit`
+at commit `5bb93e4`) formats what people type into text fields: numbers with separators, dates,
+times, date ranges, date-times and fixed patterns such as phone numbers. Ported on 2026-12-07 with
+the unreleased rust-anything after 5.2.0; the crate is in
+[`demo/real-world/maskito-rs`](../demo/real-world/maskito-rs). An observer session read the
+porting session's transcript as it went and wrote down what got in the way:
+[`docs/research/maskito-port-observer.md`](research/maskito-port-observer.md).
+
+Maskito's options are objects full of closures and `RegExp`s, which no bridge carries. A 589-line
+adapter (`adapter/maskito.ts`) describes a mask as data (`{kind: 'number', params}`, or a pattern of
+fixed characters and regex sources), builds the options with Maskito's own generators and calls
+Maskito's own `maskitoTransform` and the kit's parse and stringify helpers. Its checks write the
+domain down, so the port refuses exactly what the adapter refuses: a selection inside the value,
+regex flags from `gimsy`, no `locale`.
+
+| Step | Result |
+| --- | --- |
+| `bridge --batch transform:value` | 12 functions, none kept in TS, and a `TransformBatch` class |
+| `record --inputs --messages` | 16,256 cases in about 5 seconds: the masks of Maskito's documentation with what people type into them and every caret and selection (13,626 inputs), and generated params, invalid ones included (1,268 cases throw; messages compared) |
+| port | 4,716 lines of Rust for the 5,857 lines of TypeScript the adapter reaches, plus an 8,769-line JS regular expression engine (below; 3,832 of its lines are Unicode tables) and a time zone layer that follows ICU (below; most of it ICU's zone data, written by a script): 17,188 lines, 2.9x, as `gate` counts them (no blank or comment lines) |
+| `diff` | 16,256/16,256 |
+| `gate` | passes, with `TZ=UTC` as recorded: behavior 16,256/16,256; the batch's `TransformIndex` 3,347/3,347 across 231 groups; held-out 514 fresh and 450 perturbed inputs (seed 601852507) |
+
+Timed with [`bench/bench.mjs`](../demo/real-world/maskito-rs/bench/bench.mjs), which first checks
+that both sides give the same results on a row's inputs, then takes the median of 7 rounds of about
+200 ms. Maskito is the adapter bundled by esbuild, in the same Node process; the port is called
+through its napi module, crossing included. Two runs, `TZ=UTC`, one after the other on an
+otherwise idle cloud VM: Intel Xeon @ 2.30 GHz, 4 logical cores, Node v24.22.3, load average 1.11
+and 1.17 as each run ended (the benchmark keeps one core busy itself). Each cell is run 1 / run 2.
+
+| Call | Maskito | Rust | Speedup |
+| --- | ---: | ---: | ---: |
+| `transform`, number mask, one call | 73.40 / 69.87 µs | 9.45 / 9.13 µs | 7.77x / 7.66x |
+| `transform`, date mask, one call | 8.13 / 8.21 µs | 4.31 / 4.09 µs | 1.89x / 2.00x |
+| `transform`, time mask, one call | 8.41 / 8.46 µs | 2.61 / 2.62 µs | 3.22x / 3.23x |
+| `transform`, date-time mask, one call | 18.12 / 18.33 µs | 6.24 / 6.42 µs | 2.90x / 2.86x |
+| `transform`, phone pattern, one call | 3.45 / 3.45 µs | 6.61 / 6.52 µs | **0.52x / 0.53x (slower)** |
+| `parseNumber` | 5.00 / 5.11 µs | 2.32 / 2.39 µs | 2.15x / 2.14x |
+| `stringifyNumber` | 66.30 / 67.28 µs | 9.76 / 9.90 µs | 6.80x / 6.79x |
+| `parseDate` | 1.65 / 1.59 µs | 2.24 / 2.22 µs | **0.74x / 0.72x (slower)** |
+| `stringifyDate` | 3.36 / 3.40 µs | 1.74 / 1.80 µs | 1.93x / 1.89x |
+| `parseTime` | 1.42 / 1.45 µs | 924 / 962 ns | 1.53x / 1.51x |
+| `stringifyTime` | 1.68 / 1.74 µs | 958 ns / 1.01 µs | 1.76x / 1.73x |
+| 1,000 numbers: Maskito in a loop, `TransformBatch` on all cores | 65.62 / 67.20 ms | 2.24 / 2.16 ms | 29.32x / 31.08x |
+| 1,000 numbers: `transformEach`, one call on one core | 49.84 / 50.78 ms | 4.11 / 4.17 ms | 12.12x / 12.16x |
+| 10,000 numbers: loop, `TransformBatch` | 695.60 / 701.71 ms | 23.73 / 23.34 ms | 29.31x / 30.07x |
+| 10,000 numbers: `transformEach` | 530.38 / 531.94 ms | 53.68 / 53.98 ms | 9.88x / 9.86x |
+| 1,000 dates: loop, `TransformBatch` | 9.39 / 9.15 ms | 1.27 / 1.11 ms | 7.39x / 8.25x |
+| 1,000 dates: `transformEach` | 8.45 / 8.29 ms | 3.03 / 3.05 ms | 2.79x / 2.72x |
+| 1,000 phone numbers: loop, `TransformBatch` | 5.01 / 4.44 ms | 710.98 / 728.66 µs | 7.04x / 6.10x |
+| 1,000 phone numbers: `transformEach` | 1.95 / 1.83 ms | 748.54 / 752.27 µs | 2.61x / 2.43x |
+
+Two more runs with `TZ=America/New_York` (load 1.16 and 1.79 as they ended), where both sides look
+up offsets that change with summer time: `parseDate` took 2.39 / 2.51 µs in Maskito and 2.89 /
+2.86 µs in Rust (**0.83x / 0.88x**), `stringifyDate` 4.38 / 3.95 µs and 1.92 / 1.90 µs
+(2.28x / 2.08x), and no other row changed from faster to slower or back.
+
+The two slower rows, taken apart:
+
+- A phone pattern is cheap in Maskito and costly to build. Without the crossing
+  ([`examples/prof.rs`](../demo/real-world/maskito-rs/examples/prof.rs), the median of five runs
+  of 200,000 calls on one core), one `transform` of a full number takes 4.0 µs in Rust, more than
+  Maskito's whole call, and 1,000 numbers that share one mask (`transformEach`, two runs of 1,000)
+  take 0.55 and 0.56 µs each: most of a single call is building the mask from its 17-element spec,
+  which a batch does once.
+- `parseDate` returns a `Date`. Without the crossing it takes 1.27 µs (the same five runs; 1.06 µs
+  before the port followed the time zone), and called from JS 2.22 to 2.24 µs, against 1.59 to
+  1.65 µs for Maskito's whole call. The crossing carries the text, the params object and the
+  result; the `Date` in it now goes as its time value, which took 0.55 to 0.83 µs off each one
+  (below).
+
+What a `Date` costs a call, timed interleaved in one process on one core, the median of 21 rounds
+per build, two runs, `TZ=UTC`: the port as it was, with each `Date` sent as JSON text; the same port
+with each `Date` sent as its time value; and the port now, which also follows the time zone.
+Microseconds per call:
+
+| Call | Maskito | JSON text | time value | time value, zone followed |
+| --- | ---: | ---: | ---: | ---: |
+| `parseDate` | 1.94 / 1.82 | 2.89 / 2.65 | 2.06 / 2.10 | 2.44 / 2.41 |
+| `parseDate` with `min` and `max` | 1.84 / 1.84 | 5.53 / 5.29 | 3.32 / 3.41 | 3.55 / 3.63 |
+| `stringifyDate` | 3.58 / 3.59 | 2.24 / 2.23 | 1.64 / 1.65 | 1.77 / 1.84 |
+| `stringifyDate` with `min` and `max` | 3.68 / 3.64 | 4.51 / 4.51 | 2.84 / 2.88 | 2.93 / 3.07 |
+| `parseDateTime` | 4.63 / 4.63 | 3.92 / 3.81 | 3.15 / 3.23 | 3.37 / 3.50 |
+| `stringifyDateTime` | 6.84 / 6.86 | 3.36 / 3.40 | 2.68 / 2.68 | 2.90 / 2.99 |
+| `parseTime` (no `Date`) | 1.66 / 1.67 | 0.94 / 0.94 | 0.95 / 0.96 | 0.94 / 0.97 |
+
+The time value takes 0.55 to 0.83 µs off a call that moves one `Date` and 1.63 to 2.21 µs off one
+that moves three; following the zone adds 0.09 to 0.38 µs to a call that makes or reads a date.
+The three builds, made before `bridge` asked for mimalloc's `local_dynamic_tls` feature, load
+into one process only with more static TLS than glibc sets aside
+(`GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096`; the last fix below).
+
+rust-anything's own `bench` times every export on its recorded cases, crossing included (two runs
+on the same machine, load 1.24 and 1.20 as each ended):
+
+| Function | Recorded cases | Speedup, run 1 / run 2 |
+| --- | ---: | --- |
+| `transform` | 3,347 | 5.3x / 5.2x faster |
+| `transformState` | 5,777 | 4.3x / 4.5x faster |
+| `transformEach` | 341 | 6.0x / 6.1x faster |
+| `parseNumber` | 1,439 | 2.1x / 2.1x faster |
+| `parseNumberBigint` | 1,439 | 1.4x / 1.3x faster |
+| `stringifyNumber` | 794 | 5.0x / 5.0x faster |
+| `parseDate` | 761 | **2.3x / 2.3x slower** |
+| `stringifyDate` | 298 | 1.02x / 1.04x faster |
+| `parseTime` | 912 | 1.01x / 1.04x faster |
+| `stringifyTime` | 479 | 1.01x / 1.3x faster |
+| `parseDateTime` | 429 | **1.7x / 1.7x slower** |
+| `stringifyDateTime` | 240 | 1.2x / 1.2x faster |
+
+Geometric mean 1.7x and 1.8x faster. The date rows are slower here than in the tables above, and
+their recorded calls are not the ones timed there: 594 of the 761 `parseDate` calls and 360 of the
+429 `parseDateTime` calls are generated text that is not a date and get `null` (Maskito's calls
+average 777 to 784 ns and 2,071 to 2,119 ns over all the cases of each), and 192 of the 298
+`stringifyDate` calls pass two or three `Date`s (`min`, `max`) and 79 throw. `bench` advises
+switching on the seven functions at least 1.1x faster in both runs (`enable --only transform
+--only transformState ...`; the second run adds `stringifyTime`) and keeping `parseDate` and
+`parseDateTime` in Maskito, or moving their callers to Rust too.
+
+What the port had to get right:
+
+- Maskito builds regular expressions from user params
+  (``new RegExp(`[${pseudoSeparators.join('')}]`, 'gi')``), so the port needs V8's regex semantics,
+  not Rust's: backtracking, Annex B syntax (`\b` in a class is a backspace, `{0,0.5}` is literal
+  text), JS's `\s`, `\w` and case folding, the `lastIndex` of `g` and `y` regexes kept between
+  calls, and V8's message for a pattern a separator makes invalid. The `regress` crate (0.12)
+  disagreed with V8 on 4 of 86 probes (V8 reads `/\u{2}/` as two `u`s and regress matches no `uu`;
+  `/ſ/i` on `s`, `/\w/i` on `ſ` and `/ı/i` on `I` match in regress and not in V8) and gives no V8
+  messages, so a second agent wrote an engine for this port, checked against Node 24.22.3 with V8
+  as the oracle ([`maskito-rs-regex-oracle`](../demo/real-world/maskito-rs-regex-oracle), whose
+  library is the port's copy of the engine): 657,180 generated cases with 1,226,302 inputs (every
+  regex of Maskito's core and kit and the ones it builds, hand-written cases, random and dense
+  patterns, string patterns, case-insensitive classes) gave 0 differences in `exec`, `test`,
+  `lastIndex`, `replace`, `match`, `split`, errors and messages, in a release build and again with
+  overflow checks on, and case-insensitive matching agrees on all 65,536 UTF-16 code units. Its
+  known differences from V8, written at the top of its `mod.rs`: it refuses the `u` and `v` flags
+  (the adapter refuses them first); inside a modifier group (`(?i:...)`) it follows the
+  specification, and on 29 of the 73,838 generated cases with one V8 13.6 disagrees with its own
+  result for the same pattern with the flags written out, which the engine gives; both run out of
+  backtracking stack on inputs of millions of units, at different lengths (`/^(a|ab)*c/` throws
+  from about 1,400,000 `a`s in the engine and 4,194,304 in V8); V8 fails to compile about 6,000
+  alternatives in a row with "Stack overflow" and the engine runs them; and a lone surrogate in an
+  error message becomes U+FFFD, as it does in the recording.
+- Strings are UTF-16 code units: a mask can cut an emoji in half, and the half it leaves is part of
+  the value Maskito returns. Results cross as code units (`Vec<u16>`), the batch's too.
+- `Date` arithmetic is V8's (`new Date(y, m, d)` reads years 0 to 99 as 1900 to 1999, `toISOString`
+  writes six-digit years past 9999), numbers print as `String(n)` does, and `toLocaleString` gives
+  what Node's ICU gives for the numbers Maskito sends there.
+- The number mask's `createInitializationOnlyPreprocessor` runs on the first call of its options
+  only, so the port builds fresh options for every call, as the adapter does.
+- Maskito reads dates in local time, which V8 asks of ICU. The port follows the local time zone
+  the same way ([`tz.rs`](../demo/real-world/maskito-rs/src/port/tz.rs)): it finds the host's zone
+  as ICU does (`TZ`, then the file `/etc/localtime` links to, then a file of `/usr/share/zoneinfo`
+  with the same bytes, then the C library's zone names), carries ICU 78.3's zone data (tz 2026e, the
+  data of Node 24.22.3), and answers what ICU's `OlsonTimeZone` and `SimpleTimeZone` answer: the
+  offset at an instant, and for a local time in a gap or a repeated hour the instant V8 picks.
+  Maskito's default min and max dates and its `Intl.DateTimeFormat` keep the zone the module loaded
+  in, so the port takes that zone when its library loads. Checked against Node 24.22.3 on Linux
+  x86_64: V8's offsets and local times for all 639 zone IDs ICU knows and 13 other `TZ` values
+  (unset, empty, a POSIX rule, a path, abbreviations), at every transition and the ms around it, in
+  each gap and repeat, along the final rules to year 275000 and at random, 1,193,600 probes with 0
+  differences, and for 13 setups of `/etc/localtime` (links, a relative link, copies, none, a file
+  no zone matches); recorded and replayed in 28 settings of `TZ`, each with the inputs
+  `zone-edges.mjs` writes at every change of its offset since 1900 (23 zone IDs, from Kiritimati
+  at +14 to Pago Pago at -11, among them Lord Howe's half hour of summer time, Chatham at +12:45,
+  Kathmandu, Tehran, Casablanca and Troll, and `TZ` empty, unset, `PST`, `JST-9` and a POSIX
+  rule), 617,128 of 617,157 cases and 141,255 of the batch's 141,274 the same, the other 29 being
+  the cache below; and after the program assigns `process.env.TZ`, 56,480 calls in ten
+  zones the same (32,026 differ when the port takes the zone at its first call instead). The planted
+  mistakes the probes catch are in the crate's README. Not copied: V8 caches offsets and assumes no
+  two changes within 19 days, so for a while after it has looked up times near a shorter period
+  (Noronha's week of summer time in October 2000) it can answer with the offset around it; the port
+  answers what V8 answers with the cache empty. Those are the 29 cases of Noronha's recording that
+  differ (in one, V8 writes the hour as `24:00:00.000`): on the same 2,570 inputs in one process,
+  Maskito differs from the port on those 29, and agrees with it on all 2,570 when the cache is
+  emptied (by assigning `process.env.TZ`) before each `Date` operation.
+
+Found in the tool, and fixed (each with a test that fails without the fix):
+
+- `record` stopped with "unexpected end of hex escape" and no file or case: V8 quoted a pattern cut
+  inside an emoji in its error message, and the recording held a lone surrogate no reader accepts.
+  The recorder and `shadow` now keep such a message with U+FFFD in its place.
+- The binary wire had no tag for BigInt, `Date`, `Map`, `Set` or bytes: a port's `0n` reached JS as
+  `{"$bigint":"0"}`. They now cross as JSON text with their markers, both ways, and a plain object
+  shaped like a marker stays a plain object.
+- A batch could not return code units, its structured parameter went through napi's own
+  conversion (a `Date` became `{}`, a BigInt threw), and its string items and results turned lone
+  surrogates into U+FFFD without a word.
+- `diff` waited for ever on a port that looped on one case of 16,256; it now stops the case after
+  `RUST_ANYTHING_CASE_TIMEOUT` and names it.
+- `gate`'s `size` counted the adapter alone (462 lines against 9,829 of Rust: 21.3x), because its
+  import walk did not follow tsconfig `paths`, and the recording's fingerprint did not cover the 175
+  files of Maskito the adapter imports. The same walk listed a file once per path that reached it, so
+  two folders importing each other gave 809 entries for three files. Both are fixed, and recordings
+  made before are checked with the walk that made them.
+- `diff` and `gate` said "80/80 cases match" for the batch's `TransformIndex`, which has 3,347
+  recorded cases: the generated check left out every case whose result it could not write as the
+  batch's `Vec<u16>`, which a TS recording holds as a string, and compared only the 80 that throw.
+  It now reads those strings as code units, counts what it leaves out, says so, and fails when that
+  is more than a tenth of the cases: 3,347/3,347.
+- A `Date` crossed the napi wire as JSON text with a marker, through `enc` and `revive`. It now
+  crosses as its time value, both ways, and the port sees the marker it saw before (the table
+  above).
+
+A review of those fixes found seven more places where they stopped short, also fixed with a test
+each: the MCP server read `diff`'s stop on one case as a retryable time-out; a crate whose exports
+need no JSON path left out of `index.cjs` the codec that the wire's `Date` fallback calls
+(`ReferenceError: enc is not defined`); what a function prints kept the lone surrogates its error
+messages no longer kept; a batch's other string parameters still went through napi; a typed result
+shaped like a marker (`{"$date": ...}`) became a `Date` on the wire and stayed a plain object on
+the JSON path; Ruby, Go and Java batches accepted a `Vec<u16>` result they cannot carry; and the
+import walk missed what `record`'s resolve hook finds (`./x.js` for `x.mts`, `/index.mts`, the one
+set of tsconfig `paths` the hook applies to every file).
+
+One more was found while measuring the `Date` change: two napi modules built with mimalloc, the
+allocator `bridge` gives a crate with batches, did not load into one Node process here (glibc
+2.39). With one build of the port loaded, another failed with "cannot allocate memory in static TLS
+block", and the block `enable` writes would have run the original in its place without a word.
+mimalloc's C code used the initial-exec TLS model, which a library loaded at run time takes from a
+small reserve (`GLIBC_TUNABLES=glibc.rtld.optional_static_tls=4096` made room for three). `bridge`
+now asks for mimalloc's `local_dynamic_tls` feature, and `refresh` adds it to a crate bridged
+before. Built with it, a build of the port loaded next to another in either order. Timed against
+the build without it in one Node process (`TZ=UTC`, two runs of nine rows, each row the median of
+21 interleaved rounds), it took 0.99x to 1.16x the time, 1.045x at the median: a few percent for a
+module that loads. The crate measured above was built before this and keeps mimalloc without the
+feature.
+
+What it does not cover: `@maskito/phone` (libphonenumber-js), the DOM side (`Maskito` on an element,
+the plugins, the Angular, React and Vue bindings), and `locale` params, which come from V8's ICU
+data and which the adapter refuses. The regex engine's differences from V8 (above) apply to
+patterns a user passes in a pattern mask; Maskito's own patterns are among the generated cases.
+
 ## Fixtures written to stress the tool
 
 | Fixture | Exercises | Result |

@@ -40,9 +40,15 @@ const BLOCKS: [&str; 13] = [
 ];
 
 /// `own`: the package names of the repository (a folder that contains an `__init__.py`).
-pub(super) fn read(path: &str, source: &str, own: &HashSet<String>) -> FileFacts {
+/// `tree` is `source` parsed once by the caller, which the other readers of the file share.
+pub(super) fn read(
+    path: &str,
+    source: &str,
+    tree: Option<&tree_sitter::Tree>,
+    own: &HashSet<String>,
+) -> FileFacts {
     let mut facts = FileFacts::default();
-    let Some(tree) = syntax::parse(&tree_sitter_python::LANGUAGE.into(), source) else {
+    let Some(tree) = tree else {
         facts.parse_errors = 1;
         return facts;
     };
@@ -55,7 +61,7 @@ pub(super) fn read(path: &str, source: &str, own: &HashSet<String>) -> FileFacts
     });
     facts.parse_errors = errors;
 
-    let (functions, classes) = crate::lang::python::exports(path, source);
+    let (functions, classes) = crate::lang::python::exports_in(path, source, Some(tree));
     let mut covered: Vec<String> = Vec::new();
     for f in functions {
         covered.push(f.name.clone());
@@ -895,7 +901,12 @@ mod tests {
 
     fn read(path: &str, source: &str) -> FileFacts {
         let own: HashSet<String> = ["pkg".to_string()].into();
-        super::read(path, source, &own)
+        super::read(
+            path,
+            source,
+            crate::lang::python::parse(source).as_ref(),
+            &own,
+        )
     }
 
     fn names(facts: &FileFacts) -> Vec<(&str, Option<&str>)> {

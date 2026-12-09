@@ -16,7 +16,7 @@ rust-anything doctor --json
 
 ## 언어별 요구 사항
 
-`record`, `diff`, `bench`는 원본을 해당 언어의 런타임에서 실행합니다: TS는 Node 22.6+(`.ts` 소스를 직접 실행), Python과 C(ctypes)는 Python 3.9+, Go 1.21+, Ruby 3+, JDK 17+(`javac`와 `java`). Node에서 `profile`을 쓰려면 `NODE_OPTIONS`에 `--cpu-prof`를 허용하는 Node 24+가 필요합니다. C는 C 컴파일러도 필요합니다. wasm 브리지는 `rustup target add wasm32-unknown-unknown`과 버전이 맞는 `wasm-bindgen-cli`도 필요하며, 정확한 버전은 `build`가 알려 줍니다.
+`record`, `diff`, `bench`는 원본을 해당 언어의 런타임에서 실행합니다: TS는 Node 22.6+(`.ts` 소스를 직접 실행), Python과 C(ctypes)는 Python 3.9+, Go 1.21+, Ruby 3+, JDK 17+(`javac`와 `java`), `kotlinc` (Kotlin), PHP 8+ (`ext-ffi`), .NET SDK (`dotnet`, C#), PowerShell 7.4+ (`pwsh`), Swift 5.9+ (`swiftc`). Node에서 `profile`을 쓰려면 `NODE_OPTIONS`에 `--cpu-prof`를 허용하는 Node 24+가 필요합니다. C는 C 컴파일러도 필요합니다. wasm 브리지는 `rustup target add wasm32-unknown-unknown`과 버전이 맞는 `wasm-bindgen-cli`도 필요하며, 정확한 버전은 `build`가 알려 줍니다.
 
 ## 기여자를 위한 안내
 

@@ -14,9 +14,15 @@ rust-anything diff <crate> --json
 `diff` spielt `cases.jsonl` gegen das gebaute Rust-Modul ab, aufgerufen so, wie die Aufrufer des Originals es aufrufen, und listet die Abweichungen. Eine Abweichung ist ein Verhaltensunterschied: Korrigiere die Portierung, nie die Aufzeichnung.
 
 ```
-198/200 cases match
+comparison: exact
+199/200 cases match
+1 distinct difference in 1 case:
+     1  5c1f3a90  fuzzyScore: return $ (value)
 - fuzzyScore("b😀", "a😀b😀c"): expected {"ok":1997}, got {"ok":1998}
+  at return $ (value): expected 1997, got 1998
 ```
+
+Die Zeile `comparison:` kommt zuerst und sagt, wie streng die Ergebnisse verglichen wurden. Jeder eindeutige Unterschied fasst die fehlschlagenden Fälle zusammen, die sich zuerst an derselben Stelle unterscheiden, mit der Zahl der Fälle und einer kurzen Id, sodass eine Korrektur oft viele Fälle behebt; die Zeile `at` unter einer Abweichung sagt, wo im Ergebnis sie zuerst abweicht.
 
 ## Bekannte Abweichungen
 
@@ -31,7 +37,7 @@ Kopiere `fn`, `args` und `actual` aus `diff --json`. Dieser Fall besteht dann nu
 
 ## Veraltete Aufzeichnungen
 
-`record` speichert einen Fingerabdruck der Dateien der ursprünglichen Unit in `recorded-from.json`. Ändert sich das Original später, warnt `diff` und `gate` schlägt fehl, bis du erneut aufzeichnest, statt gegen das zu bestehen, was das Original früher tat. Sagt `gate`, dass die Aufzeichnung veraltet ist, zeichne erneut auf, bevor du weiter portierst.
+`record` speichert einen Fingerabdruck der Dateien der ursprünglichen Unit in `recorded-from.json`. Ändert sich das Original später, meldet `diff` die veraltete Aufzeichnung und endet mit Exit-Code 1 (auch wenn jeder Fall passt), und `gate` schlägt fehl, bis du erneut aufzeichnest, statt gegen das zu bestehen, was das Original früher tat. Sagt `gate`, dass die Aufzeichnung veraltet ist, zeichne erneut auf, bevor du weiter portierst.
 
 ## Wenn die Portierung stockt
 
