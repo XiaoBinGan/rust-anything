@@ -130,7 +130,7 @@ fn body(lang: Lang, lines: &[&str], start: usize) -> Range<usize> {
         _ => {
             let mut depth = 0i32;
             let mut opened = false;
-            let mut scan = Scanner::default();
+            let mut scan = Scanner::new(lang);
             for (i, line) in lines.iter().enumerate().skip(start) {
                 if !scan.inside() && is_comment(lang, line) && !line.trim_start().starts_with("/*")
                 {
@@ -156,45 +156,88 @@ fn body(lang: Lang, lines: &[&str], start: usize) -> Range<usize> {
     }
 }
 
-#[derive(Default)]
+/// How a language comments out a block of code: its opener and its closer. One closed set, so a
+/// language added to [`Lang`] has to say which it is; `None` reads its lines as they are.
+fn block_comment(lang: Lang) -> Option<(&'static str, &'static str)> {
+    match lang {
+        // Python has no block comment: a docstring is a string.
+        Lang::Python => None,
+        // `=begin` ... `=end`, which Ruby writes alone on their line.
+        Lang::Ruby => Some(("=begin", "=end")),
+        // `<#` ... `#>`, which can sit anywhere on the line.
+        Lang::Powershell => Some(("<#", "#>")),
+        Lang::Ts
+        | Lang::Go
+        | Lang::C
+        | Lang::Java
+        | Lang::Kotlin
+        | Lang::Php
+        | Lang::Csharp
+        | Lang::Swift => Some(("/*", "*/")),
+    }
+}
+
 struct Scanner {
     in_comment: bool,
     in_string: Option<char>,
+    /// The block comment of the file being read, when it has one this scanner can find.
+    block: Option<(&'static str, &'static str)>,
 }
 
 impl Scanner {
+    fn new(lang: Lang) -> Scanner {
+        Scanner {
+            in_comment: false,
+            in_string: None,
+            block: block_comment(lang),
+        }
+    }
+
     fn inside(&self) -> bool {
         self.in_comment || self.in_string.is_some()
     }
 
     fn line(&mut self, line: &str, blank_strings: bool) -> String {
         let chars: Vec<char> = line.chars().collect();
+        let at = |k: usize, token: &str| {
+            token
+                .chars()
+                .enumerate()
+                .all(|(i, t)| chars.get(k + i) == Some(&t))
+        };
         let mut out = String::new();
         let mut escaped = false;
         let mut k = 0;
         while k < chars.len() {
-            let (c, next) = (chars[k], chars.get(k + 1).copied());
-            k += 1;
             if self.in_comment {
-                if c == '*' && next == Some('/') {
-                    self.in_comment = false;
-                    k += 1;
-                    out.push(' ');
+                match self.block {
+                    Some((_, close)) if at(k, close) => {
+                        self.in_comment = false;
+                        k += close.chars().count();
+                        // A comment reads as a space, so the code around it does not join up.
+                        out.push(' ');
+                    }
+                    _ => k += 1,
                 }
                 continue;
             }
+            if self.in_string.is_none()
+                && let Some((open, _)) = self.block
+                && at(k, open)
+            {
+                self.in_comment = true;
+                k += open.chars().count();
+                continue;
+            }
+            let c = chars[k];
+            k += 1;
             let was_in_string = self.in_string.is_some();
             match self.in_string {
                 Some(_) if escaped => escaped = false,
                 Some(_) if c == '\\' => escaped = true,
                 Some(q) if c == q => self.in_string = None,
                 Some(_) => {}
-                None if c == '/' && next == Some('/') => break,
-                None if c == '/' && next == Some('*') => {
-                    self.in_comment = true;
-                    k += 1;
-                    continue;
-                }
+                None if c == '/' && chars.get(k) == Some(&'/') => break,
                 None if matches!(c, '"' | '\'' | '`') => self.in_string = Some(c),
                 None => {}
             }
@@ -208,12 +251,13 @@ impl Scanner {
     }
 }
 
-/// `lines` without their comments (strings kept), for the languages that have `/* */`.
+/// `lines` without their comments (strings kept), for the languages that have a block comment of
+/// their own: a `throw` or `raise` inside one is not a line where the function fails.
 fn outside_block_comments(lang: Lang, lines: &[&str]) -> Vec<String> {
-    if matches!(lang, Lang::Python | Lang::Ruby) {
+    if block_comment(lang).is_none() {
         return lines.iter().map(|l| (*l).to_string()).collect();
     }
-    let mut scan = Scanner::default();
+    let mut scan = Scanner::new(lang);
     lines.iter().map(|line| scan.line(line, false)).collect()
 }
 
@@ -829,6 +873,50 @@ mod tests {
                 &[("f", 1)]
             ),
             ["f after.ts:2"]
+        );
+    }
+
+    #[test]
+    fn a_raise_inside_the_block_comment_of_its_language_is_not_a_failure() {
+        // `<# ... #>` and `=begin ... =end` were read as code, so a commented-out `throw` or
+        // `raise` counted as a place the function fails: `gate` then said "no recorded case
+        // reaches these error paths" for a function that never fails, and no case can.
+        assert!(
+            check(
+                Lang::Powershell,
+                "commented.ps1",
+                "function Get-Thing {\n<#\n  throw \"not implemented\"\n#>\n  1\n}\n",
+                &[("Get-Thing", 1)]
+            )
+            .is_empty()
+        );
+        assert!(
+            check(
+                Lang::Ruby,
+                "commented.rb",
+                "def get_thing\n=begin\n  raise 'not implemented'\n=end\n  1\nend\n",
+                &[("get_thing", 1)]
+            )
+            .is_empty()
+        );
+        // Code on the same line as the closer is code, as it is for `/* note */`.
+        assert_eq!(
+            check(
+                Lang::Powershell,
+                "after.ps1",
+                "function Get-Thing {\n  <# note #> throw \"real\"\n}\n",
+                &[("Get-Thing", 1)]
+            ),
+            ["Get-Thing after.ps1:2"]
+        );
+        assert_eq!(
+            check(
+                Lang::Ruby,
+                "after.rb",
+                "def get_thing\n=begin\n=end\n  raise 'real'\nend\n",
+                &[("get_thing", 1)]
+            ),
+            ["get_thing after.rb:4"]
         );
     }
 
