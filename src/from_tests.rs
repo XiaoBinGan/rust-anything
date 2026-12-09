@@ -88,10 +88,15 @@ const DEFAULT_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_SEEN_PER_FN: usize = 100_000;
 const MAX_SEEN_BYTES: usize = 64 * 1024 * 1024;
 const BACKUP: &str = ".rust-anything-backup";
-/// Why `record --sandbox` refuses `--from-tests`.
-pub const NOT_SANDBOXED: &str = "`--sandbox` does not combine with `--from-tests`: the project's \
-     own test suite would run outside the sandbox (and TS/JS capture edits the unit's files for \
-     the run). Use one or the other";
+/// Why `record --sandbox` refuses `--from-tests`, naming the two as the caller spells them:
+/// `--sandbox` and `--from-tests` on the command line, `sandbox` and `test_command` for the MCP tool.
+pub fn not_sandboxed(sandbox: &str, from_tests: &str) -> String {
+    format!(
+        "`{sandbox}` does not combine with `{from_tests}`: the project's own test suite would run \
+         outside the sandbox (and TS/JS capture edits the unit's files for the run). Use one or \
+         the other"
+    )
+}
 
 fn parse_max_bytes(raw: Option<&str>) -> u64 {
     raw.and_then(|s| s.trim().parse::<u64>().ok())
@@ -691,8 +696,9 @@ fn js_names() -> regex::Regex {
 
 fn python_hook() -> String {
     let driver = crate::harness_py::DRIVER_PY;
+    // From the marker list `enc` reads to `dec`: the encoder and every name it uses.
     let enc = driver
-        .find("def enc(")
+        .find("MARKERS = frozenset(")
         .and_then(|start| {
             driver[start..]
                 .find("\ndef dec(")
@@ -1208,6 +1214,74 @@ mod tests {
         assert_eq!(cap.per_function.get("add"), Some(&11));
         assert_eq!(cap.stopped_at_bytes, None);
         assert_eq!(cap.capped_notice(), None);
+    }
+
+    #[test]
+    fn python_hook_captures_dicts_and_escapes_marker_shaped_ones() {
+        let Some(py) = find_python() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!(
+            "rust-anything-from-tests-py-dicts-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("lib.py"),
+            "def echo(d: dict) -> dict:
+    return d
+",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("test_echo.py"),
+            "from lib import echo
+echo({'a': 1})
+echo({'$set': {'b': 2}})
+",
+        )
+        .unwrap();
+        let m = Manifest {
+            schema: String::new(),
+            root: root.clone(),
+            root_written: None,
+            unit: "lib.py".into(),
+            language: Lang::Python,
+            kind: crate::bridge::Kind::Pyo3,
+            crate_name: "lib-rs".into(),
+            exports: vec![crate::ts::exports::ExportedFn {
+                name: "echo".into(),
+                file: "lib.py".into(),
+                line: 1,
+                ..Default::default()
+            }],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let crate_dir = root.join("port");
+        save_manifest(&crate_dir, &m);
+        let (cap, _) = capture_with_max_bytes(
+            &crate_dir,
+            &[py.into(), "test_echo.py".into()],
+            DEFAULT_MAX_BYTES,
+        )
+        .unwrap();
+        let inputs = std::fs::read_to_string(&cap.inputs).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(cap.tests_passed);
+        assert_eq!(cap.per_function.get("echo"), Some(&2), "{inputs}");
+        assert!(inputs.contains(r#"[{"a": 1}]"#), "{inputs}");
+        assert!(
+            inputs.contains(r#"[{"$object": {"$set": {"b": 2}}}]"#),
+            "{inputs}"
+        );
     }
 
     #[cfg(unix)]

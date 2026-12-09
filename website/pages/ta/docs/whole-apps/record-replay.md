@@ -5,7 +5,7 @@ description: "app record முழு app-ஐயும் அதோட documente
 
 # Record மற்றும் replay
 
-`record` மற்றும் `diff` ஒரு unit-ஐ நிரூபிக்கும்; `app record` மற்றும் `app replay` ஆறு மொழிகள்ல எதுல இருக்கிற CLIs மற்றும் servers-க்கும் முழு app-ஐ நிரூபிக்கும். App ஒரு black box.
+`record` மற்றும் `diff` ஒரு unit-ஐ நிரூபிக்கும்; `app record` மற்றும் `app replay` எந்த மொழியில இருக்கிற CLIs மற்றும் servers-க்கும் முழு app-ஐ நிரூபிக்கும்: App அதோட command-ஆல run ஆகுற ஒரு black box.
 
 ```sh
 rust-anything app record . -- python3 cli.py          # original-ஐ run பண்ற command
@@ -18,7 +18,7 @@ rust-anything app replay . --build "target/release/mytool"
 `app record` original-ஐ இதுல run பண்ணும்:
 
 - app-ஓட சொந்த documented examples: அதோட Markdown மற்றும் shell files-ல இருக்கிற `$ mytool ...` வரிகள், அதுல சொல்லியிருக்கிற files கூட;
-- ஒரு `--inputs` JSONL file, ஒரு வரிக்கு ஒரு `{"name", "args", "stdin", "env", "files"}`;
+- ஒரு `--inputs` JSONL file, ஒரு வரிக்கு ஒரு `{"name", "args", "stdin", "env", "files", "remove"}`; case run ஆகுறதுக்கு முன்னாடி `"remove"` `--fresh` copy-ல இருந்து paths-ஐ delete பண்ணும்;
 - அந்த cases-ல இருந்து எடுத்த semantic traps: non-ASCII மற்றும் emoji strings, negative division மற்றும் modulo, overflow, பெரிய மற்றும் சின்ன floats, map order, இல்லாத files.
 
 ஒவ்வொரு case-உம் ரெண்டு தடவை run ஆகும்; ரெண்டு runs-க்கு நடுவுல மாறுறது ஒரு `[..]` wildcard ஆகும். `--normalize timestamps|uuids|key-order` இல்ல `--normalize name=regex` normalizers-ஐச் சேர்க்கும், இது cases கூடவே save ஆகும். என்ன வித்தியாசம் வந்துச்சுன்னு `app record` வகை வாரியா report பண்ணும்: values (இப்போ wildcards), order (எந்த வரிசையிலயும் ஒப்பிடப்படுற lines) மற்றும் lines (எதையும் match பண்ற ஒரு `...`). எல்லாத்தையும் ஒரு தடவை பாருங்க.
@@ -34,6 +34,8 @@ Cases எல்லாமே `rust/app-cases/`-ல இருக்கிற [tryc
 | `<case>.stdout`, `<case>.stderr` | original print பண்ணது |
 | `<case>.in/` | உள்ள போற files |
 | `<case>.out/` | எழுதப்பட்ட files |
+| `<case>.removed` | case delete பண்ணின paths, ஒரு வரிக்கு ஒண்ணு |
+| `<case>.effects` | `--effects` sinks-க்கு போய் சேர்ந்தது |
 
 இதைக் கையாலயே படிச்சு edit பண்ணலாம்; port-க்கு ஒரு binary கிடைச்சதும் ஒரு Rust test `trycmd` வச்சு இவற்றை run பண்ணலாம்.
 

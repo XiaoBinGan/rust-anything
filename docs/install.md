@@ -31,6 +31,13 @@ There is no apt repository yet, so `apt upgrade` does not update it; install the
 cargo install --path .
 ```
 
+The plugin's MCP config (`plugin/.mcp.json`) starts `rust-anything mcp` from PATH, so install it with
+`npm install -g rust-anything` (a prebuilt binary) or `cargo install rust-anything`; in a cloud environment
+whose image lacks it, put that line in the setup script. `rust-anything doctor` says when it is not on PATH.
+The npm package ships prebuilt binaries for macOS (arm64, x64), Linux with glibc (arm64, x64) and
+Windows x64 only; on Linux musl (such as Alpine) or any other platform, use `cargo install rust-anything`.
+On Windows the plugin cannot start npm's `.cmd` shim, so use Scoop or Cargo there.
+
 `record`, `diff` and `bench` run the original in its own runtime: Node 22.6+ for TS (it runs `.ts`
 sources directly, adding `--experimental-strip-types` on 22.6 to 22.17), Python 3.9+ for Python
 and C (ctypes), Go 1.22+, Ruby 3+, JDK 17+ (`javac` and `java`), `kotlinc` for Kotlin, PHP 8+
@@ -69,8 +76,9 @@ successful run.
 ## Agents
 
 An agent needs two things: the MCP server (`rust-anything mcp`, every step as a tool) and the
-skill in [`skills/rust-anything/`](../skills/rust-anything) (the workflow, with `whole-app.md` and
-one file per language in `languages/`). Every route below still needs the `rust-anything` CLI
+skill in [`skills/rust-anything/`](../skills/rust-anything) (the workflow in `SKILL.md`, with
+`whole-app.md` for a whole app, `new-app.md` for a new app (`new`, `spec approve`, `spec check`)
+and one file per language in `languages/`). Every route below still needs the `rust-anything` CLI
 installed.
 
 ### `rust-anything setup`
@@ -147,9 +155,10 @@ offers two prompts, `port_unit` and `port_whole_app`, built from the skill.
 
 The server also serves the skill itself through MCP's skills extension
 (`io.modelcontextprotocol/skills`): `skills/list` and `skills/get` describe it at
-`skill://rust-anything/SKILL.md`, and `resources/read` returns `SKILL.md`, `whole-app.md` and
-each `languages/` file. A client that supports the extension (VS Code shows server skills as
-slash commands) gets the skill from the MCP server alone, with no plugin and no copied files.
+`skill://rust-anything/SKILL.md`, and `resources/read` returns `SKILL.md`, `whole-app.md`,
+`new-app.md` and each `languages/` file. A client that supports the extension (VS Code shows
+server skills as slash commands) gets the skill from the MCP server alone, with no plugin and no
+copied files.
 
 ## In CI
 

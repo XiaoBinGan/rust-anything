@@ -131,6 +131,7 @@ pub struct Options<'a> {
 pub fn report(opts: &Options) -> Result<Card> {
     anyhow::ensure!(opts.min_ms > 0, "`--min-ms` must be at least 1");
     let manifest = Manifest::load(opts.crate_dir)?;
+    harness::check_node_flags(None, opts.resolve_from, opts.node_args, &manifest)?;
     let crate_dir = opts
         .crate_dir
         .canonical()
@@ -177,6 +178,7 @@ pub fn report(opts: &Options) -> Result<Card> {
     // "same result as the original on all N recorded cases" without it, which reads as a stronger
     // claim than the run made when errors were compared by class only.
     notes.extend(comparison.messages_line());
+    notes.extend(crate::explore::gate_notes(&crate_dir, &manifest));
     let fallback_cases = diff
         .missing
         .iter()

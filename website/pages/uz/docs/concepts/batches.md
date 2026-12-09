@@ -9,7 +9,7 @@ description: Har bir element uchun bir marta chaqiriladigan port JIT'dan yutqaza
 rust-anything bridge <repo> <unit> --batch fn:param    # yoki: rust-anything refresh <crate> --batch fn:param
 ```
 
-`--batch` `param` qiymatlarini bir marta qabul qilib, ularni Rust'da saqlaydigan klassni generatsiya qiladi: `new FnBatch(items)` (TS, Python, Java), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)` (Go). Har bir so'rovda `run(<other args>)` barcha natijalarni bitta massiv sifatida qaytaradi, `rank(<other args>, min)` esa element indekslarini eng yaxshisidan boshlab qaytaradi. U barcha yadrolarda ishlaydi va xatolar asl nusxanikidek bo'ladi. C'dan tashqari har bir til batch'larni oladi.
+`--batch` `param` qiymatlarini bir marta qabul qilib, ularni Rust'da saqlaydigan klassni generatsiya qiladi: `new FnBatch(items)` (TS, Java), `FnBatch(items)` (Python, Kotlin), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)` (Go). Har bir so'rovda `run(<other args>)` barcha natijalarni bitta massiv sifatida qaytaradi, `rank(<other args>, min)` esa element indekslarini eng yaxshisidan boshlab qaytaradi. U barcha yadrolarda ishlaydi va xatolar asl nusxanikidek bo'ladi. C'dan tashqari har bir til batch'larni oladi.
 
 Har bir element uchun bir marta chaqiriladigan port ko'prik narxini har bir element uchun bir marta to'laydi va JIT'dan yutqazadi. Yutadigan narsa
 siklni ko'chirish: `profile` uni topadi, `--batch` esa elementlarni bir marta qabul qiladigan

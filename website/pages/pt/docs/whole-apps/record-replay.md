@@ -5,7 +5,7 @@ description: O app record executa a aplicação completa sobre os seus exemplos 
 
 # Registar e reproduzir
 
-O `record` e o `diff` comprovam uma unidade; o `app record` e o `app replay` comprovam a aplicação, para CLIs e servidores em qualquer uma das seis linguagens. A aplicação é uma caixa negra.
+O `record` e o `diff` comprovam uma unidade; o `app record` e o `app replay` comprovam a aplicação, para CLIs e servidores em qualquer linguagem: a aplicação é uma caixa negra, executada pelo seu comando.
 
 ```sh
 rust-anything app record . -- python3 cli.py          # o comando que executa o original
@@ -18,7 +18,7 @@ rust-anything app replay . --build "target/release/mytool"
 O `app record` executa o original sobre:
 
 - os próprios exemplos documentados da aplicação: linhas `$ mytool ...` nos seus ficheiros Markdown e de shell, com os ficheiros que referem;
-- um ficheiro JSONL `--inputs`, com um `{"name", "args", "stdin", "env", "files"}` por linha;
+- um ficheiro JSONL `--inputs`, com um `{"name", "args", "stdin", "env", "files", "remove"}` por linha, em que `"remove"` apaga caminhos da cópia `--fresh` antes de o caso correr;
 - armadilhas semânticas derivadas desses casos: strings não ASCII e com emoji, divisão e módulo negativos, overflow, floats muito grandes e muito pequenos, ordem de mapas, ficheiros em falta.
 
 Cada caso é executado duas vezes; o que difere entre as duas execuções passa a ser um wildcard `[..]`. `--normalize timestamps|uuids|key-order` ou `--normalize name=regex` acrescentam normalizadores, guardados com os casos. O `app record` reporta o que diferiu por tipo: valores (agora wildcards), ordem (linhas comparadas em qualquer ordem) e linhas (um `...` que coincide com qualquer coisa). Analise cada um deles.
@@ -34,6 +34,8 @@ Os casos são ficheiros [trycmd](https://docs.rs/trycmd) em `rust/app-cases/`:
 | `<case>.stdout`, `<case>.stderr` | o que o original imprimiu |
 | `<case>.in/` | ficheiros de entrada |
 | `<case>.out/` | ficheiros escritos |
+| `<case>.removed` | caminhos que o caso apagou, um por linha |
+| `<case>.effects` | o que chegou aos destinos de `--effects` |
 
 Leia-os e edite-os à mão; um teste em Rust pode executá-los com `trycmd` assim que a migração tiver um binário.
 

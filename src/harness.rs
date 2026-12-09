@@ -98,6 +98,10 @@ pub struct RecordOutcome {
     /// recording, and no loss, since the original cannot be called with them.
     #[serde(skip_serializing_if = "is_zero")]
     pub inapplicable: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub explored: Vec<crate::explore::Summary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub explore_skipped: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -130,6 +134,10 @@ pub struct DiffOutcome {
     /// a project's tests): compared by return value only.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub legacy_cases: usize,
+    /// Python cases where the original wrote an empty string to standard output: the text
+    /// matches (there is none), but a port's `stdout` string cannot show the write itself.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub empty_writes: usize,
     /// Recorded cases the original crashed on (C): counted in `passed` without running the port.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub not_rerun: usize,
@@ -152,7 +160,7 @@ pub struct DiffOutcome {
 }
 
 /// Stamps a diff of the crate's own port with `port`, the version taken before it ran, and saves
-/// it as `.rust-anything/last-diff.json`, with the first mismatches only, as `diff` prints it.
+/// it as `.rust-anything/last-diff.json`, with the first mismatches and a few of every group.
 fn keep_last(crate_dir: &Path, outcome: &mut DiffOutcome, port: String) {
     let stamp = crate::state::Stamp::of(port, "diff");
     outcome.schema = Some(stamp.schema);
@@ -160,7 +168,7 @@ fn keep_last(crate_dir: &Path, outcome: &mut DiffOutcome, port: String) {
     outcome.port = Some(stamp.port);
     if let Ok(mut saved) = serde_json::to_value(&*outcome) {
         if let Some(m) = saved["mismatches"].as_array_mut() {
-            m.truncate(SHOWN_MISMATCHES);
+            *m = crate::mismatch::examples(m, SHOWN_MISMATCHES, EXAMPLES_PER_GROUP);
         }
         if let Some(batches) = saved.get_mut("batches").and_then(Value::as_array_mut) {
             for b in batches {
@@ -294,8 +302,14 @@ pub(crate) fn generate_cases_salted(
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let unsigned = if manifest.language == crate::lang::Lang::Swift {
+            swift_unsigned_traps(&f.params, &base)
+        } else {
+            Vec::new()
+        };
         for args in trap_args(&f.params, &base, regex)
             .into_iter()
+            .chain(unsigned)
             .filter(|_| salt == 0)
         {
             let args = Value::Array(args);
@@ -362,7 +376,7 @@ pub(crate) fn generate_cases_salted(
 
 /// The module a case of `file` is imported from: `--module` when given, else the file in the
 /// original's repository.
-fn module_path(opts: &RecordOptions, manifest: &Manifest, file: &str) -> Result<String> {
+pub(crate) fn module_path(opts: &RecordOptions, manifest: &Manifest, file: &str) -> Result<String> {
     let path = match opts.module {
         Some(m) => m
             .canonical()
@@ -479,15 +493,28 @@ pub(crate) fn parse_inputs(
     Ok(cases)
 }
 
-/// `--module` names a JS module the original is imported from, so only a TS/JS crate can
-/// take it; any other language would hand the path to its own driver as an import name.
-fn check_module(module: Option<&Path>, manifest: &Manifest) -> Result<()> {
-    if module.is_some() {
-        anyhow::ensure!(
-            manifest.language == crate::lang::Lang::Ts,
-            "--module is for TS/JS crates, and this crate is {}",
-            manifest.language.name()
-        );
+/// `--module`, `--node-arg` and `--resolve-from` only reach the Node drivers of a TS/JS crate;
+/// on any other language they would be misread by another driver or silently ignored.
+pub fn check_node_flags(
+    module: Option<&Path>,
+    resolve_from: Option<&Path>,
+    node_args: &[String],
+    manifest: &Manifest,
+) -> Result<()> {
+    if manifest.language == crate::lang::Lang::Ts {
+        return Ok(());
+    }
+    for (present, flag) in [
+        (module.is_some(), "--module"),
+        (!node_args.is_empty(), "--node-arg"),
+        (resolve_from.is_some(), "--resolve-from"),
+    ] {
+        if present {
+            bail!(
+                "{flag} is for TS/JS crates, and this crate is {}",
+                manifest.language.name()
+            );
+        }
     }
     Ok(())
 }
@@ -643,6 +670,14 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
 /// (`--allow-dropped N`); `RUST_ANYTHING_ALLOW_DROPPED` raises it. With 0 a recording that lost
 /// an input fails and the previous one is kept.
 pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<RecordOutcome> {
+    record_exploring(opts, allowed, crate::explore::Bounds::default())
+}
+
+pub fn record_exploring(
+    opts: &RecordOptions,
+    allowed: usize,
+    explore: crate::explore::Bounds,
+) -> Result<RecordOutcome> {
     check_count(opts)?;
     let crate_dir = std::path::absolute(opts.crate_dir)?;
     let _lock = crate::fuzz::RecordingLock::take_recovered(&crate_dir)?;
@@ -651,8 +686,8 @@ pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<R
         ..*opts
     };
     let manifest = Manifest::load(opts.crate_dir)?;
-    check_module(opts.module, &manifest)?;
-    let fingerprint = crate::recording::fingerprint(&manifest);
+    check_node_flags(opts.module, opts.resolve_from, opts.node_args, &manifest)?;
+    let fingerprint = crate::recording::snapshot(&manifest);
     let Generated {
         cases,
         traps,
@@ -661,6 +696,11 @@ pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<R
         decoded,
     } = generate_cases(opts, &manifest)?;
     check_original(opts.module, &manifest)?;
+    let graphs = crate::explore::run_original(opts, &manifest, explore, None)?;
+    let mut cases = cases;
+    for graph in &graphs {
+        cases.extend(graph.scenarios());
+    }
 
     let timed_out_path = opts.crate_dir.join(WORK_DIR).join(TIMED_OUT);
     let _ = std::fs::remove_file(&timed_out_path);
@@ -682,11 +722,12 @@ pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<R
     let (inapplicable, dropped): (Vec<DroppedCase>, Vec<DroppedCase>) =
         counted.into_iter().partition(|d| d.kind == INAPPLICABLE);
     if dropped.len() > allow_dropped(allowed) {
+        let had_previous = previous.is_some();
         restore_recording(&out, previous);
-        bail!("{}", dropped_message(generated, &dropped));
-    }
-    if !dropped.is_empty() {
-        eprintln!("{}", dropped_message(generated, &dropped));
+        bail!(
+            "{}",
+            dropped_refusal(generated, &dropped, opts.crate_dir, had_previous)
+        );
     }
     if !inapplicable.is_empty() {
         eprintln!(
@@ -696,25 +737,40 @@ pub fn record_allowing_dropped(opts: &RecordOptions, allowed: usize) -> Result<R
         );
     }
     refuse_recorded_secrets(&out, previous, unicode_env())?;
+    let explored = crate::explore::recorded_summaries(
+        &graphs,
+        &std::fs::read_to_string(&out).unwrap_or_default(),
+    );
     let coverage = if manifest.language == crate::lang::Lang::Python {
         crate::recording::python_coverage(&coverage_dir, &manifest)
     } else {
         crate::recording::node_coverage(&coverage_dir, &manifest)
     };
     if let Some(fingerprint) = &fingerprint {
+        let mut counts = serde_json::json!({
+            "generated": generated,
+            "dropped": dropped.len(),
+            "inapplicable": inapplicable.len(),
+            "explored": explored,
+        });
+        // What the original ran under, so a later `diff` on another version can say so.
+        if let Some(runtime) = crate::recording::runtime_identity(manifest.language) {
+            counts["runtime"] = runtime;
+        }
         crate::recording::save_recorded_from(
             opts.crate_dir,
             &manifest,
             fingerprint,
             coverage.as_ref(),
-            serde_json::json!({
-                "generated": generated,
-                "dropped": dropped.len(),
-                "inapplicable": inapplicable.len(),
-            }),
+            counts,
         )?;
     }
     let mut outcome = summarize(opts, &out, traps, regex_functions, coverage)?;
+    outcome.explore_skipped = (explore.states > 0
+        && !crate::explore::explorable(&manifest).is_empty())
+    .then(|| crate::explore::unsupported(manifest.language))
+    .flatten();
+    outcome.explored = explored;
     outcome.nested = nested;
     outcome.decoded = decoded;
     outcome.pinned = crate::pin::load(opts.crate_dir)?.filter(|_| crate::pin::supported(&manifest));
@@ -779,7 +835,7 @@ fn restore_recording(path: &Path, previous: Option<Vec<u8>>) {
 
 fn dropped_message(generated: usize, dropped: &[DroppedCase]) -> String {
     let mut text = format!(
-        "{} of {generated} generated inputs are not in the recording, so no port is ever checked          against them:",
+        "{} of {generated} generated inputs are not in the recording, so no port is ever checked against them:",
         dropped.len()
     );
     for d in dropped.iter().take(20) {
@@ -788,10 +844,28 @@ fn dropped_message(generated: usize, dropped: &[DroppedCase]) -> String {
     if dropped.len() > 20 {
         let _ = write!(text, "\n  ... and {} more", dropped.len() - 20);
     }
-    text.push_str(
+    text
+}
+
+/// The message for refusing a recording that leaves inputs out, with the command that accepts it.
+fn dropped_refusal(
+    generated: usize,
+    dropped: &[DroppedCase],
+    crate_dir: &Path,
+    had_previous: bool,
+) -> String {
+    let mut text = dropped_message(generated, dropped);
+    let _ = write!(
+        text,
         "\nChange the original or the inputs so each one records. To accept the loss, run \
-         `record --allow-dropped N` (N = the number of inputs above). The previous cases.jsonl \
-         was kept.",
+         `rust-anything record {} --allow-dropped {}`. {}",
+        crate::app::cli_path(crate_dir),
+        dropped.len(),
+        if had_previous {
+            "The previous cases.jsonl was kept."
+        } else {
+            "No cases.jsonl was written."
+        }
     );
     text
 }
@@ -838,8 +912,8 @@ pub fn record_android(opts: &RecordOptions, device: Option<&str>) -> Result<Reco
     check_count(opts)?;
     let _lock = crate::fuzz::RecordingLock::take_recovered(opts.crate_dir)?;
     let manifest = Manifest::load(opts.crate_dir)?;
-    check_module(opts.module, &manifest)?;
-    let fingerprint = crate::recording::fingerprint(&manifest);
+    check_node_flags(opts.module, opts.resolve_from, opts.node_args, &manifest)?;
+    let fingerprint = crate::recording::snapshot(&manifest);
     let Generated {
         cases,
         traps,
@@ -850,12 +924,13 @@ pub fn record_android(opts: &RecordOptions, device: Option<&str>) -> Result<Reco
     let _ = std::fs::remove_file(opts.crate_dir.join(WORK_DIR).join(TIMED_OUT));
     let out = crate::android_device::record(opts.crate_dir, &manifest, &cases, device)?;
     if let Some(fingerprint) = &fingerprint {
+        // The original ran in the device's zone, which this machine's says nothing about.
         crate::recording::save_recorded_from(
             opts.crate_dir,
             &manifest,
             fingerprint,
             None,
-            serde_json::json!({}),
+            serde_json::json!({ "time_zone": null }),
         )?;
     }
     let mut outcome = summarize(opts, &out, traps, regex_functions, None)?;
@@ -905,13 +980,21 @@ fn summarize(
         decoded: Vec::new(),
         timed_out: timed_out
             .iter()
-            .map(|c| serde_json::json!({ "fn": c["fn"].clone(), "args": c["args"].clone() }))
+            .map(|c| match c["class"].as_str() {
+                Some(class) => serde_json::json!({
+                    "fn": class,
+                    "args": [c["ctor"].clone(), c["calls"].clone()],
+                }),
+                None => serde_json::json!({ "fn": c["fn"].clone(), "args": c["args"].clone() }),
+            })
             .collect(),
         coverage,
         pinned: None,
         generated: 0,
         dropped: Vec::new(),
         inapplicable: 0,
+        explored: Vec::new(),
+        explore_skipped: None,
     })
 }
 
@@ -928,7 +1011,7 @@ fn record_node(
     std::fs::write(
         &script,
         format!(
-            "{CODEC_JS}\n{ERROR_JS}\n{POST_JS}\n{}\n{RECORD_JS}",
+            "{CODEC_JS}\n{ERROR_JS}\n{POST_JS}\n{SNAPSHOT_JS}\n{}\n{RECORD_JS}",
             crate::pin::PIN_JS
         ),
     )?;
@@ -1564,7 +1647,12 @@ pub fn bench(opts: &BenchOptions) -> Result<Vec<BenchRow>> {
     if opts.min_ms == 0 {
         bail!("`--min-ms` must be at least 1");
     }
-    let _lock = crate::fuzz::RecordingLock::take_recovered(&std::path::absolute(opts.crate_dir)?)?;
+    let crate_dir = std::path::absolute(opts.crate_dir)?;
+    let _lock = crate::fuzz::RecordingLock::take_recovered(&crate_dir)?;
+    let manifest = Manifest::load(&crate_dir);
+    if let Ok(manifest) = &manifest {
+        check_node_flags(None, opts.resolve_from, opts.node_args, manifest)?;
+    }
     let resolve_from = opts
         .resolve_from
         .map(|dir| {
@@ -1573,11 +1661,12 @@ pub fn bench(opts: &BenchOptions) -> Result<Vec<BenchRow>> {
         })
         .transpose()?;
     let opts = &BenchOptions {
+        crate_dir: &crate_dir,
         resolve_from: resolve_from.as_deref(),
         ..*opts
     };
-    let mut rows = time_functions(opts)?;
-    let crate_dir = std::path::absolute(opts.crate_dir)?;
+    let manifest = manifest?;
+    let mut rows = time_functions(opts, &manifest)?;
     let diff = DiffOptions {
         crate_dir: &crate_dir,
         module: None,
@@ -1606,42 +1695,41 @@ fn failing(row: &str, outcome: &DiffOutcome, counts: &BTreeMap<String, (usize, u
             .is_some_and(|&(passed, total)| passed < total)
 }
 
-fn time_functions(opts: &BenchOptions) -> Result<Vec<BenchRow>> {
+fn time_functions(opts: &BenchOptions, manifest: &Manifest) -> Result<Vec<BenchRow>> {
     let crate_dir = std::path::absolute(opts.crate_dir)?;
     let opts = &BenchOptions {
         crate_dir: &crate_dir,
         ..*opts
     };
-    let manifest = Manifest::load(opts.crate_dir)?;
     if manifest.language == crate::lang::Lang::Python {
-        return crate::harness_py::bench(opts.crate_dir, &manifest, opts.min_ms);
+        return crate::harness_py::bench(opts.crate_dir, manifest, opts.min_ms);
     }
     if manifest.kind == Kind::CAbi {
-        return crate::harness_c::bench(opts.crate_dir, &manifest, opts.min_ms);
+        return crate::harness_c::bench(opts.crate_dir, manifest, opts.min_ms);
     }
     if manifest.language == crate::lang::Lang::Go {
-        return crate::harness_go::bench(opts.crate_dir, &manifest, opts.min_ms);
+        return crate::harness_go::bench(opts.crate_dir, manifest, opts.min_ms);
     }
     if manifest.language == crate::lang::Lang::Ruby {
-        return crate::harness_ruby::bench(opts.crate_dir, &manifest, opts.min_ms);
+        return crate::harness_ruby::bench(opts.crate_dir, manifest, opts.min_ms);
     }
     if manifest.language == crate::lang::Lang::Php {
-        return crate::harness_php::bench(opts.crate_dir, &manifest, opts.min_ms);
+        return crate::harness_php::bench(opts.crate_dir, manifest, opts.min_ms);
     }
     if manifest.language == crate::lang::Lang::Csharp {
-        return crate::harness_csharp::bench(opts.crate_dir, &manifest, opts.min_ms);
+        return crate::harness_csharp::bench(opts.crate_dir, manifest, opts.min_ms);
     }
     if manifest.language == crate::lang::Lang::Powershell {
-        return crate::harness_powershell::bench(opts.crate_dir, &manifest, opts.min_ms);
+        return crate::harness_powershell::bench(opts.crate_dir, manifest, opts.min_ms);
     }
     if manifest.language == crate::lang::Lang::Swift {
-        return crate::harness_swift::bench(opts.crate_dir, &manifest, opts.min_ms);
+        return crate::harness_swift::bench(opts.crate_dir, manifest, opts.min_ms);
     }
     if manifest.language == crate::lang::Lang::Java {
-        return crate::harness_java::bench(opts.crate_dir, &manifest, opts.min_ms);
+        return crate::harness_java::bench(opts.crate_dir, manifest, opts.min_ms);
     }
     if manifest.language == crate::lang::Lang::Kotlin {
-        return crate::harness_kotlin::bench(opts.crate_dir, &manifest, opts.min_ms);
+        return crate::harness_kotlin::bench(opts.crate_dir, manifest, opts.min_ms);
     }
     let cases = opts.crate_dir.join(CASES);
     if !cases.exists() {
@@ -1650,7 +1738,7 @@ fn time_functions(opts: &BenchOptions) -> Result<Vec<BenchRow>> {
             opts.crate_dir.display()
         );
     }
-    ensure_built(opts.crate_dir, &manifest)?;
+    ensure_built(opts.crate_dir, manifest)?;
     let modules: BTreeMap<String, String> = manifest
         .exports
         .iter()
@@ -1698,7 +1786,7 @@ fn time_functions(opts: &BenchOptions) -> Result<Vec<BenchRow>> {
     let native = opts.crate_dir.join("index.cjs").canonical()?;
     let register = work.canonical()?.join("register.mjs");
     let mut cmd = Command::new("node");
-    crate::enable::original_only(&mut cmd, &manifest);
+    crate::enable::original_only(&mut cmd, manifest);
     cmd.args(strip_types_args())
         .args(transform_flag())
         .arg("--no-warnings")
@@ -1710,8 +1798,8 @@ fn time_functions(opts: &BenchOptions) -> Result<Vec<BenchRow>> {
         .arg(&cases)
         .arg(&out)
         .arg(opts.min_ms.to_string())
-        .env("RUST_ANYTHING_PATHS", alias_env(&manifest))
-        .env("RUST_ANYTHING_WORKSPACE", workspace_env(&manifest));
+        .env("RUST_ANYTHING_PATHS", alias_env(manifest))
+        .env("RUST_ANYTHING_WORKSPACE", workspace_env(manifest));
     if let Some(dir) = opts.resolve_from {
         cmd.env("RUST_ANYTHING_RESOLVE_FROM", dir);
     }
@@ -1737,6 +1825,14 @@ fn ignores_key_order(opts: &DiffOptions) -> bool {
     opts.ignore_key_order || Manifest::load(opts.crate_dir).is_ok_and(|m| m.ignore_key_order)
 }
 
+fn key_order_note_source(opts: &DiffOptions) -> &'static str {
+    if opts.ignore_key_order {
+        "this run's `--ignore-key-order`"
+    } else {
+        "saved by `record --ignore-key-order`"
+    }
+}
+
 /// What a driver compares of a thrown error: `messages` when `record --messages` saved it, else
 /// `classes`.
 pub(crate) fn error_text(crate_dir: &Path) -> &'static str {
@@ -1759,6 +1855,8 @@ pub(crate) fn pass_error_text(cmd: &mut Command, m: &Manifest) {
 
 /// The first mismatches a diff reports.
 const SHOWN_MISMATCHES: usize = 20;
+/// Mismatches `last-diff.json` keeps of each difference group, so a big group is inspectable.
+const EXAMPLES_PER_GROUP: usize = 3;
 
 pub fn diff(opts: &DiffOptions) -> Result<DiffOutcome> {
     let _lock = crate::fuzz::RecordingLock::take_recovered(&std::path::absolute(opts.crate_dir)?)?;
@@ -1826,6 +1924,11 @@ pub fn per_function_counts(crate_dir: &Path, outcome: &DiffOutcome) -> Result<Fu
 /// Runs `diff_full` and computes [`per_function_counts`] from the exact `cases.jsonl` snapshot
 /// that `diff_full` verified, failing if `cases.jsonl` was modified concurrently.
 pub fn diff_full_with_counts(opts: &DiffOptions) -> Result<(DiffOutcome, FunctionCounts)> {
+    if (opts.module.is_some() || !opts.node_args.is_empty())
+        && let Ok(manifest) = Manifest::load(opts.crate_dir)
+    {
+        check_node_flags(opts.module, None, opts.node_args, &manifest)?;
+    }
     let _lock = crate::fuzz::RecordingLock::take_recovered(&std::path::absolute(opts.crate_dir)?)?;
     let cases_path = opts.crate_dir.join(CASES);
     if !cases_path.exists() {
@@ -1884,7 +1987,7 @@ pub fn diff_android(
     jni_libs: Option<&Path>,
 ) -> Result<DiffOutcome> {
     let manifest = Manifest::load(opts.crate_dir)?;
-    check_module(opts.module, &manifest)?;
+    check_node_flags(opts.module, None, opts.node_args, &manifest)?;
     let _lock = crate::fuzz::RecordingLock::take_recovered(&std::path::absolute(opts.crate_dir)?)?;
     let port = crate::state::port_version(opts.crate_dir);
     diff_after(
@@ -1896,7 +1999,6 @@ pub fn diff_android(
 
 fn diff_after(opts: &DiffOptions, exact: DiffOutcome, port: String) -> Result<DiffOutcome> {
     let mut outcome = located(settle(opts, exact)?);
-    outcome.mismatches.truncate(SHOWN_MISMATCHES);
     anyhow::ensure!(
         outcome.total > 0,
         "no recorded cases to compare; run `rust-anything record` first"
@@ -1905,6 +2007,8 @@ fn diff_after(opts: &DiffOptions, exact: DiffOutcome, port: String) -> Result<Di
         outcome.trend = crate::recording::track(opts.crate_dir, outcome.passed, outcome.total);
         keep_last(opts.crate_dir, &mut outcome, port);
     }
+    // After `keep_last`, which picks its examples from all of them.
+    outcome.mismatches.truncate(SHOWN_MISMATCHES);
     Ok(outcome)
 }
 
@@ -1930,7 +2034,15 @@ pub(crate) fn settle(opts: &DiffOptions, exact: DiffOutcome) -> Result<DiffOutco
                 )
             });
         let before = outcome.passed;
-        outcome = crate::tolerance::apply(
+        let apply = if manifest
+            .as_ref()
+            .is_some_and(|m| m.language == crate::lang::Lang::Go)
+        {
+            crate::tolerance::apply_go
+        } else {
+            crate::tolerance::apply
+        };
+        outcome = apply(
             outcome,
             crate::tolerance::check(t)?,
             ignores_key_order(opts) || !preserve_key_order,
@@ -1954,9 +2066,10 @@ pub(crate) fn settle(opts: &DiffOptions, exact: DiffOutcome) -> Result<DiffOutco
         }
     }
     if ignores_key_order(opts) {
-        outcome.notes.push(
-            "object key order is ignored (`--ignore-key-order`, saved by `record`)".to_string(),
-        );
+        outcome.notes.push(format!(
+            "object key order is ignored ({})",
+            key_order_note_source(opts)
+        ));
     }
     if outcome.untyped_errors > 0 {
         outcome.notes.push(format!(
@@ -1972,6 +2085,16 @@ pub(crate) fn settle(opts: &DiffOptions, exact: DiffOutcome) -> Result<DiffOutco
              value was compared, not the arguments after the call or what it printed. Run \
              `rust-anything record` again to compare both",
             outcome.legacy_cases, outcome.total
+        ));
+    }
+    if outcome.empty_writes > 0 {
+        outcome.notes.push(format!(
+            "{} case{} called `sys.stdout.write(\"\")`: a port's `stdout` string holds text, \
+             not the calls that wrote it, so the empty write leaves nothing to compare and the \
+             generated wrapper does not perform it for a caller whose replaced stream would \
+             see the write",
+            outcome.empty_writes,
+            if outcome.empty_writes == 1 { "" } else { "s" }
         ));
     }
     if outcome.not_rerun > 0 {
@@ -2002,8 +2125,13 @@ pub(crate) fn diff_exact_within(
         crate_dir: &crate_dir,
         ..*opts
     };
-    if opts.module.is_some() {
-        check_module(opts.module, &Manifest::load(opts.crate_dir)?)?;
+    if opts.module.is_some() || !opts.node_args.is_empty() {
+        check_node_flags(
+            opts.module,
+            None,
+            opts.node_args,
+            &Manifest::load(opts.crate_dir)?,
+        )?;
     }
     if opts.module.is_none()
         && let Ok(manifest) = Manifest::load(opts.crate_dir)
@@ -2128,7 +2256,7 @@ pub(crate) fn diff_exact_within(
         cmd.env("RUST_ANYTHING_MODE", "new");
     }
     match limit {
-        None => run(&mut cmd, "node")?,
+        None => watched(&mut cmd, &work, &cases)?,
         Some(limit) => {
             let _scratch = scratch_cwd(&mut cmd)?;
             let output = crate::process::output(&mut cmd, limit)?;
@@ -2151,7 +2279,7 @@ pub(crate) fn diff_exact_within(
 /// recording's fingerprint covers these too (TS/JS imports, Python imports, Ruby `require_relative`).
 pub(crate) fn imported_closure(m: &Manifest, files: Vec<PathBuf>) -> Vec<PathBuf> {
     match m.language {
-        crate::lang::Lang::Ts => crate::gate::with_local_imports(&m.root, files),
+        crate::lang::Lang::Ts => crate::gate::with_local_imports(&m.root, &unit_aliases(m), files),
         crate::lang::Lang::Python => python_closure(&m.root, files),
         crate::lang::Lang::Ruby => ruby_closure(&m.root, files),
         _ => files,
@@ -2410,6 +2538,52 @@ pub(crate) fn trap_values(t: &RType) -> Vec<Value> {
         RType::Path => PATHS.iter().map(|p| json!({ "$path": p })).collect(),
         RType::Bool | RType::Unit => Vec::new(),
     }
+}
+
+/// Values above `i64::MAX` for each Swift `UInt` or `UInt64` parameter, one at a time, then in all
+/// of them at once, the other arguments as in `base`: the generator draws only `i64` values.
+pub fn swift_unsigned_traps(
+    params: &[crate::ts::exports::Param],
+    base: &[Value],
+) -> Vec<Vec<Value>> {
+    let wide: Vec<usize> = params
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            *i < base.len()
+                && p.native_type
+                    .as_deref()
+                    .and_then(crate::codegen_swift::unsigned_port_type)
+                    .as_deref()
+                    == Some("u64")
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let values = [
+        1u64 << 63,
+        (1u64 << 63) + 1,
+        12_345_678_901_234_567_890,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let mut out = Vec::new();
+    for &i in &wide {
+        for v in values {
+            let mut args = base.to_vec();
+            args[i] = json!(v);
+            out.push(args);
+        }
+    }
+    if wide.len() > 1 {
+        for v in [u64::MAX, (1u64 << 63) + 1] {
+            let mut args = base.to_vec();
+            for &i in &wide {
+                args[i] = json!(v);
+            }
+            out.push(args);
+        }
+    }
+    out
 }
 
 /// Every trap value in every parameter, one at a time, the other arguments as in `base`.
@@ -2671,6 +2845,7 @@ fn args_for(
     let mut args: Vec<Value> = Vec::new();
     // The arguments before this index belong to parameters a call cannot leave out.
     let mut required = 0;
+    let mut literal = Vec::new();
     for p in params {
         match p.ts_type.as_str() {
             t if t.starts_with("len:") => continue,
@@ -2711,10 +2886,11 @@ fn args_for(
         // Structured parameters: values that fit the TS type, and now and then a value
         // that does not, so error paths get recorded too.
         let structured = |rng: &mut Rng| {
-            if rng.below(100) < 15 {
+            let s = shape::parse(&p.ts_type);
+            if s != Shape::BigInt && !built_in_class(&s, types, 0) && rng.below(100) < 15 {
                 value(&RType::Json, rng)
             } else {
-                shaped(&shape::parse(&p.ts_type), types, rng, 0)
+                shaped(&s, types, rng, 0)
             }
         };
         if p.rest {
@@ -2732,6 +2908,11 @@ fn args_for(
             } else {
                 v
             });
+        } else if let Some(literals) = string_literals(&p.ts_type)
+            && rng.below(100) >= 15
+        {
+            literal.push(args.len());
+            args.push(shaped(&literals, types, rng, 0));
         } else {
             args.push(value(&t, rng));
         }
@@ -2744,7 +2925,7 @@ fn args_for(
     if strings.len() >= 2 && rng.below(10) < 5 {
         let from = strings[rng.below(strings.len())];
         let to = strings[rng.below(strings.len())];
-        if from != to {
+        if from != to && !literal.contains(&to) {
             let source: Vec<char> = args[from].as_str().unwrap_or_default().chars().collect();
             if !source.is_empty() {
                 let start = rng.below(source.len());
@@ -2767,6 +2948,40 @@ fn args_for(
         args.pop();
     }
     args
+}
+
+fn built_in_class(s: &Shape, types: &[LocalType], depth: usize) -> bool {
+    match s {
+        Shape::Date | Shape::Set(_) | Shape::Map(..) => true,
+        Shape::Ref(name, args) => {
+            depth < 6 && built_in_class(&shape::resolve(name, args, types), types, depth + 1)
+        }
+        Shape::Union(items) => {
+            items.iter().any(|i| built_in_class(i, types, depth))
+                && items.iter().all(|i| {
+                    matches!(i, Shape::Null | Shape::Undefined) || built_in_class(i, types, depth)
+                })
+        }
+        _ => false,
+    }
+}
+
+fn string_literals(ts_type: &str) -> Option<Shape> {
+    if !ts_type.contains(['\'', '"']) {
+        return None;
+    }
+    let s = shape::parse(ts_type);
+    let fits = match &s {
+        Shape::LitStr(_) => true,
+        Shape::Union(items) => {
+            items.iter().any(|i| matches!(i, Shape::LitStr(_)))
+                && items
+                    .iter()
+                    .all(|i| matches!(i, Shape::LitStr(_) | Shape::Undefined | Shape::Null))
+        }
+        _ => false,
+    };
+    fits.then_some(s)
 }
 
 /// Class scenarios: construct, then call a random sequence of methods.
@@ -2828,15 +3043,41 @@ const KEYS: &[&str] = &[
     "a", "b", "nav", "home", "title", "2", "10", "ünï", "😀", "a.b",
 ];
 
+const DATES: &[&str] = &[
+    "1970-01-01T00:00:00.000Z",
+    "1969-07-20T20:17:40.000Z",
+    "2024-02-29T12:00:00.000Z",
+    "2021-03-04T05:06:07.089Z",
+    "Invalid",
+];
+
 /// A value that fits a TS shape. Named types resolve against `types`; recursion stops at a depth.
-fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value {
+pub(crate) fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value {
     match s {
         Shape::Str => value(&RType::Str, rng),
         Shape::Num => value(&RType::F64, rng),
+        Shape::BigInt => {
+            let values = [
+                "0",
+                "1",
+                "-1",
+                "9007199254740991",
+                "9007199254740992",
+                "9007199254740993",
+                "-9007199254740993",
+                "18446744073709551615",
+                "18446744073709551616",
+                "18446744073709551617",
+                "-18446744073709551617",
+                "1267650600228229401496703205376",
+            ];
+            json!({ "$bigint": values[rng.below(values.len())] })
+        }
         Shape::Int => value(&RType::Int, rng),
         Shape::Bool => value(&RType::Bool, rng),
         Shape::Bytes => value(&RType::Bytes, rng),
         Shape::Path => value(&RType::Path, rng),
+        Shape::Date => json!({ "$date": DATES[rng.below(DATES.len())] }),
         Shape::Null => Value::Null,
         Shape::Undefined => json!({ "$undefined": true }),
         Shape::LitStr(text) => Value::String(text.clone()),
@@ -2850,6 +3091,27 @@ fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value 
                 .map(|_| shaped(item, types, rng, depth + 1))
                 .collect(),
         ),
+        Shape::Set(item) if depth < 6 => {
+            let mut items = Vec::new();
+            for _ in 0..rng.below(4) {
+                let v = shaped(item, types, rng, depth + 1);
+                if !items.iter().any(|x| same_value_zero(x, &v)) {
+                    items.push(v);
+                }
+            }
+            json!({ "$set": items })
+        }
+        Shape::Map(key, item) if depth < 6 => {
+            let mut entries: Vec<(Value, Value)> = Vec::new();
+            for _ in 0..rng.below(4) {
+                let k = shaped(key, types, rng, depth + 1);
+                let v = shaped(item, types, rng, depth + 1);
+                if !entries.iter().any(|(x, _)| same_value_zero(x, &k)) {
+                    entries.push((k, v));
+                }
+            }
+            json!({ "$map": entries.into_iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>() })
+        }
         Shape::Tuple(items) => Value::Array(
             items
                 .iter()
@@ -2881,6 +3143,11 @@ fn shaped(s: &Shape, types: &[LocalType], rng: &mut Rng, depth: usize) -> Value 
         // Too deep, or empty: a leaf ends the recursion.
         _ => Value::Null,
     }
+}
+
+fn same_value_zero(a: &Value, b: &Value) -> bool {
+    let zero = |v: &Value| *v == json!({ "$num": "-0" }) || v.as_f64() == Some(0.0);
+    a == b || (zero(a) && zero(b))
 }
 
 pub(crate) fn value(t: &RType, rng: &mut Rng) -> Value {
@@ -3483,6 +3750,67 @@ pub(crate) fn scratch_cwd(cmd: &mut Command) -> Result<Option<Scratch>> {
     Ok(Some(Scratch(dir)))
 }
 
+/// The words that tell `diff`'s watchdog stop from a command that ran out of time: the MCP server
+/// reads them (`mcp::FAILURES`), since retrying the same port on the same case loops again.
+pub(crate) const DIFF_STOPPED: &str = "and diff was stopped";
+
+/// What `diff` says when its watchdog stops a port on the case at `index` (from 0).
+pub(crate) fn case_stopped(
+    index: usize,
+    name: &str,
+    shown: &str,
+    timeout: std::time::Duration,
+) -> String {
+    format!(
+        "case {} of {CASES} (`{name}`) was still running after {}s {DIFF_STOPPED}: the port loops \
+         on it, or is far slower on it than the original. The case:\n{shown}\n\
+         Set RUST_ANYTHING_CASE_TIMEOUT (seconds) to allow longer.",
+        index + 1,
+        crate::process::seconds_text(timeout)
+    )
+}
+
+/// Runs the diff driver with a watchdog: a case still running after [`case_timeout`] (a port that
+/// loops on an input, or is far slower on it than the original) stops the run, and the error names
+/// the case instead of leaving `diff` waiting for ever.
+fn watched(cmd: &mut Command, work: &Path, cases: &Path) -> Result<()> {
+    let _scratch = scratch_cwd(cmd)?;
+    let progress = work.join("diff-progress");
+    cmd.env("RUST_ANYTHING_PROGRESS", &progress);
+    let timeout = case_timeout();
+    let output = match crate::process::output_watched(cmd, &progress, timeout)? {
+        crate::process::Watched::Done(output) => output,
+        crate::process::Watched::Stuck(index) => {
+            let text = std::fs::read_to_string(cases).unwrap_or_default();
+            let line = text
+                .lines()
+                .filter(|l| !l.is_empty())
+                .nth(index)
+                .unwrap_or("");
+            let case: Value = serde_json::from_str(line).unwrap_or(Value::Null);
+            let name = case["fn"]
+                .as_str()
+                .or_else(|| case["class"].as_str())
+                .unwrap_or("?");
+            let mut shown: String = line.chars().take(400).collect();
+            if shown.len() < line.len() {
+                shown.push_str(" ...");
+            }
+            bail!(case_stopped(index, name, &shown, timeout));
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: Vec<&str> = stderr.lines().rev().take(25).collect();
+        bail!(
+            "node failed ({}):\n{}",
+            output.status,
+            tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+        );
+    }
+    Ok(())
+}
+
 fn run(cmd: &mut Command, what: &str) -> Result<()> {
     let _scratch = scratch_cwd(cmd)?;
     let output = crate::process::output(cmd, std::time::Duration::MAX)?;
@@ -3659,8 +3987,11 @@ fn workspace_env(manifest: &Manifest) -> String {
     serde_json::to_string(&packages).unwrap_or_else(|_| "{}".into())
 }
 
-/// The tsconfig `paths` of the unit's files, as JSON for the resolve hook: `[[pattern, [absolute targets]]]`.
-fn alias_env(manifest: &Manifest) -> String {
+/// The tsconfig `paths` `record`'s resolve hook applies to every import of the unit, wherever the
+/// importing file is: those of the tsconfig nearest each export's file, the first one's entry
+/// winning for a pattern, as root-relative targets. The import walk (`gate::with_local_imports`)
+/// takes the same set.
+pub(crate) fn unit_aliases(manifest: &Manifest) -> crate::ts::tsconfig::PathAliases {
     let mut entries: Vec<(String, Vec<String>)> = Vec::new();
     let files = manifest
         .exports
@@ -3673,14 +4004,26 @@ fn alias_env(manifest: &Manifest) -> String {
             crate::ts::tsconfig::PathAliases::nearest(&manifest.root, dir).entries
         {
             if entries.iter().all(|(p, _)| *p != pattern) {
-                let absolute = targets
-                    .iter()
-                    .map(|t| manifest.root.join(t).to_string_lossy().into_owned())
-                    .collect();
-                entries.push((pattern, absolute));
+                entries.push((pattern, targets));
             }
         }
     }
+    crate::ts::tsconfig::PathAliases { entries }
+}
+
+/// [`unit_aliases`] as JSON for the resolve hook: `[[pattern, [absolute targets]]]`.
+fn alias_env(manifest: &Manifest) -> String {
+    let entries: Vec<(String, Vec<String>)> = unit_aliases(manifest)
+        .entries
+        .into_iter()
+        .map(|(pattern, targets)| {
+            let absolute = targets
+                .iter()
+                .map(|t| manifest.root.join(t).to_string_lossy().into_owned())
+                .collect();
+            (pattern, absolute)
+        })
+        .collect();
     serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
 }
 
@@ -3710,7 +4053,7 @@ const REGISTER_JS: &str =
 
 /// Node resolve hook: bundler-style relative imports, and npm packages from
 /// `RUST_ANYTHING_RESOLVE_FROM` when the source tree has none installed.
-const RESOLVE_JS: &str = r#"
+pub(crate) const RESOLVE_JS: &str = r#"
 import { existsSync, statSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -3864,8 +4207,16 @@ const errorType = (e) => {
 const BUILT_IN_ERRORS = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError', 'AggregateError']
 // A WebAssembly trap is how a Rust panic reaches JS under wasm32 (panic=abort).
 const isPanic = (e) => e?.code === 'RUST_PANIC' || (typeof WebAssembly !== 'undefined' && e instanceof WebAssembly.RuntimeError) || String(e?.message ?? '').startsWith('Rust panic:')
-const portThrown = (e) => {
+// What a throw says, as a recording can hold it: JSON has no room for a lone surrogate (serde_json
+// refuses one), and a port's message is a Rust String, which has none, so each becomes U+FFFD, as
+// the Java driver's `message` does. A V8 message quotes what it was given (a `RegExp` built from a
+// string split by code units), so an original's message can hold one.
+const thrownMessage = (e) => {
   const message = String(e?.message ?? e)
+  return message.isWellFormed() ? message : message.toWellFormed()
+}
+const portThrown = (e) => {
+  const message = thrownMessage(e)
   return { error: isPanic(e) && !message.startsWith('Rust panic:') ? `Rust panic: ${message}` : message, error_type: e instanceof Error && e.name ? e.name : 'Error' }
 }
 // Whether the port's error class `got` agrees with the recorded `want` (absent in old recordings).
@@ -3887,7 +4238,9 @@ const captureStdout = () => {
     if (typeof done === 'function') done()
     return true
   }
-  return () => { stream.write = original; return text }
+  // Node prints a lone surrogate as U+FFFD, and JSON has no room for one: the text is kept as the
+  // program prints it, as `thrownMessage` keeps a message.
+  return () => { stream.write = original; return text.isWellFormed() ? text : text.toWellFormed() }
 }
 const encodeArgs = (args) => args.map(a => enc(a))
 // The encoded arguments after the call when they are not what they were before it.
@@ -3897,7 +4250,24 @@ const changedArgs = (before, args) => {
 }
 "#;
 
+const SNAPSHOT_JS: &str = r#"
+const withoutAccessors = (v, stack = []) => {
+  if (v === null || typeof v !== 'object') return v
+  if (stack.includes(v)) return { $cycle: true }
+  const next = [...stack, v]
+  if (Array.isArray(v)) return v.map(x => withoutAccessors(x, next))
+  if (v instanceof Map) return new Map([...v].map(([k, x]) => [withoutAccessors(k, next), withoutAccessors(x, next)]))
+  if (v instanceof Set) return new Set([...v].map(x => withoutAccessors(x, next)))
+  if (ArrayBuffer.isView(v) || v instanceof Date || v instanceof RegExp || v instanceof Error) return v
+  return Object.fromEntries(Object.keys(v).map(k => {
+    const d = Object.getOwnPropertyDescriptor(v, k)
+    return [k, d && 'value' in d ? withoutAccessors(d.value, next) : { $accessor: true }]
+  }))
+}
+"#;
+
 const RECORD_JS: &str = r#"
+import { createHash } from 'node:crypto'
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
@@ -3907,27 +4277,58 @@ const modules = new Map()
 const progress = process.env.RUST_ANYTHING_PROGRESS
 writeFileSync(outPath, '')
 const lines = { push: line => appendFileSync(outPath, `${line}\n`) }
+// What one call did, as a recorded step: `{ ok }` or `{ error }`. `undefined` means `enc` could not
+// encode the result: that is a limit of this recorder, not something the original did, so the case
+// is left out and `record` lists it as one it could not record (`NOT_ENCODED`), as the Go, Java,
+// Kotlin, PHP and C# drivers do. Recording the codec's own error would make the port throw where
+// the original returned a value.
+const callRecord = async (call) => {
+  let value
+  try {
+    value = await call()
+  }
+  catch (error) {
+    return { error: thrownMessage(error), error_type: errorType(error) }
+  }
+  try {
+    return { ok: enc(value) }
+  }
+  catch {
+    return undefined
+  }
+}
 // A class scenario: construct, then call each method in turn; every step's result is recorded.
+const fieldsOf = (instance, ignore = []) => {
+  try {
+    const fields = withoutAccessors(instance)
+    if (Object.getPrototypeOf(fields) === Object.prototype) for (const k of ignore) delete fields[k]
+    const text = JSON.stringify(enc(fields))
+    return text.length <= 20000 ? JSON.parse(text) : { $sha256: createHash('sha256').update(text).digest('hex') }
+  }
+  catch {
+    return null
+  }
+}
 const runScenario = async (Class, c) => {
   const results = []
+  let state
   let instance
   try {
     instance = new Class(...c.ctor.map(dec))
     results.push({ ok: true })
   }
   catch (error) {
-    results.push({ error: String(error?.message ?? error), error_type: errorType(error) })
-    return results
+    results.push({ error: thrownMessage(error), error_type: errorType(error) })
+    return { results, state }
   }
-  for (const call of c.calls) {
-    try {
-      results.push({ ok: enc(await instance[call.method](...call.args.map(dec))) })
-    }
-    catch (error) {
-      results.push({ error: String(error?.message ?? error), error_type: errorType(error) })
-    }
+  for (const [i, call] of c.calls.entries()) {
+    if (c.snapshot === i) state = fieldsOf(instance, c.ignore)
+    const step = await callRecord(() => instance[call.method](...call.args.map(dec)))
+    if (step === undefined) return undefined
+    results.push(step)
   }
-  return results
+  if (c.snapshot === c.calls.length) state = fieldsOf(instance, c.ignore)
+  return { results, state }
 }
 for (const [index, c] of inputs.entries()) {
   if (progress) appendFileSync(progress, `${index}\n`)
@@ -3943,7 +4344,9 @@ for (const [index, c] of inputs.entries()) {
       process.exit(2)
     }
     pinCase(index)
-    lines.push(JSON.stringify({ class: c.class, ctor: c.ctor, calls: c.calls, results: await runScenario(Class, c) }))
+    const run = await runScenario(Class, c)
+    if (run === undefined) continue
+    lines.push(JSON.stringify({ class: c.class, ctor: c.ctor, calls: c.calls, results: run.results, ...(run.state !== undefined ? { state: run.state } : {}) }))
     continue
   }
   const fn = mod[c.fn] ?? mod.default?.[c.fn]
@@ -3955,14 +4358,9 @@ for (const [index, c] of inputs.entries()) {
   const args = c.args.map(dec)
   const before = JSON.stringify(encodeArgs(args))
   const stop = captureStdout()
-  let result
-  try {
-    result = { ok: enc(await fn(...args)) }
-  }
-  catch (error) {
-    result = { error: String(error?.message ?? error), error_type: errorType(error) }
-  }
+  const result = await callRecord(() => fn(...args))
   const printed = stop()
+  if (result === undefined) continue
   const after = changedArgs(before, args)
   // `post`: this line holds what the call changed and printed (`args_after` when an argument
   // changed, `stdout` when it printed), so the port is compared on both.
@@ -4054,7 +4452,7 @@ writeFileSync(outPath, JSON.stringify(rows))
 "#;
 
 const DIFF_JS: &str = r#"
-import { readFileSync, writeFileSync } from 'node:fs'
+import { openSync, readFileSync, writeFileSync, writeSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
 const [modulePath, casesPath, outPath, keyOrder, errorText] = process.argv.slice(2)
@@ -4092,7 +4490,10 @@ const errorsAgree = (want, got) => {
 }
 const stepsMatch = (want, got) => want.length === got.length && want.every((w, i) =>
   ('error' in w && 'error' in got[i] && errorsAgree(w, got[i])) || ('ok' in w && 'ok' in got[i] && same(w.ok, got[i].ok, keyOrder === 'sort')))
+// The index of each case as it starts, for the watchdog that stops a port looping on one.
+const progress = process.env.RUST_ANYTHING_PROGRESS ? openSync(process.env.RUST_ANYTHING_PROGRESS, 'a') : null
 for (const [index, c] of cases.entries()) {
+  if (progress !== null) writeSync(progress, `${index}\n`)
   pinCase(index)
   if (c.class) {
     const Class = mod[c.class]
@@ -4157,11 +4558,86 @@ for (const [index, c] of cases.entries()) {
     summary.mismatches.push({ fn: c.fn, args: c.args, expected, actual })
   }
 }
+if (progress !== null) writeSync(progress, 'end\n')
 writeFileSync(outPath, JSON.stringify(summary, null, 2))
 "#;
 
 #[cfg(test)]
 mod tests {
+    /// The watchdog stops timing at the line the driver writes after its last case; a driver that
+    /// wrote another would have its summary timed as part of the last case.
+    #[test]
+    fn the_diff_driver_ends_its_progress_with_the_line_the_watchdog_reads() {
+        let end = format!("writeSync(progress, '{}\\n')", crate::process::PROGRESS_END);
+        assert!(super::DIFF_JS.contains(&end), "{end}");
+    }
+
+    #[test]
+    fn swift_unsigned_parameters_get_values_above_i64_max() {
+        let param = |name: &str, native: &str| crate::ts::exports::Param {
+            name: name.into(),
+            ts_type: "int".into(),
+            native_type: Some(native.into()),
+            ..Default::default()
+        };
+        let params = vec![
+            param("a", "UInt64"),
+            param("b", "Swift.UInt"),
+            param("c", "Int"),
+        ];
+        let base = vec![
+            serde_json::json!(1),
+            serde_json::json!(2),
+            serde_json::json!(3),
+        ];
+        let traps = super::swift_unsigned_traps(&params, &base);
+        for v in [
+            serde_json::json!(9_223_372_036_854_775_808u64),
+            serde_json::json!(u64::MAX),
+        ] {
+            for i in 0..2 {
+                assert!(
+                    traps
+                        .iter()
+                        .any(|t| t[i] == v && t[2] == serde_json::json!(3)),
+                    "{v} in slot {i}: {traps:?}"
+                );
+            }
+            assert!(
+                traps.iter().all(|t| t[2] == serde_json::json!(3)),
+                "{traps:?}"
+            );
+        }
+        assert!(
+            traps
+                .iter()
+                .any(|t| t[0].as_u64() > Some(i64::MAX as u64)
+                    && t[1].as_u64() > Some(i64::MAX as u64)),
+            "{traps:?}"
+        );
+        let signed = vec![param("c", "Int"), param("d", "UInt32")];
+        assert!(
+            super::swift_unsigned_traps(&signed, &[serde_json::json!(1), serde_json::json!(2)])
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_dropped_inputs_message_reads_as_one_sentence() {
+        let dropped = [super::DroppedCase {
+            kind: "exited".into(),
+            function: "half".into(),
+            input: "abc123".into(),
+        }];
+        let text = super::dropped_message(25, &dropped);
+        let first = text.lines().next().unwrap();
+        assert_eq!(
+            first,
+            "1 of 25 generated inputs are not in the recording, so no port is ever checked against them:"
+        );
+        assert!(!first.contains("  "), "{first}");
+    }
+
     #[test]
     fn a_go_fixed_size_array_gets_its_length_and_one_wrong_length_trap() {
         let f = crate::ts::exports::ExportedFn {
@@ -4198,6 +4674,26 @@ mod tests {
         );
         assert!(lengths.iter().all(|&n| n == 4 || n == 5), "{lengths:?}");
         assert!(traps.iter().any(|args| args[0][0] == i64::MAX));
+    }
+
+    #[test]
+    fn the_dropped_refusal_names_the_command_and_whether_a_recording_was_kept() {
+        let dropped = vec![
+            super::dropped_case("exit", &serde_json::json!({"fn": "half", "args": [3]})),
+            super::dropped_case("exit", &serde_json::json!({"fn": "half", "args": [4]})),
+        ];
+        let dir = std::path::Path::new("rust/calc-rs");
+        let command = "`rust-anything record rust/calc-rs --allow-dropped 2`";
+        let kept = super::dropped_refusal(25, &dropped, dir, true);
+        assert!(kept.contains(command), "{kept}");
+        assert!(
+            kept.ends_with("The previous cases.jsonl was kept."),
+            "{kept}"
+        );
+        let first = super::dropped_refusal(25, &dropped, dir, false);
+        assert!(first.contains(command), "{first}");
+        assert!(!first.contains("previous"), "{first}");
+        assert!(first.ends_with("No cases.jsonl was written."), "{first}");
     }
 
     #[test]
@@ -4612,6 +5108,54 @@ name = \"x\"
         assert_eq!(outcome.port.as_deref(), Some(checked.as_str()));
     }
 
+    #[test]
+    fn a_saved_diff_keeps_examples_of_every_difference_group() {
+        let dir = crate::app::temp_dir("diff-examples").unwrap();
+        let case =
+            |f: &str, n: i64| serde_json::json!({"fn": f, "args": [n], "expected": 1, "actual": 2});
+        let mut n = 0;
+        let mut batch = |f: &str, count: usize| -> Vec<serde_json::Value> {
+            (0..count)
+                .map(|_| {
+                    n += 1;
+                    case(f, n)
+                })
+                .collect()
+        };
+        let mut mismatches = batch("big", 5);
+        mismatches.extend(batch("mid", 2));
+        mismatches.extend(batch("big", 13));
+        mismatches.extend(batch("big", 10));
+        mismatches.extend(batch("mid", 6));
+        mismatches.extend(batch("small", 5));
+        let mut outcome = super::DiffOutcome {
+            mismatches,
+            ..Default::default()
+        };
+        crate::mismatch::annotate(&mut outcome);
+        super::keep_last(&dir, &mut outcome, "p".into());
+        let saved: serde_json::Value = crate::state::load(&dir, crate::state::LAST_DIFF).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let kept = |f: &str| {
+            saved["mismatches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["fn"] == f)
+                .count()
+        };
+        assert_eq!(kept("big"), 18, "the first 20 stay, the rest of big goes");
+        assert_eq!(kept("mid"), 3, "the first 20 count toward a group's 3");
+        assert_eq!(kept("small"), 3, "a group past them gets its examples");
+        let order: Vec<i64> = saved["mismatches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["args"][0].as_i64().unwrap())
+            .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_recording_that_cannot_be_removed_is_emptied() {
@@ -4661,6 +5205,10 @@ name = \"x\"
             node_args: &[],
             float_tolerance: None,
         };
+        let assert_notes = |flag: bool, expected: &[&str]| {
+            let outcome = settle(&opts(flag), DiffOutcome::default()).unwrap();
+            assert_eq!(outcome.notes, expected);
+        };
         // No crate at all: the flag alone decides, and nothing panics.
         assert!(!ignores_key_order(&opts(false)));
         assert!(ignores_key_order(&opts(true)));
@@ -4676,10 +5224,23 @@ name = \"x\"
         .unwrap();
         manifest.save(&dir).unwrap();
         assert!(!ignores_key_order(&opts(false)));
+        assert_notes(false, &[]);
+        assert_notes(
+            true,
+            &["object key order is ignored (this run's `--ignore-key-order`)"],
+        );
         let mut saved = Manifest::load(&dir).unwrap();
         saved.ignore_key_order = true;
         saved.save(&dir).unwrap();
         assert!(ignores_key_order(&opts(false)));
+        assert_notes(
+            false,
+            &["object key order is ignored (saved by `record --ignore-key-order`)"],
+        );
+        assert_notes(
+            true,
+            &["object key order is ignored (this run's `--ignore-key-order`)"],
+        );
         saved.ignore_key_order = false;
         saved.save(&dir).unwrap();
         assert!(!ignores_key_order(&opts(false)));
@@ -4748,6 +5309,39 @@ assert(round(new Uint8Array([1])) instanceof Uint8Array, 'bytes stay bytes')
         );
     }
 
+    #[test]
+    fn a_state_snapshot_runs_no_getter() {
+        let script = format!(
+            "{CODEC_JS}\n{SNAPSHOT_JS}\n{}",
+            r#"
+const assert = (ok, what) => { if (!ok) { console.error(what); process.exit(1) } }
+let reads = 0
+const inner = { b: 2 }
+Object.defineProperty(inner, 'c', { enumerable: true, get: () => ++reads })
+const o = { a: 1 }
+Object.defineProperty(o, 'count', { enumerable: true, get: () => ++reads })
+Object.assign(o, { nested: inner, list: [inner], map: new Map([['k', inner]]) })
+const held = { b: 2, c: { $accessor: true } }
+const want = { a: 1, count: { $accessor: true }, nested: held, list: [held], map: { $map: [['k', held]] } }
+const got = JSON.stringify(enc(withoutAccessors(o)))
+assert(got === JSON.stringify(want), got)
+assert(reads === 0, 'a getter ran')
+assert(enc(o).count === 1 && reads === 4, 'answers still read getters')
+"#
+        );
+        let Ok(out) = Command::new("node")
+            .args(["--input-type=module", "-e", &script])
+            .output()
+        else {
+            return;
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
     fn f(params: &[(&str, &str)]) -> ExportedFn {
         ExportedFn {
             name: "f".into(),
@@ -4795,6 +5389,83 @@ assert(round(new Uint8Array([1])) instanceof Uint8Array, 'bytes stay bytes')
     }
 
     #[test]
+    fn generates_string_literals_for_a_literal_union() {
+        let cases = generate(&f(&[("unit", "'kb' | 'mb'")]), 30, &[]);
+        assert!(cases.contains(&json!(["kb"])) && cases.contains(&json!(["mb"])));
+        let params = f(&[("unit", "'kb' | 'mb' | undefined")]).params;
+        let mut rng = Rng::new(7);
+        let hits = (0..100)
+            .filter(|_| {
+                let a = args_for(&params, &[], &mut rng)[0].clone();
+                a == "kb" || a == "mb" || a.get("$undefined").is_some()
+            })
+            .count();
+        assert!((70..100).contains(&hits), "{hits}");
+    }
+
+    #[test]
+    fn generates_sets_and_maps_as_markers() {
+        let cases = generate(
+            &f(&[
+                ("tags", "Set<number>"),
+                ("prices", "ReadonlyMap<string, number>"),
+            ]),
+            60,
+            &[],
+        );
+        let sets: Vec<&Vec<Value>> = cases
+            .iter()
+            .filter_map(|a| a[0]["$set"].as_array())
+            .collect();
+        let maps: Vec<&Vec<Value>> = cases
+            .iter()
+            .filter_map(|a| a[1]["$map"].as_array())
+            .collect();
+        assert!(sets.len() > 40 && maps.len() > 40, "{cases:?}");
+        assert!(sets.iter().any(|s| s.len() > 1));
+        assert!(sets.iter().all(|s| {
+            s.iter()
+                .filter(|x| x.as_f64() == Some(0.0) || **x == json!({ "$num": "-0" }))
+                .count()
+                < 2
+        }));
+        assert!(
+            maps.iter()
+                .flat_map(|m| m.iter())
+                .all(|e| e[0].is_string() && e.as_array().unwrap().len() == 2)
+        );
+    }
+
+    #[test]
+    fn generates_only_dates_sets_and_maps_for_those_parameters() {
+        let types = crate::ts::exports::local_types("m.ts", "type Prices = Map<string, number>;\n");
+        let year = generate(&f(&[("d", "Date")]), 200, &[]);
+        assert_eq!(year.len(), DATES.len(), "{year:?}");
+        assert!(year.iter().all(|a| a[0]["$date"].is_string()), "{year:?}");
+        let maybe = generate(&f(&[("d", "Date | null")]), 200, &[]);
+        assert!(
+            maybe
+                .iter()
+                .all(|a| a[0]["$date"].is_string() || a[0].is_null()),
+            "{maybe:?}"
+        );
+        let cases = generate(
+            &f(&[("tags", "Set<string>"), ("prices", "Prices")]),
+            200,
+            &types,
+        );
+        assert!(cases.len() > 150, "{}", cases.len());
+        assert!(
+            cases
+                .iter()
+                .all(|a| a[0]["$set"].is_array() && a[1]["$map"].is_array()),
+            "{cases:?}"
+        );
+        let shapes = generate(&f(&[("o", "{ a: string }")]), 200, &[]);
+        assert!(shapes.iter().any(|a| !a[0].is_object()), "{shapes:?}");
+    }
+
+    #[test]
     fn generates_values_that_fit_object_types() {
         let types = crate::ts::exports::local_types(
             "m.ts",
@@ -4808,6 +5479,28 @@ assert(round(new Uint8Array([1])) instanceof Uint8Array, 'bytes stay bytes')
             .filter(|e| e["range"]["start"].is_number() || e["range"]["start"].is_object())
             .count();
         assert!(fitting > 20, "{fitting}");
+    }
+
+    #[test]
+    fn generates_bigint_values_without_losing_precision() {
+        let cases = generate(&f(&[("n", "bigint")]), 100, &[]);
+        assert!(!cases.is_empty());
+        let values: Vec<i128> = cases
+            .iter()
+            .map(|args| {
+                args[0]["$bigint"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("not a BigInt argument: {args}"))
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        assert!(values.contains(&0));
+        assert!(values.iter().any(|&n| n < 0));
+        assert!(values.contains(&9_007_199_254_740_993));
+        assert!(values.contains(&18_446_744_073_709_551_617));
+        assert!(values.contains(&-18_446_744_073_709_551_617));
+        assert_eq!(cases, generate(&f(&[("n", "bigint")]), 100, &[]));
     }
 
     #[test]
@@ -4884,6 +5577,58 @@ assert(round(new Uint8Array([1])) instanceof Uint8Array, 'bytes stay bytes')
         );
         assert!(msg.contains("rust-anything doctor"), "{msg}");
         assert!(!msg.contains("os error"), "{msg}");
+    }
+
+    #[test]
+    fn check_node_flags_allows_ts_and_refuses_other_languages() {
+        let manifest = |language: crate::lang::Lang| -> Manifest {
+            let mut m: Manifest = serde_json::from_value(serde_json::json!({
+                "schema": crate::bridge::SCHEMA,
+                "root": ".",
+                "unit": "a.ts",
+                "kind": "napi",
+                "crate_name": "a-rs",
+                "exports": [],
+                "classes": [],
+                "js_only": [],
+            }))
+            .unwrap();
+            m.language = language;
+            m
+        };
+        let node_args = vec!["--import=tsx".to_string()];
+        let ts = manifest(crate::lang::Lang::Ts);
+        check_node_flags(
+            Some(Path::new("built.js")),
+            Some(Path::new(".")),
+            &node_args,
+            &ts,
+        )
+        .unwrap();
+
+        let py = manifest(crate::lang::Lang::Python);
+        check_node_flags(None, None, &[], &py).unwrap();
+        let err = check_node_flags(
+            Some(Path::new("built.js")),
+            Some(Path::new(".")),
+            &node_args,
+            &py,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "--module is for TS/JS crates, and this crate is Python"
+        );
+        let err = check_node_flags(None, Some(Path::new(".")), &node_args, &py).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "--node-arg is for TS/JS crates, and this crate is Python"
+        );
+        let err = check_node_flags(None, Some(Path::new(".")), &[], &py).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "--resolve-from is for TS/JS crates, and this crate is Python"
+        );
     }
 
     fn param(name: &str, ts_type: &str, keyword_only: bool) -> crate::ts::exports::Param {

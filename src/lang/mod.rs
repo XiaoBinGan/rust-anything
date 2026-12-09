@@ -94,7 +94,7 @@ fn ends_with_call(call: &str, name: &str) -> bool {
 
 /// Why a Java or Kotlin export that reads the clock stays in the original.
 pub fn reads_clock(calls: &[String]) -> Option<String> {
-    const CLOCK: [&str; 9] = [
+    const CLOCK: [&str; 15] = [
         "System.currentTimeMillis",
         "System.nanoTime",
         "Instant.now",
@@ -103,7 +103,13 @@ pub fn reads_clock(calls: &[String]) -> Option<String> {
         "LocalDateTime.now",
         "ZonedDateTime.now",
         "OffsetDateTime.now",
+        "OffsetTime.now",
+        "Year.now",
+        "YearMonth.now",
+        "MonthDay.now",
         "Clock.systemUTC",
+        "Clock.systemDefaultZone",
+        "Clock.system",
     ];
     calls
         .iter()
@@ -336,15 +342,6 @@ impl Lang {
     }
 
     /// File extensions of the language's source files.
-    /// Directories this language's own discovery skips: a dependency tree, a virtual environment.
-    /// Counting another language's files without them would promise a language that finds nothing.
-    pub fn skip_dirs(self) -> &'static [&'static str] {
-        match self {
-            Self::Python => crate::lang::python::SKIP_DIRS,
-            _ => &[],
-        }
-    }
-
     pub fn extensions(self) -> &'static [&'static str] {
         match self {
             Self::Ts => &[
@@ -454,6 +451,7 @@ pub fn resolve(
 #[derive(Default)]
 pub struct ResolveCache<'a> {
     python: std::cell::OnceCell<python::PathIndex<'a>>,
+    java: std::cell::OnceCell<java::DirIndex<'a>>,
 }
 
 /// [`resolve`] sharing the tables of `cache` with every other call that uses it. Keep one cache
@@ -483,7 +481,12 @@ pub fn resolve_cached<'a>(
         Lang::C => c::resolve(from, spec, index),
         Lang::Go => go::resolve(spec, index, ws),
         Lang::Ruby => ruby::resolve(from, spec, index, ws),
-        Lang::Java => java::resolve(spec, index, ws),
+        Lang::Java => java::resolve(
+            spec,
+            index,
+            ws,
+            cache.java.get_or_init(|| java::DirIndex::new(index)),
+        ),
         Lang::Kotlin => kotlin::resolve(spec, index, ws),
         Lang::Php => php::resolve(from, spec, index, ws),
         Lang::Csharp => csharp::resolve(spec, index, ws),
@@ -530,6 +533,84 @@ pub fn lookup(lang: Lang, name: &str) -> Option<crate::ts::deps::CrateMatch> {
         Lang::Swift => swift::lookup(name),
         _ => None,
     }
+}
+
+fn strip_digit_underscores(s: &str, is_digit: fn(u8) -> bool) -> Option<String> {
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'_' {
+            let prev = i.checked_sub(1).and_then(|j| bytes.get(j)).copied();
+            let next = bytes.get(i + 1).copied();
+            if !prev.is_some_and(is_digit) || !next.is_some_and(is_digit) {
+                return None;
+            }
+        } else {
+            out.push(b as char);
+        }
+    }
+    Some(out)
+}
+
+fn parse_radix_int(sign: &str, digits: &str, base: u32, is_digit: fn(u8) -> bool) -> Option<i64> {
+    let cleaned = strip_digit_underscores(digits, is_digit)?;
+    i64::from_str_radix(&format!("{sign}{cleaned}"), base).ok()
+}
+
+/// Parses an integer literal written with optional leading `-`/`+`, `_` digit separators, and
+/// `0x`/`0b`/`0o` radix prefixes.
+pub(crate) fn parse_int_literal(value: &str) -> Option<i64> {
+    let v = value.trim();
+    let (sign, rest) = if let Some(rest) = v.strip_prefix('-') {
+        ("-", rest)
+    } else if let Some(rest) = v.strip_prefix('+') {
+        ("", rest)
+    } else {
+        ("", v)
+    };
+    if let Some(d) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        return parse_radix_int(sign, d, 16, |b| b.is_ascii_hexdigit());
+    }
+    if let Some(d) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+        return parse_radix_int(sign, d, 2, |b| matches!(b, b'0' | b'1'));
+    }
+    if let Some(d) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
+        return parse_radix_int(sign, d, 8, |b| matches!(b, b'0'..=b'7'));
+    }
+    let cleaned = strip_digit_underscores(rest, |b| b.is_ascii_digit())?;
+    format!("{sign}{cleaned}").parse::<i64>().ok()
+}
+
+/// The dialect type (`"int"` or `"number"`) of a Ruby or PHP numeric literal default, allowing
+/// `_` digit separators and `0x`/`0b`/`0o` prefixes with an optional leading `-` or `+`.
+pub(crate) fn numeric_literal_type(value: &str) -> Option<&'static str> {
+    if parse_int_literal(value).is_some() {
+        return Some("int");
+    }
+    let v = value.trim();
+    let (sign, rest) = if let Some(rest) = v.strip_prefix('-') {
+        ("-", rest)
+    } else if let Some(rest) = v.strip_prefix('+') {
+        ("", rest)
+    } else {
+        ("", v)
+    };
+    if rest.starts_with("0x")
+        || rest.starts_with("0X")
+        || rest.starts_with("0b")
+        || rest.starts_with("0B")
+        || rest.starts_with("0o")
+        || rest.starts_with("0O")
+    {
+        return None;
+    }
+    let cleaned = strip_digit_underscores(rest, |b| b.is_ascii_digit())?;
+    let signed = format!("{sign}{cleaned}");
+    (cleaned.bytes().any(|b| b.is_ascii_digit()) && signed.parse::<f64>().is_ok())
+        .then_some("number")
 }
 
 #[cfg(test)]

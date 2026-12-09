@@ -1371,6 +1371,34 @@ fn one_off(name: &str, files: &[(&str, &str)]) -> PathBuf {
     repo
 }
 
+#[test]
+fn app_replay_and_drift_on_an_unrecorded_folder_name_it_and_the_command() {
+    let repo = one_off("unrecorded", &[]);
+    let hint = format!(
+        "run `rust-anything app record {} -- <command>` first",
+        app::cli_path(&repo)
+    );
+    let replay = app::replay(&ReplayOptions {
+        repo: &repo,
+        build: None,
+        timeout_secs: None,
+        port: None,
+        case: None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(replay.ends_with(&hint), "{replay}");
+    let drift = drift::drift(&DriftOptions {
+        repo: &repo,
+        build: None,
+        timeout_secs: None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(drift.ends_with(&hint), "{drift}");
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
 /// Plants one difference at a time in a build of a small original and checks that `app replay`
 /// fails on each: the newline and wildcard leniencies, an extra file, and a case edited,
 /// skipped or removed after it was recorded.
@@ -2120,6 +2148,79 @@ fn drift_lists_an_edited_or_removed_recording_apart_from_upstream_changes() {
     assert!(report.contains("## Recording changed"), "{report}");
     assert!(!report.contains("## Changed upstream"), "{report}");
     assert!(!report.contains("original changed"), "{report}");
+}
+
+#[test]
+fn drift_on_server_without_http_dir_names_repo_and_server_record_without_os_error() {
+    let Some(python) = common::python() else {
+        return;
+    };
+    let repo = one_off(
+        "drift-missing-http",
+        &[
+            (
+                "server.py",
+                concat!(
+                    "import json, os\n",
+                    "from http.server import BaseHTTPRequestHandler, HTTPServer\n",
+                    "class H(BaseHTTPRequestHandler):\n",
+                    "    def do_GET(self):\n",
+                    "        body = json.dumps({\"path\": self.path}).encode()\n",
+                    "        self.send_response(200)\n",
+                    "        self.send_header(\"Content-Type\", \"application/json\")\n",
+                    "        self.send_header(\"Content-Length\", str(len(body)))\n",
+                    "        self.end_headers()\n",
+                    "        self.wfile.write(body)\n",
+                    "    def log_message(self, *args):\n",
+                    "        pass\n",
+                    "HTTPServer((\"127.0.0.1\", int(os.environ[\"PORT\"])), H).serve_forever()\n",
+                ),
+            ),
+            (
+                "README.md",
+                "# srv\n\n```sh\ncurl http://localhost:3000/hello\n```\n",
+            ),
+        ],
+    );
+    app::record(&RecordOptions {
+        repo: &repo,
+        run: &[python.to_string(), "server.py".to_string()],
+        inputs: None,
+        normalize: &[],
+        name: None,
+        traps: false,
+        timeout_secs: None,
+        http: Some(true),
+        server_args: None,
+        fresh: None,
+        pace_ms: None,
+        port: None,
+        float_tolerance: None,
+        float_files: &[],
+        effects: None,
+        ready_secs: None,
+        ready_request: None,
+        sandbox: false,
+    })
+    .unwrap();
+    std::fs::remove_dir_all(app::cases_dir(&repo).join("http")).unwrap();
+
+    let out = common::cli()
+        .args(["app", "drift", ".", "--json"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&repo).unwrap();
+
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["error"]["code"], "failed", "{json}");
+    let msg = json["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("run `rust-anything app record . --http` first"),
+        "{msg}"
+    );
+    assert!(!msg.contains("os error"), "{msg}");
 }
 
 #[test]

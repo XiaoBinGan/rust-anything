@@ -28,6 +28,22 @@ pub struct WholeApp {
     pub decisions: Vec<Decision>,
 }
 
+/// The whole-app section of the report when there is no whole app to port, in place of the
+/// empty one. The heading stays, so the report keeps its shape, and one sentence says what is
+/// missing instead of three empty ones: a table with no row, a "Pieces" heading with nothing
+/// under it, and a shape decision whose "entered through {}" slot is empty.
+pub const NOTHING_TO_PORT: &str = "\n## Whole app\n\nNothing to port: the plan found no entry \
+point, no dependency and no unit to order, so there is no whole app to plan yet.\n";
+
+impl WholeApp {
+    /// Nothing to report: no entry point, no dependency and no piece. A package with no main
+    /// and no server still names itself as the library's entry point, so this is the app the
+    /// plan could not read any code of at all.
+    pub fn nothing_to_report(&self) -> bool {
+        self.entry_points.is_empty() && self.dependencies.is_empty() && self.pieces.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct EntryPoint {
     /// `cli`, `server` or `library`.
@@ -358,7 +374,9 @@ pub fn whole_app(root: &Path, report: &Report) -> WholeApp {
     for found in code_entries(root, report) {
         let covered = entry_points.iter().any(|e| {
             e.kind == found.kind
-                && (e.path == found.path || found.path.starts_with(&format!("{}/", e.path)))
+                && (e.path == found.path
+                    || e.path == "."
+                    || found.path.starts_with(&format!("{}/", e.path)))
         });
         if !covered {
             entry_points.push(found);
@@ -827,6 +845,31 @@ mod tests {
     }
 
     #[test]
+    fn an_app_with_no_code_has_nothing_to_report() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/python-reqs");
+        let report = crate::analyze::analyze(&root).unwrap();
+        let plan = whole_app(&root, &report);
+        assert!(plan.nothing_to_report(), "{plan:?}");
+        // One sentence stands in for the whole section: no table header, no heading with
+        // nothing under it.
+        assert!(
+            NOTHING_TO_PORT.contains("## Whole app"),
+            "{NOTHING_TO_PORT}"
+        );
+        assert!(!NOTHING_TO_PORT.contains("| ---"), "{NOTHING_TO_PORT}");
+
+        // Any part with something in it keeps the section: `ruby-gems` declares a dependency
+        // and no entry point, and `python` has all three.
+        for dir in ["ruby-gems", "python"] {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(dir);
+            let report = crate::analyze::analyze(&root).unwrap();
+            assert!(!whole_app(&root, &report).nothing_to_report(), "{dir}");
+        }
+    }
+
+    #[test]
     fn a_glob_in_a_gradle_string_does_not_open_a_comment() {
         let dir = repo(&[(
             "build.gradle.kts",
@@ -837,5 +880,40 @@ mod tests {
         let found: Vec<String> = declared(&dir, Lang::Kotlin).into_iter().collect();
         assert_eq!(found, ["com.google.code.gson:gson"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_root_csproj_covers_root_csharp_entry_point() {
+        let exe_dir = repo(&[
+            (
+                "App.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>\n",
+            ),
+            (
+                "Program.cs",
+                "public class Program { public static void Main(string[] args) {} }\n",
+            ),
+        ]);
+        let report = crate::analyze::analyze(&exe_dir).unwrap();
+        let plan = whole_app(&exe_dir, &report);
+        let paths: Vec<&str> = plan.entry_points.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["."], "unexpected duplicate entry points: {paths:?}");
+        std::fs::remove_dir_all(&exe_dir).unwrap();
+
+        let web_dir = repo(&[
+            (
+                "WebApp.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk.Web\"></Project>\n",
+            ),
+            (
+                "Program.cs",
+                "var app = app.MapGet(\"/\", () => \"ok\");\napp.Run();\n",
+            ),
+        ]);
+        let report = crate::analyze::analyze(&web_dir).unwrap();
+        let plan = whole_app(&web_dir, &report);
+        let paths: Vec<&str> = plan.entry_points.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["."], "unexpected duplicate entry points: {paths:?}");
+        std::fs::remove_dir_all(&web_dir).unwrap();
     }
 }

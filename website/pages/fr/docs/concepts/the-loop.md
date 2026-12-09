@@ -149,7 +149,7 @@ se trouve en général hors de l'enregistrement, alors sachez où sont les limit
   (`record --from-tests`) et vos propres `--inputs` sont le plafond. Ajoutez de vraies entrées (échantillons
   de production, rapports de bugs) ; l'entrée utilisateur qui casse la prod est rarement celle à laquelle un générateur pense.
 - **Un original qui a évolué.** `record` sauvegarde une empreinte des fichiers de l'unité
-  (`recorded-from.json`) ; quand l'original change par la suite, `diff` avertit et `gate` échoue tant que vous
+  (`recorded-from.json`) ; quand l'original change par la suite, `diff` signale l'enregistrement périmé et se termine avec le code 1 (même quand tous les cas correspondent), et `gate` échoue tant que vous
   n'avez pas réenregistré, au lieu de passer face à ce que faisait l'original auparavant.
 - **Les regex.** La crate `regex` n'a ni lookaround ni références arrière, et même un motif qui
   compile peut traiter `\w`, `\b`, `\d` et la correspondance insensible à la casse sur du texte non ASCII autrement
@@ -157,10 +157,10 @@ se trouve en général hors de l'enregistrement, alors sachez où sont les limit
   cas enregistré et pourtant différer sur un `ı` turc sans point ou un zero-width joiner. `record` ajoute
   des pièges regex (ceux-là, le signe Kelvin, le s long, les chiffres arabes-indiens, les séparateurs de ligne, le sigma final)
   à chaque fonction d'un fichier qui utilise des regex, mais testez aussi vos vrais motifs par fuzzing sur du texte réel.
-- **Ce qui change d'une exécution à l'autre.** `record` exécute l'original deux fois et trie ce qui a différé :
+- **Ce qui change d'une exécution à l'autre.** `app record` exécute l'original deux fois et trie ce qui a différé :
   les valeurs changeantes (heures, identifiants) deviennent des jokers ; les mêmes lignes dans un autre ordre (tables de hachage,
   concurrence) sont comparées dans n'importe quel ordre, donc un portage doit quand même produire exactement ces lignes ; un
-  nombre de lignes différent devient `...`, qui correspond à tout. `record` liste chaque type :
+  nombre de lignes différent devient `...`, qui correspond à tout. `app record` liste chaque type :
   examinez-les tous, car une différence d'ordre de hachage ou de concurrence est justement ce qui peut changer
   pour de vrai dans un portage.
 - **Les flottants.** La conversion de nombre en texte diffère selon les langages (`1e21`, `-0`, nombre de chiffres).

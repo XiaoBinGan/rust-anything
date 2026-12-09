@@ -60,6 +60,18 @@ fn crate_name(name: &str, from_flag: bool) -> Result<String> {
     Ok(name.to_string())
 }
 
+/// The crate name a folder gives by default: its own name, read from the absolute path as the
+/// CLI reads it, so `.` and `./` name the folder they stand for.
+fn folder_name(dir: &Path) -> Result<String> {
+    let dir = std::path::absolute(dir).with_context(|| format!("resolving {}", dir.display()))?;
+    crate_name(
+        &dir.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        false,
+    )
+}
+
 pub fn new_app(dir: &Path, name: Option<&str>) -> Result<NewOutcome> {
     if dir.exists() {
         ensure!(dir.is_dir(), "{} is a file", dir.display());
@@ -75,12 +87,7 @@ pub fn new_app(dir: &Path, name: Option<&str>) -> Result<NewOutcome> {
     }
     let name = match name {
         Some(n) => crate_name(n, true)?,
-        None => crate_name(
-            &dir.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            false,
-        )?,
+        None => folder_name(dir)?,
     };
     let config = serde_json::to_string_pretty(&app::Config::new(&name))? + "\n";
     let files: Vec<(String, String)> = vec![
@@ -231,6 +238,7 @@ pub struct Shown {
 
 #[derive(Debug, Serialize)]
 pub struct ApproveOutcome {
+    pub schema: String,
     pub file: PathBuf,
     pub approved: Vec<Shown>,
     pub unchanged: Vec<String>,
@@ -305,6 +313,7 @@ pub fn approve(dir: &Path, cases: &[String]) -> Result<ApproveOutcome> {
     std::fs::write(&file, serde_json::to_string_pretty(&approvals)? + "\n")
         .with_context(|| format!("writing {}", file.display()))?;
     Ok(ApproveOutcome {
+        schema: crate::state::schema("spec-approve"),
         file,
         approved,
         unchanged,
@@ -353,8 +362,34 @@ pub struct CheckOutcome {
 
 pub fn open_questions(dir: &Path) -> Vec<String> {
     let text = std::fs::read_to_string(dir.join(SPEC)).unwrap_or_default();
+    questions_in(&text)
+}
+
+/// The open questions `spec check` counts: none when `SPEC.md` is missing, and an error naming it
+/// when it cannot be read, as `known-diffs.jsonl` is read.
+fn read_open_questions(dir: &Path) -> Result<Vec<String>> {
+    let path = dir.join(SPEC);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => bail!(
+            "{} is not UTF-8 (UTF-16 from PowerShell?): save it as UTF-8",
+            path.display()
+        ),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    Ok(questions_in(&text))
+}
+
+fn questions_in(text: &str) -> Vec<String> {
     text.lines()
-        .filter_map(|l| l.trim_start().strip_prefix("- [ ]"))
+        .filter_map(|l| {
+            // Markdown writes an unchecked task item with `-`, `*` or `+` (#1764).
+            let l = l.trim_start();
+            ["- [ ]", "* [ ]", "+ [ ]"]
+                .iter()
+                .find_map(|marker| l.strip_prefix(marker))
+        })
         .map(|q| q.trim().to_string())
         .filter(|q| !q.is_empty())
         .collect()
@@ -380,6 +415,153 @@ fn source_version(dir: &Path) -> String {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+enum RustLiteral {
+    Normal,
+    Raw(usize),
+}
+
+#[derive(Default)]
+struct RustScanner {
+    block_comment_depth: usize,
+    in_string: Option<RustLiteral>,
+}
+
+fn is_rust_ident_continue(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
+}
+
+fn raw_string_start(chars: &[char], k: usize) -> Option<(usize, usize)> {
+    if k > 0 && is_rust_ident_continue(chars[k - 1]) {
+        return None;
+    }
+    let after = if chars[k] == 'r' {
+        k + 1
+    } else if matches!(chars[k], 'b' | 'c') && chars.get(k + 1) == Some(&'r') {
+        k + 2
+    } else {
+        return None;
+    };
+    let mut hashes = 0;
+    while chars.get(after + hashes) == Some(&'#') {
+        hashes += 1;
+    }
+    (chars.get(after + hashes) == Some(&'"')).then_some((after + hashes, hashes))
+}
+
+fn char_literal_end(chars: &[char], k: usize) -> Option<usize> {
+    let tick = if chars[k] == '\'' {
+        k
+    } else if chars[k] == 'b'
+        && chars.get(k + 1) == Some(&'\'')
+        && (k == 0 || !is_rust_ident_continue(chars[k - 1]))
+    {
+        k + 1
+    } else {
+        return None;
+    };
+    if chars.get(tick + 1) == Some(&'\\') {
+        let mut q = tick + 3;
+        let limit = chars.len().min(tick + 13);
+        while q < limit {
+            if chars[q] == '\'' {
+                return Some(q);
+            }
+            q += 1;
+        }
+        None
+    } else if chars.get(tick + 1).is_some_and(|&c| c != '\\' && c != '\'')
+        && chars.get(tick + 2) == Some(&'\'')
+    {
+        Some(tick + 2)
+    } else {
+        None
+    }
+}
+
+impl RustScanner {
+    fn line(&mut self, line: &str) -> String {
+        let chars: Vec<char> = line.chars().collect();
+        let mut out = String::with_capacity(line.len());
+        let mut k = 0;
+        while k < chars.len() {
+            if self.block_comment_depth > 0 {
+                if chars[k] == '/' && chars.get(k + 1) == Some(&'*') {
+                    self.block_comment_depth += 1;
+                    k += 2;
+                } else if chars[k] == '*' && chars.get(k + 1) == Some(&'/') {
+                    self.block_comment_depth -= 1;
+                    k += 2;
+                    if self.block_comment_depth == 0 {
+                        out.push(' ');
+                    }
+                } else {
+                    k += 1;
+                }
+                continue;
+            }
+            if let Some(lit) = self.in_string {
+                match lit {
+                    RustLiteral::Normal => {
+                        if chars[k] == '\\' {
+                            k += 2.min(chars.len() - k);
+                        } else if chars[k] == '"' {
+                            self.in_string = None;
+                            out.push('"');
+                            k += 1;
+                        } else {
+                            out.push(' ');
+                            k += 1;
+                        }
+                    }
+                    RustLiteral::Raw(hashes) => {
+                        if chars[k] == '"'
+                            && k + 1 + hashes <= chars.len()
+                            && chars[k + 1..k + 1 + hashes].iter().all(|&c| c == '#')
+                        {
+                            self.in_string = None;
+                            out.push('"');
+                            k += 1 + hashes;
+                        } else {
+                            out.push(' ');
+                            k += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            if chars[k] == '/' && chars.get(k + 1) == Some(&'/') {
+                break;
+            }
+            if chars[k] == '/' && chars.get(k + 1) == Some(&'*') {
+                self.block_comment_depth = 1;
+                k += 2;
+                continue;
+            }
+            if let Some((quote_idx, hashes)) = raw_string_start(&chars, k) {
+                self.in_string = Some(RustLiteral::Raw(hashes));
+                out.push('"');
+                k = quote_idx + 1;
+                continue;
+            }
+            if chars[k] == '"' {
+                self.in_string = Some(RustLiteral::Normal);
+                out.push('"');
+                k += 1;
+                continue;
+            }
+            if let Some(end) = char_literal_end(&chars, k) {
+                out.push(' ');
+                k = end + 1;
+                continue;
+            }
+            out.push(chars[k]);
+            k += 1;
+        }
+        out
+    }
+}
+
 fn placeholders_check(dir: &Path) -> Check {
     let mut files = Vec::new();
     files_in(&dir.join("src"), &mut files);
@@ -390,8 +572,9 @@ fn placeholders_check(dir: &Path) -> Check {
     {
         let text = std::fs::read_to_string(file).unwrap_or_default();
         let rel = file.strip_prefix(dir).unwrap_or(file).to_string_lossy();
+        let mut scanner = RustScanner::default();
         for (i, line) in text.lines().enumerate() {
-            let code = line.split("//").next().unwrap_or("");
+            let code = scanner.line(line);
             if code.contains("todo!(") || code.contains("unimplemented!(") {
                 found.push(format!("{}:{}", rel.replace('\\', "/"), i + 1));
             }
@@ -434,6 +617,16 @@ fn first_line(text: &str) -> &str {
     text.lines().find(|l| !l.trim().is_empty()).unwrap_or("")
 }
 
+/// Why a problem fails: where the output first differs when it says, else the first line of the
+/// detail (a line diff starts with whatever comes first, which can be a line that matches). An
+/// `at` that names only a kind, such as a skipped case, says less than its detail.
+fn reason(p: &crate::app::Problem) -> String {
+    match &p.at {
+        Some(at) if at.line.is_some() || at.path.is_some() || at.context.is_some() => at.describe(),
+        _ => first_line(&p.detail).to_string(),
+    }
+}
+
 fn tail(text: &str, n: usize) -> String {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
@@ -454,6 +647,8 @@ pub fn check(dir: &Path, case: Option<&str>) -> Result<CheckOutcome> {
     let target = dir.join("target");
     let mut checks = Vec::new();
     let mut failures = Vec::new();
+    // Set when cargo itself could not start (not on PATH): the build line and `next` say so.
+    let mut build_fix = None;
     let built = match crate::front_door::cargo_build(&dir, Some(&target)) {
         Ok(_) if names.is_empty() => true,
         Ok(exe) => {
@@ -468,11 +663,12 @@ pub fn check(dir: &Path, case: Option<&str>) -> Result<CheckOutcome> {
             true
         }
         Err(e) => {
+            build_fix = crate::gate::spawn_fix(&e);
             checks.push(Check {
                 name: "build",
                 passed: false,
                 detail: tail(&format!("{e:#}"), 15),
-                fix: None,
+                fix: build_fix.clone(),
             });
             false
         }
@@ -512,7 +708,7 @@ pub fn check(dir: &Path, case: Option<&str>) -> Result<CheckOutcome> {
             approved.total,
         )
     });
-    let open = open_questions(&dir);
+    let open = read_open_questions(&dir)?;
     let names_of = |standing: Standing| -> Vec<&str> {
         cases
             .iter()
@@ -532,19 +728,34 @@ pub fn check(dir: &Path, case: Option<&str>) -> Result<CheckOutcome> {
         .collect();
     let approve_cmd = format!("rust-anything spec approve {}", app::shell_quote(&shown));
     let next = if !built {
-        Some("fix the build (see `build`)".to_string())
+        Some(build_fix.unwrap_or_else(|| "fix the build (see `build`)".to_string()))
     } else if !removed.is_empty() && names.is_empty() {
         // `spec approve` refuses a folder with no cases, so it is not advice here (issue #1490).
-        Some(format!(
-            "approved cases were removed: {}. Put them back, or write new cases in {CASES}, then ask \
-             the user to approve them",
-            removed.join(", ")
-        ))
+        Some(if removed.len() == 1 {
+            format!(
+                "the approved case `{}` was removed. Put it back, or write new cases in {CASES}, then ask \
+                 the user to approve them",
+                removed[0]
+            )
+        } else {
+            format!(
+                "approved cases were removed: {}. Put them back, or write new cases in {CASES}, then ask \
+                 the user to approve them",
+                removed.join(", ")
+            )
+        })
     } else if !removed.is_empty() {
-        Some(format!(
-            "approved cases were removed: {}. Put them back, or ask the user to approve the spec without them (`{approve_cmd}`)",
-            removed.join(", ")
-        ))
+        Some(if removed.len() == 1 {
+            format!(
+                "the approved case `{}` was removed. Put it back, or ask the user to approve the spec without it (`{approve_cmd}`)",
+                removed[0]
+            )
+        } else {
+            format!(
+                "approved cases were removed: {}. Put them back, or ask the user to approve the spec without them (`{approve_cmd}`)",
+                removed.join(", ")
+            )
+        })
     } else if !changed.is_empty() {
         Some(if changed.len() == 1 {
             format!(
@@ -576,7 +787,7 @@ pub fn check(dir: &Path, case: Option<&str>) -> Result<CheckOutcome> {
             let why = f
                 .problems
                 .first()
-                .map(|p| format!(" ({}: {})", p.field, first_line(&p.detail)))
+                .map(|p| format!(" ({}: {})", p.field, reason(p)))
                 .unwrap_or_default();
             Some(format!(
                 "make `{}` pass{why}; {}",
@@ -595,10 +806,17 @@ pub fn check(dir: &Path, case: Option<&str>) -> Result<CheckOutcome> {
                 .unwrap_or_else(|| format!("{}: {}", c.name, first_line(&c.detail))),
         )
     } else if !drafts.is_empty() {
-        Some(format!(
-            "{} not approved: show the user and ask them to run `{approve_cmd}`, or delete the ones they reject",
-            drafts.join(", ")
-        ))
+        Some(if drafts.len() == 1 {
+            format!(
+                "`{}` is not approved: show the user and ask them to run `{approve_cmd}`, or delete it if they reject it",
+                drafts[0]
+            )
+        } else {
+            format!(
+                "{} not approved: show the user and ask them to run `{approve_cmd}`, or delete the ones they reject",
+                drafts.join(", ")
+            )
+        })
     } else if case.is_some() {
         Some(format!(
             "run `rust-anything spec check {}` without --case for the verdict",
@@ -663,7 +881,7 @@ pub fn text(outcome: &CheckOutcome) -> String {
         let why: Vec<String> = f
             .problems
             .iter()
-            .map(|p| format!("{}: {}", p.field, first_line(&p.detail)))
+            .map(|p| format!("{}: {}", p.field, reason(p)))
             .collect();
         out.push_str(&format!("  failing {}: {}\n", f.case, why.join("; ")));
     }
@@ -694,7 +912,16 @@ pub fn text(outcome: &CheckOutcome) -> String {
 pub fn approve_text(outcome: &ApproveOutcome) -> String {
     let mut out = String::new();
     for s in &outcome.approved {
-        out.push_str(&format!("Approved {}: {}\n", s.name, s.args.join(" ")));
+        let args = if s.args.is_empty() {
+            "(no arguments)".to_string()
+        } else {
+            s.args
+                .iter()
+                .map(|a| app::shell_quote(a))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        out.push_str(&format!("Approved {}: {args}\n", s.name));
         if let Some(stdout) = &s.stdout {
             for line in stdout.lines().take(3) {
                 out.push_str(&format!("    {line}\n"));
@@ -720,6 +947,31 @@ pub fn approve_text(outcome: &ApproveOutcome) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_problem_is_named_by_its_location_only_when_it_has_one() {
+        let skipped = crate::app::Problem::new(
+            "recording",
+            "the case says `status = \"skipped\"`, so it was not run: remove the case or its `skipped` status
+",
+        )
+        .at(crate::mismatch::At::new("skipped"));
+        assert_eq!(
+            reason(&skipped),
+            "the case says `status = \"skipped\"`, so it was not run: remove the case or its `skipped` status"
+        );
+        let missing = crate::app::Problem::new(
+            "stdout",
+            "  Hello, world!
+- Bye
+",
+        )
+        .at(crate::mismatch::At {
+            line: Some(2),
+            ..crate::mismatch::At::new("lines missing")
+        });
+        assert_eq!(reason(&missing), "at stdout (lines missing), line 2");
+    }
 
     #[test]
     fn a_changed_case_that_passes_counts_as_passing() {
@@ -774,5 +1026,67 @@ mod tests {
             "the input changed, so the approval is new: {:?}",
             again.unchanged
         );
+    }
+
+    fn approve_line(args: &[&str]) -> String {
+        approve_text(&ApproveOutcome {
+            schema: crate::state::schema("spec-approve"),
+            file: PathBuf::from("spec.json"),
+            approved: vec![Shown {
+                name: "case".into(),
+                args: args.iter().map(|a| a.to_string()).collect(),
+                stdout: None,
+            }],
+            unchanged: vec![],
+            forgotten: vec![],
+        })
+        .lines()
+        .next()
+        .unwrap()
+        .to_string()
+    }
+
+    #[test]
+    fn approve_text_tells_one_argument_with_a_space_from_two() {
+        assert_eq!(approve_line(&["a b"]), "Approved case: 'a b'");
+        assert_eq!(approve_line(&["a", "b"]), "Approved case: a b");
+    }
+
+    #[test]
+    fn approve_text_shows_an_empty_argument() {
+        assert_eq!(approve_line(&[""]), "Approved case: ''");
+        assert_eq!(approve_line(&["a", "", "b"]), "Approved case: a '' b");
+    }
+
+    #[test]
+    fn approve_text_says_when_there_are_no_arguments() {
+        assert_eq!(approve_line(&[]), "Approved case: (no arguments)");
+    }
+
+    #[test]
+    fn placeholders_check_handles_urls_strings_raw_strings_and_block_comments() {
+        let root = crate::app::temp_dir("spec-placeholders").unwrap();
+        let app = root.join("demo");
+        new_app(&app, Some("demo")).unwrap();
+        std::fs::write(
+            app.join("src/main.rs"),
+            r##"fn helper<'a>(_s: &'a str) {}
+fn decoy() {
+    let _msg = "avoid todo!() and unimplemented!()";
+    let _raw = r#"todo!("raw")"#;
+    let _q = '"';
+    /* nested /* unimplemented!() */ todo!() */
+    helper("ok");
+}
+fn real() {
+    let _url = "https://example.com"; todo!()
+}
+"##,
+        )
+        .unwrap();
+        let check = placeholders_check(&app);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!check.passed, "{check:?}");
+        assert_eq!(check.detail, "todo! or unimplemented! at src/main.rs:10");
     }
 }

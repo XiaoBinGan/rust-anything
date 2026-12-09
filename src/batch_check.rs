@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::bridge::{Manifest, snake_case};
 use crate::codegen::{PortApi, PortFn, Wire, wire};
-use crate::codegen_batch::{Batch, Spec, fixed, rank_body, spec_with};
+use crate::codegen_batch::{Batch, Spec, fixed, ranked, spec_with};
 use crate::harness::{CASES, WORK_DIR};
 use crate::lang::Lang;
 use crate::ts::exports::ExportedFn;
@@ -46,6 +46,9 @@ pub struct BatchDiff {
     pub rank_passed: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rank_failed: usize,
+    /// Recorded cases of the function whose values cannot be written as the batch's Rust types.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub left_out: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mismatches: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -212,14 +215,20 @@ fn unwrap_object_markers(value: Value) -> Value {
 fn decode_string(v: &Value) -> Option<String> {
     match v {
         Value::String(s) => Some(s.clone()),
-        Value::Object(o) if o.len() == 1 => {
-            let arr = o.get("$utf16")?.as_array()?;
-            let units: Option<Vec<u16>> = arr
-                .iter()
-                .map(|u| u.as_u64().and_then(|n| u16::try_from(n).ok()))
-                .collect();
-            Some(String::from_utf16_lossy(&units?))
-        }
+        _ => Some(String::from_utf16_lossy(&decode_units(v)?)),
+    }
+}
+
+/// A recorded JS string as its UTF-16 code units: a JSON string, or `{"$utf16": [...]}`.
+fn decode_units(v: &Value) -> Option<Vec<u16>> {
+    match v {
+        Value::String(s) => Some(s.encode_utf16().collect()),
+        Value::Object(o) if o.len() == 1 => o
+            .get("$utf16")?
+            .as_array()?
+            .iter()
+            .map(|u| u.as_u64().and_then(|n| u16::try_from(n).ok()))
+            .collect(),
         _ => None,
     }
 }
@@ -260,9 +269,90 @@ fn f64_literal(f: f64) -> String {
     }
 }
 
+/// Which `$object` escapes a typed parameter's recorded value loses before `from_json`: the bridge
+/// of each language hands a type of the port's own the value without them.
+#[derive(Clone, Copy)]
+enum Escapes {
+    Keep,
+    /// The TS codec's: an `$object` around an object shaped like a TS marker.
+    Ts,
+    /// The Python codec's: every one-key `$object` around an object, as `pyconv::arg` reads it.
+    Python,
+    /// The Python codec's, for a type `pyconv` converts directly: a `HashMap` reads the dict's
+    /// entries one by one, so only the escape around a map goes, and a `Value` keeps its own.
+    PythonDirect,
+}
+
+/// `T` of a `HashMap<String, T>`, the map `pyconv` converts directly.
+fn hashmap_value(ty: &str) -> Option<&str> {
+    let ty = ty.trim();
+    let ty = ty.strip_prefix("std::").unwrap_or(ty);
+    let ty = ty.strip_prefix("collections::").unwrap_or(ty);
+    let rest = ty.strip_prefix("HashMap")?.trim_start();
+    let args = rest.strip_prefix('<')?.strip_suffix('>')?.trim();
+    args.strip_prefix("String")?
+        .trim_start()
+        .strip_prefix(',')
+        .map(str::trim)
+}
+
+/// `value` as `FromPy` for `ty` reads it: each `HashMap` level drops the escape around its dict.
+fn unwrap_python_direct(value: Value, ty: &str) -> Value {
+    if let Some(inner) = option_inner(ty) {
+        return if value.is_null() {
+            value
+        } else {
+            unwrap_python_direct(value, inner)
+        };
+    }
+    match (vec_inner(ty), hashmap_value(ty), value) {
+        (Some(inner), _, Value::Array(items)) => Value::Array(
+            items
+                .into_iter()
+                .map(|x| unwrap_python_direct(x, inner))
+                .collect(),
+        ),
+        (_, Some(inner), Value::Object(mut o)) => {
+            if o.len() == 1
+                && matches!(o.get("$object"), Some(Value::Object(_)))
+                && let Some(Value::Object(escaped)) = o.remove("$object")
+            {
+                o = escaped;
+            }
+            Value::Object(
+                o.into_iter()
+                    .map(|(k, v)| (k, unwrap_python_direct(v, inner)))
+                    .collect(),
+            )
+        }
+        (_, _, value) => value,
+    }
+}
+
+/// `value` without the Python codec's `$object` escapes, one level each, as `pyconv` reads it.
+fn unwrap_python_escapes(value: Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.into_iter().map(unwrap_python_escapes).collect()),
+        Value::Object(mut o) => {
+            if o.len() == 1
+                && matches!(o.get("$object"), Some(Value::Object(_)))
+                && let Some(Value::Object(inner)) = o.remove("$object")
+            {
+                o = inner;
+            }
+            Value::Object(
+                o.into_iter()
+                    .map(|(k, v)| (k, unwrap_python_escapes(v)))
+                    .collect(),
+            )
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 fn rust_expr(v: &Value, ty: &str, uses_serde: &mut bool) -> Option<(String, String)> {
-    rust_expr_with(v, ty, false, uses_serde)
+    rust_expr_with(v, ty, Escapes::Keep, uses_serde)
 }
 
 fn rust_expr_for(
@@ -272,15 +362,22 @@ fn rust_expr_for(
     ty: &str,
     uses_serde: &mut bool,
 ) -> Option<(String, String)> {
-    let unwrap_markers =
-        ctx.lang == Lang::Ts && !cb.api_uses_json_value && !crate::codegen::mentions_json_value(ty);
-    rust_expr_with(v, ty, unwrap_markers, uses_serde)
+    let escapes = match ctx.lang {
+        Lang::Ts if !cb.api_uses_json_value && !crate::codegen::mentions_json_value(ty) => {
+            Escapes::Ts
+        }
+        // What `pyconv::arg` reads: a type `pyconv` does not convert directly.
+        Lang::Python if !crate::codegen_py::direct(ty) => Escapes::Python,
+        Lang::Python => Escapes::PythonDirect,
+        _ => Escapes::Keep,
+    };
+    rust_expr_with(v, ty, escapes, uses_serde)
 }
 
 fn rust_expr_with(
     v: &Value,
     ty: &str,
-    unwrap_markers: bool,
+    escapes: Escapes,
     uses_serde: &mut bool,
 ) -> Option<(String, String)> {
     let ty = ty.trim();
@@ -320,9 +417,19 @@ fn rust_expr_with(
             if v.is_null() || is_undefined(v) {
                 Some(("None".into(), "O:None".into()))
             } else {
-                let (expr, key) = rust_expr_with(v, inner, unwrap_markers, uses_serde)?;
+                let (expr, key) = rust_expr_with(v, inner, escapes, uses_serde)?;
                 Some((format!("Some({expr})"), format!("O:Some({key})")))
             }
+        }
+        // A JS string as its UTF-16 code units: recorded as a string, or as `$utf16` when it
+        // holds a lone surrogate.
+        "Vec<u16>" if !v.is_array() => {
+            let units = decode_units(v)?;
+            let list: Vec<String> = units.iter().map(|u| format!("{u}_u16")).collect();
+            Some((
+                format!("Vec::<u16>::from([{}])", list.join(", ")),
+                format!("W:{units:?}"),
+            ))
         }
         _ if vec_inner(ty).is_some() => {
             let inner = vec_inner(ty)?;
@@ -330,7 +437,7 @@ fn rust_expr_with(
             let mut exprs = Vec::with_capacity(arr.len());
             let mut keys = Vec::with_capacity(arr.len());
             for item in arr {
-                let (e, k) = rust_expr_with(item, inner, unwrap_markers, uses_serde)?;
+                let (e, k) = rust_expr_with(item, inner, escapes, uses_serde)?;
                 exprs.push(e);
                 keys.push(k);
             }
@@ -349,11 +456,20 @@ fn rust_expr_with(
                 ))
             } else if wire(ty) == Wire::Json {
                 let plain;
-                let target = if unwrap_markers {
-                    plain = unwrap_object_markers(v.clone());
-                    &plain
-                } else {
-                    v
+                let target = match escapes {
+                    Escapes::Keep => v,
+                    Escapes::Ts => {
+                        plain = unwrap_object_markers(v.clone());
+                        &plain
+                    }
+                    Escapes::Python => {
+                        plain = unwrap_python_escapes(v.clone());
+                        &plain
+                    }
+                    Escapes::PythonDirect => {
+                        plain = unwrap_python_direct(v.clone(), ty);
+                        &plain
+                    }
                 };
                 let json = serde_json::to_string(target).ok()?;
                 *uses_serde = true;
@@ -721,24 +837,29 @@ fn build_batch_test_body(
     let ret_ty = s.f.ret.trim();
     let fixed_params = fixed(s);
     let fixed_indices: Vec<usize> = (0..s.f.params.len()).filter(|i| *i != s.item).collect();
-    let has_rank = s.custom_rank && rank_body(ret_ty).is_some();
+    let has_rank = s.custom_rank && ranked(ret_ty);
     if has_rank {
         *uses_rank = true;
     }
 
     let mut groups: BTreeMap<String, OkGroup> = BTreeMap::new();
     let mut single_cases: Vec<SingleCase> = Vec::new();
+    // Recorded cases of the function that cannot be written as values of the batch's Rust
+    // types: reported, and more than a tenth of them fails the check.
+    let mut left_out = 0usize;
 
     for case in ctx.cases {
         if case["fn"].as_str() != Some(cb.batch.function.as_str()) {
             continue;
         }
         let Some(full_args) = extract_case_args(case, s.f, cb.export) else {
+            left_out += 1;
             continue;
         };
         let Some((item_expr, _)) =
             rust_expr_for(ctx, cb, &full_args[s.item], &s.item_ty, uses_serde)
         else {
+            left_out += 1;
             continue;
         };
         let mut fixed_exprs = Vec::with_capacity(fixed_indices.len());
@@ -759,6 +880,7 @@ fn build_batch_test_body(
             }
         }
         if !valid_fixed {
+            left_out += 1;
             continue;
         }
         let group_key = fixed_keys.join("\x1f");
@@ -767,6 +889,7 @@ fn build_batch_test_body(
 
         if let Some(ok_val) = case.get("ok") {
             let Some((ok_expr, _)) = rust_expr_for(ctx, cb, ok_val, ret_ty, uses_serde) else {
+                left_out += 1;
                 continue;
             };
             let mut expected_exprs = vec![(ok_expr, None)];
@@ -843,21 +966,17 @@ fn build_batch_test_body(
                 expected_errors,
                 expected_display: disp_parts.join(" or "),
             });
+        } else {
+            left_out += 1;
         }
     }
 
     let test_fn = format!("{}_batch_index", snake_case(&cb.batch.function));
     let mut out = String::new();
+    let mut parts = String::new();
+    let mut part_count = 0usize;
     let _ = writeln!(out, "#[test]\nfn {test_fn}() {{");
-    let _ = writeln!(out, "    let mut passed: usize = 0;");
-    let _ = writeln!(out, "    let mut failed: usize = 0;");
-    let rank_mut = if has_rank { "mut " } else { "" };
-    let _ = writeln!(out, "    let {rank_mut}rank_checks: usize = 0;");
-    let _ = writeln!(out, "    let {rank_mut}rank_passed: usize = 0;");
-    let _ = writeln!(out, "    let {rank_mut}rank_failed: usize = 0;");
-    let _ = writeln!(out, "    let mut mismatches: Vec<String> = Vec::new();");
-    let _ = writeln!(out, "    let mut used_known: Vec<usize> = Vec::new();");
-    let _ = writeln!(out, "    let mut skipped: usize = 0;");
+    let _ = writeln!(out, "    let mut tally = BatchTally::default();");
 
     let mut total_cases = 0usize;
     let total_groups = groups.len() + usize::from(!single_cases.is_empty());
@@ -871,6 +990,7 @@ fn build_batch_test_body(
     let idx_lit = format!("{:?}", index_name);
 
     for (g_idx, group) in groups.values().enumerate() {
+        let main = std::mem::take(&mut out);
         total_cases += group.cases.len();
         let fixed_lit = format!("{:?}", group.fixed_display);
         let call_args: Vec<String> = (0..group.fixed_exprs.len())
@@ -1048,9 +1168,12 @@ fn build_batch_test_body(
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "    }}");
+        let block = std::mem::replace(&mut out, main);
+        push_part(&mut parts, &mut out, &test_fn, &mut part_count, &block);
     }
 
     for (e_idx, sc) in single_cases.iter().enumerate() {
+        let main = std::mem::take(&mut out);
         total_cases += 1;
         let item_lit = format!("{:?}", sc.item_display);
         let fixed_lit = format!("{:?}", sc.fixed_display);
@@ -1233,14 +1356,27 @@ fn build_batch_test_body(
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "    }}");
         let _ = writeln!(out, "    }}");
+        let block = std::mem::replace(&mut out, main);
+        push_part(&mut parts, &mut out, &test_fn, &mut part_count, &block);
     }
 
+    let _ = writeln!(
+        out,
+        "    let BatchTally {{ mut passed, mut failed, mut rank_checks, mut rank_passed, mut rank_failed, mut mismatches, mut used_known, mut skipped }} = tally;"
+    );
     let _ = writeln!(out, "    let cases: usize = {total_cases} - skipped;");
+    let _ = writeln!(out, "    let left_out: usize = {left_out};");
     let _ = writeln!(out, "    if cases == 0 {{");
     let _ = writeln!(out, "        failed = 1;");
     let _ = writeln!(
         out,
         "        mismatches.push(json_object(&[(\"fn\", json_string({fn_lit})), (\"index\", json_string({idx_lit})), (\"expected\", json_string(\">= 1 recorded case\")), (\"actual\", json_string(\"0 recorded cases matched\"))]));"
+    );
+    let _ = writeln!(out, "    }} else if left_out * 10 > cases + left_out {{");
+    let _ = writeln!(out, "        failed += 1;");
+    let _ = writeln!(
+        out,
+        "        mismatches.push(json_object(&[(\"fn\", json_string({fn_lit})), (\"index\", json_string({idx_lit})), (\"expected\", json_string(\"at most a tenth of the recorded cases left out\")), (\"actual\", json_string(&format!(\"{{left_out}} of {{}} recorded cases left out: their values cannot be written as the batch's Rust types\", cases + left_out)))]));"
     );
     let _ = writeln!(out, "    }}");
 
@@ -1262,6 +1398,7 @@ fn build_batch_test_body(
          \x20       (\"rank_checks\", rank_checks.to_string()),\n\
          \x20       (\"rank_passed\", rank_passed.to_string()),\n\
          \x20       (\"rank_failed\", rank_failed.to_string()),\n\
+         \x20       (\"left_out\", left_out.to_string()),\n\
          \x20       (\"mismatches\", format!(\"[{{}}]\", shown.join(\",\"))),\n\
          \x20       (\"used_known_diffs\", format!(\"[{{}}]\", used_known.iter().map(ToString::to_string).collect::<Vec<_>>().join(\",\"))),\n\
          \x20   ]);"
@@ -1282,7 +1419,25 @@ fn build_batch_test_body(
     );
     let _ = writeln!(out, "}}");
 
-    (test_fn, out)
+    parts.push_str(&out);
+    (test_fn, parts)
+}
+
+fn push_part(parts: &mut String, out: &mut String, test_fn: &str, count: &mut usize, block: &str) {
+    let name = format!("{test_fn}_part_{count}");
+    *count += 1;
+    let _ = writeln!(parts, "fn {name}(t: &mut BatchTally) {{");
+    let _ = writeln!(
+        parts,
+        "    let BatchTally {{ mut passed, mut failed, mut rank_checks, mut rank_passed, mut rank_failed, mut mismatches, mut used_known, mut skipped }} = std::mem::take(t);"
+    );
+    parts.push_str(block);
+    let _ = writeln!(
+        parts,
+        "    *t = BatchTally {{ passed, failed, rank_checks, rank_passed, rank_failed, mismatches, used_known, skipped }};"
+    );
+    let _ = writeln!(parts, "}}\n");
+    let _ = writeln!(out, "    {name}(&mut tally);");
 }
 
 fn tuple_expr(parts: &[String]) -> String {
@@ -1303,7 +1458,7 @@ fn compare_expr(
     match ret_ty {
         "f64" => format!("f64_matches({expected_expr}, *{actual_ref}, {tol_expr})"),
         "i64" | "bool" => format!("*{actual_ref} == {expected_expr}"),
-        "String" => format!("{actual_ref} == &{expected_expr}"),
+        "String" | "Vec<u16>" => format!("{actual_ref} == &{expected_expr}"),
         _ => format!("value_matches(&{expected_expr}, {actual_ref}, {tol_expr}, {sort_keys})"),
     }
 }
@@ -1897,6 +2052,14 @@ pub fn diff_line(b: &BatchDiff) -> String {
     if b.failed > 0 {
         let _ = write!(line, " ({} failed)", b.failed);
     }
+    if b.left_out > 0 {
+        let _ = write!(
+            line,
+            "; {} recorded {} left out (values the batch's Rust types cannot hold)",
+            b.left_out,
+            if b.left_out == 1 { "case" } else { "cases" }
+        );
+    }
     if b.rank_checks > 0 {
         let _ = write!(
             line,
@@ -1968,7 +2131,19 @@ pub fn gate_detail(batches: &[BatchDiff]) -> String {
     lines.join("\n")
 }
 
-const COMMON_HELPERS: &str = r#"fn json_string(s: &str) -> String {
+const COMMON_HELPERS: &str = r#"#[derive(Default)]
+struct BatchTally {
+    passed: usize,
+    failed: usize,
+    rank_checks: usize,
+    rank_passed: usize,
+    rank_failed: usize,
+    mismatches: Vec<String>,
+    used_known: Vec<usize>,
+    skipped: usize,
+}
+
+fn json_string(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
         match c {
@@ -2640,6 +2815,81 @@ mod tests {
         assert_eq!(
             used_known_diffs(&[batch(vec![2, 0]), batch(vec![0]), batch(Vec::new())]),
             2
+        );
+    }
+
+    /// A recorded case whose values the batch's Rust types cannot hold is counted, named in the
+    /// verdict, and fails the check when such cases are more than a tenth: before, it was left out
+    /// without a word, and a `Vec<u16>` batch compared only the cases that throw.
+    #[test]
+    fn cases_the_batch_types_cannot_hold_are_counted_and_named() {
+        let f = PortFn {
+            js_name: "count".into(),
+            rust_name: "count".into(),
+            params: vec![("text".into(), "String".into())],
+            ret: "f64".into(),
+            fallible: false,
+            is_async: false,
+        };
+        let batch = Batch {
+            function: "count".into(),
+            param: "text".into(),
+        };
+        let api = PortApi {
+            functions: vec![f],
+            ..Default::default()
+        };
+        let mut spec = spec_with(&batch, &api, false).unwrap();
+        spec.custom = true;
+        let cb = CustomBatch {
+            batch: &batch,
+            spec,
+            export: None,
+            api_uses_json_value: false,
+        };
+        // One result an `f64` holds, and one it cannot.
+        let cases = vec![
+            json!({"fn": "count", "args": ["a b"], "ok": 1.0}),
+            json!({"fn": "count", "args": ["c"], "ok": "one"}),
+        ];
+        let ctx = EmitContext {
+            crate_ident: "demo",
+            lang: Lang::Ts,
+            cases: &cases,
+            known_diffs: &[],
+            tol: None,
+            sort_keys: false,
+            messages: false,
+        };
+        let (mut serde, mut rank, mut errors) = (false, false, false);
+        let (_name, body) = build_batch_test_body(
+            &ctx,
+            &cb,
+            "0_count.json",
+            &mut serde,
+            &mut rank,
+            &mut errors,
+        );
+        assert!(body.contains("let cases: usize = 1 - skipped;"), "{body}");
+        assert!(body.contains("let left_out: usize = 1;"), "{body}");
+        assert!(body.contains("left_out * 10 > cases + left_out"), "{body}");
+        assert!(
+            body.contains("(\"left_out\", left_out.to_string())"),
+            "{body}"
+        );
+        let line = diff_line(&BatchDiff {
+            function: "count".into(),
+            index: "CountIndex".into(),
+            groups: 1,
+            cases: 1,
+            passed: 1,
+            left_out: 1,
+            ..Default::default()
+        });
+        assert_eq!(
+            line,
+            "Batch CountIndex (count): 1/1 cases match across 1 group; 1 recorded case left out \
+             (values the batch's Rust types cannot hold)"
         );
     }
 
@@ -3834,6 +4084,79 @@ fn main() {{\n\
         assert!(
             value_expr.contains("$object"),
             "crate mentioning serde_json::Value must preserve $object marker: {value_expr}"
+        );
+    }
+
+    /// A typed Python batch parameter gets the dict the bridge's `pyconv::arg` gives the port: a
+    /// recorded `{"$object": {...}}` escape loses one level, and a `Value` parameter keeps it.
+    #[test]
+    fn unwraps_python_escapes_for_typed_params_only() {
+        let mut uses_serde = false;
+        let typed = "std::collections::BTreeMap<String, i64>";
+        let (expr, _) = rust_expr_with(
+            &json!({"$object": {"$repr": 2}}),
+            typed,
+            Escapes::Python,
+            &mut uses_serde,
+        )
+        .unwrap();
+        assert_eq!(expr, format!("from_json({:?})", r#"{"$repr":2}"#));
+        // A user dict `{"$object": {"a": 1}}` is recorded escaped once more.
+        let (expr, _) = rust_expr_with(
+            &json!({"$object": {"$object": {"a": 1}}}),
+            "std::collections::BTreeMap<String, serde_json::Value>",
+            Escapes::Python,
+            &mut uses_serde,
+        )
+        .unwrap();
+        assert_eq!(expr, format!("from_json({:?})", r#"{"$object":{"a":1}}"#));
+        let (expr, _) = rust_expr_with(
+            &json!({"$object": {"$repr": 2}}),
+            "serde_json::Value",
+            Escapes::Python,
+            &mut uses_serde,
+        )
+        .unwrap();
+        assert!(expr.contains("$object"), "{expr}");
+    }
+
+    /// A `HashMap` parameter is read entry by entry (`FromPy`), so the batch check drops the escape
+    /// around each map and keeps the one a `serde_json::Value` entry holds.
+    #[test]
+    fn unwraps_python_escapes_of_direct_maps_only_at_map_levels() {
+        let mut uses_serde = false;
+        let (expr, _) = rust_expr_with(
+            &json!({"$object": {"$repr": 2}}),
+            "std::collections::HashMap<String, i64>",
+            Escapes::PythonDirect,
+            &mut uses_serde,
+        )
+        .unwrap();
+        assert_eq!(expr, format!("from_json({:?})", r#"{"$repr":2}"#));
+        let (expr, _) = rust_expr_with(
+            &json!({"$object": {"$set": {"$object": {"$tuple": 1}}}}),
+            "Option<HashMap<String, HashMap<String, i64>>>",
+            Escapes::PythonDirect,
+            &mut uses_serde,
+        )
+        .unwrap();
+        assert_eq!(
+            expr,
+            format!("Some(from_json({:?}))", r#"{"$set":{"$tuple":1}}"#)
+        );
+        let (expr, _) = rust_expr_with(
+            &json!({"a": {"$object": {"$repr": 2}}, "b": {"$tuple": [1, 2]}}),
+            "HashMap<String, serde_json::Value>",
+            Escapes::PythonDirect,
+            &mut uses_serde,
+        )
+        .unwrap();
+        assert_eq!(
+            expr,
+            format!(
+                "from_json({:?})",
+                r#"{"a":{"$object":{"$repr":2}},"b":{"$tuple":[1,2]}}"#
+            )
         );
     }
 }

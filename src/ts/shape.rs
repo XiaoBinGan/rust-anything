@@ -2,7 +2,8 @@
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    PropertyKey, Statement, TSLiteral, TSSignature, TSTupleElement, TSType, TSTypeName,
+    Expression, PropertyKey, Statement, TSLiteral, TSSignature, TSTupleElement, TSType, TSTypeName,
+    UnaryOperator,
 };
 use oxc_parser::Parser;
 use oxc_span::SourceType;
@@ -13,6 +14,7 @@ use super::exports::LocalType;
 pub enum Shape {
     Str,
     Num,
+    BigInt,
     /// `int` in the type dialect.
     Int,
     Bool,
@@ -20,6 +22,7 @@ pub enum Shape {
     Bytes,
     /// `pypath` in the type dialect: a `pathlib` path.
     Path,
+    Date,
     Null,
     Undefined,
     LitStr(String),
@@ -27,6 +30,8 @@ pub enum Shape {
     LitBool(bool),
     Union(Vec<Shape>),
     Array(Box<Shape>),
+    Set(Box<Shape>),
+    Map(Box<Shape>, Box<Shape>),
     Tuple(Vec<Shape>),
     /// Named properties `(name, optional, shape)`, and the value shape of an index signature.
     Object(Vec<(String, bool, Shape)>, Option<Box<Shape>>),
@@ -52,8 +57,10 @@ pub fn parse(text: &str) -> Shape {
 /// The shape a named type stands for, from the types in scope.
 pub fn resolve(name: &str, args: &[Shape], types: &[LocalType]) -> Shape {
     match (name, args) {
-        ("Array" | "ReadonlyArray" | "Set" | "ReadonlySet", [item]) => {
-            Shape::Array(Box::new(item.clone()))
+        ("Array" | "ReadonlyArray", [item]) => Shape::Array(Box::new(item.clone())),
+        ("Set" | "ReadonlySet", [item]) => Shape::Set(Box::new(item.clone())),
+        ("Map" | "ReadonlyMap", [key, value]) => {
+            Shape::Map(Box::new(key.clone()), Box::new(value.clone()))
         }
         ("Record", [_, value]) => Shape::Object(Vec::new(), Some(Box::new(value.clone()))),
         ("Readonly" | "Promise" | "NonNullable", [inner]) => inner.clone(),
@@ -72,6 +79,7 @@ pub fn resolve(name: &str, args: &[Shape], types: &[LocalType]) -> Shape {
         // A type of that name in scope (a Python dataclass, say) is not the typed array.
         ("Uint8Array", []) if types.iter().all(|t| t.name != name) => Shape::Bytes,
         ("pypath", []) => Shape::Path,
+        ("Date", []) if types.iter().all(|t| t.name != name) => Shape::Date,
         _ => match types.iter().find(|t| t.name == name) {
             Some(t) if t.alias => parse(&t.text),
             // An interface: its body is a type literal (`extends` is not followed).
@@ -85,6 +93,7 @@ fn convert(ty: &TSType) -> Shape {
     match ty {
         TSType::TSStringKeyword(_) => Shape::Str,
         TSType::TSNumberKeyword(_) => Shape::Num,
+        TSType::TSBigIntKeyword(_) => Shape::BigInt,
         TSType::TSBooleanKeyword(_) => Shape::Bool,
         TSType::TSNullKeyword(_) => Shape::Null,
         TSType::TSUndefinedKeyword(_) | TSType::TSVoidKeyword(_) => Shape::Undefined,
@@ -92,8 +101,35 @@ fn convert(ty: &TSType) -> Shape {
             TSLiteral::StringLiteral(s) => Shape::LitStr(s.value.display().to_string()),
             TSLiteral::NumericLiteral(n) => Shape::LitNum(n.value),
             TSLiteral::BooleanLiteral(b) => Shape::LitBool(b.value),
-            _ => Shape::Any,
+            TSLiteral::BigIntLiteral(_) => Shape::BigInt,
+            TSLiteral::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => t
+                .quasis[0]
+                .value
+                .cooked
+                .map_or(Shape::Str, |s| Shape::LitStr(s.display().to_string())),
+            TSLiteral::TemplateLiteral(_) => Shape::Str,
+            TSLiteral::UnaryExpression(u) => match (&u.operator, &u.argument) {
+                (UnaryOperator::UnaryNegation, Expression::NumericLiteral(n)) => {
+                    Shape::LitNum(-n.value)
+                }
+                (UnaryOperator::UnaryPlus, Expression::NumericLiteral(n)) => Shape::LitNum(n.value),
+                (
+                    UnaryOperator::UnaryNegation | UnaryOperator::UnaryPlus,
+                    Expression::BigIntLiteral(_),
+                ) => Shape::BigInt,
+                _ => Shape::Any,
+            },
         },
+        TSType::TSTemplateLiteralType(t) => {
+            if t.types.is_empty() && t.quasis.len() == 1 {
+                t.quasis[0]
+                    .value
+                    .cooked
+                    .map_or(Shape::Str, |s| Shape::LitStr(s.display().to_string()))
+            } else {
+                Shape::Str
+            }
+        }
         TSType::TSUnionType(u) => Shape::Union(u.types.iter().map(convert).collect()),
         TSType::TSArrayType(a) => Shape::Array(Box::new(convert(&a.element_type))),
         TSType::TSTypeOperatorType(op) => convert(&op.type_annotation),
@@ -176,6 +212,7 @@ mod tests {
 
     #[test]
     fn parses_shapes() {
+        assert_eq!(parse("bigint"), Shape::BigInt);
         assert_eq!(
             parse("{ readonly key: string, n?: number, kind: 'a' | 'b' }"),
             Shape::Object(
@@ -206,6 +243,20 @@ mod tests {
             parse("{ [k: string]: number }"),
             Shape::Object(vec![], Some(Box::new(Shape::Num)))
         );
+        assert_eq!(
+            parse("-1 | 0 | 1.5"),
+            Shape::Union(vec![
+                Shape::LitNum(-1.0),
+                Shape::LitNum(0.0),
+                Shape::LitNum(1.5),
+            ])
+        );
+        assert_eq!(parse("`px`"), Shape::LitStr("px".into()));
+        assert_eq!(parse("`v${number}`"), Shape::Str);
+        assert_eq!(
+            parse("-1n | 2n"),
+            Shape::Union(vec![Shape::BigInt, Shape::BigInt])
+        );
     }
 
     #[test]
@@ -233,6 +284,15 @@ mod tests {
             Shape::Object(vec![("a".into(), true, Shape::Str)], None)
         );
         assert_eq!(resolve("Uint8Array", &[], &types), Shape::Bytes);
+        assert_eq!(resolve("Date", &[], &types), Shape::Date);
+        assert_eq!(
+            resolve("Set", &[Shape::Str], &types),
+            Shape::Set(Box::new(Shape::Str))
+        );
+        assert_eq!(
+            resolve("Map", &[Shape::Str, Shape::Num], &types),
+            Shape::Map(Box::new(Shape::Str), Box::new(Shape::Num))
+        );
         let own = super::super::exports::local_types(
             "m.ts",
             "export interface Uint8Array { token: string }\n",

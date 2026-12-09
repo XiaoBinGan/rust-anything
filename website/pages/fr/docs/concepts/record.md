@@ -35,13 +35,13 @@ JSON ne peut pas exprimer `undefined`, NaN, Infinity, -0 ni les surrogates isol�
 
 Des entrées C hors du contrat d'une fonction peuvent faire planter l'original. Le pilote C exécute chaque cas dans un processus enfant forké et enregistre `crash: SIGSEGV` ; `diff` accepte alors n'importe quel comportement du portage, puisque celui du C est indéfini.
 
-## Deux exécutions, et ce qui diffère
+## Une exécution par cas
 
-`record` exécute l'original deux fois et trie ce qui a différé entre les exécutions : les valeurs changeantes (heures, identifiants) deviennent des jokers ; les mêmes lignes dans un autre ordre (tables de hachage, concurrence) sont comparées dans n'importe quel ordre ; un nombre de lignes différent devient `...`, qui correspond à tout. `record` liste chaque type. Examinez-les tous, car une différence d'ordre de hachage ou de concurrence est justement ce qui peut changer pour de vrai dans un portage.
+`record` exécute l'original une fois par cas et enregistre la valeur obtenue. Un résultat qui change à chaque exécution (l'horloge, les nombres aléatoires) est enregistré tel quel, et aucun portage ne peut le reproduire : enregistrez avec `record --pin-clock` (TS/JS avec le bridge napi, et Python), qui fixe l'heure et les nombres aléatoires pendant record, diff et gate, ou passez l'heure et la graine en paramètres. Exécuter chaque cas deux fois et transformer ce qui diffère en jokers, c'est ce que fait `app record` pour une application entière : voir [Enregistrer et rejouer](/docs/whole-apps/record-replay).
 
 ## L'enregistrement se souvient de son original
 
-`record` sauvegarde une empreinte des fichiers de l'unité (`recorded-from.json`). Quand l'original change par la suite, `diff` avertit et `gate` échoue tant que vous n'avez pas réenregistré, au lieu de passer face à ce que faisait l'original auparavant. Voir [Diff](/docs/concepts/diff#stale-recordings).
+`record` sauvegarde une empreinte des fichiers de l'unité (`recorded-from.json`). Quand l'original change par la suite, `diff` signale l'enregistrement périmé et se termine avec le code 1 (même quand tous les cas correspondent), et `gate` échoue tant que vous n'avez pas réenregistré, au lieu de passer face à ce que faisait l'original auparavant. Voir [Diff](/docs/concepts/diff#stale-recordings).
 
 ## Spécificités de TypeScript
 

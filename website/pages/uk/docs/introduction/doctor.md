@@ -16,7 +16,7 @@ rust-anything doctor --json
 
 ## Що потрібно кожній мові
 
-`record`, `diff` і `bench` запускають оригінал у його власному середовищі: Node 22.6+ для TS (він запускає вихідні файли `.ts` напряму), Python 3.9+ для Python і C (ctypes), Go 1.21+, Ruby 3+, JDK 17+ (`javac` і `java`). `profile` на Node потребує Node 24+, який дозволяє `--cpu-prof` у `NODE_OPTIONS`. Для C також потрібен компілятор C. Для wasm-мостів також потрібні `rustup target add wasm32-unknown-unknown` і відповідний `wasm-bindgen-cli`; `build` називає точну версію.
+`record`, `diff` і `bench` запускають оригінал у його власному середовищі: Node 22.6+ для TS (він запускає вихідні файли `.ts` напряму), Python 3.9+ для Python і C (ctypes), Go 1.21+, Ruby 3+, JDK 17+ (`javac` і `java`), `kotlinc` (Kotlin), PHP 8+ (`ext-ffi`), .NET SDK (`dotnet`, C#), PowerShell 7.4+ (`pwsh`), Swift 5.9+ (`swiftc`). `profile` на Node потребує Node 24+, який дозволяє `--cpu-prof` у `NODE_OPTIONS`. Для C також потрібен компілятор C. Для wasm-мостів також потрібні `rustup target add wasm32-unknown-unknown` і відповідний `wasm-bindgen-cli`; `build` називає точну версію.
 
 ## Для контриб'юторів
 

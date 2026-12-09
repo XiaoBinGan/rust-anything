@@ -100,6 +100,63 @@ fn map_lists_ports_and_marks_upstream_changes() {
 }
 
 #[test]
+fn map_markdown_shows_the_last_gate_and_whether_it_matches_the_port() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mini");
+    let repo = std::env::temp_dir().join(format!(
+        "rust-anything-map-last-gate-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    copy_dir(&fixture, &repo);
+    let crate_dir = repo.join("rust/util-rs");
+    bridge::bridge(&bridge::Options {
+        root: &repo,
+        unit: "packages/a/src/util.ts",
+        kind: None,
+        out: Some(crate_dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+
+    let initial = port_map::map(&repo, &[]).unwrap();
+    assert!(port_map::markdown(&initial).contains("| Last diff | Last gate |"));
+    assert!(port_map::markdown(&initial).contains("| not run | not run | not recorded |"));
+
+    for (passed, port, expected) in [
+        (true, initial.ports[0].port.as_str(), "passed"),
+        (false, initial.ports[0].port.as_str(), "failed"),
+        (true, "previous-version", "passed (previous port)"),
+        (false, "previous-version", "failed (previous port)"),
+    ] {
+        rust_anything::state::save(
+            &crate_dir,
+            rust_anything::state::LAST_GATE,
+            &port_map::LastGate {
+                passed,
+                failed: Vec::new(),
+                behavior: None,
+                at: "2026-12-01T00:00:00Z".into(),
+                port: port.into(),
+            },
+        );
+        let map = port_map::map(&repo, &[]).unwrap();
+        let markdown = port_map::markdown(&map);
+        assert!(
+            markdown.contains(&format!("| not run | {expected} | not recorded |")),
+            "{markdown}"
+        );
+    }
+
+    std::fs::remove_dir_all(&repo).unwrap();
+}
+
+#[test]
 fn map_json_names_a_c_abi_port_the_way_bridge_and_the_manifest_do() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mini");
     let repo = std::env::temp_dir().join(format!("rust-anything-map-cabi-{}", std::process::id()));
@@ -528,6 +585,23 @@ fn map_write_refuses_a_folder_with_nothing_to_map() {
         "{stderr}"
     );
     assert_eq!(kept, "old map\n");
+
+    // Source that ignore rules exclude, in another language than the detected one, is not
+    // nothing to map either: the map is written, as `analyze` names that source as ignored.
+    let ignored =
+        std::env::temp_dir().join(format!("rust-anything-map-ignored-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ignored);
+    std::fs::create_dir_all(&ignored).unwrap();
+    std::fs::write(ignored.join(".ignore"), "tool.py\n").unwrap();
+    std::fs::write(ignored.join("tool.py"), "def tool():\n    return 1\n").unwrap();
+    let (code, stderr) = write(&ignored);
+    let written = ignored.join(port_map::MAP_FILE).is_file();
+    let _ = std::fs::remove_dir_all(&ignored);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        written,
+        "map --write wrote no map for a folder with ignored source"
+    );
 
     // No source but whole-app glue is something to map: it is written.
     let glue = std::env::temp_dir().join(format!("rust-anything-map-glue-{}", std::process::id()));

@@ -9,7 +9,7 @@ description: 要素ごとに 1 回呼ばれる移植版は JIT に負けます�
 rust-anything bridge <repo> <unit> --batch fn:param    # または: rust-anything refresh <crate> --batch fn:param
 ```
 
-`--batch` は、`param` の値を一度だけ受け取って Rust 側に保持するクラスを生成します: `new FnBatch(items)`（TS、Python、Java）、`Mod::FnBatch.new(items)`（Ruby）、`NewFnBatch(items)`（Go）。クエリごとに、`run(<other args>)` はすべての結果を 1 つの配列で返し、`rank(<other args>, min)` は要素のインデックスを良い順に返します。全コアで実行され、エラーは元の実装と同じです。C 以外のすべての言語でバッチが使えます。
+`--batch` は、`param` の値を一度だけ受け取って Rust 側に保持するクラスを生成します: `new FnBatch(items)`（TS、Java）、`FnBatch(items)`（Python、Kotlin）、`Mod::FnBatch.new(items)`（Ruby）、`NewFnBatch(items)`（Go）。クエリごとに、`run(<other args>)` はすべての結果を 1 つの配列で返し、`rank(<other args>, min)` は要素のインデックスを良い順に返します。全コアで実行され、エラーは元の実装と同じです。C 以外のすべての言語でバッチが使えます。
 
 要素ごとに 1 回呼ばれる移植版は要素ごとに 1 回ブリッジのコストを払い、JIT に負けます。勝つのは
 ループを移すことです: `profile` がループを見つけ、`--batch` が、要素を一度だけ受け取り、
