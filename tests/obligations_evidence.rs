@@ -2710,7 +2710,10 @@ fn app_record_ends_with_the_obligations_that_have_no_case() {
         "{text}"
     );
     assert!(
-        text.contains("run `rust-anything obligations --evidence` for candidates"),
+        text.contains(&format!(
+            "run `rust-anything obligations {} --evidence` for candidates",
+            rust_anything::app::cli_path(&root)
+        )),
         "{text}"
     );
     assert!(text.contains("  flag:tool/cli.py#--verbose"), "{text}");

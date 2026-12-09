@@ -35,13 +35,13 @@ JSON `undefined`, NaN, Infinity, -0 və ya tək surrogate-ləri ifadə edə bilm
 
 Funksiyanın müqaviləsindən kənar C girişləri orijinalı çökdürə bilər. C drayveri hər halı fork edilmiş child prosesdə işə salır və `crash: SIGSEGV` qeydə alır; `diff` orada portun istənilən davranışını qəbul edir, çünki C-nin davranışı qeyri-müəyyəndir.
 
-## İki işləmə və fərqlənənlər
+## Hər hal üçün bir işləmə
 
-`record` orijinalı iki dəfə işə salır və işləmələr arasında fərqlənəni ayırır: dəyişən dəyərlər (vaxtlar, id-lər) wildcard-a çevrilir; başqa ardıcıllıqdakı eyni sətirlər (hash map-lər, paralellik) istənilən ardıcıllıqla müqayisə olunur; fərqli sayda sətir isə istənilən şeyə uyğun gələn `...`-a çevrilir. `record` hər növü siyahıya alır. Hər birinə baxın, çünki hash ardıcıllığı və ya paralellik fərqi məhz portda həqiqətən dəyişə bilən şeydir.
+`record` orijinalı hər hal üçün bir dəfə işə salır və aldığı dəyəri saxlayır. Hər işləmədə dəyişən nəticə (saat, təsadüfi ədədlər) olduğu kimi saxlanır və heç bir port ona uyğun gələ bilməz: `record --pin-clock` ilə qeydə alın (napi bridge ilə TS/JS və Python), bu, record, diff və gate zamanı vaxtı və təsadüfi ədədləri sabitləyir, ya da vaxtı və seed-i parametr kimi ötürün. Hər halı iki dəfə işə salıb fərqlənəni wildcard-a çevirmək bütöv tətbiq üçün `app record`-un işidir: bax [Qeyd və təkrar](/docs/whole-apps/record-replay).
 
 ## Qeyd öz orijinalını xatırlayır
 
-`record` vahidin fayllarının barmaq izini saxlayır (`recorded-from.json`). Orijinal sonradan dəyişəndə `diff` xəbərdarlıq edir, `gate` isə siz yenidən qeydə alana qədər uğursuz olur, orijinalın əvvəllər etdiyinə qarşı keçmək əvəzinə. Bax [Diff](/docs/concepts/diff#stale-recordings).
+`record` vahidin fayllarının barmaq izini saxlayır (`recorded-from.json`). Orijinal sonradan dəyişəndə `diff` köhnəlmiş qeydi bildirir və 1 kodu ilə çıxır (bütün hallar uyğun gəlsə belə), `gate` isə siz yenidən qeydə alana qədər uğursuz olur, orijinalın əvvəllər etdiyinə qarşı keçmək əvəzinə. Bax [Diff](/docs/concepts/diff#stale-recordings).
 
 ## TypeScript xüsusiyyətləri
 

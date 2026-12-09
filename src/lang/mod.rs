@@ -94,7 +94,7 @@ fn ends_with_call(call: &str, name: &str) -> bool {
 
 /// Why a Java or Kotlin export that reads the clock stays in the original.
 pub fn reads_clock(calls: &[String]) -> Option<String> {
-    const CLOCK: [&str; 9] = [
+    const CLOCK: [&str; 15] = [
         "System.currentTimeMillis",
         "System.nanoTime",
         "Instant.now",
@@ -103,7 +103,13 @@ pub fn reads_clock(calls: &[String]) -> Option<String> {
         "LocalDateTime.now",
         "ZonedDateTime.now",
         "OffsetDateTime.now",
+        "OffsetTime.now",
+        "Year.now",
+        "YearMonth.now",
+        "MonthDay.now",
         "Clock.systemUTC",
+        "Clock.systemDefaultZone",
+        "Clock.system",
     ];
     calls
         .iter()
@@ -336,15 +342,6 @@ impl Lang {
     }
 
     /// File extensions of the language's source files.
-    /// Directories this language's own discovery skips: a dependency tree, a virtual environment.
-    /// Counting another language's files without them would promise a language that finds nothing.
-    pub fn skip_dirs(self) -> &'static [&'static str] {
-        match self {
-            Self::Python => crate::lang::python::SKIP_DIRS,
-            _ => &[],
-        }
-    }
-
     pub fn extensions(self) -> &'static [&'static str] {
         match self {
             Self::Ts => &[
@@ -454,6 +451,7 @@ pub fn resolve(
 #[derive(Default)]
 pub struct ResolveCache<'a> {
     python: std::cell::OnceCell<python::PathIndex<'a>>,
+    java: std::cell::OnceCell<java::DirIndex<'a>>,
 }
 
 /// [`resolve`] sharing the tables of `cache` with every other call that uses it. Keep one cache
@@ -483,7 +481,12 @@ pub fn resolve_cached<'a>(
         Lang::C => c::resolve(from, spec, index),
         Lang::Go => go::resolve(spec, index, ws),
         Lang::Ruby => ruby::resolve(from, spec, index, ws),
-        Lang::Java => java::resolve(spec, index, ws),
+        Lang::Java => java::resolve(
+            spec,
+            index,
+            ws,
+            cache.java.get_or_init(|| java::DirIndex::new(index)),
+        ),
         Lang::Kotlin => kotlin::resolve(spec, index, ws),
         Lang::Php => php::resolve(from, spec, index, ws),
         Lang::Csharp => csharp::resolve(spec, index, ws),

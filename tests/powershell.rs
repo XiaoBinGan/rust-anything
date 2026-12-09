@@ -148,12 +148,22 @@ fn fixture() -> PathBuf {
 }
 
 fn options<'a>(root: &'a Path, out: &Path, batch: Vec<String>) -> bridge::Options<'a> {
+    options_for(root, out, "TextTools.psm1", "texttools-rs", batch)
+}
+
+fn options_for<'a>(
+    root: &'a Path,
+    out: &Path,
+    unit: &'a str,
+    name: &str,
+    batch: Vec<String>,
+) -> bridge::Options<'a> {
     bridge::Options {
         root,
-        unit: "TextTools.psm1",
+        unit,
         kind: None,
         out: Some(out.to_path_buf()),
-        name: Some("texttools-rs".into()),
+        name: Some(name.into()),
         force: false,
         keep: Vec::new(),
         lang: None,
@@ -403,6 +413,112 @@ fn a_module_records_diffs_gates_and_switches_on() {
     assert_eq!(
         std::fs::read_to_string(app.join("TextTools.psm1")).unwrap(),
         original
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A unit that calls a function from a file the recording did not load: the
+/// `CommandNotFoundException` that reaches the driver is a gap in the harness, not behavior of the
+/// unit, so `record` fails, names the function and keeps the previous `cases.jsonl`. A unit that
+/// throws `CommandNotFoundException` itself is behavior and still records.
+#[test]
+fn a_call_the_recording_did_not_load_fails_it_and_a_thrown_one_records() {
+    if !common::have_with(
+        "pwsh",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "exit [int]($PSVersionTable.PSVersion -lt [version]'7.4')",
+        ],
+        "7.4 or newer was not found",
+    ) {
+        return;
+    }
+    let base =
+        std::env::temp_dir().join(format!("rust-anything-ps-unloaded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let app = base.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("Helpers.ps1"),
+        "function Get-Base([int]$Value) {\n    $Value + 10\n}\n",
+    )
+    .unwrap();
+    // One file that keeps its helper to itself: the recording sees every function it calls.
+    let alone = "function Get-Base([int]$Value) {\n    $Value + 10\n}\n\n\
+                 function Get-Total([int]$Value) {\n    (Get-Base -Value $Value) + 5\n}\n\n\
+                 Export-ModuleMember -Function Get-Total\n";
+    std::fs::write(app.join("Tools.psm1"), alone).unwrap();
+    let dir = base.join("tools-rs");
+    bridge::bridge(&options_for(
+        &app,
+        &dir,
+        "Tools.psm1",
+        "tools-rs",
+        Vec::new(),
+    ))
+    .unwrap();
+    let inputs = dir.join("inputs.jsonl");
+    std::fs::write(&inputs, "{\"fn\": \"Get-Total\", \"args\": [3]}\n").unwrap();
+    let record = || {
+        harness::record(&RecordOptions {
+            crate_dir: &dir,
+            count: 30,
+            inputs: Some(&inputs),
+            module: None,
+            resolve_from: None,
+            node_args: &[],
+            sandbox: false,
+        })
+    };
+    record().unwrap();
+    let cases_path = dir.join("cases.jsonl");
+    let cases = std::fs::read_to_string(&cases_path).unwrap();
+    assert!(
+        cases
+            .lines()
+            .any(|l| l == r#"{"fn":"Get-Total","args":[3],"ok":18}"#),
+        "{cases}"
+    );
+
+    // The helper now lives in a file this unit does not carry: `Get-Base` is not loaded, and the
+    // driver's `CommandNotFoundException` says so. Recording it would check a port against a
+    // function that was never there.
+    std::fs::write(
+        app.join("Tools.psm1"),
+        "function Get-Total([int]$Value) {\n    (Get-Base -Value $Value) + 5\n}\n\n\
+         Export-ModuleMember -Function Get-Total\n",
+    )
+    .unwrap();
+    let unloaded = record().unwrap_err().to_string();
+    assert!(
+        unloaded.contains("the unit called `Get-Base`, which the recording did not load"),
+        "{unloaded}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cases_path).unwrap(),
+        cases,
+        "a failed recording keeps the previous cases.jsonl"
+    );
+
+    // The unit throws that exception itself: what it does, so it records as its behavior.
+    std::fs::write(
+        app.join("Tools.psm1"),
+        "function Get-Total([int]$Value) {\n    \
+         throw [System.Management.Automation.CommandNotFoundException]::new('Get-Base')\n}\n\n\
+         Export-ModuleMember -Function Get-Total\n",
+    )
+    .unwrap();
+    record().unwrap();
+    let thrown = std::fs::read_to_string(&cases_path).unwrap();
+    let case = thrown
+        .lines()
+        .find(|l| l.contains(r#""args":[3],"#))
+        .unwrap_or_else(|| panic!("no case for input 3:\n{thrown}"));
+    assert!(
+        case.contains(r#""error_type":"System.Management.Automation.CommandNotFoundException""#),
+        "{case}"
     );
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -467,6 +467,7 @@ fn build(root: &Path, lang: Option<Lang>, injected: Option<Detector>) -> Result<
         real_root: root.canonicalize().ok(),
         lang,
         detector,
+        shares_python_parse: injected.is_none(),
         own: &own,
     };
     // The discovery inventory, then the closure of its literal imports: a file that discovery
@@ -657,6 +658,8 @@ struct Reader<'a> {
     real_root: Option<std::path::PathBuf>,
     lang: Lang,
     detector: Option<Detector<'a>>,
+    /// The detector is the built-in one, which can read a tree parsed for the file's facts.
+    shares_python_parse: bool,
     /// The names of the repository's Python packages (a folder that contains `__init__.py`).
     own: &'a HashSet<String>,
 }
@@ -690,15 +693,31 @@ impl Reader<'_> {
         let Ok(text) = std::fs::read_to_string(self.root.join(path)) else {
             return Loaded::Unreadable;
         };
+        if self.lang == Lang::Python {
+            // One parse serves the facts, the surface and the imports of the file.
+            let tree = crate::lang::python::parse(&text);
+            let tree = tree.as_ref();
+            return Loaded::Read {
+                facts: Box::new(py_file::read(path, &text, tree, self.own)),
+                // An injected detector (a test's) still reads the file itself.
+                surface: self.detector.map(|detect| {
+                    if self.shares_python_parse {
+                        python::surface_in(path, &text, tree)
+                    } else {
+                        detect(path, &text)
+                    }
+                }),
+                imports: self.imports(path, &text, tree),
+            };
+        }
         let facts = match self.lang {
             Lang::Ts => ts_file::read(path, &text),
-            Lang::Python => py_file::read(path, &text, self.own),
             lang => other_facts(lang, path, &text),
         };
         Loaded::Read {
             facts: Box::new(facts),
             surface: self.detector.map(|detect| detect(path, &text)),
-            imports: self.imports(path, &text),
+            imports: self.imports(path, &text, None),
         }
     }
 
@@ -757,12 +776,13 @@ impl Reader<'_> {
     }
 
     /// The specifiers, literal or not, that the file imports, read by the existing scanner.
-    fn imports(&self, path: &str, text: &str) -> Vec<Import> {
+    fn imports(&self, path: &str, text: &str, tree: Option<&tree_sitter::Tree>) -> Vec<Import> {
         let lang = self.lang;
         let scanned = match lang {
             Lang::Ts | Lang::Python => facts::on_stack_for(text, &|| match lang {
                 Lang::Ts => crate::ts::scan::scan(path, text),
-                _ => crate::lang::scan(Lang::Python, path, text),
+                // `lang::scan` adds no risk to Python, and only the imports are read here.
+                _ => crate::lang::python::scan_in(text, tree),
             }),
             // The other languages have no closure (`Resolver::follow` ignores them): their files
             // are all in the discovery inventory, and `export_limit` says what reading them

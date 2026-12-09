@@ -123,10 +123,14 @@ fn render(out: &mut String, r: &Report, title: &str) -> std::fmt::Result {
         "| {} | {} | {} | {} |\n",
         s.ready, s.caution, s.blocked, s.keep
     )?;
+    // `analyze` decides keep and blocked before a parse error, and a test file belongs to no
+    // unit: saying every unit with a parse error is caution contradicts the table above it
+    // (0 caution, 1 keep), so the note says what holds for any unit that has one.
     if s.parse_errors > 0 {
         writeln!(
             out,
-            "> {} had parse errors; their units are marked caution.\n",
+            "> {} had parse errors: units that hold one have partial results, and are marked \
+             caution unless they were already blocked or kept.\n",
             count(s.parse_errors, "file")
         )?;
     }
@@ -549,5 +553,73 @@ mod tests {
         assert!(php.contains("then use `wrapping_rem`"), "{php}");
         let neutral = Risk::DivisionSemantics.guidance_for(Lang::Swift);
         assert_eq!(neutral, Risk::DivisionSemantics.guidance());
+    }
+
+    #[test]
+    fn only_languages_pin_clock_covers_are_told_to_use_it() {
+        for lang in [Lang::Ts, Lang::Python] {
+            let text = Risk::ClockAndRandom.guidance_for(lang);
+            assert!(text.contains("--pin-clock"), "{lang:?}: {text}");
+        }
+        for lang in [
+            Lang::Go,
+            Lang::Ruby,
+            Lang::Java,
+            Lang::Kotlin,
+            Lang::C,
+            Lang::Csharp,
+            Lang::Php,
+            Lang::Powershell,
+            Lang::Swift,
+        ] {
+            let text = Risk::ClockAndRandom.guidance_for(lang);
+            for js in ["--pin-clock", "Date.now()", "time.time"] {
+                assert!(!text.contains(js), "{lang:?}: {js} in {text}");
+            }
+            assert!(text.contains("takes nothing"), "{lang:?}: {text}");
+            assert!(text.contains("as parameters"), "{lang:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn ordered_collections_guide_names_the_languages_own_remove() {
+        let php = risk_guide(
+            &[
+                (
+                    "composer.json",
+                    "{\"name\":\"x/tally\",\"require\":{\"php\":\">=8.1\"}}\n",
+                ),
+                (
+                    "tally.php",
+                    "<?php\n\nfunction tally(array $words): array {\n    $counts = [];\n    \
+                     foreach ($words as $w) {\n        $counts[$w] = ($counts[$w] ?? 0) + 1;\n    \
+                     }\n    unset($counts['']);\n    return $counts;\n}\n",
+                ),
+            ],
+            Lang::Php,
+        );
+        let ruby = risk_guide(
+            &[(
+                "tally.rb",
+                "def tally(words)\n  counts = {}\n  words.each { |w| counts[w] = counts.fetch(w, 0) + 1 }\n  \
+                 counts.delete('')\n  counts\nend\n",
+            )],
+            Lang::Ruby,
+        );
+        for (guide, remove) in [(&php, "unset"), (&ruby, "Hash#delete")] {
+            let ordered = entry(guide, "Insertion-ordered maps and object keys");
+            assert!(ordered.contains(remove), "{ordered}");
+            assert!(ordered.contains("shift_remove"), "{ordered}");
+            for js in ["JS", "V8", "js::sort"] {
+                assert!(!ordered.contains(js), "{js} in {ordered}");
+            }
+        }
+        let ps = Risk::OrderedCollections.guidance_for(Lang::Powershell);
+        assert!(ps.contains("[ordered]") && ps.contains(".Remove("), "{ps}");
+        assert!(!ps.contains("JS") && !ps.contains("V8"), "{ps}");
+        assert_eq!(
+            Risk::OrderedCollections.guidance_for(Lang::Ts),
+            Risk::OrderedCollections.guidance()
+        );
     }
 }

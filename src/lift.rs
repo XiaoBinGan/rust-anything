@@ -499,41 +499,13 @@ fn cases_test_tokens(code: &str) -> impl Iterator<Item = &str> {
         .map(|m| m.as_str())
 }
 
-pub(crate) fn save_record_config(
+pub(crate) fn refresh_record_test(
     repo: &Path,
     config: &app::Config,
     previous: Option<&app::Config>,
     previous_skips: &BTreeSet<String>,
 ) -> Result<Option<String>> {
-    let path = app::cases_dir(repo).join(app::CONFIG_FILE);
-    let text = serde_json::to_string_pretty(config)? + "\n";
-    if !repo.join(APP_DIR).join(CASES_TEST).is_file() {
-        std::fs::write(path, text)?;
-        return Ok(None);
-    }
-    let backup = if previous.is_some() {
-        Some(std::fs::read(&path)?)
-    } else {
-        None
-    };
-    crate::setup::write(&path, &text)?;
-    match update_cases_test(repo, config, previous, previous_skips) {
-        Ok(refreshed) => Ok(refreshed.map(|(_, note)| note)),
-        Err(error) => {
-            // A retry must still recognize the test's old name and manual skips.
-            let restored = match backup {
-                Some(original) => crate::setup::write_bytes(&path, &original),
-                None => std::fs::remove_file(&path).map_err(Into::into),
-            };
-            match restored {
-                Ok(()) => Err(error),
-                Err(rollback) => Err(error.context(format!(
-                    "restoring {} also failed: {rollback}",
-                    path.display()
-                ))),
-            }
-        }
-    }
+    Ok(update_cases_test(repo, config, previous, previous_skips)?.map(|(_, note)| note))
 }
 
 fn update_cases_test(
@@ -1610,15 +1582,17 @@ fn lift_app_dir(opts: &LiftOptions) -> Result<LiftOutcome> {
         });
     }
     refuse_leftover(&repo)?;
+    let config = app::Config::load(&repo)?;
+    front_door::refuse_unrecorded(&repo, opts.repo)?;
     let mut state = State::load(&repo)?;
     if state.lifted {
         bail!("{} is already lifted", repo.join(APP_DIR).display());
     }
     let library = state.kind == AppKind::Library;
-    let config = app::Config::load(&repo)?;
     ensure!(
         library || config.is_some(),
-        "no recorded cases: run `app record` first"
+        "{}",
+        front_door::no_recorded_cases(&repo, opts.repo)
     );
     let case_bin = config
         .as_ref()
@@ -2063,6 +2037,48 @@ fn lift_app_dir(opts: &LiftOptions) -> Result<LiftOutcome> {
 
 #[cfg(test)]
 mod tests {
+    /// A lift with nothing to lift must name the step that comes first: `app front-door` needs
+    /// the recording, so it is not that step for an app; for a library, which needs no recording,
+    /// it is.
+    #[test]
+    fn a_lift_with_nothing_to_lift_names_the_step_that_comes_first() {
+        let repo = crate::app::temp_dir("lift-nothing-to-lift").unwrap();
+        let said = |repo: &Path| {
+            lift(&LiftOptions { repo })
+                .err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_else(|| "the lift went ahead".to_string())
+        };
+        let nothing = front_door::no_recorded_cases(&repo.canonical().unwrap(), &repo);
+        // Nothing recorded and no front door: `app front-door` refuses until something is
+        // recorded, so a lift that named it would send people to a dead end.
+        assert_eq!(said(&repo), nothing);
+        // A library needs no recording, so a folder that reads as one keeps the front door as the
+        // step, which is what `State::load` says.
+        let library_dir = repo.join("mylib");
+        std::fs::create_dir_all(&library_dir).unwrap();
+        std::fs::write(
+            library_dir.join("__init__.py"),
+            "def hello(name):\n    return \"hi \" + name\n",
+        )
+        .unwrap();
+        let library = said(&repo);
+        assert!(library.contains("app front-door"), "{library}");
+        assert_ne!(library, nothing);
+        // With a recording in place the front door is genuinely next, and the lift still says so.
+        let cases = crate::app::cases_dir(&repo);
+        std::fs::create_dir_all(&cases).unwrap();
+        std::fs::write(
+            cases.join(crate::app::CONFIG_FILE),
+            serde_json::to_vec(&crate::app::Config::new("tool")).unwrap(),
+        )
+        .unwrap();
+        let recorded = said(&repo);
+        assert!(recorded.contains("app front-door"), "{recorded}");
+        assert_ne!(recorded, nothing);
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
     #[test]
     fn re_recording_a_lifted_app_refreshes_its_trycmd_skips() {
         let repo = crate::app::temp_dir("lift-refresh-skips").unwrap();
@@ -2210,43 +2226,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_lifted_test_refresh_restores_the_exact_config() {
-        let repo = crate::app::temp_dir("lift-refresh-rollback").unwrap();
-        let dir = repo.join(APP_DIR);
-        std::fs::create_dir_all(dir.join("tests")).unwrap();
-        std::fs::create_dir_all(app::cases_dir(&repo)).unwrap();
-        let path = app::cases_dir(&repo).join(app::CONFIG_FILE);
-        let test = dir.join(CASES_TEST);
-        let original = cases_test_rs("old", "tool-app", &[], None);
-        std::fs::write(&test, &original).unwrap();
-        std::fs::write(
-            dir.join(STATE_FILE),
-            r#"{"schema":"s","name":"old","commands":[],"units":[],"lifted":true}"#,
-        )
-        .unwrap();
-        let old = app::Config::new("old");
-        let new = app::Config::new("new");
-        let skips = BTreeSet::new();
-        // With no Cargo.toml, the refresh fails after the new config was written.
-        assert!(save_record_config(&repo, &new, None, &skips).is_err());
-        assert!(!path.exists());
-        let bytes = "{ \"schema\":\"s\", \"name\":\"old\", \"run\":[], \"extra\":true }\r\n";
-        std::fs::write(&path, bytes).unwrap();
-        assert!(save_record_config(&repo, &new, Some(&old), &skips).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
-        assert_eq!(std::fs::read_to_string(&test).unwrap(), original);
-
-        // A config path that cannot be replaced must not change the binary registered in
-        // an otherwise writable test.
-        std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"tool-app\"\n").unwrap();
-        std::fs::remove_file(&path).unwrap();
-        std::fs::create_dir(&path).unwrap();
-        assert!(save_record_config(&repo, &new, None, &skips).is_err());
-        assert_eq!(std::fs::read_to_string(&test).unwrap(), original);
-        std::fs::remove_dir_all(repo).unwrap();
-    }
-
-    #[test]
     fn retry_after_a_failed_refresh_preserves_a_hand_added_skip() {
         let repo = app::temp_dir("lift-retry-skips").unwrap();
         let dir = repo.join(APP_DIR);
@@ -2295,7 +2274,7 @@ mod tests {
 
         // The recorder has already written new stdout when refreshing without Cargo.toml fails.
         std::fs::write(cases.join("manual.stdout"), "[..]\n").unwrap();
-        assert!(save_record_config(&repo, &old, Some(&old), &previous).is_err());
+        assert!(refresh_record_test(&repo, &old, Some(&old), &previous).is_err());
         assert_eq!(std::fs::read_to_string(&test).unwrap(), original);
 
         let retry = previous_cases_test_skips(&repo, Some(&old));
@@ -2303,7 +2282,7 @@ mod tests {
             std::fs::write(cases.join(format!("{name}.stdout")), "stable\n").unwrap();
         }
         std::fs::write(dir.join("Cargo.toml"), "[package]\nname = \"tool-app\"\n").unwrap();
-        save_record_config(&repo, &old, Some(&old), &retry).unwrap();
+        refresh_record_test(&repo, &old, Some(&old), &retry).unwrap();
         let refreshed = std::fs::read_to_string(&test).unwrap();
         assert!(
             refreshed.contains("manual.toml") && refreshed.contains(MANUAL_SKIP),
@@ -2363,7 +2342,7 @@ mod tests {
         for direct in [false, true] {
             let previous = previous_cases_test_skips(&repo, Some(&config));
             std::fs::write(cases.join("automatic.stdout"), "[..]\n").unwrap();
-            save_record_config(&repo, &config, Some(&config), &previous).unwrap();
+            refresh_record_test(&repo, &config, Some(&config), &previous).unwrap();
             let refreshed = std::fs::read_to_string(&test).unwrap();
             assert!(refreshed.contains(automatic), "{refreshed}");
             assert!(refreshed.contains(manual), "{refreshed}");
@@ -2381,7 +2360,7 @@ mod tests {
             if direct {
                 refresh_cases_test(&repo).unwrap();
             } else {
-                save_record_config(&repo, &config, Some(&config), &previous).unwrap();
+                refresh_record_test(&repo, &config, Some(&config), &previous).unwrap();
             }
             let retried = std::fs::read_to_string(&test).unwrap();
             assert!(!retried.contains(automatic), "{retried}");

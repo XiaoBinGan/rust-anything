@@ -443,7 +443,11 @@ pub fn after_record(repo: &Path) -> String {
             if uncovered.len() > FIRST {
                 let _ = writeln!(out, "  ... and {} more", uncovered.len() - FIRST);
             }
-            out.push_str("run `rust-anything obligations --evidence` for candidates\n");
+            let _ = writeln!(
+                out,
+                "run `rust-anything obligations {} --evidence` for candidates",
+                crate::app::cli_path(repo)
+            );
             out
         }
     }

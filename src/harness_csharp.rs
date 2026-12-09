@@ -98,6 +98,19 @@ struct Driver {
     rust: bool,
 }
 
+/// The C# wrapper of the crate, or an error that names the file and the crate to refresh.
+fn wrapper(crate_dir: &Path, m: &Manifest) -> Result<PathBuf> {
+    let rel = crate::codegen_csharp::wrapper_path(m);
+    let path = crate_dir.join(&rel);
+    if !path.exists() {
+        bail!(
+            "the C# wrapper {rel} is missing (run `rust-anything refresh {}`)",
+            crate::app::cli_path(crate_dir)
+        );
+    }
+    Ok(path.canonicalize()?)
+}
+
 /// Builds the driver (with the wrapper when `rust`).
 fn prepare(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<Driver> {
     let dir = crate_dir
@@ -106,12 +119,7 @@ fn prepare(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<Driver> {
     std::fs::create_dir_all(&dir)?;
     let (mut files, project) = sources(m)?;
     if rust {
-        files.push(
-            crate_dir
-                .join(crate::codegen_csharp::wrapper_path(m))
-                .canonicalize()
-                .context("the C# wrapper is missing (run `rust-anything refresh`)")?,
-        );
+        files.push(wrapper(crate_dir, m)?);
     }
     std::fs::write(dir.join("Driver.cs"), crate::codegen_csharp::driver())?;
     std::fs::write(

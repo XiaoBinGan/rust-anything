@@ -114,20 +114,61 @@ pub struct WiredUnit {
     pub kept: Vec<String>,
 }
 
+/// `rust/app/rust-anything.json`, where `app front-door` keeps the front door's state. One
+/// spelling for `load`, `save` and any command that only needs to know whether it is there.
+pub(crate) fn state_file(repo: &Path) -> PathBuf {
+    repo.join(APP_DIR).join(STATE_FILE)
+}
+
+/// What a wire or a lift with nothing recorded says. One condition, one spelling: a lift with a
+/// front door but no cases, and a wire or a lift with neither, all name `app record`.
+pub(crate) fn no_recorded_cases(repo: &Path, as_given: &Path) -> String {
+    format!(
+        "no recorded cases in {}: run `rust-anything app record {} -- <command>` first",
+        app::cases_dir(repo).display(),
+        app::cli_path(as_given)
+    )
+}
+
+/// With no front door and nothing recorded, the front door is not the step that comes first: it
+/// needs the recording too, and refuses until there is one. Only a library needs neither, and
+/// there `State::load` names the front door, which is what builds it. `exists()` follows the
+/// link, so a state file that is a dangling symlink would read as absent and send a recorded app
+/// to `app record` (review of #1767).
+pub(crate) fn refuse_unrecorded(repo: &Path, as_given: &Path) -> Result<()> {
+    let state_present = std::fs::symlink_metadata(state_file(repo)).is_ok();
+    if !state_present && app::Config::load(repo)?.is_none() && !reads_as_a_library(repo) {
+        bail!("{}", no_recorded_cases(repo, as_given));
+    }
+    Ok(())
+}
+
+/// Whether `app front-door` would build a library for `repo`: the same reading it makes, the
+/// folder's shape and the exports it would wire. A library needs no recording, so a wire or a
+/// lift must not send it to `app record`.
+fn reads_as_a_library(repo: &Path) -> bool {
+    crate::analyze::analyze(repo).is_ok_and(|report| {
+        crate::whole_app::whole_app(repo, &report).shape == "library"
+            && !crate::library::public_api(repo, &report).is_empty()
+    })
+}
+
 impl State {
     pub fn load(repo: &Path) -> Result<State> {
-        let path = repo.join(APP_DIR).join(STATE_FILE);
-        let text = std::fs::read_to_string(&path).with_context(|| {
-            format!(
-                "reading {}: run `rust-anything app front-door` first",
-                path.display()
-            )
-        })?;
+        let path = state_file(repo);
+        let text = match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
+                "no front door in {}: run `rust-anything app front-door {}` first",
+                crate::app::cli_path(repo.join(APP_DIR)),
+                crate::app::cli_path(repo)
+            ),
+            read => read.with_context(|| format!("reading {}", path.display()))?,
+        };
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
     }
 
     fn save(&self, repo: &Path) -> Result<()> {
-        let path = repo.join(APP_DIR).join(STATE_FILE);
+        let path = state_file(repo);
         let tmp = path.with_file_name(format!("{STATE_FILE}.{}.tmp", std::process::id()));
         std::fs::write(&tmp, serde_json::to_string_pretty(self)? + "\n")
             .and_then(|()| std::fs::rename(&tmp, &path))
@@ -794,6 +835,10 @@ pub(crate) fn rustfmt(file: &Path) {
 pub(crate) const REPO_ENV: &str = "RUST_ANYTHING_REPO";
 
 pub(crate) fn cargo_build(app_dir: &Path, target_dir: Option<&Path>) -> Result<PathBuf> {
+    build_binary(&mut cargo_build_command(app_dir, target_dir), app_dir)
+}
+
+fn cargo_build_command(app_dir: &Path, target_dir: Option<&Path>) -> Command {
     let mut cmd = Command::new("cargo");
     cmd.args([
         "build",
@@ -809,7 +854,13 @@ pub(crate) fn cargo_build(app_dir: &Path, target_dir: Option<&Path>) -> Result<P
     if let Some(dir) = target_dir {
         cmd.env("CARGO_TARGET_DIR", dir);
     }
-    let out = cmd.output().context("running cargo")?;
+    cmd
+}
+
+/// Runs the `cargo build` in `cmd` and returns the binary it built. A missing cargo is reported
+/// as such (with how to install it), not as a bare OS error.
+fn build_binary(cmd: &mut Command, app_dir: &Path) -> Result<PathBuf> {
+    let out = crate::process::output(cmd, crate::process::BUILD)?;
     ensure!(
         out.status.success(),
         "cargo build in {} failed:\n{}",
@@ -878,6 +929,12 @@ pub struct FrontDoorOutcome {
 }
 
 pub fn front_door(opts: &FrontDoorOptions) -> Result<FrontDoorOutcome> {
+    front_door_as(opts, "--command")
+}
+
+/// `front_door`, naming `commands` as the caller spells it: `--command` on the command line,
+/// `commands` for the MCP tool.
+pub fn front_door_as(opts: &FrontDoorOptions, command_flag: &str) -> Result<FrontDoorOutcome> {
     let repo = crate::walk::resolve_root(opts.repo)?;
     let dir = repo.join(APP_DIR);
     ensure!(
@@ -888,7 +945,7 @@ pub fn front_door(opts: &FrontDoorOptions) -> Result<FrontDoorOutcome> {
     for command in opts.commands {
         ensure!(
             app::is_word(command),
-            "`--command` `{command}` must be a word (letters, digits, `-`, `_`)"
+            "`{command_flag}` `{command}` must be a word (letters, digits, `-`, `_`)"
         );
     }
     let config = app::Config::load(&repo)?;
@@ -897,7 +954,7 @@ pub fn front_door(opts: &FrontDoorOptions) -> Result<FrontDoorOutcome> {
         _ => {
             ensure!(
                 opts.commands.is_empty(),
-                "`--command` only applies to CLI front doors, not libraries"
+                "`{command_flag}` only applies to CLI front doors, not libraries"
             );
             let report = crate::analyze::analyze(&repo)?;
             let shape = crate::whole_app::whole_app(&repo, &report).shape;
@@ -913,7 +970,7 @@ pub fn front_door(opts: &FrontDoorOptions) -> Result<FrontDoorOutcome> {
     if let Some(http) = &config.http {
         ensure!(
             opts.commands.is_empty(),
-            "`--command` only applies to CLI front doors, not HTTP servers"
+            "`{command_flag}` only applies to CLI front doors, not HTTP servers"
         );
         ensure!(
             http.port.is_none(),
@@ -1297,6 +1354,7 @@ pub fn wire(opts: &WireOptions) -> Result<WireOutcome> {
 
 fn wire_unit(opts: &WireOptions) -> Result<WireOutcome> {
     let repo = crate::walk::resolve_root(opts.repo)?;
+    refuse_unrecorded(&repo, opts.repo)?;
     let mut state = State::load(&repo)?;
     ensure!(
         !state.lifted,
@@ -1484,6 +1542,37 @@ fn wire_unit(opts: &WireOptions) -> Result<WireOutcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Unix only: Windows searches the parent's PATH after the child's, so cargo would be found.
+    #[cfg(unix)]
+    #[test]
+    fn a_cargo_build_without_cargo_on_path_names_cargo_and_doctor() {
+        // Issue #1585: it said only "running cargo: No such file or directory (os error 2)".
+        let app_dir = Path::new("rust/app");
+        let mut cmd = cargo_build_command(app_dir, None);
+        // A folder that does not exist, not a removed or empty PATH: without PATH the child
+        // searches the default /bin:/usr/bin, and an empty entry means the current folder, so a
+        // system cargo could still start (review of #1849).
+        let nowhere = std::env::temp_dir().join(format!("ra-no-cargo-{}", std::process::id()));
+        assert!(!nowhere.exists());
+        cmd.env("PATH", &nowhere);
+        let err = build_binary(&mut cmd, app_dir).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.starts_with("`cargo` not found on PATH"), "{msg}");
+        assert!(msg.contains("rust-anything doctor"), "{msg}");
+        assert!(!msg.contains("os error"), "{msg}");
+        let fix = crate::gate::spawn_fix(&err).unwrap();
+        assert!(
+            fix.contains("`cargo`") && fix.contains("rust-anything doctor"),
+            "{fix}"
+        );
+    }
+
+    #[test]
+    fn the_kill_switch_is_the_crate_name_upper_cased_with_underscores() {
+        assert_eq!(kill_switch("dedupe-rs"), "RUST_ANYTHING_UNIT_DEDUPE");
+        assert_eq!(kill_switch("fast-slug-rs"), "RUST_ANYTHING_UNIT_FAST_SLUG");
+    }
 
     #[test]
     fn the_wire_hint_has_a_form_for_each_kind_of_app() {

@@ -149,7 +149,7 @@ liegt meist außerhalb der Aufzeichnung, also kenne die Grenzen:
   (`record --from-tests`) und deine eigenen `--inputs` sind die Obergrenze. Füge echte Eingaben hinzu (Produktionsbeispiele,
   Fehlerberichte); die Nutzereingabe, die die Produktion lahmlegt, ist selten eine, auf die ein Generator kommt.
 - **Ein Original, das sich weiterentwickelt hat.** `record` speichert einen Fingerabdruck der Dateien der Unit
-  (`recorded-from.json`); ändert sich das Original später, warnt `diff` und `gate` schlägt fehl, bis du
+  (`recorded-from.json`); ändert sich das Original später, meldet `diff` die veraltete Aufzeichnung und endet mit Exit-Code 1 (auch wenn jeder Fall passt), und `gate` schlägt fehl, bis du
   erneut aufzeichnest, statt gegen das zu bestehen, was das Original früher tat.
 - **Regexe.** Das Crate `regex` hat weder Lookaround noch Rückverweise, und selbst ein Muster, das
   kompiliert, kann `\w`, ``, `\d` und Groß-/Kleinschreibung ignorierendes Matching bei Nicht-ASCII-Text anders behandeln
@@ -157,10 +157,10 @@ liegt meist außerhalb der Aufzeichnung, also kenne die Grenzen:
   aufgezeichneten Fall bestehen und trotzdem bei einem türkischen punktlosen `ı` oder einem Zero-Width-Joiner abweichen. `record` fügt
   Regex-Fallen (diese, das Kelvin-Zeichen, das lange s, arabisch-indische Ziffern, Zeilentrenner, finales Sigma)
   zu jeder Funktion in einer Datei hinzu, die Regexe nutzt, aber fuzze deine echten Muster auch gegen echten Text.
-- **Was sich zwischen Läufen ändert.** `record` führt das Original zweimal aus und sortiert, was sich unterschied:
+- **Was sich zwischen Läufen ändert.** `app record` führt das Original zweimal aus und sortiert, was sich unterschied:
   Geänderte Werte (Zeiten, IDs) werden zu Platzhaltern; dieselben Zeilen in anderer Reihenfolge (Hash-Maps,
   Nebenläufigkeit) werden in beliebiger Reihenfolge verglichen, sodass eine Portierung trotzdem genau diese Zeilen erzeugen muss; eine
-  andere Anzahl von Zeilen wird zu `...`, das auf alles passt. `record` listet jede Art auf:
+  andere Anzahl von Zeilen wird zu `...`, das auf alles passt. `app record` listet jede Art auf:
   Sieh dir jeden Fall an, denn ein Unterschied durch Hash-Reihenfolge oder Nebenläufigkeit ist genau das, was sich
   in einer Portierung tatsächlich ändern kann.
 - **Floats.** Die Umwandlung von Zahlen in Text unterscheidet sich zwischen Sprachen (`1e21`, `-0`, Anzahl der Ziffern).

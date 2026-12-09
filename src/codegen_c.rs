@@ -746,6 +746,17 @@ fn c_len_of(f: &ExportedFn, i: usize) -> String {
         )
 }
 
+/// A name for a local of the shadow wrapper: `want`, and then `_`s, until no parameter of `f` is
+/// spelled like it. The wrapper's locals share their scope with the parameters it takes, so a
+/// function with a parameter named `expected` would otherwise redeclare the wrapper's `expected`.
+fn shadow_local(f: &ExportedFn, want: String) -> String {
+    let mut name = want;
+    while f.params.iter().any(|p| p.name == name) {
+        name.push('_');
+    }
+    name
+}
+
 /// A C shadow file: each function calls the original (compiled renamed) and the Rust port.
 /// The port gets copies of what the function writes, so the caller sees the original's writes
 /// once, and both are compared.
@@ -772,6 +783,10 @@ pub fn shadow_c(m: &Manifest) -> String {
             c_prototype(f, &format!("{}__original", f.name)),
             c_prototype(f, &format!("rust_anything_{}", f.name))
         );
+        let differ = shadow_local(f, "differ".to_string());
+        let expected = shadow_local(f, "expected".to_string());
+        let actual = shadow_local(f, "actual".to_string());
+        let copy = |p: &Param| shadow_local(f, format!("copy_{}", p.name));
         let mut before = String::new();
         let mut rebase = String::new();
         let mut after = String::new();
@@ -781,57 +796,61 @@ pub fn shadow_c(m: &Manifest) -> String {
             match kind(p) {
                 CKind::Buffer => {
                     let len = c_len_of(f, i);
+                    let size = shadow_local(f, format!("len_{}", p.name));
+                    let copied = copy(p);
                     let _ = writeln!(
                         before,
-                        "    size_t len_{n} = {len};\n    unsigned char *copy_{n} = ({n} && len_{n}) ? malloc(len_{n}) : NULL;\n    \
-                         if (copy_{n}) memcpy(copy_{n}, {n}, len_{n});",
+                        "    size_t {size} = {len};\n    unsigned char *{copied} = ({n} && {size}) ? malloc({size}) : NULL;\n    \
+                         if ({copied}) memcpy({copied}, {n}, {size});",
                         n = p.name
                     );
                     let _ = writeln!(
                         after,
-                        "    if ({n} && copy_{n} && memcmp(copy_{n}, {n}, len_{n}) != 0) differ = 1;",
+                        "    if ({n} && {copied} && memcmp({copied}, {n}, {size}) != 0) {differ} = 1;",
                         n = p.name
                     );
-                    let _ = writeln!(frees, "    free(copy_{});", p.name);
-                    rust_args.push(format!("({})copy_{}", native(p), p.name));
+                    let _ = writeln!(frees, "    free({copied});");
+                    rust_args.push(format!("({}){copied}", native(p)));
                 }
                 CKind::Out => {
                     let ty = pointee(native(p));
-                    let _ = writeln!(before, "    {ty} copy_{n} = {n} ? *{n} : 0;", n = p.name);
+                    let copied = copy(p);
+                    let _ = writeln!(before, "    {ty} {copied} = {n} ? *{n} : 0;", n = p.name);
                     let _ = writeln!(
                         after,
-                        "    if ({n} && memcmp(&copy_{n}, {n}, sizeof copy_{n}) != 0) differ = 1;",
+                        "    if ({n} && memcmp(&{copied}, {n}, sizeof {copied}) != 0) {differ} = 1;",
                         n = p.name
                     );
-                    rust_args.push(format!("{n} ? &copy_{n} : NULL", n = p.name));
+                    rust_args.push(format!("{n} ? &{copied} : NULL", n = p.name));
                 }
                 CKind::OutPtr(t) => {
                     let target = &f.params[t];
+                    let copied = copy(p);
                     let base = if kind(target) == CKind::Buffer {
+                        let target_copy = copy(target);
                         let _ = writeln!(
                             rebase,
-                            "    if (copy_{n} && copy_{t}) copy_{n} = ({ty})((unsigned char *)copy_{t} + ((const char *)copy_{n} - (const char *){t}));",
-                            n = p.name,
+                            "    if ({copied} && {target_copy}) {copied} = ({ty})((unsigned char *){target_copy} + ((const char *){copied} - (const char *){t}));",
                             t = target.name,
                             ty = inner(native(p))
                         );
-                        format!("copy_{}", target.name)
+                        target_copy
                     } else {
                         target.name.clone()
                     };
                     let _ = writeln!(
                         before,
                         "    {} = {n} ? *{n} : NULL;",
-                        c_decl(&inner(native(p)), &format!("copy_{}", p.name)),
+                        c_decl(&inner(native(p)), &copied),
                         n = p.name
                     );
                     let _ = writeln!(
                         after,
-                        "    if ({n} && ((*{n} == NULL) != (copy_{n} == NULL) || (*{n} && (const char *)*{n} - (const char *){t} != (const char *)copy_{n} - (const char *){base}))) differ = 1;",
+                        "    if ({n} && ((*{n} == NULL) != ({copied} == NULL) || (*{n} && (const char *)*{n} - (const char *){t} != (const char *){copied} - (const char *){base}))) {differ} = 1;",
                         n = p.name,
                         t = target.name
                     );
-                    rust_args.push(format!("{n} ? &copy_{n} : NULL", n = p.name));
+                    rust_args.push(format!("{n} ? &{copied} : NULL", n = p.name));
                 }
                 _ => rust_args.push(p.name.clone()),
             }
@@ -850,13 +869,13 @@ pub fn shadow_c(m: &Manifest) -> String {
             Some(i) => {
                 let target = &f.params[i];
                 let base = if kind(target) == CKind::Buffer {
-                    format!("(const char *)copy_{}", target.name)
+                    format!("(const char *){}", copy(target))
                 } else {
                     format!("(const char *){}", target.name)
                 };
                 format!(
-                    "    if ((expected == NULL) != (actual == NULL) || (expected && (const char *)expected - (const char *){} != (const char *)actual - {base})) differ = 1;\n",
-                    target.name
+                    "    if (({expected} == NULL) != ({actual} == NULL) || ({expected} && (const char *){expected} - (const char *){t} != (const char *){actual} - {base})) {differ} = 1;\n",
+                    t = target.name
                 )
             }
             None => match c_struct(&f.returns) {
@@ -865,12 +884,14 @@ pub fn shadow_c(m: &Manifest) -> String {
                     .iter()
                     .map(|(_, n)| {
                         format!(
-                            "    if (memcmp(&expected.{n}, &actual.{n}, sizeof expected.{n}) != 0) differ = 1;\n"
+                            "    if (memcmp(&{expected}.{n}, &{actual}.{n}, sizeof {expected}.{n}) != 0) {differ} = 1;\n"
                         )
                     })
                     .collect(),
                 None => {
-                    "    if (memcmp(&expected, &actual, sizeof expected) != 0) differ = 1;\n".into()
+                    format!(
+                        "    if (memcmp(&{expected}, &{actual}, sizeof {expected}) != 0) {differ} = 1;\n"
+                    )
                 }
             },
         };
@@ -884,21 +905,21 @@ pub fn shadow_c(m: &Manifest) -> String {
             (
                 format!(
                     "    {} = {}__original({args});\n",
-                    c_decl(ret, "expected"),
+                    c_decl(ret, &expected),
                     f.name
                 ),
                 format!(
                     "    {} = rust_anything_{}({rust_args});\n",
-                    c_decl(ret, "actual"),
+                    c_decl(ret, &actual),
                     f.name
                 ),
-                "    return expected;\n".to_string(),
+                format!("    return {expected};\n"),
             )
         };
         let _ = writeln!(
             out,
-            "{prototype} {{\n    int differ = 0;\n{before}{rebase}{call_original}{call_rust}{compare_ret}{after}{frees}\
-             \x20   rust_anything_shadow_calls++;\n    if (differ) {{\n\
+            "{prototype} {{\n    int {differ} = 0;\n{before}{rebase}{call_original}{call_rust}{compare_ret}{after}{frees}\
+             \x20   rust_anything_shadow_calls++;\n    if ({differ}) {{\n\
              \x20       rust_anything_shadow_mismatches++;\n        if (rust_anything_shadow_mismatches <= 10)\n\
              \x20           fprintf(stderr, \"[rust-anything] mismatch in {name}\\n\");\n    }}\n{give}}}\n",
             name = f.name
@@ -1006,6 +1027,103 @@ mod tests {
             .unwrap();
         assert!(out.status.success(), "{:?}", out.status);
         assert_eq!(String::from_utf8_lossy(&out.stdout), "c 3 1 0\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_shadow_keeps_its_locals_out_of_the_parameters_way() {
+        // A parameter may be spelled like one of the wrapper's own locals: `expected`, `actual`
+        // and `differ`, or `len_buf` for the length of `buf`. The wrapper's locals share their
+        // scope with the parameters it takes, so each takes a `_` until the signature frees it.
+        let source = "int compare(const char *expected, const char *actual, int *differ) {\n    \
+                      *differ = 0;\n    return (int)(expected[0] - actual[0]);\n}\n\n\
+                      int encode(char *buf, int len_buf) {\n    for (int i = 0; i < len_buf; i++)\n        \
+                      buf[i] = 'a';\n    return len_buf;\n}\n";
+        let m = Manifest {
+            schema: String::new(),
+            root: std::path::PathBuf::new(),
+            root_written: None,
+            unit: "conv.c".into(),
+            language: crate::lang::Lang::C,
+            kind: crate::bridge::Kind::CAbi,
+            crate_name: "conv-rs".into(),
+            exports: crate::lang::c::exports("conv.c", source),
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            end_state: None,
+        };
+        let shadow = shadow_c(&m);
+        assert!(shadow.contains("int differ_ = 0;"), "{shadow}");
+        assert!(
+            shadow.contains("int expected_ = compare__original("),
+            "{shadow}"
+        );
+        assert!(
+            shadow.contains("int actual_ = rust_anything_compare("),
+            "{shadow}"
+        );
+        assert!(shadow.contains("size_t len_buf_ = "), "{shadow}");
+        if !std::process::Command::new("cc")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("rust-anything-c-locals-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("conv.c"), source).unwrap();
+        std::fs::write(dir.join("shadow.c"), &shadow).unwrap();
+        std::fs::write(
+            dir.join("port.c"),
+            "int rust_anything_compare(const char *expected, const char *actual, int *differ) {\n    \
+             if (differ) *differ = 0;\n    return (int)(expected[0] - actual[0]);\n}\n\
+             int rust_anything_encode(char *buf, int len_buf) {\n    \
+             for (int i = 0; i < len_buf; i++) buf[i] = 'a';\n    return len_buf;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.c"),
+            "#include <stdio.h>\nint compare(const char *expected, const char *actual, int *differ);\n\
+             int encode(char *buf, int len_buf);\n\
+             extern long rust_anything_shadow_calls, rust_anything_shadow_mismatches;\n\
+             int main(void) {\n    char b[8] = \"xyz\";\n    int differ = 9;\n    \
+             int r = compare(\"a\", \"b\", &differ);\n    int e = encode(b, 3);\n    \
+             printf(\"%d %d %d %ld %ld\\n\", r, differ, e, rust_anything_shadow_calls, rust_anything_shadow_mismatches);\n    \
+             return 0;\n}\n",
+        )
+        .unwrap();
+        let built = std::process::Command::new("cc")
+            .current_dir(&dir)
+            .args([
+                "-c",
+                "-Dcompare=compare__original",
+                "-Dencode=encode__original",
+                "conv.c",
+                "-o",
+                "conv.o",
+            ])
+            .status()
+            .unwrap();
+        assert!(built.success());
+        let built = std::process::Command::new("cc")
+            .current_dir(&dir)
+            .args(["main.c", "shadow.c", "port.c", "conv.o", "-o", "app"])
+            .status()
+            .unwrap();
+        assert!(built.success());
+        let out = std::process::Command::new(dir.join("app"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "-1 0 3 2 0\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

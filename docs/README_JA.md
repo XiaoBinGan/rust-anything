@@ -21,8 +21,6 @@
 アプリを Rust で書き直し、元と同じように動くことを証明する。
 </p>
 
-<p align="center">🚀 <b>Rust Anything は本日 Product Hunt に掲載中です。</b>書き直しの手間が省けたなら、<a href="https://www.producthunt.com/products/rust-anything?launch=rust-anything">ぜひ一言どうぞ</a>。</p>
-
 <p align="center">
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/daily?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the day on Trendshift" width="250" height="55"/></a>
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/weekly?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the week on Trendshift" width="250" height="55"/></a>
@@ -117,7 +115,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 > [!WARNING]
 > 記録はオリジナルの実際のコードを実行します。コピーで作業し、サーバーはテスト用データベースに向けてください。
-> `record --sandbox` と `app record --sandbox` は、ネットワークなし、リポジトリは読み取り専用、CPU とメモリの制限付きで実行します（Linux では bubblewrap、macOS では sandbox-exec。`doctor` がその有無を確認します）。
+> `record --sandbox` と `app record --sandbox` は、ネットワークなし、リポジトリは読み取り専用、CPU の制限付きで実行します（macOS では sandbox-exec、Linux では bubblewrap。`doctor` がその有無を確認します）。macOS にはメモリ制限がなく、Linux の経路はまだ実行されていません（[STATUS.md](STATUS.md) を参照）。
 
 > [!TIP]
 > **エージェント向け:** インストール手順、すべてのコマンド、移植の流れは [rustanything.ai/llms.txt](https://rustanything.ai/llms.txt) を読んでください。
@@ -131,7 +129,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
   </picture>
 </p>
 
-**何をもって完了とするか。** あなたのテストではなく、振る舞いです。`record` は生成した入力と与えた入力でオリジナルを実行し、各呼び出しが返す値、投げる例外、出力する内容を保存します。`gate` が通れば移植は完了です。つまり、記録したすべてのケースが一致し、fmt、clippy、`cargo test`、`unsafe` チェック、スタブチェック、記録済みの答えを移植版に貼り付けていないかのチェックがすべて通ることです。あなた自身のテストも実行されます。
+**何をもって完了とするか。** あなたのテストではなく、振る舞いです。`record` は生成した入力と与えた入力でオリジナルを実行し、各呼び出しが返す値、投げる例外、出力する内容を保存します。`gate` が通れば移植は完了です。つまり、記録したすべてのケースが一致し（エラーの型を含む）、fmt、clippy、`cargo test`、`unsafe` チェック、スタブチェック、記録済みの答えを移植版に貼り付けていないかのチェックがすべて通ることです。エラーメッセージはデフォルトでは無視されます。`record --messages` を使うと、以降のすべての `diff` と `gate` でメッセージも比較されます。Go と Swift は `--messages` の有無にかかわらずメッセージを比較します（Swift のトラップを除く）。あなた自身のテストも実行されます。
 
 **あなたのテストがケースになります。** `record --from-tests -- npx jest`（または `pytest`）はオリジナル自身のテストスイートを実行し、それがユニットに対して行うすべての呼び出しを記録します。`--pin-clock` は両側で時計と乱数を固定するので、日付に依存するコードも一致させられます。
 
@@ -152,7 +150,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 **判断するのはあなたです。** 移植版の振る舞いを直したら、`rules --add "<rule>"` がそれを保存し、以降のすべてのエージェントプロンプトに含めます。rust-anything が書くものはすべて `<repo>/rust/` にあります。
 
-**レポートか移行か、選べます。** `analyze` と `profile` はレポートだけを出します。何を移植すべきかの優先順位付きプランと、実際のワークロードで何がホットかです。普通のコマンドなので、レポートにトークンはかかりません。`go` は 1 つのユニットを移行します。最もホットな関数をブリッジし、記録し、移植をエージェントに渡し、ビルド、diff、`gate` を実行して、すべて一致したときだけ有効にします（TS/JS、Python、PowerShell。`disable` で再び無効にできます）。
+**レポートか移行か、選べます。** `analyze` と `profile` はレポートだけを出します。何を移植すべきかの優先順位付きプランと、実際のワークロードで何がホットかです。普通のコマンドなので、レポートにトークンはかかりません。`go` は 1 つのユニットを移行します。最もホットな関数をブリッジし、記録し、移植をエージェントに渡し、ビルド、diff、`gate` を実行して、すべて一致したときだけ有効にします。`go` は `profile` を必要とするため、TS/JS、Python、Go、Ruby、Java で動きます。TS/JS と Python ではその場でユニットを有効にし（`disable` で再び無効にできます）、それ以外では `gate` と `bench` のあとで止まります。PowerShell のユニットは `bridge`、`record`、`diff`、`gate`、`enable` を手動で進めます。`profile` は PowerShell を実行しません。
 
 **1 回の実行にかかる時間。** `go` の 1 回の実行で 1 つのユニットを移植し、エージェントのターンは最大 `--rounds` 回（デフォルト 3）です。移植に 1 回、その後は失敗した diff や gate ごとに 1 回です。アプリ全体はユニットごとに 1 回の実行なので、どの実行の後でも止められます。
 
@@ -164,7 +162,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | 言語 | 状態 | 確認対象 |
 | --- | --- | --- |
-| TypeScript/JavaScript | 検証済み | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | 検証済み | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | 検証済み | CPython の `colorsys`（2,400/2,400 ケース） |
 | Go | 検証済み | Go の `path`（2,642/2,642） |
 | Ruby | 検証済み | Ruby 3.3 の `shellwords`（1,617/1,617） |
@@ -172,7 +170,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | C | 検証済み | ffmpeg の libavutil、glibc |
 | C# | 検証済み | Google.Protobuf (2,941/2,941) |
 | PHP | 検証済み | PEAR `XML_Util` (1,838/1,838) |
-| Kotlin | テスト済み | このリポジトリのフィクスチャ（Android を含む） |
+| Kotlin | テスト済み | このリポジトリのフィクスチャ。Android は 1 台のテレビで 291 ケース中 279 ケースが一致、12 ケースは未調査 |
 | PowerShell | テスト済み | このリポジトリのフィクスチャ |
 | Swift | テスト済み | このリポジトリのフィクスチャ |
 
@@ -187,6 +185,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | 実際のワークロードで何がホットか、何を移植またはバッチ化するか |
 | `rust-anything bridge <repo> <unit>` | 1 つのユニット用のバインディング付き Rust クレート、スタブは `src/port.rs` |
 | `rust-anything record <crate>` | オリジナルが返す値、投げる例外、出力する内容を記録（`--inputs`、`--from-tests`、`--pin-clock`） |
+| `rust-anything explore <crate>` | クラスが到達するすべての状態を、それぞれ最短の呼び出し列で示す（`--dot` でグラフを描く） |
 | `rust-anything diff <crate>` | 記録したすべてのケースを Rust モジュールに対して再実行 |
 | `rust-anything bench <crate>` | 記録したケースでオリジナルと Rust の時間を計測、ブリッジ込み |
 | `rust-anything fuzz <crate>` | 新しい入力を両側に通す: 記録でカバーできなかった部分 |
@@ -195,6 +194,8 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything enable` / `disable <crate>` | 呼び出し元を Rust に切り替える、または戻す |
 | `rust-anything report <crate>` | `REPORT.md` とプルリクエスト用のカード |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | CLI やサーバー全体を移植 |
+| `rust-anything obligations <repo>` | オリジナルが提供するもの。`--check` では、まだ `app lift` を止めているもの |
+| `rust-anything result <id>` | 大きすぎて丸ごと返せない結果の一部を読む（`--detail summary` または `auto` が保存）。JSON pointer、`--match`、ページ単位で |
 | `rust-anything rules <repo> --add "<rule>"` | あなたが直した振る舞い、以降のすべての移植で保持 |
 | `rust-anything map <repo>` | すべてのユニット、そのクレート、ケース、最後の diff |
 | `rust-anything log <repo>` | すべての有効化と無効化、wire、lift、gate の結果を `rust/audit.jsonl` から表示 |

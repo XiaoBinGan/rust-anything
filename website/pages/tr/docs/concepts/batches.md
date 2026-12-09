@@ -9,7 +9,7 @@ description: Her öğe için bir kez çağrılan bir port bir JIT'e yenilir. Bat
 rust-anything bridge <repo> <unit> --batch fn:param    # ya da: rust-anything refresh <crate> --batch fn:param
 ```
 
-`--batch`, `param` değerlerini bir kez alıp Rust'ta tutan bir sınıf üretir: `new FnBatch(items)` (TS, Python, Java), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)` (Go). Her sorguda `run(<other args>)` tüm sonuçları tek bir dizi olarak döndürür, `rank(<other args>, min)` ise öğe indekslerini en iyiden başlayarak döndürür. Tüm çekirdeklerde çalışır ve hatalar orijinalinkilerle aynıdır. C dışındaki her dil batch alır.
+`--batch`, `param` değerlerini bir kez alıp Rust'ta tutan bir sınıf üretir: `new FnBatch(items)` (TS, Java), `FnBatch(items)` (Python, Kotlin), `Mod::FnBatch.new(items)` (Ruby), `NewFnBatch(items)` (Go). Her sorguda `run(<other args>)` tüm sonuçları tek bir dizi olarak döndürür, `rank(<other args>, min)` ise öğe indekslerini en iyiden başlayarak döndürür. Tüm çekirdeklerde çalışır ve hatalar orijinalinkilerle aynıdır. C dışındaki her dil batch alır.
 
 Her öğe için bir kez çağrılan bir port, köprünün bedelini her öğe için bir kez öder ve bir JIT'e
 yenilir. Kazandıran, döngüyü taşımaktır: `profile` onu bulur ve `--batch`, öğeleri bir kez alıp

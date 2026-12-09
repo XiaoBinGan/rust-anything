@@ -10,9 +10,13 @@ pub mod wire;
 #[allow(unused_imports)]
 use serde_json::Value;
 
-/// Batches allocate on all cores at once; mimalloc keeps that from serializing.
+/// Batches allocate on all cores at once; mimalloc keeps that from serializing. Under
+/// `hotpath-alloc`, hotpath installs its counting allocator around mimalloc instead.
+#[cfg(not(feature = "hotpath-alloc"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+#[cfg(feature = "hotpath-alloc")]
+use mimalloc as _;
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     payload

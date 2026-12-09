@@ -23,8 +23,6 @@
 ئەپىڭىزنى Rust دا قايتا يېزىڭ، ھەمدە ئۇنىڭ يەنىلا ئوخشاش ئىشلەيدىغانلىقىنى ئىسپاتلاڭ.
 </p>
 
-<p align="center">🚀 <b>Rust Anything بۈگۈن Product Hunt دا.</b> ئەگەر ئۇ سىزنى قايتا يېزىشتىن قۇتقۇزغان بولسا، <a href="https://www.producthunt.com/products/rust-anything?launch=rust-anything">كېلىپ سالام قىلىڭ</a>.</p>
-
 <p align="center">
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/daily?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the day on Trendshift" width="250" height="55"/></a>
 <a href="https://trendshift.io/repositories/363468" target="_blank" rel="noopener noreferrer"><img src="https://trendshift.io/api/badge/trendshift/repositories/363468/weekly?language=Rust" alt="erkamyaman/rust-anything: #1 Rust repository of the week on Trendshift" width="250" height="55"/></a>
@@ -119,7 +117,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 > [!WARNING]
 > خاتىرىلەش ئەسلىي پروگراممىنىڭ ھەقىقىي كودىنى ئىجرا قىلىدۇ. بىر نۇسخىسى ئۈستىدە ئىشلەڭ، ھەمدە مۇلازىمېتىرنى سىناق ساندانىغا قارىتىڭ.
-> `record --sandbox` ۋە `app record --sandbox` ئۇنى تورسىز، ئامبارنى پەقەت ئوقۇشقىلا بولىدىغان ھالەتتە ۋە CPU بىلەن ئىچكى ساقلىغۇچ چەكلىمىسى بىلەن ئىجرا قىلىدۇ (Linux تا bubblewrap، macOS تا sandbox-exec؛ `doctor` ئۇنىڭ بار-يوقلۇقىنى تەكشۈرىدۇ).
+> `record --sandbox` ۋە `app record --sandbox` ئۇنى تورسىز، ئامبارنى پەقەت ئوقۇشقىلا بولىدىغان ھالەتتە ۋە CPU چەكلىمىسى بىلەن ئىجرا قىلىدۇ (macOS تا sandbox-exec، Linux تا bubblewrap؛ `doctor` ئۇنىڭ بار-يوقلۇقىنى تەكشۈرىدۇ). macOS تا ئىچكى ساقلىغۇچ چەكلىمىسى يوق، Linux يولى تېخى ئىجرا قىلىنمىدى ([STATUS.md](STATUS.md) نى كۆرۈڭ).
 
 > **ۋاكالەتچىلەرگە:** ئورنىتىش قەدەملىرى، بارلىق بۇيرۇقلار ۋە كۆچۈرۈش جەريانى ئۈچۈن [rustanything.ai/llms.txt](https://rustanything.ai/llms.txt) نى ئوقۇڭ.
 
@@ -132,7 +130,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
   </picture>
 </p>
 
-**نېمە تامام دەپ ھېسابلىنىدۇ.** سىزنىڭ سىناقلىرىڭىز ئەمەس، ھەرىكەت. `record` ئەسلىي پروگراممىنى ھاسىل قىلىنغان ۋە بېرىلگەن كىرگۈزمىلەر بىلەن ئىجرا قىلىپ، ھەر بىر چاقىرىقنىڭ قايتۇرغىنى، تاشلىغىنى ۋە بېسىپ چىقارغىنىنى ساقلايدۇ. `gate` ئۆتسە كۆچۈرۈش تامام بولىدۇ: خاتىرىلەنگەن ھەر بىر ئەھۋال ماس كېلىدۇ، ھەمدە fmt، clippy، `cargo test`، `unsafe` تەكشۈرۈشى، stub تەكشۈرۈشى ۋە كۆچۈرمىگە چاپلانغان خاتىرىلەنگەن جاۋابلارنى تەكشۈرۈش ھەممىسى ئۆتىدۇ. ئۆزىڭىزنىڭ سىناقلىرىمۇ ئىجرا قىلىنىدۇ.
+**نېمە تامام دەپ ھېسابلىنىدۇ.** سىزنىڭ سىناقلىرىڭىز ئەمەس، ھەرىكەت. `record` ئەسلىي پروگراممىنى ھاسىل قىلىنغان ۋە بېرىلگەن كىرگۈزمىلەر بىلەن ئىجرا قىلىپ، ھەر بىر چاقىرىقنىڭ قايتۇرغىنى، تاشلىغىنى ۋە بېسىپ چىقارغىنىنى ساقلايدۇ. `gate` ئۆتسە كۆچۈرۈش تامام بولىدۇ: خاتىرىلەنگەن ھەر بىر ئەھۋال ماس كېلىدۇ (خاتالىق تىپلىرىمۇ)، ھەمدە fmt، clippy، `cargo test`، `unsafe` تەكشۈرۈشى، stub تەكشۈرۈشى ۋە كۆچۈرمىگە چاپلانغان خاتىرىلەنگەن جاۋابلارنى تەكشۈرۈش ھەممىسى ئۆتىدۇ. خاتالىق ئۇچۇرلىرى سۈكۈتتىكى ھالەتتە سېلىشتۇرۇلمايدۇ. `record --messages` ئۇلارنى كېيىنكى ھەر بىر `diff` ۋە `gate` دا سېلىشتۇرىدۇ. Go ۋە Swift ئۇچۇرلارنى `--messages` بولسۇن-بولمىسۇن سېلىشتۇرىدۇ، Swift trap لىرى بۇنىڭ سىرتىدا. ئۆزىڭىزنىڭ سىناقلىرىمۇ ئىجرا قىلىنىدۇ.
 
 **سىناقلىرىڭىز ئەھۋالغا ئايلىنىدۇ.** `record --from-tests -- npx jest` (ياكى `pytest`) ئەسلىي پروگراممىنىڭ ئۆز سىناق توپلىمىنى ئىجرا قىلىدۇ ۋە ئۇنىڭ بىرلىككە قىلغان ھەر بىر چاقىرىقىنى خاتىرىلەيدۇ. `--pin-clock` ئىككى تەرەپتە سائەت ۋە تاسادىپىي سانلارنى مۇقىملاشتۇرىدۇ، شۇڭا چېسلاغا باغلىق كودمۇ ماس كېلەلەيدۇ.
 
@@ -153,7 +151,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 **قارارنى سىز چىقىرىسىز.** كۆچۈرمىنىڭ ھەرىكىتىنى تۈزەتكىنىڭىزدە، `rules --add "<rule>"` ئۇنى ساقلايدۇ، كېيىنكى ھەر بىر ۋاكالەتچى prompt ى ئۇنى ئۆز ئىچىگە ئالىدۇ. rust-anything يازىدىغان ھەممە نەرسە `<repo>/rust/` ئىچىدە تۇرىدۇ.
 
-**دوكلاتمۇ ياكى كۆچۈرۈشمۇ، ئۆزىڭىز تاللاڭ.** `analyze` ۋە `profile` پەقەت دوكلات بېرىدۇ: نېمىنى كۆچۈرۈش كېرەكلىكى ھەققىدە تەرتىپلەنگەن پىلان، ۋە ھەقىقىي يۈك ئاستىدا قايسى قىسىمنىڭ ئەڭ كۆپ ۋاقىت ئالىدىغانلىقى. بۇلار ئاددىي بۇيرۇقلار، شۇڭا دوكلات ھېچقانداق token خەجلىمەيدۇ. `go` بىر بىرلىكنى كۆچۈرىدۇ: ئەڭ كۆپ ۋاقىت ئالىدىغان فۇنكسىيە ئۈچۈن كۆۋرۈك قۇرىدۇ، ئۇنى خاتىرىلەيدۇ، كۆچۈرۈشنى ۋاكالەتچىڭىزگە تاپشۇرىدۇ، ئاندىن قۇرۇپ چىقىدۇ، سېلىشتۇرىدۇ ۋە `gate` دىن ئۆتكۈزىدۇ، ھەممە نەرسە ماس كەلگەندىلا ئۇنى قوزغىتىدۇ (TS/JS، Python ۋە PowerShell؛ `disable` ئۇنى قايتا تاقايدۇ).
+**دوكلاتمۇ ياكى كۆچۈرۈشمۇ، ئۆزىڭىز تاللاڭ.** `analyze` ۋە `profile` پەقەت دوكلات بېرىدۇ: نېمىنى كۆچۈرۈش كېرەكلىكى ھەققىدە تەرتىپلەنگەن پىلان، ۋە ھەقىقىي يۈك ئاستىدا قايسى قىسىمنىڭ ئەڭ كۆپ ۋاقىت ئالىدىغانلىقى. بۇلار ئاددىي بۇيرۇقلار، شۇڭا دوكلات ھېچقانداق token خەجلىمەيدۇ. `go` بىر بىرلىكنى كۆچۈرىدۇ: ئەڭ كۆپ ۋاقىت ئالىدىغان فۇنكسىيە ئۈچۈن كۆۋرۈك قۇرىدۇ، ئۇنى خاتىرىلەيدۇ، كۆچۈرۈشنى ۋاكالەتچىڭىزگە تاپشۇرىدۇ، ئاندىن قۇرۇپ چىقىدۇ، سېلىشتۇرىدۇ ۋە `gate` دىن ئۆتكۈزىدۇ، ھەممە نەرسە ماس كەلگەندىلا ئۇنى قوزغىتىدۇ. `go` غا `profile` كېرەك، شۇڭا ئۇ TS/JS، Python، Go، Ruby ۋە Java ئۈچۈن ئىشلەيدۇ؛ TS/JS ۋە Python دا بىرلىكنى ئورنىدىلا قوزغىتىدۇ (`disable` ئۇنى قايتا تاقايدۇ)، قالغانلىرىدا `gate` ۋە `bench` تىن كېيىن توختايدۇ. PowerShell بىرلىكلىرى `bridge`، `record`، `diff`، `gate` ۋە `enable` باسقۇچلىرىدىن قولدا ئۆتىدۇ: `profile` PowerShell نى ئىجرا قىلمايدۇ.
 
 **بىر قېتىملىق ئىجرا قانچىلىك ۋاقىت ئالىدۇ.** بىر قېتىملىق `go` ئىجراسى بىر بىرلىكنى كۆچۈرىدۇ، ۋاكالەتچى ئەڭ كۆپ بولغاندا `--rounds` نۆۋەت ئىشلەيدۇ (كۆڭۈلدىكىسى 3): بىرى كۆچۈرۈش ئۈچۈن، ئاندىن مەغلۇپ بولغان ھەر بىر diff ياكى gate ئۈچۈن بىردىن. پۈتۈن ئەپ ھەر بىر بىرلىك ئۈچۈن بىر قېتىملىق ئىجرادىن تەركىب تاپىدۇ، شۇڭا خالىغان بىرىدىن كېيىن توختىسىڭىز بولىدۇ.
 
@@ -165,7 +163,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 
 | تىل | ھالىتى | نېمىدە تەكشۈرۈلگەن |
 | --- | --- | --- |
-| TypeScript/JavaScript | دەلىللەنگەن | ESLint, Prettier, json-server, Fuse.js, vercel/ms |
+| TypeScript/JavaScript | دەلىللەنگەن | ESLint, Prettier, json-server, Fuse.js, vercel/ms, Maskito |
 | Python | دەلىللەنگەن | CPython نىڭ `colorsys` مودۇلى (2,400/2,400 ئەھۋال) |
 | Go | دەلىللەنگەن | Go نىڭ `path` بوغچىسى (2,642/2,642) |
 | Ruby | دەلىللەنگەن | Ruby 3.3 دىكى `shellwords` (1,617/1,617) |
@@ -173,7 +171,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | C | دەلىللەنگەن | ffmpeg نىڭ libavutil ى، glibc |
 | C# | دەلىللەنگەن | Google.Protobuf (2,941/2,941) |
 | PHP | دەلىللەنگەن | PEAR `XML_Util` (1,838/1,838) |
-| Kotlin | سىنالغان | بۇ ئامبارنىڭ fixture لىرى، Android نىمۇ ئۆز ئىچىگە ئالىدۇ |
+| Kotlin | سىنالغان | بۇ ئامبارنىڭ fixture لىرى؛ بىر تېلېۋىزوردىكى Android دا 291 ئەھۋالدىن 279 ى ماس كەلدى، 12 ى تېخى تەكشۈرۈلمىدى |
 | PowerShell | سىنالغان | بۇ ئامبارنىڭ fixture لىرى |
 | Swift | سىنالغان | بۇ ئامبارنىڭ fixture لىرى |
 
@@ -188,6 +186,7 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything profile <repo> -- <workload>` | ھەقىقىي يۈك ئاستىدا قايسى قىسىم ئەڭ كۆپ ۋاقىت ئالىدۇ، نېمىنى كۆچۈرۈش ياكى توپلاش كېرەك |
 | `rust-anything bridge <repo> <unit>` | بىر بىرلىك ئۈچۈن باغلىنىشى بار Rust crate، stub لار `src/port.rs` دا |
 | `rust-anything record <crate>` | ئەسلىي پروگراممىنىڭ قايتۇرغىنى، تاشلىغىنى ۋە بېسىپ چىقارغىنىنى خاتىرىلەيدۇ (`--inputs`، `--from-tests`، `--pin-clock`) |
+| `rust-anything explore <crate>` | بىر class يېتىدىغان ھەر بىر ھالەت، ھەر بىرى ئەڭ قىسقا چاقىرىش تەرتىپى بىلەن (`--dot` گرافىكنى سىزىدۇ) |
 | `rust-anything diff <crate>` | خاتىرىلەنگەن ھەر بىر ئەھۋالنى Rust مودۇلىغا سېلىشتۇرۇپ قايتا ئىجرا قىلىدۇ |
 | `rust-anything bench <crate>` | خاتىرىلەنگەن ئەھۋاللاردا ئەسلىي پروگرامما بىلەن Rust نىڭ ۋاقتىنى ئۆلچەيدۇ، كۆۋرۈكنىمۇ قوشۇپ |
 | `rust-anything fuzz <crate>` | ئىككى تەرەپكە يېڭى كىرگۈزمىلەر: خاتىرە قاپلىمىغان نەرسىلەر |
@@ -196,6 +195,8 @@ nix run github:erkamyaman/rust-anything                                # Nix
 | `rust-anything enable` / `disable <crate>` | چاقىرغۇچىلارنى Rust قا ئالماشتۇرىدۇ، ياكى قايتۇرىدۇ |
 | `rust-anything report <crate>` | `REPORT.md` ۋە pull request ئۈچۈن كارتا |
 | `rust-anything app record` / `front-door` / `wire` / `replay` / `lift` / `drift` | پۈتۈن بىر CLI ياكى مۇلازىمېتىرنى كۆچۈرىدۇ |
+| `rust-anything obligations <repo>` | ئەسلىي پروگرامما تەمىنلىگەن نەرسىلەر، `--check` بىلەن `app lift` نى يەنە نېمىنىڭ توسۇۋاتقانلىقى |
+| `rust-anything result <id>` | پۈتۈن بېرىشكە بەك چوڭ نەتىجىنىڭ بىر قىسمىنى ئوقۇيدۇ (`--detail summary` ياكى `auto` ئۇنى ساقلايدۇ)، JSON pointer، `--match` ۋە بەتلەر بىلەن |
 | `rust-anything rules <repo> --add "<rule>"` | سىز تۈزەتكەن ھەرىكەت، كېيىنكى ھەر بىر كۆچۈرمىدە ساقلىنىدۇ |
 | `rust-anything map <repo>` | ھەر بىر بىرلىك، ئۇنىڭ crate ى، ئەھۋاللىرى ۋە ئاخىرقى diff |
 | `rust-anything log <repo>` | ھەر بىر قوزغىتىش ياكى تاقاش، ھەر بىر wire، lift ۋە gate نەتىجىسى، `rust/audit.jsonl` دىن |

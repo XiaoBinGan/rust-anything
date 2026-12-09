@@ -291,8 +291,20 @@ fn compiled_hint() -> &'static str {
 /// as one language, and a file of another one is not a source file here. Counting them lets the plan
 /// say why a mixed folder came out empty instead of saying nothing.
 fn other_language_sources(root: &Path, lang: Lang) -> Vec<(Lang, usize)> {
+    present_languages(root)
+        .into_iter()
+        .filter(|other| *other != lang)
+        .filter_map(|other| {
+            let n = discovered(other, root);
+            (n > 0).then_some((other, n))
+        })
+        .collect()
+}
+
+/// The languages with a file of one of their extensions under `root`, in the order of their names.
+fn present_languages(root: &Path) -> Vec<Lang> {
     use clap::ValueEnum;
-    let mut counts: BTreeMap<&'static str, (Lang, usize)> = BTreeMap::new();
+    let mut present: BTreeMap<&'static str, Lang> = BTreeMap::new();
     for entry in crate::walk::builder(root).build().flatten() {
         // `.flatten()` yields directories too: a folder called `example.py` is not a Python source.
         if !entry.file_type().is_some_and(|t| t.is_file()) {
@@ -301,33 +313,54 @@ fn other_language_sources(root: &Path, lang: Lang) -> Vec<(Lang, usize)> {
         let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        for other in Lang::value_variants() {
-            if *other == lang || !other.extensions().contains(&ext) {
-                continue;
+        for lang in Lang::value_variants() {
+            if lang.extensions().contains(&ext) {
+                present.entry(lang.name()).or_insert(*lang);
             }
-            // That language's own discovery skips its dependency tree and virtual environments, so
-            // counting those files would suggest a language that then finds nothing. Only components
-            // inside `root` count: a project that happens to live under a folder called `docs` is not
-            // skipped by discovery, which starts at `root`.
-            let skipped = other.skip_dirs();
-            let Ok(rel) = entry.path().strip_prefix(root) else {
-                continue;
-            };
-            if rel
-                .components()
-                .any(|c| skipped.contains(&c.as_os_str().to_string_lossy().as_ref()))
-            {
-                continue;
-            }
-            let slot = counts.entry(other.name()).or_insert((*other, 0));
-            slot.1 += 1;
         }
     }
-    counts.into_values().collect()
+    present.into_values().collect()
+}
+
+/// The source files `lang`'s own discovery finds under `root`; none when it fails.
+fn discovered(lang: Lang, root: &Path) -> usize {
+    let ws = match lang {
+        Lang::Ts => discover::discover(root),
+        _ => crate::lang::discover(lang, root),
+    };
+    ws.map_or(0, |ws| ws.files.len())
+}
+
+/// The source files ignore rules keep out of each language's own discovery under `root`, for the
+/// languages with no source found there (`found` says which have some), in the order of their
+/// names. For those, all their discovery finds with the rules off is what the rules exclude. So a
+/// folder that discovery skips anyway (a virtual environment, C# build output, a Go folder starting
+/// with `_`) holds no ignored source.
+fn ignored_sources(root: &Path, found: impl Fn(Lang) -> bool) -> Vec<(Lang, usize)> {
+    crate::walk::without_ignore_rules(|| present_languages(root))
+        .into_iter()
+        .filter(|lang| !found(*lang))
+        .filter_map(|lang| {
+            let n = crate::walk::without_ignore_rules(|| discovered(lang, root));
+            (n > 0).then_some((lang, n))
+        })
+        .collect()
+}
+
+/// "1 file of Go, 2 files of Python": counts of files by language, as the warnings name them.
+fn files_of(counts: &[(Lang, usize)]) -> String {
+    counts
+        .iter()
+        .map(|(lang, n)| format!("{} of {}", crate::report::count(*n, "file"), lang.name()))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub fn analyze(root: &Path) -> Result<Report> {
-    analyze_opts(root, None)
+    // A crate folder made by `bridge` stands for the repository its manifest names, as it does for
+    // `map`, `rules` and `log` (#1743). `analyze_lang` is `bridge`'s entry point and does not
+    // resolve, because `bridge` builds the crate it was given (review of #1766).
+    analyze_opts(&crate::rules::repo_of(root), None)
 }
 
 pub fn analyze_lang(root: &Path, lang: Lang) -> Result<Report> {
@@ -417,9 +450,12 @@ pub fn analyze_opts(root: &Path, requested_lang: Option<Lang>) -> Result<Report>
         } else {
             format!("{} {what}", not_utf8.len())
         };
+        // One file is one file, and a file is in no unit when it is a test or sits outside the
+        // folders `analyze` maps: the note says what holds for a unit that does hold one, rather
+        // than claiming each file has a unit (`report.rs` states its parse-error note this way).
         report.warnings.push(format!(
-            "{what} not valid UTF-8 and read with replacement characters (results for their \
-             units are partial): {}. Save {them} as UTF-8 to analyze {them}.",
+            "{what} not valid UTF-8 and read with replacement characters (units that hold one \
+             have partial results): {}. Save {them} as UTF-8 to analyze {them}.",
             not_utf8.join(", "),
         ));
     }
@@ -431,12 +467,14 @@ pub fn analyze_opts(root: &Path, requested_lang: Option<Lang>) -> Result<Report>
         && detected != lang
     {
         // The mixed-folder warning says this again, and its advice ("passing `--lang` picks
-        // another") is what the user just did (issue #1206).
+        // another") is what the user just did (issue #1206). Ignored source of other languages
+        // does not say why this language found nothing.
         let mixed = format!("no {} source file was analyzed, but ", lang.name());
+        let ignored_others = format!("no {} source file was analyzed, and ", lang.name());
         let reasons: String = report
             .warnings
             .iter()
-            .filter(|w| !w.starts_with(&mixed))
+            .filter(|w| !w.starts_with(&mixed) && !w.starts_with(&ignored_others))
             .map(|w| {
                 let mut chars = w.chars();
                 match chars.next() {
@@ -578,16 +616,36 @@ fn check_bridgeable(root: &Path, report: &mut Report, lang: Lang) {
     // Every file of every unit reaches the same barrels and workspace packages: parse each once.
     let mut type_cache = crate::bridge::TypeCache::default();
     let mut outside_index = None;
+    // Python's exports are read on several threads, in the order the loop below takes them.
+    // Only Python: C and C# keep project types in thread-local state the workers would not see.
+    let mut python_exports = if lang == Lang::Python {
+        let files: Vec<&String> = report.units.iter().flat_map(|u| &u.files).collect();
+        let biggest = files
+            .iter()
+            .filter_map(|f| std::fs::metadata(root.join(f)).ok())
+            .map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))
+            .max()
+            .unwrap_or(0);
+        par_map(&files, crate::obligations::stack_for(biggest), |file| {
+            let (text, _) = read_source(&root.join(file))?;
+            Some(crate::lang::exports(lang, file, &text))
+        })
+    } else {
+        Vec::new()
+    }
+    .into_iter();
     for unit in &mut report.units {
         let (mut exports, mut bridgeable) = (0, 0);
         let mut foreign = Vec::new();
         for file in &unit.files {
-            let Some((text, _)) = read_source(&root.join(file)) else {
-                continue;
-            };
-            let types = crate::bridge::types_in_scope_cached(root, file, &text, &mut type_cache);
             if lang != Lang::Ts {
-                let (functions, classes) = crate::lang::exports(lang, file, &text);
+                let found = python_exports.next().unwrap_or_else(|| {
+                    let (text, _) = read_source(&root.join(file))?;
+                    Some(crate::lang::exports(lang, file, &text))
+                });
+                let Some((functions, classes)) = found else {
+                    continue;
+                };
                 exports += functions.len() + classes.len();
                 foreign.extend(functions);
                 bridgeable += classes
@@ -596,6 +654,10 @@ fn check_bridgeable(root: &Path, report: &mut Report, lang: Lang) {
                     .count();
                 continue;
             }
+            let Some((text, _)) = read_source(&root.join(file)) else {
+                continue;
+            };
+            let types = crate::bridge::types_in_scope_cached(root, file, &text, &mut type_cache);
             // A component's markup is not TypeScript: count from its `<script>` blocks, as the scan does.
             let code = crate::ts::script_of(file, &text);
             for f in crate::bridge::ts_functions(root, file, &code, &types) {
@@ -957,7 +1019,21 @@ fn build(
     let dependencies = dependency_reports(&reports, lang);
     let mut warnings = Vec::new();
     if ws.files.is_empty() {
-        let hidden = crate::walk::ignored_files(root, lang.extensions());
+        // A mixed folder: files of another language are there, but this plan is for `lang`, so they
+        // are not sources here. Saying so beats "No unit to port was found" with no reason.
+        let others = other_language_sources(root, lang);
+        // Source that ignore rules exclude, of `lang` and of the languages with no source found:
+        // a folder whose only source is ignored is not a folder without source.
+        let ignored = ignored_sources(root, |l| others.iter().any(|(o, _)| *o == l));
+        let hidden = ignored
+            .iter()
+            .find(|(l, _)| *l == lang)
+            .map_or(0, |(_, n)| *n);
+        let hidden_others: Vec<(Lang, usize)> = if hidden == 0 {
+            ignored.into_iter().filter(|(l, _)| *l != lang).collect()
+        } else {
+            Vec::new()
+        };
         let compiled = crate::walk::builder(root)
             .standard_filters(false)
             .max_depth(Some(4))
@@ -969,7 +1045,7 @@ fn build(
                 })
             })
             .count();
-        if hidden == 0 && compiled > 0 {
+        if hidden == 0 && hidden_others.is_empty() && compiled > 0 {
             warnings.push(format!(
                 "no source files were found, only {}. {}",
                 crate::report::count(compiled, "compiled or packaged file"),
@@ -986,25 +1062,28 @@ fn build(
                 if hidden == 1 { "is" } else { "are" },
             ));
         }
-        // A mixed folder: files of another language are there, but this plan is for `lang`, so they
-        // are not sources here. Saying so beats "No unit to port was found" with no reason.
-        let others = other_language_sources(root, lang);
+        if !hidden_others.is_empty() {
+            let total: usize = hidden_others.iter().map(|(_, n)| n).sum();
+            warnings.push(format!(
+                "no {} source file was analyzed, and {} under {} {} excluded by ignore rules \
+                 (.gitignore or .ignore files in this repository)",
+                lang.name(),
+                files_of(&hidden_others),
+                root.display(),
+                if total == 1 { "is" } else { "are" },
+            ));
+        }
         if !others.is_empty() {
-            let listed: Vec<String> = others
-                .iter()
-                .map(|(other, n)| {
-                    format!("{} of {}", crate::report::count(*n, "file"), other.name())
-                })
-                .collect();
             warnings.push(format!(
                 "no {} source file was analyzed, but {} under {}: one repository is analyzed as one \
                  language, and passing `--lang` picks another",
                 lang.name(),
-                listed.join(", "),
+                files_of(&others),
                 root.display()
             ));
         }
         if hidden == 0
+            && hidden_others.is_empty()
             && compiled == 0
             && others.is_empty()
             && requested_lang.is_none()
@@ -1932,6 +2011,57 @@ mod tests {
     }
 
     #[test]
+    fn python_exports_are_counted_per_unit_in_file_order() {
+        // The exports are read on several threads: each unit still counts its own files', and the
+        // note names the first kept export in file order.
+        let root = std::env::temp_dir().join(format!("ra-py-exports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for unit in ["alpha", "beta"] {
+            std::fs::create_dir_all(root.join("src/pkg").join(unit)).unwrap();
+        }
+        std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"pkg\"\n").unwrap();
+        for (path, text) in [
+            ("src/pkg/__init__.py", ""),
+            ("src/pkg/alpha/__init__.py", ""),
+            (
+                "src/pkg/alpha/a_env.py",
+                "import os\n\ndef home():\n    return os.environ[\"HOME\"]\n",
+            ),
+            (
+                "src/pkg/alpha/b_clock.py",
+                "import time\n\ndef now():\n    return time.time()\n",
+            ),
+            ("src/pkg/beta/__init__.py", ""),
+            (
+                "src/pkg/beta/one.py",
+                "def add(a, b):\n    return a + b\n\nclass Box:\n    pass\n",
+            ),
+            ("src/pkg/beta/two.py", "def mul(a, b):\n    return a * b\n"),
+        ] {
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        let report = analyze_lang(&root, Lang::Python).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let counts: Vec<(String, usize, usize)> = report
+            .units
+            .iter()
+            .map(|u| (u.id.clone(), u.exports, u.bridgeable))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                ("src/pkg/".to_string(), 0, 0),
+                ("src/pkg/alpha/".to_string(), 2, 0),
+                ("src/pkg/beta/".to_string(), 3, 3)
+            ],
+            "{:?}",
+            report.units
+        );
+        let note = report.units[1].notes.first().cloned().unwrap_or_default();
+        assert!(note.contains("`home` stays in Python"), "{note}");
+    }
+
+    #[test]
     fn sorts_packages_topologically() {
         assert_eq!(topological(&[vec![1], vec![], vec![0, 1]]), [1, 0, 2]);
     }
@@ -2012,5 +2142,60 @@ mod tests {
             .find(|u| u.files.iter().any(|f| f.ends_with("Shapes.cs")))
             .unwrap();
         assert_eq!((geo.exports, geo.bridgeable), (1, 1), "{geo:?}");
+    }
+
+    #[test]
+    fn a_crate_folder_plans_the_repository_its_manifest_names() {
+        // `map`, `rules` and `log` take a crate folder made by `bridge` for its repository
+        // (#1743); `analyze` planned the crate, so its plan's only unit was the generated
+        // `index.cjs` wrapper and its note was about a folder nobody ports.
+        let repo = crate::app::temp_dir("analyze-crate-folder").unwrap();
+        std::fs::write(repo.join("package.json"), "{\"name\": \"demo\"}\n").unwrap();
+        std::fs::write(
+            repo.join("util.js"),
+            "export function pad(s, n) {\n  let out = String(s);\n  while (out.length < n) out = \" \" + out;\n  return out;\n}\n",
+        )
+        .unwrap();
+        let crate_dir = repo.join("rust/util-rs");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("index.cjs"),
+            "exports.pad = (s, n) => {\n  let out = String(s);\n  while (out.length < n) out = \" \" + out;\n  return out;\n};\n",
+        )
+        .unwrap();
+        std::fs::write(
+            crate_dir.join(crate::bridge::MANIFEST),
+            "{\n  \"schema\": \"rust-anything/bridge@1\",\n  \"root\": \"../..\",\n  \"unit\": \"util.js\",\n  \"language\": \"ts\",\n  \"kind\": \"wasm\",\n  \"crate_name\": \"util-rs\",\n  \"exports\": []\n}\n",
+        )
+        .unwrap();
+        // A folder with no manifest is nobody's crate: it still stands for itself.
+        let plain = crate::app::temp_dir("analyze-plain-folder").unwrap();
+        std::fs::write(
+            plain.join("pad.js"),
+            "export const pad = (s) => String(s);\n",
+        )
+        .unwrap();
+        let from_crate = analyze(&crate_dir).unwrap();
+        let from_plain = analyze(&plain).unwrap();
+        let _ = std::fs::remove_dir_all(&repo);
+        let _ = std::fs::remove_dir_all(&plain);
+        let files = |r: &Report| {
+            r.units
+                .iter()
+                .flat_map(|u| u.files.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            files(&from_crate),
+            vec!["util.js".to_string()],
+            "{:?}",
+            from_crate.units
+        );
+        assert_eq!(
+            files(&from_plain),
+            vec!["pad.js".to_string()],
+            "{:?}",
+            from_plain.units
+        );
     }
 }

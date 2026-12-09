@@ -1494,6 +1494,363 @@ console.log(JSON.stringify([
     );
 }
 
+/// An `unknown` result crosses the binary wire as a tagged value. A bigint, Date, Map, Set or
+/// bytes has no tag of its own and came back as its marker object (`{ $bigint: '10' }`), and a
+/// plain object shaped like a marker went to the port as that marker (`{ $num: 'NaN' }` became
+/// NaN). Found porting maskito, whose `parseNumberBigint` returned objects. Such arguments sent
+/// the whole call down the JSON path; `same`, whose JSON path throws, shows they now cross on
+/// the wire.
+#[test]
+fn napi_wire_revives_markers_and_keeps_marker_shaped_objects() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "napi-wire-markers",
+        &[
+            ("package.json", r#"{"name":"markers","version":"0.1.0"}"#),
+            (
+                "src/markers.ts",
+                "export function pick(i: number): unknown {\n  \
+                 return [10n, new Date(0), new Map([['a', 1]]), new Set(['x']), new Uint8Array([1, 2]), { $num: 'NaN' }][i]\n}\n\
+                 export function echo(v: unknown): unknown { return v }\n\
+                 export function same(v: unknown): unknown { return v }\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/markers.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let mut port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    for (name, body) in [
+        (
+            "pick",
+            "Ok(match i as i64 {\n        \
+             0 => serde_json::json!({ \"$bigint\": \"10\" }),\n        \
+             1 => serde_json::json!({ \"$date\": \"1970-01-01T00:00:00.000Z\" }),\n        \
+             2 => serde_json::json!({ \"$map\": [[\"a\", 1]] }),\n        \
+             3 => serde_json::json!({ \"$set\": [\"x\"] }),\n        \
+             4 => serde_json::json!({ \"$bytes\": [1, 2] }),\n        \
+             _ => serde_json::json!({ \"$object\": { \"$num\": \"NaN\" } }),\n    })",
+        ),
+        ("echo", "Ok(v)"),
+        ("same", "Ok(v)"),
+    ] {
+        let stub = format!("unimplemented!(\"port `{name}` from src/markers.ts\")");
+        assert!(port.contains(&stub), "{port}");
+        port = port.replacen(&stub, body, 1);
+    }
+    std::fs::write(dir.join("src/port.rs"), &port).unwrap();
+    harness::build(&dir).unwrap();
+    let index = std::fs::read_to_string(dir.join("index.cjs")).unwrap();
+    assert!(
+        index.contains("pickWire"),
+        "pick is not on the wire:\n{index}"
+    );
+    let script = r#"
+const fs = require('fs'), path = require('path')
+const dir = path.dirname(process.argv[1])
+const native = require(path.join(dir, fs.readdirSync(dir).find(f => f.endsWith('.node'))))
+native.same = () => { throw new Error('the JSON path ran') }
+const m = require(process.argv[1])
+const out = [0, 1, 2, 3, 4, 5].map(i => m.pick(i))
+const back = m.same([new Date(0), 10n, new Map([['a', 1n]]), new Set(['x']), new Uint8Array([1, 2]), { at: new Date(5) }])
+console.log(JSON.stringify([
+  typeof out[0] === 'bigint' && String(out[0]),
+  out[1] instanceof Date && out[1].getTime(),
+  out[2] instanceof Map && out[2].get('a'),
+  out[3] instanceof Set && out[3].has('x'),
+  out[4] instanceof Uint8Array && [...out[4]].join(','),
+  out[5],
+  m.echo({ $num: 'NaN' }),
+  m.echo([{ $date: 'x' }, 1n]),
+  Object.is(m.echo(-0), -0),
+  back[0] instanceof Date && back[0].getTime(),
+  back[1],
+  back[2] instanceof Map && back[2].get('a'),
+  back[3] instanceof Set && back[3].has('x'),
+  back[4] instanceof Uint8Array && [...back[4]].join(','),
+  back[5].at instanceof Date && back[5].at.getTime(),
+], (k, v) => typeof v === 'bigint' ? `${v}n` : v))
+"#;
+    let output = Command::new("node")
+        .args(["-e", script])
+        .arg(dir.join("index.cjs"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        r#"["10",0,1,true,"1,2",{"$num":"NaN"},{"$num":"NaN"},[{"$date":"x"},"1n"],true,0,"10n","1n",true,"1,2",5]"#,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Review of the Maskito port: a typed result (a map, not `serde_json::Value`) whose JSON is a
+/// one-key object shaped like a marker crossed the wire as that marker, and JS made a `Date`, a
+/// `Set` or `undefined` of it, or threw on `BigInt('x')`, while the JSON path, through
+/// `to_plain_json`, escapes it and JS gets the plain object. Both paths now give the plain object.
+#[test]
+fn napi_wire_keeps_a_typed_marker_shaped_result_plain() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "napi-wire-typed-markers",
+        &[
+            ("package.json", r#"{"name":"typed","version":"0.1.0"}"#),
+            (
+                "src/typed.ts",
+                "export function wrap(k: string): unknown {\n  return { [k]: 'x' }\n}\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/typed.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: Some("typed-markers-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    // A typed port: nothing in it names `serde_json::Value`, so the JSON path escapes markers.
+    std::fs::write(
+        dir.join("src/port.rs"),
+        "//! Port of src/typed.ts.\n\nuse std::collections::BTreeMap;\n\n\
+         /// Port of `wrap`\npub fn wrap(k: String) -> BTreeMap<String, String> {\n    \
+         BTreeMap::from([(k, \"x\".to_string())])\n}\n",
+    )
+    .unwrap();
+    bridge::refresh(&dir).unwrap();
+    harness::build(&dir).unwrap();
+    let index = std::fs::read_to_string(dir.join("index.cjs")).unwrap();
+    assert!(
+        index.contains("wrapWire"),
+        "wrap is not on the wire:\n{index}"
+    );
+    // `wrap(k)` crosses the wire; `wrap(k, 'json')` has one argument too many for it and takes
+    // the JSON path.
+    let script = r#"
+const m = require(process.argv[1])
+const show = v => v === undefined ? 'undefined' : v instanceof Date ? 'Date' : typeof v === 'bigint' ? 'bigint'
+  : v instanceof Set ? 'Set' : v instanceof Map ? 'Map' : v instanceof Uint8Array ? 'bytes' : JSON.stringify(v)
+const said = f => { try { return show(f()) } catch (e) { return e.constructor.name } }
+const keys = ['$date', '$bigint', '$set', '$map', '$bytes', '$buffer', '$undefined', '$num', '$utf16', '$object', 'plain']
+console.log(JSON.stringify(keys.map(k => [said(() => m.wrap(k)), said(() => m.wrap(k, 'json'))])))
+"#;
+    let output = Command::new("node")
+        .args(["-e", script])
+        .arg(dir.join("index.cjs"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    let said: Vec<(String, String)> = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "{e}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    let keys = [
+        "$date",
+        "$bigint",
+        "$set",
+        "$map",
+        "$bytes",
+        "$buffer",
+        "$undefined",
+        "$num",
+        "$utf16",
+        "$object",
+        "plain",
+    ];
+    for (key, (wire, json)) in keys.iter().zip(&said) {
+        let plain = format!("{{\"{key}\":\"x\"}}");
+        assert_eq!((wire, json), (&plain, &plain), "{key}: {said:?}");
+    }
+    assert_eq!(said.len(), keys.len(), "{said:?}");
+}
+
+/// A `Date` crossed the wire as JSON text (tag 8), about 1.5 µs each way in the Maskito port; it
+/// now crosses as its time value (tag 9). Each wire call is made with `JSON.stringify` and
+/// `JSON.parse` throwing and compared with the same call on the JSON path: what the port sees,
+/// and the `Date` JS gets back, over the whole range of time values, an invalid date, and marker
+/// texts `toISOString` would not write, which still go as JSON text. A `Date` whose `getTime` or
+/// `toISOString` was replaced, after this file loaded or before, goes through `enc` as before.
+#[test]
+fn napi_wire_carries_a_date_as_its_time_value() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "napi-wire-dates",
+        &[
+            ("package.json", r#"{"name":"dates","version":"0.1.0"}"#),
+            (
+                "src/dates.ts",
+                "export function see(v: unknown): unknown { return v }\n\
+                 export function echo(v: unknown): unknown { return v }\n\
+                 export function mark(v: unknown): unknown { return v }\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/dates.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: Some("wire-dates-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let mut port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    for (name, body) in [
+        // What the port was given, as JSON text.
+        ("see", "Ok(serde_json::Value::String(v.to_string()))"),
+        ("echo", "Ok(v)"),
+        // A `$date` marker around whatever it was given.
+        ("mark", "Ok(serde_json::json!({ \"$date\": v }))"),
+    ] {
+        let stub = format!("unimplemented!(\"port `{name}` from src/dates.ts\")");
+        assert!(port.contains(&stub), "{port}");
+        port = port.replacen(&stub, body, 1);
+    }
+    std::fs::write(dir.join("src/port.rs"), &port).unwrap();
+    harness::build(&dir).unwrap();
+    let index = std::fs::read_to_string(dir.join("index.cjs")).unwrap();
+    for name in ["seeWire", "echoWire", "markWire"] {
+        assert!(index.contains(name), "{name} is not on the wire:\n{index}");
+    }
+    // `f(v)` crosses the wire; `f(v, 'json')` has one argument too many for it and takes the JSON
+    // path, whose native functions count their calls.
+    let script = r#"
+const fs = require('fs'), path = require('path')
+const dir = path.dirname(process.argv[1])
+const native = require(path.join(dir, fs.readdirSync(dir).find(f => f.endsWith('.node'))))
+let jsonCalls = 0
+for (const name of ['see', 'echo', 'mark']) {
+  const f = native[name]
+  native[name] = (...a) => { jsonCalls++; return f(...a) }
+}
+const patched = process.argv[2] === 'patched'
+if (patched) Date.prototype.getTime = function () { return 5 }
+const m = require(process.argv[1])
+const failures = []
+const show = v => v instanceof Date ? `Date(${Date.prototype.valueOf.call(v)})`
+  : Array.isArray(v) ? `[${v.map(show)}]`
+  : v !== null && typeof v === 'object' ? `{${Object.entries(v).map(([k, x]) => `${k}:${show(x)}`)}}`
+  : String(v)
+const [stringify, parse] = [JSON.stringify, JSON.parse]
+// A call on the wire; `strict`: with no JSON text on either side.
+const wire = (f, strict = !patched) => {
+  const before = jsonCalls
+  if (strict) JSON.stringify = JSON.parse = () => { throw new Error('JSON text crossed') }
+  try { return f() } catch (e) { return `threw ${e.message}` } finally {
+    [JSON.stringify, JSON.parse] = [stringify, parse]
+    if (jsonCalls !== before) failures.push('a wire call took the JSON path')
+  }
+}
+const viaJson = f => { try { return f() } catch (e) { return `threw ${e.message}` } }
+const same = (what, a, b) => { if (show(a) !== show(b)) failures.push(`${what}: wire ${show(a)}, JSON path ${show(b)}`) }
+let seed = 7
+const rand = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648
+const iso = s => Date.parse(s)
+const times = [0, 1, -1, 999, -999, 1000, 86399999, 86400000, -86400000, 8.64e15, -8.64e15, 8.64e15 - 1,
+  -8.64e15 + 1, iso('0000-01-01T00:00:00.000Z'), iso('0000-01-01T00:00:00.000Z') - 1,
+  iso('9999-12-31T23:59:59.999Z'), iso('9999-12-31T23:59:59.999Z') + 1, iso('2000-02-29T12:34:56.789Z'),
+  iso('1900-02-28T23:59:59.999Z'), iso('1900-03-01T00:00:00.000Z'), iso('-000001-12-31T23:59:59.999Z'),
+  iso('+010000-01-01T00:00:00.000Z'), iso('-271821-04-20T00:00:00.000Z'), iso('+275760-09-13T00:00:00.000Z'), NaN]
+for (let i = 0; i < 3000; i++) times.push(Math.round((rand() * 2 - 1) * 8.64e15))
+for (let i = 0; i < 3000; i++) times.push(Math.round((rand() * 2 - 1) * 4e12))
+for (const t of times) {
+  const d = new Date(t)
+  same(`see(${t})`, wire(() => m.see(d)), viaJson(() => m.see(d, 'json')))
+  same(`echo(${t})`, wire(() => m.echo(d)), viaJson(() => m.echo(d, 'json')))
+  const text = Number.isNaN(t) ? 'Invalid' : d.toISOString()
+  same(`mark(${text})`, wire(() => m.mark(text)), viaJson(() => m.mark(text, 'json')))
+}
+// Nested, and enough of them to grow the buffer.
+const many = times.map(t => ({ at: new Date(t), list: [new Date(t)] }))
+same('echo(many)', wire(() => m.echo(many)), viaJson(() => m.echo(many, 'json')))
+// Marker texts `toISOString` does not write go as JSON text, as on the JSON path.
+const others = ['2020-01-01', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00.000+00:00',
+  '2020-02-30T00:00:00.000Z', '2021-02-29T00:00:00.000Z', '2020-13-01T00:00:00.000Z', '2020-00-01T00:00:00.000Z',
+  '2020-01-01T24:00:00.000Z', '2020-01-01T23:60:00.000Z', '-000000-01-01T00:00:00.000Z',
+  '+002020-01-01T00:00:00.000Z', '+275760-09-13T00:00:00.001Z', '-271821-04-19T23:59:59.999Z',
+  '2020-01-01t00:00:00.000z', ' 2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z ', '2020-01-01T00:00:00.0000Z',
+  '+2020-01-01T00:00:00.000Z', '02020-01-01T00:00:00.000Z', 'invalid', 'x', '', '0', 0, 1.5, -1, null, true, [], {}]
+for (const v of others) {
+  const got = wire(() => m.mark(v), false)
+  same(`mark(${stringify(v)})`, got, viaJson(() => m.mark(v, 'json')))
+  if (typeof v === 'string' && show(got) !== show(new Date(v))) failures.push(`mark(${v}) gave ${show(got)}`)
+}
+// A subclass that keeps V8's methods crosses as a Date; one that does not goes through `enc`.
+class Plain extends Date {}
+class Odd extends Date { toISOString() { return 'odd' } }
+const own = new Date(3)
+own.getTime = () => 4
+same('subclass', wire(() => m.see(new Plain(1))), viaJson(() => m.see(new Plain(1), 'json')))
+same('odd subclass', wire(() => m.see(new Odd(2)), false), viaJson(() => m.see(new Odd(2), 'json')))
+same('own getTime', wire(() => m.see(own), false), viaJson(() => m.see(own, 'json')))
+// A method replaced after this file loaded.
+const realIso = Date.prototype.toISOString
+Date.prototype.toISOString = function () { return 'replaced' }
+same('replaced toISOString', wire(() => m.see(new Date(6)), false), viaJson(() => m.see(new Date(6), 'json')))
+Date.prototype.toISOString = realIso
+console.log(stringify({ dates: times.length, failures: failures.slice(0, 20), count: failures.length }))
+"#;
+    let run = |mode: &str| {
+        let output = Command::new("node")
+            .args(["-e", script])
+            .arg(dir.join("index.cjs"))
+            .arg(mode)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{e}: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    };
+    let plain = run("plain");
+    // `getTime` replaced before the file loaded: `enc` asks the replacement whether the date is
+    // invalid and V8's `toISOString` for the text, so each Date must go as JSON text.
+    let patched = run("patched");
+    std::fs::remove_dir_all(&root).unwrap();
+    for out in [&plain, &patched] {
+        assert_eq!(out["count"], 0, "{out}");
+        assert_eq!(out["dates"], 6025, "{out}");
+    }
+}
+
 #[test]
 fn java_records_with_the_bridge_crate_inside_the_project() {
     if !common::have("javac") {
@@ -1809,9 +2166,10 @@ fn napi_string_batches_cross_joined() {
     harness::build(&dir).unwrap();
     let script = r#"
 const { WrapBatch } = require(process.argv[1])
-const items = ['', 'a', 'é', '😀x', '日本', 'b\uD800c', 'ascii only']
+const items = ['', 'a', 'é', '😀x', '日本', 'ascii only']
 const batch = new WrapBatch(items)
-const refused = [() => new WrapBatch('ab'), () => new WrapBatch(['a', 1])].map(f => { try { f(); return 'no' } catch (e) { return e.name } })
+// An item a Rust String cannot hold is refused, as a plain call refuses it (it became U+FFFD).
+const refused = [() => new WrapBatch('ab'), () => new WrapBatch(['a', 1]), () => new WrapBatch(['b\uD800c'])].map(f => { try { f(); return 'no' } catch (e) { return e.name } })
 console.log(JSON.stringify([batch.run(), batch instanceof WrapBatch, refused, new WrapBatch([]).run()]))
 "#;
     let output = Command::new("node")
@@ -1822,10 +2180,357 @@ console.log(JSON.stringify([batch.run(), batch instanceof WrapBatch, refused, ne
     std::fs::remove_dir_all(&root).unwrap();
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
-        r#"[["<>","<a>","<é>","<😀x>","<日本>","<b�c>","<ascii only>"],true,["TypeError","TypeError"],[]]"#,
+        r#"[["<>","<a>","<é>","<😀x>","<日本>","<ascii only>"],true,["TypeError","TypeError","TypeError"],[]]"#,
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// A batch over a port that returns code units (`Vec<u16>`) keeps a lone surrogate, and a
+/// structured parameter reaches it with its markers: napi's own conversion of a
+/// `serde_json::Value` made the Date `{}` and refused the bigint. Found porting maskito, whose
+/// `transform` returns code units and takes a spec with Dates and bigints.
+#[test]
+fn napi_batches_return_code_units_and_take_marked_parameters() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "batch-units",
+        &[
+            ("package.json", r#"{"name":"cut","version":"0.1.0"}"#),
+            (
+                "src/cut.ts",
+                "export function cut(s: string, opts: { at: Date; n: bigint }): string {\n  \
+                 return s.slice(0, Number(opts.n)) + opts.at.toISOString()\n}\n",
+            ),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/cut.ts",
+        kind: Some(Kind::Napi),
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: vec!["cut:s".into()],
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    std::fs::write(
+        dir.join("src/port.rs"),
+        "//! Port of src/cut.ts.\n\n\
+         /// Port of `cut` (src/cut.ts:1).\n\
+         pub fn cut(s: String, opts: serde_json::Value) -> Result<Vec<u16>, String> {\n    \
+         let n: usize = opts[\"n\"][\"$bigint\"].as_str().ok_or(\"no bigint\")?.parse().map_err(|e| format!(\"{e}\"))?;\n    \
+         let at = opts[\"at\"][\"$date\"].as_str().ok_or(\"no date\")?;\n    \
+         let mut out: Vec<u16> = s.encode_utf16().take(n).collect();\n    \
+         out.extend(at.encode_utf16());\n    \
+         Ok(out)\n}\n",
+    )
+    .unwrap();
+    bridge::refresh(&dir).unwrap();
+    harness::build(&dir).unwrap();
+    let script = r#"
+const { CutBatch, cut } = require(process.argv[1])
+const opts = { at: new Date(0), n: 1n }
+const items = ['😀a', 'xy', '']
+const out = new CutBatch(items).run(opts)
+const refused = (() => { try { new CutBatch(['\uD800']); return 'no' } catch (e) { return e.name } })()
+console.log(JSON.stringify([
+  out.map(s => [s.length, s.isWellFormed()]),
+  out[1],
+  out.every((s, i) => s === cut(items[i], opts)),
+  refused,
+]))
+"#;
+    let output = Command::new("node")
+        .args(["-e", script])
+        .arg(dir.join("index.cjs"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        r#"[[[25,false],[25,true],[24,true]],"x1970-01-01T00:00:00.000Z",true,"TypeError"]"#,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Bridges `unit` of `root` as `name` (a crate of `kind`) with a batch over `batch`, ports its one
+/// function with `body` and builds it: one of the two crates the side-by-side tests load into one
+/// process.
+fn batch_unit(
+    root: &Path,
+    unit: &str,
+    (name, kind): (&str, Option<Kind>),
+    batch: &str,
+    body: &str,
+) -> PathBuf {
+    let dir = root.join(name);
+    bridge::bridge(&bridge::Options {
+        root,
+        unit,
+        kind,
+        out: Some(dir.clone()),
+        name: Some(name.into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: vec![batch.into()],
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let function = batch.split(':').next().unwrap();
+    let port = std::fs::read_to_string(dir.join("src/port.rs")).unwrap();
+    let stub = format!("unimplemented!(\"port `{function}` from {unit}\")");
+    assert!(port.contains(&stub), "{port}");
+    std::fs::write(dir.join("src/port.rs"), port.replacen(&stub, body, 1)).unwrap();
+    let cargo = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    assert!(cargo.contains("local_dynamic_tls"), "{cargo}");
+    harness::build(&dir).unwrap();
+    dir
+}
+
+/// Whether the 64-bit little-endian ELF library at `path` asks for static TLS: `DF_STATIC_TLS` in
+/// `DT_FLAGS`, which the initial-exec TLS model sets. glibc gives a library loaded at run time
+/// static TLS only from a small reserve. `None` when the file is no such ELF file.
+fn needs_static_tls(path: &Path) -> Option<bool> {
+    const PT_DYNAMIC: u32 = 2;
+    const DT_FLAGS: u64 = 30;
+    const DF_STATIC_TLS: u64 = 0x10;
+    let b = std::fs::read(path).ok()?;
+    if b.get(..6)? != b"\x7fELF\x02\x01" {
+        return None;
+    }
+    let u16_at = |o: usize| Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?));
+    let u32_at = |o: usize| Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?));
+    let u64_at = |o: usize| Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?));
+    let phoff = usize::try_from(u64_at(0x20)?).ok()?;
+    let (entry_size, entries) = (usize::from(u16_at(0x36)?), usize::from(u16_at(0x38)?));
+    for i in 0..entries {
+        let header = phoff + i * entry_size;
+        if u32_at(header)? != PT_DYNAMIC {
+            continue;
+        }
+        let start = usize::try_from(u64_at(header + 8)?).ok()?;
+        let size = usize::try_from(u64_at(header + 32)?).ok()?;
+        for entry in (start..start + size).step_by(16) {
+            match u64_at(entry)? {
+                0 => break,
+                DT_FLAGS => return Some(u64_at(entry + 8)? & DF_STATIC_TLS != 0),
+                _ => {}
+            }
+        }
+    }
+    Some(false)
+}
+
+/// The built library of a crate under `dir`: the `.node` file, or the `.so` under `python/`.
+fn built_library(dir: &Path, extension: &str) -> PathBuf {
+    let mut found = Vec::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() && folder == dir {
+                if path.ends_with("python") {
+                    folders.push(path);
+                }
+            } else if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|e| e == extension) {
+                found.push(path);
+            }
+        }
+    }
+    assert_eq!(
+        found.len(),
+        1,
+        "one {extension} under {}: {found:?}",
+        dir.display()
+    );
+    found.remove(0)
+}
+
+/// Two crates with batches, as an app with two bridged units has them, in one Node process. With
+/// mimalloc's default TLS model each takes static TLS, of which glibc keeps a small reserve for
+/// `dlopen`: the second failed with "cannot allocate memory in static TLS block", and the block
+/// `enable` writes would have run the original in its place without a word. On macOS, Node
+/// printed nothing, not even an error: mimalloc v3 keeps a thread's heap in Apple thread slots
+/// that every copy in the process shares, so Apple targets build mimalloc v2.
+#[test]
+fn napi_batch_crates_load_side_by_side() {
+    if !common::have("node") {
+        return;
+    }
+    let root = project(
+        "batch-pair",
+        &[
+            ("package.json", r#"{"name":"pair","version":"0.1.0"}"#),
+            (
+                "src/count.ts",
+                "export function count(text: string): number {\n  return text.split(' ').length;\n}\n",
+            ),
+            (
+                "src/shout.ts",
+                "export function shout(text: string): string {\n  return text.toUpperCase();\n}\n",
+            ),
+        ],
+    );
+    let count = batch_unit(
+        &root,
+        "src/count.ts",
+        ("batch-pair-count", Some(Kind::Napi)),
+        "count:text",
+        "Ok(text.split(' ').count() as f64)",
+    );
+    let shout = batch_unit(
+        &root,
+        "src/shout.ts",
+        ("batch-pair-shout", Some(Kind::Napi)),
+        "shout:text",
+        "Ok(text.to_uppercase())",
+    );
+    let script = r#"
+const { CountBatch } = require(process.argv[1])
+const { ShoutBatch } = require(process.argv[2])
+// A number batch answers with a `Float64Array`.
+console.log(JSON.stringify([[...new CountBatch(['a b c', 'd']).run()], new ShoutBatch(['x', 'y z']).run()]))
+"#;
+    let output = Command::new("node")
+        .args(["-e", script])
+        .arg(count.join("index.cjs"))
+        .arg(shout.join("index.cjs"))
+        .output()
+        .unwrap();
+    // The property itself: the module asks for no static TLS (glibc's, so Linux only).
+    let static_tls = cfg!(target_os = "linux")
+        .then(|| [&count, &shout].map(|dir| needs_static_tls(&built_library(dir, "node"))));
+    // And Apple targets build mimalloc v2, the others v3. Cargo only resolves for a target here,
+    // so every machine reads what a Mac would build.
+    let features = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
+        .map(|target| mimalloc_features(&count, target));
+    std::fs::remove_dir_all(&root).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "node: {}\n{stderr}", output.status);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        r#"[[3,1],["X","Y Z"]]"#,
+        "{stderr}"
+    );
+    if let Some(static_tls) = static_tls {
+        assert_eq!(static_tls, [Some(false); 2]);
+    }
+    assert_eq!(
+        features,
+        [vec!["local_dynamic_tls", "v2"], vec!["local_dynamic_tls"]]
+    );
+}
+
+/// The features Cargo turns on for mimalloc's C library (`libmimalloc-sys`) when the crate in
+/// `dir` builds for `target`, sorted.
+fn mimalloc_features(dir: &Path, target: &str) -> Vec<String> {
+    let output = Command::new("cargo")
+        .args(["tree", "-e", "features", "-i", "libmimalloc-sys"])
+        .args(["--target", target])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    let tree = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "cargo tree: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut features: Vec<String> = tree
+        .lines()
+        .filter_map(|line| line.split_once("libmimalloc-sys feature \""))
+        .filter_map(|(_, rest)| rest.split_once('"'))
+        .map(|(feature, _)| feature.to_owned())
+        .collect();
+    features.sort();
+    features.dedup();
+    features
+}
+
+/// The same for two PyO3 extensions in one Python process, which loads them with `dlopen` too.
+/// These two need 208 bytes of TLS each and would fit in glibc's reserve without the feature, so
+/// the test also reads that neither asks for static TLS.
+#[test]
+fn pyo3_batch_crates_import_side_by_side() {
+    if !common::have("python3") {
+        return;
+    }
+    let root = project(
+        "pyo3-batch-pair",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"pair\"\nversion = \"0.1.0\"\n",
+            ),
+            ("pair/__init__.py", ""),
+            (
+                "pair/count.py",
+                "def count(text: str) -> int:\n    return len(text.split())\n",
+            ),
+            (
+                "pair/shout.py",
+                "def shout(text: str) -> str:\n    return text.upper()\n",
+            ),
+        ],
+    );
+    let count = batch_unit(
+        &root,
+        "pair/count.py",
+        ("pyo3-pair-count", Some(Kind::Pyo3)),
+        "count:text",
+        "Ok(text.split_whitespace().count() as i64)",
+    );
+    let shout = batch_unit(
+        &root,
+        "pair/shout.py",
+        ("pyo3-pair-shout", Some(Kind::Pyo3)),
+        "shout:text",
+        "Ok(text.to_uppercase())",
+    );
+    let script = r#"
+import sys
+sys.path[:0] = [sys.argv[1] + "/python", sys.argv[2] + "/python"]
+from pyo3_pair_count import CountBatch
+from pyo3_pair_shout import ShoutBatch
+print(CountBatch(["a b c", "d"]).run(), ShoutBatch(["x", "y z"]).run())
+"#;
+    let output = Command::new("python3")
+        .args(["-c", script])
+        .arg(&count)
+        .arg(&shout)
+        .output()
+        .unwrap();
+    // The property itself: the module asks for no static TLS (glibc's, so Linux only).
+    let static_tls = cfg!(target_os = "linux")
+        .then(|| [&count, &shout].map(|dir| needs_static_tls(&built_library(dir, "so"))));
+    std::fs::remove_dir_all(&root).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "python3: {}\n{stderr}",
+        output.status
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "[3, 1] ['X', 'Y Z']",
+        "{stderr}"
+    );
+    if let Some(static_tls) = static_tls {
+        assert_eq!(static_tls, [Some(false); 2]);
+    }
 }
 
 #[test]

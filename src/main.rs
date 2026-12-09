@@ -72,6 +72,12 @@ enum Cmd {
         /// declared) with its crate, pieces in port order, and decisions for the user.
         #[arg(long)]
         whole_app: bool,
+        /// With `--json`: `complete` (the default here) prints everything; `summary` prints the
+        /// summary view and keeps the complete report for `rust-anything result`; `auto` does
+        /// what the MCP tool does, the complete report when its JSON fits the delivery budget
+        /// (32,768 bytes; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it) and the summary otherwise.
+        #[arg(long, value_enum, requires = "json")]
+        detail: Option<rust_anything::delivery::Detail>,
     },
     /// 2. Scaffold a Rust crate with bindings for one unit.
     Bridge {
@@ -96,7 +102,9 @@ enum Cmd {
         #[arg(long)]
         keep: Vec<String>,
         /// Add a batch class: `function:param` runs `function` over many `param` values kept in
-        /// Rust, on all cores (what `profile` recommends for leaves called in loops).
+        /// Rust, on all cores (what `profile` recommends for leaves called in loops). Items are
+        /// strings, numbers or booleans; results are numbers, booleans, `String` or `Vec<u16>`
+        /// (napi).
         #[arg(long)]
         batch: Vec<String>,
         /// TS/JS units: bridge a type parameter as JSON values (`--as-json T`) when the app only
@@ -119,9 +127,14 @@ enum Cmd {
         #[arg(default_value = ".", value_parser = absolute)]
         crate_dir: PathBuf,
         /// Add a batch class: `function:param` runs `function` over many `param` values kept in
-        /// Rust, on all cores. Repeat for more.
+        /// Rust, on all cores. Items are strings, numbers or booleans; results are numbers,
+        /// booleans, `String` or `Vec<u16>` (napi). Repeat for more.
         #[arg(long)]
         batch: Vec<String>,
+        /// Drop the crate's batches (as listed in `rust-anything.json`) and regenerate without
+        /// them. The global allocator that batches install goes with them.
+        #[arg(long, conflicts_with = "batch")]
+        no_batch: bool,
     },
     /// 3a. Record what the original's functions return on generated and given inputs.
     Record {
@@ -203,6 +216,17 @@ enum Cmd {
         /// the old recording; `gate` then needs `--accept-dropped N` for the ones that were left out.
         #[arg(long, value_name = "N")]
         allow_dropped: Option<usize>,
+        /// Explore the states of each class (TS/JS and Python), up to N distinct states a class:
+        /// from the constructor, every method is called in every state reached, each state by
+        /// the shortest call sequence that reaches it. A state is the instance's own fields and
+        /// what each call answers there. Every transition is recorded, followed by the calls that
+        /// tell the state it reaches from every other state, so a port that answers right but
+        /// lands in the wrong state fails `diff`. 0 explores nothing.
+        #[arg(long, value_name = "N", default_value_t = 100)]
+        explore_states: usize,
+        /// The longest call sequence state exploration follows.
+        #[arg(long, value_name = "N", default_value_t = 8)]
+        explore_depth: usize,
     },
     /// 3b. Build the crate's native module for its language (napi-rs `.node` or wasm-bindgen output
     /// for TS/JS, a PyO3 extension for Python, a shared library for the others) or, with
@@ -314,9 +338,54 @@ enum Cmd {
         /// `RUST_ANYTHING_CASES` set; a non-zero exit or a bad line fails the run.
         #[arg(long, value_name = "COMMAND")]
         generator: Option<String>,
+        /// Explore the states of each class (TS/JS and Python) in every round, as `record` does,
+        /// with argument values drawn from the round's seed, up to N distinct states a class.
+        /// Every transition is run followed by the calls that tell the state it reaches from
+        /// every other state. 0 explores nothing.
+        #[arg(long, value_name = "N", default_value_t = 100)]
+        explore_states: usize,
+        /// The longest call sequence state exploration follows.
+        #[arg(long, value_name = "N", default_value_t = 8)]
+        explore_depth: usize,
         /// Print the machine-readable report as JSON.
         #[arg(long)]
         json: bool,
+        /// Extra arguments for node, e.g. `--node-arg=--import=tsx`.
+        #[arg(long = "node-arg", allow_hyphen_values = true)]
+        node_args: Vec<String>,
+    },
+    /// Explore every state a class of the original reaches (TS/JS and Python): from the
+    /// constructor, call every method on small shared arguments in every state found, breadth
+    /// first, and list each state by its shortest call sequence, with its fields and how many
+    /// transitions each method has. Reads `explore.json` in the crate for chosen arguments and
+    /// bounds; changes nothing (`record` records every transition, followed by the calls that
+    /// tell the state it reaches from the others).
+    Explore {
+        /// Crate folder made by `bridge`.
+        #[arg(default_value = ".", value_parser = absolute)]
+        crate_dir: PathBuf,
+        /// Only this class.
+        #[arg(long)]
+        class: Option<String>,
+        /// Stop after this many distinct states of a class.
+        #[arg(long, value_name = "N", default_value_t = 100)]
+        states: usize,
+        /// The longest call sequence to follow.
+        #[arg(long, value_name = "N", default_value_t = 8)]
+        depth: usize,
+        /// Also write the state graph as Graphviz DOT to this new file, in a folder that exists
+        /// (an existing file is refused).
+        #[arg(long, value_name = "FILE")]
+        dot: Option<PathBuf>,
+        /// Print the states, transitions and calls as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Resolve npm packages the original imports from this folder's `node_modules`.
+        #[arg(long)]
+        resolve_from: Option<PathBuf>,
+        /// Run the original as `record --sandbox` does.
+        #[arg(long)]
+        sandbox: bool,
         /// Extra arguments for node, e.g. `--node-arg=--import=tsx`.
         #[arg(long = "node-arg", allow_hyphen_values = true)]
         node_args: Vec<String>,
@@ -566,7 +635,7 @@ enum Cmd {
         json: bool,
     },
     /// Map the port: every unit of the original, the crate that ports it, its cases and last
-    /// diff, its last switch from the audit log, the whole app's glue, and which recordings the
+    /// diff and gate, its last switch from the audit log, the whole app's glue, and which recordings the
     /// original changed past since they were made. Commit the map (`--write`) to see upstream changes in it.
     Map {
         /// Repository root, or a crate folder made by `bridge`.
@@ -596,6 +665,18 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// What a recording holds, per function: cases, the share that threw, the kinds of value
+    /// each parameter took (string, number, bool, null, array, object, or a marker such as
+    /// `$utf16`, `$bigint`, `$date`) and the kinds of result; a class's methods get their own
+    /// `Class.method` entries. Read-only.
+    Cases {
+        /// Crate folder made by `bridge`.
+        #[arg(default_value = ".", value_parser = absolute)]
+        crate_dir: PathBuf,
+        /// Print the machine-readable report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// List what the original offers, read from its source: exports, commands, flags, routes,
     /// environment variables and the places where it fails on purpose. A family that could not
     /// be listed in full says so, and only exports are ever called complete: commands, flags,
@@ -616,8 +697,9 @@ enum Cmd {
         /// lines or that cannot be opened, and an entry of rust/obligations-fallbacks.jsonl that no
         /// recorded case, no registry entry and no waiver covers. It is an error when rust/obligations-bindings.toml or
         /// rust/obligations-decisions.toml is invalid, and when the folder has no source of a
-        /// supported language, nothing listed and no recorded case. With `--json` it prints the standing
-        /// (schema `rust-anything/standing@1`).
+        /// supported language, nothing listed and nothing recorded (no case, no stored fallback
+        /// and no bindings file). With `--json` it prints the standing (schema
+        /// `rust-anything/standing@1`).
         #[arg(long, conflicts_with_all = ["write", "evidence"])]
         check: bool,
         /// Source language; rust/obligations-source.toml gives it when omitted, or it is detected
@@ -632,6 +714,12 @@ enum Cmd {
         /// Print the machine-readable ledger (schema `rust-anything/obligations@1`).
         #[arg(long)]
         json: bool,
+        /// With `--json`: `complete` (the default here) prints everything; `summary` prints the
+        /// summary view and keeps the complete result for `rust-anything result`; `auto` does
+        /// what the MCP tools do, the complete result when its JSON fits the delivery budget
+        /// (32,768 bytes; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it) and the summary otherwise.
+        #[arg(long, value_enum, requires = "json", conflicts_with = "write")]
+        detail: Option<rust_anything::delivery::Detail>,
         /// Link each obligation to the recorded cases that exercise it, and list the ones with
         /// no case, each with a candidate input. With `--json` it prints the evidence (schema
         /// `rust-anything/evidence@1`); with `--write` it also writes
@@ -648,6 +736,29 @@ enum Cmd {
         /// others are listed in the notes with the reason; an explicit binding still holds.
         #[arg(long)]
         evidence: bool,
+    },
+    /// Read a part of a result that was too large to give whole: `analyze`, `obligations` and
+    /// `obligations --check` with `--detail summary` or `auto` keep the complete result (7 days,
+    /// in the user cache) and print its id as `delivery.result_id`. Prints JSON.
+    /// `rust-anything result <id> --pointer /obligations --match family=flag`
+    Result {
+        /// The 64 hexadecimal digits of `delivery.result_id`.
+        id: String,
+        /// JSON pointer (RFC 6901) into the result, such as `/units/12`; the whole result when
+        /// omitted. Every item of a summary list carries its own as `at`.
+        #[arg(long, default_value = "")]
+        pointer: String,
+        /// Keep the items of the selected list whose field has this value: `field=value`, the
+        /// value read as JSON when it is a number, a boolean, null or a quoted string. Repeatable.
+        #[arg(long = "match", value_name = "FIELD=VALUE", value_parser = parse_match)]
+        matches: Vec<(String, serde_json::Value)>,
+        /// The first item of the list to give (after `--match`): the previous answer's
+        /// `next_offset`.
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// At most this many items, fewer when the delivery budget is reached first.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        limit: Option<u64>,
     },
     /// Check the language runtimes, the agent setup and the MCP server, with the command that
     /// fixes each problem. Exits 1 when something required is missing.
@@ -730,8 +841,9 @@ enum ObligationsCmd {
     /// or a pattern with `*`, expanded now into the ids that block today. It refuses (and writes
     /// nothing) an item that is not blocking, that is already waived, or that names a file that
     /// could not be opened, and a reason that is empty or on several lines. A folder with no
-    /// source of a supported language, nothing listed and no recorded case is refused the same
-    /// way.
+    /// source of a supported language, nothing listed and nothing recorded (no case, no stored
+    /// fallback and no bindings file) is refused the same way, though where
+    /// rust/.rust-anything/ is already there that refusal leaves its empty lock file.
     Waive {
         /// Obligation ids (`export:src/a.ts#f`) or patterns with `*` (`export:src/*`).
         #[arg(required = true)]
@@ -747,7 +859,9 @@ enum ObligationsCmd {
     /// entry that holds the state and a fingerprint of the family, so it stops holding when the
     /// ledger of that family changes. It refuses a family that is complete, one already attested
     /// with the current ledger, and an empty reason; and, without writing anything, a folder with
-    /// no source of a supported language, nothing listed and no recorded case.
+    /// no source of a supported language, nothing listed and nothing recorded (no case, no
+    /// stored fallback and no bindings file). Where rust/.rust-anything/ is already there, that
+    /// refusal leaves its empty lock file.
     Attest {
         /// Families: export, command, flag, route, env or error-path.
         #[arg(required = true)]
@@ -1251,10 +1365,14 @@ fn error_code(e: &anyhow::Error) -> &'static str {
     let text = format!("{e:#}");
     if text.contains("recorded cases match") && text.contains("switch it on once they all do") {
         "cases_mismatch"
-    } else if text.contains("run `rust-anything bridge` first") {
+    } else if text.contains("run `rust-anything bridge` first")
+        || text.contains(bridge::PASS_THE_CRATE)
+    {
         "not_bridged"
     } else if text.contains("run `rust-anything record` first") {
         "not_recorded"
+    } else if text.contains("is older than the crate's sources") {
+        "stale_build"
     } else if text.starts_with("no folder") || text.contains("No such file or directory") {
         "not_found"
     } else {
@@ -1365,6 +1483,7 @@ fn run() -> Result<ExitCode> {
             out,
             lang,
             whole_app,
+            detail,
         } => {
             // Said here, not under "analyzing X", so the path is named once (#267).
             if !root
@@ -1373,13 +1492,28 @@ fn run() -> Result<ExitCode> {
             {
                 anyhow::bail!("no folder {}", root.display());
             }
+            // A crate folder made by `bridge` stands for its repository, as `analyze` plans it:
+            // the title and `--whole-app` describe the folder the plan is about, not the crate.
+            let root = rust_anything::rules::repo_of(&root);
             let mut report = analyze::analyze_opts(&root, lang)
                 .with_context(|| format!("analyzing {}", root.display()))?;
+            let mut nothing_to_port = false;
             if whole_app {
-                report.whole_app = Some(rust_anything::whole_app::whole_app(&root, &report));
+                let planned = rust_anything::whole_app::whole_app(&root, &report);
+                // An empty plan says so in one sentence (whole_app::NOTHING_TO_PORT) instead of
+                // an empty table under a heading with nothing below it. JSON keeps the plan, so
+                // a machine consumer still reads the shape the app was found to have.
+                nothing_to_port = planned.nothing_to_report() && !json;
+                report.whole_app = if nothing_to_port { None } else { Some(planned) };
             }
-            let text = if json {
-                serde_json::to_string_pretty(&report)? + "\n"
+            let mut text = if json {
+                let delivered = rust_anything::delivery::deliver(
+                    "analyze",
+                    serde_json::to_value(&report)?,
+                    detail.unwrap_or(rust_anything::delivery::Detail::Complete),
+                    &rust_anything::delivery::Budget::from_env(),
+                );
+                serde_json::to_string_pretty(&delivered)? + "\n"
             } else {
                 let title = root
                     .canonical()
@@ -1388,6 +1522,9 @@ fn run() -> Result<ExitCode> {
                     .unwrap_or_else(|| root.display().to_string());
                 report::markdown(&report, &title)
             };
+            if nothing_to_port {
+                text.push_str(rust_anything::whole_app::NOTHING_TO_PORT);
+            }
             match out {
                 Some(path) => std::fs::write(&path, text)
                     .with_context(|| format!("writing {}", path.display()))?,
@@ -1429,7 +1566,7 @@ fn run() -> Result<ExitCode> {
             say!(
                 "Created {} ({}) for {}",
                 outcome.crate_dir.display(),
-                outcome.kind.label(),
+                outcome.kind.label_for(outcome.language),
                 outcome.exports.join(", ")
             );
             for file in &outcome.files {
@@ -1460,6 +1597,8 @@ fn run() -> Result<ExitCode> {
             no_pin_clock,
             sandbox,
             allow_dropped,
+            explore_states,
+            explore_depth,
         } => {
             anyhow::ensure!(
                 profile != Profile::Host || device.is_none(),
@@ -1467,7 +1606,7 @@ fn run() -> Result<ExitCode> {
             );
             anyhow::ensure!(
                 !sandbox || !from_tests,
-                rust_anything::from_tests::NOT_SANDBOXED
+                rust_anything::from_tests::not_sandboxed("--sandbox", "--from-tests")
             );
             anyhow::ensure!(
                 from_tests || test_command.is_empty(),
@@ -1484,6 +1623,17 @@ fn run() -> Result<ExitCode> {
             let mut _run_inputs = rust_anything::from_tests::RunInputsGuard::new(&crate_dir);
             let mut captured_inputs = None;
             let inputs = if from_tests {
+                if !test_command.is_empty()
+                    && (module.is_some() || resolve_from.is_some() || !node_args.is_empty())
+                    && let Ok(manifest) = bridge::Manifest::load(&crate_dir)
+                {
+                    harness::check_node_flags(
+                        module.as_deref(),
+                        resolve_from.as_deref(),
+                        &node_args,
+                        &manifest,
+                    )?;
+                }
                 let c = rust_anything::from_tests::capture(&crate_dir, &test_command)?;
                 _run_inputs.track(&c.inputs);
                 let total_calls = c.per_function.values().sum::<usize>();
@@ -1557,9 +1707,14 @@ fn run() -> Result<ExitCode> {
                     sandbox,
                 };
                 match profile {
-                    Profile::Host => {
-                        harness::record_allowing_dropped(&opts, allow_dropped.unwrap_or(0))
-                    }
+                    Profile::Host => harness::record_exploring(
+                        &opts,
+                        allow_dropped.unwrap_or(0),
+                        rust_anything::explore::Bounds {
+                            states: explore_states,
+                            depth: explore_depth,
+                        },
+                    ),
                     Profile::Android => harness::record_android(&opts, device.as_deref()),
                 }
             })();
@@ -1577,6 +1732,15 @@ fn run() -> Result<ExitCode> {
             );
             for (name, n) in &outcome.per_function {
                 say!("  {name}: {n}");
+            }
+            for explored in &outcome.explored {
+                say!(
+                    "Explored the states of {}",
+                    rust_anything::explore::summary_line(explored)
+                );
+            }
+            if let Some(why) = &outcome.explore_skipped {
+                say!("Not explored: {why}");
             }
             if let Some(warning) = outcome.mostly_threw() {
                 say!("Warning: {warning}.");
@@ -1662,8 +1826,14 @@ fn run() -> Result<ExitCode> {
                 );
             }
         }
-        Cmd::Refresh { crate_dir, batch } => {
-            let r = if batch.is_empty() {
+        Cmd::Refresh {
+            crate_dir,
+            batch,
+            no_batch,
+        } => {
+            let r = if no_batch {
+                bridge::drop_batches(&crate_dir)?
+            } else if batch.is_empty() {
                 bridge::refresh(&crate_dir)?
             } else {
                 bridge::add_batches(&crate_dir, &batch)?
@@ -1673,6 +1843,9 @@ fn run() -> Result<ExitCode> {
                 r.files.join(", "),
                 r.functions.join(", ")
             );
+            if let Some(allocator) = r.dropped_allocator {
+                say!("the global allocator ({allocator}) went with the batches");
+            }
             if !r.not_exports.is_empty() {
                 let unit = bridge::Manifest::load(&crate_dir)?.unit;
                 for name in &r.not_exports {
@@ -1766,7 +1939,10 @@ fn run() -> Result<ExitCode> {
                 Ok(m) => rust_anything::recording::verify(
                     &crate_dir,
                     &m,
-                    rust_anything::recording::VerifyOptions::default(),
+                    rust_anything::recording::VerifyOptions {
+                        runtime: true,
+                        ..Default::default()
+                    },
                 ),
                 // A manifest that cannot be read leaves nothing to check the recording against:
                 // that is a failure, not a pass.
@@ -1805,11 +1981,8 @@ fn run() -> Result<ExitCode> {
                 }
                 if d.accepted > 0 {
                     say!(
-                        "{}/{} cases match exactly, {} more accepted as known differences ({})",
-                        d.passed - d.accepted.min(d.passed),
-                        d.total,
-                        d.accepted,
-                        rust_anything::recording::KNOWN_DIFFS
+                        "{}",
+                        rust_anything::recording::accepted_line(d.passed, d.total, d.accepted)
                     );
                 } else {
                     say!("{}/{} cases match", d.passed, d.total);
@@ -1887,6 +2060,8 @@ fn run() -> Result<ExitCode> {
             resolve_from,
             sandbox,
             generator,
+            explore_states,
+            explore_depth,
             json,
             node_args,
         } => {
@@ -1914,6 +2089,10 @@ fn run() -> Result<ExitCode> {
                 node_args: &node_args,
                 sandbox,
                 generator: generator.as_deref(),
+                explore: rust_anything::explore::Bounds {
+                    states: explore_states,
+                    depth: explore_depth,
+                },
             })?;
             if json {
                 say!("{}", serde_json::to_string_pretty(&f)?);
@@ -1928,6 +2107,12 @@ fn run() -> Result<ExitCode> {
                     );
                 } else {
                     say!("{}/{} fresh cases match ({rounds})", f.passed, f.cases);
+                    if f.explored > 0 {
+                        say!(
+                            "{} of them explore each class's states with values from the seed",
+                            f.explored
+                        );
+                    }
                 }
                 if !f.missing.is_empty() {
                     say!("Missing exports: {}", f.missing.join(", "));
@@ -1946,6 +2131,44 @@ fn run() -> Result<ExitCode> {
             }
             if f.failed > 0 {
                 return Ok(ExitCode::FAILURE);
+            }
+        }
+        Cmd::Explore {
+            crate_dir,
+            class,
+            states,
+            depth,
+            dot,
+            json,
+            resolve_from,
+            sandbox,
+            node_args,
+        } => {
+            let graphs = rust_anything::explore::explore_crate(&rust_anything::explore::Options {
+                crate_dir: &crate_dir,
+                class: class.as_deref(),
+                bounds: rust_anything::explore::Bounds { states, depth },
+                resolve_from: resolve_from.as_deref(),
+                node_args: &node_args,
+                sandbox,
+                dot: dot.as_deref(),
+            })?;
+            if json {
+                say!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema": rust_anything::state::schema("explore"),
+                        "classes": graphs,
+                        "summaries": graphs.iter().map(rust_anything::explore::Graph::summary).collect::<Vec<_>>(),
+                    }))?
+                );
+            } else {
+                for graph in &graphs {
+                    say!("{}", graph.report().trim_end());
+                }
+                if let Some(path) = &dot {
+                    say!("Wrote the state graph to {}", path.display());
+                }
             }
         }
         Cmd::Bench {
@@ -1987,11 +2210,31 @@ fn run() -> Result<ExitCode> {
                         harness::speed_phrase(r.speedup)
                     );
                 }
-                let lang = bridge::Manifest::load(&crate_dir)
-                    .map(|m| m.language)
-                    .unwrap_or_default();
+                let manifest = bridge::Manifest::load(&crate_dir).ok();
+                let lang = manifest.as_ref().map(|m| m.language).unwrap_or_default();
                 let v = harness::verdict(&rows, lang, &crate_dir);
-                for line in bench_summary_lines(&rows, &v, &crate_dir) {
+                let mut lines = bench_summary_lines(&rows, &v, &crate_dir);
+                let cores = std::thread::available_parallelism().map_or(0, std::num::NonZero::get);
+                // The original runs under `node` only for TS/JS.
+                let node = manifest
+                    .as_ref()
+                    .filter(|_| lang == rust_anything::lang::Lang::Ts)
+                    .and_then(|m| {
+                        let wanted = rust_anything::bench_env::wanted_node(&m.root, &m.unit);
+                        rust_anything::bench_env::node_version().map(|v| (v, wanted))
+                    });
+                // Before the advice, which is read with this in mind.
+                let advice = lines.len() - 1;
+                lines.splice(
+                    advice..advice,
+                    rust_anything::bench_env::lines(
+                        rust_anything::bench_env::load_average(),
+                        cores,
+                        node.as_ref()
+                            .map(|(v, w)| (*v, w.as_ref().map(|(s, r)| (*s, r.as_str())))),
+                    ),
+                );
+                for line in lines {
                     say!("{line}");
                 }
             }
@@ -2121,12 +2364,12 @@ fn run() -> Result<ExitCode> {
             if json {
                 say!("{}", serde_json::to_string_pretty(&on)?);
             } else {
-                say!(
-                    "{}",
-                    rust_anything::recording::Loosening::read(&crate_dir).line()
-                );
+                let comparison = rust_anything::recording::Loosening::read(&crate_dir).line();
+                say!("{comparison}");
                 for note in &on.notes {
-                    say!("note: {note}");
+                    if note != &comparison {
+                        say!("note: {note}");
+                    }
                 }
                 if on.files.is_empty() {
                     // As `disable` says for a unit that was not on: nothing was written.
@@ -2248,7 +2491,8 @@ fn run() -> Result<ExitCode> {
             );
             if outcome.path.extension().is_some_and(|e| e == "java") {
                 say!(
-                    "Call the <Class>Shadow classes in place of the originals; compile them with the originals and java/rust-anything. -Drust-anything.mode=old|shadow|new switches at runtime."
+                    "Call the <Class>Shadow classes in place of the originals; compile them with the originals and {}. -Drust-anything.mode=old|shadow|new switches at runtime.",
+                    rust_anything::app::cli_path(crate_dir.join("java").join("rustanything"))
                 );
             } else if outcome.path.extension().is_some_and(|e| e == "rb") {
                 say!(
@@ -2431,6 +2675,14 @@ fn run() -> Result<ExitCode> {
                 say_raw!("{}", rust_anything::audit::text(&log));
             }
         }
+        Cmd::Cases { crate_dir, json } => {
+            let stats = rust_anything::cases::read(&crate_dir)?;
+            if json {
+                say!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                say_raw!("{}", rust_anything::cases::text(&stats));
+            }
+        }
         Cmd::Obligations {
             action: Some(action),
             ..
@@ -2498,6 +2750,7 @@ fn run() -> Result<ExitCode> {
             check: true,
             json,
             lang,
+            detail,
             ..
         } => {
             if let Some(lang) = lang {
@@ -2519,7 +2772,13 @@ fn run() -> Result<ExitCode> {
             }
             let standing = rust_anything::obligations::standing::check(&repo)?;
             if json {
-                say!("{}", serde_json::to_string_pretty(&standing)?);
+                let delivered = rust_anything::delivery::deliver(
+                    "obligations_check",
+                    serde_json::to_value(&standing)?,
+                    detail.unwrap_or(rust_anything::delivery::Detail::Complete),
+                    &rust_anything::delivery::Budget::from_env(),
+                );
+                say!("{}", serde_json::to_string_pretty(&delivered)?);
             } else {
                 say_raw!(
                     "{}",
@@ -2538,7 +2797,16 @@ fn run() -> Result<ExitCode> {
             json,
             evidence,
             check: false,
+            detail,
         } => {
+            let deliver = |value: serde_json::Value| {
+                rust_anything::delivery::deliver(
+                    "obligations",
+                    value,
+                    detail.unwrap_or(rust_anything::delivery::Detail::Complete),
+                    &rust_anything::delivery::Budget::from_env(),
+                )
+            };
             let ledger = rust_anything::obligations::ledger(&repo, lang)?;
             if evidence {
                 let found = rust_anything::obligations::evidence::evidence(&repo, &ledger)?;
@@ -2548,7 +2816,8 @@ fn run() -> Result<ExitCode> {
                     let path = rust_anything::obligations::evidence::write_evidence(&repo, &found)?;
                     say!("Wrote {}", path.display());
                 } else if json {
-                    say!("{}", serde_json::to_string_pretty(&found)?);
+                    let delivered = deliver(serde_json::to_value(&found)?);
+                    say!("{}", serde_json::to_string_pretty(&delivered)?);
                 } else {
                     say_raw!(
                         "{}",
@@ -2558,13 +2827,34 @@ fn run() -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             if json {
-                say!("{}", serde_json::to_string_pretty(&ledger)?);
+                let delivered = deliver(serde_json::to_value(&ledger)?);
+                say!("{}", serde_json::to_string_pretty(&delivered)?);
             } else if write {
                 let path = rust_anything::obligations::write(&repo, &ledger)?;
                 say!("Wrote {}", path.display());
             } else {
                 say_raw!("{}", rust_anything::obligations::text(&ledger));
             }
+        }
+        Cmd::Result {
+            id,
+            pointer,
+            matches,
+            offset,
+            limit,
+        } => {
+            let select = rust_anything::delivery::Select {
+                id,
+                pointer,
+                matches,
+                offset,
+                limit: limit.map(usize::try_from).transpose()?,
+            };
+            let part = rust_anything::delivery::select(
+                &select,
+                &rust_anything::delivery::Budget::from_env(),
+            )?;
+            say!("{}", serde_json::to_string_pretty(&part)?);
         }
         Cmd::Doctor { json } => {
             let report = rust_anything::doctor::run();
@@ -3159,6 +3449,10 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
 
 /// A path argument made absolute: the tools run compilers and cargo from scratch folders, where
 /// a relative crate path points nowhere.
+fn parse_match(arg: &str) -> Result<(String, serde_json::Value), String> {
+    rust_anything::delivery::parse_match(arg).map_err(|e| e.to_string())
+}
+
 fn absolute(arg: &str) -> Result<PathBuf, String> {
     std::path::absolute(arg).map_err(|e| e.to_string())
 }
@@ -3234,6 +3528,7 @@ mod tests {
             kept: 0,
             recording: Path::new("cases.jsonl").to_path_buf(),
             dropped: 0,
+            explored: 0,
         }
         };
         let lines = fuzz_mismatch_lines(&outcome(20, 49));
@@ -3477,7 +3772,12 @@ mod tests {
                 "check,fmt",
             ],
         ] {
-            let cli = super::Cli::try_parse_from(argv).unwrap();
+            let cli = std::thread::Builder::new()
+                .stack_size(super::STACK_SIZE)
+                .spawn(move || super::Cli::try_parse_from(argv).unwrap())
+                .unwrap()
+                .join()
+                .unwrap();
             let super::Cmd::App { command } = cli.command else {
                 panic!("expected app");
             };
@@ -3500,6 +3800,14 @@ mod tests {
             )),
             "not_bridged"
         );
+        // Issue #1590: the repository root names its crates instead of the bridge advice.
+        assert_eq!(
+            error_code(&anyhow::anyhow!(
+                "no rust-anything.json in /r; the crate here is rust/x-rs: {} `rust-anything gate rust/x-rs`",
+                rust_anything::bridge::PASS_THE_CRATE
+            )),
+            "not_bridged"
+        );
     }
 
     #[test]
@@ -3515,5 +3823,15 @@ mod tests {
             );
             assert_eq!(error_code(&e), "cases_mismatch", "{e}");
         }
+    }
+
+    #[test]
+    fn a_build_older_than_the_sources_is_a_stale_build_error_code() {
+        assert_eq!(
+            error_code(&anyhow::anyhow!(
+                "rust/x/python/x/_native.abi3.so is older than the crate's sources, so diff would test the previous port; run `rust-anything build rust/x` first"
+            )),
+            "stale_build"
+        );
     }
 }

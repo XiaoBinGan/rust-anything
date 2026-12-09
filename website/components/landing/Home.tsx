@@ -418,7 +418,7 @@ export default function Home({ hero, install, locale = 'en' }: { hero: React.Rea
 
       <section className="section" aria-labelledby="people-title">
         <div className="wrap">
-          <Head id="people-title" title={fill(m.contributorsTitle, { n: String(CONTRIBUTORS.length) })} desc={m.contributorsDesc} locale={locale} />
+          <Head id="people-title" title={fill(m.contributorsTitle, { n: CONTRIBUTORS.length >= 100 ? `${Math.floor(CONTRIBUTORS.length / 100) * 100}+` : String(CONTRIBUTORS.length) })} desc={m.contributorsDesc} locale={locale} />
           <div className="people-row">
             <ul className="people">
               {CONTRIBUTORS.slice(0, 24).map((p) => (

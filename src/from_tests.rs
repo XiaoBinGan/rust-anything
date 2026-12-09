@@ -88,10 +88,15 @@ const DEFAULT_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_SEEN_PER_FN: usize = 100_000;
 const MAX_SEEN_BYTES: usize = 64 * 1024 * 1024;
 const BACKUP: &str = ".rust-anything-backup";
-/// Why `record --sandbox` refuses `--from-tests`.
-pub const NOT_SANDBOXED: &str = "`--sandbox` does not combine with `--from-tests`: the project's \
-     own test suite would run outside the sandbox (and TS/JS capture edits the unit's files for \
-     the run). Use one or the other";
+/// Why `record --sandbox` refuses `--from-tests`, naming the two as the caller spells them:
+/// `--sandbox` and `--from-tests` on the command line, `sandbox` and `test_command` for the MCP tool.
+pub fn not_sandboxed(sandbox: &str, from_tests: &str) -> String {
+    format!(
+        "`{sandbox}` does not combine with `{from_tests}`: the project's own test suite would run \
+         outside the sandbox (and TS/JS capture edits the unit's files for the run). Use one or \
+         the other"
+    )
+}
 
 fn parse_max_bytes(raw: Option<&str>) -> u64 {
     raw.and_then(|s| s.trim().parse::<u64>().ok())

@@ -5,7 +5,7 @@ description: app record はアプリ全体をドキュメント記載の例、�
 
 # 記録とリプレイ
 
-`record` と `diff` は 1 つのユニットを証明し、`app record` と `app replay` はアプリを証明します。6 つの言語いずれの CLI とサーバーにも対応しています。アプリはブラックボックスとして扱われます。
+`record` と `diff` は 1 つのユニットを証明し、`app record` と `app replay` はアプリを証明します。どの言語の CLI とサーバーにも対応しています。アプリはそのコマンドで実行されるブラックボックスとして扱われます。
 
 ```sh
 rust-anything app record . -- python3 cli.py          # 元の実装を実行するコマンド
@@ -18,7 +18,7 @@ rust-anything app replay . --build "target/release/mytool"
 `app record` は次の入力で元の実装を実行します:
 
 - アプリ自身のドキュメントにある例: Markdown やシェルファイル内の `$ mytool ...` の行と、そこで指定されたファイル。
-- `--inputs` の JSONL ファイル。1 行に 1 つの `{"name", "args", "stdin", "env", "files"}`。
+- `--inputs` の JSONL ファイル。1 行に 1 つの `{"name", "args", "stdin", "env", "files", "remove"}`。`"remove"` はケースの実行前に `--fresh` のコピーからパスを削除します。
 - それらのケースから派生したセマンティックトラップ: 非 ASCII や絵文字の文字列、負数の除算と剰余、オーバーフロー、非常に大きい・小さい浮動小数点数、マップの順序、存在しないファイル。
 
 各ケースは 2 回実行され、2 回の実行で異なった部分は `[..]` ワイルドカードになります。`--normalize timestamps|uuids|key-order` や `--normalize name=regex` でノーマライザーを追加でき、ケースと一緒に保存されます。`app record` は異なった部分を種類別に報告します: 値（ワイルドカードになったもの）、順序（順序を問わず比較される行）、行（何にでも一致する `...`）です。すべて確認してください。
@@ -34,6 +34,8 @@ rust-anything app replay . --build "target/release/mytool"
 | `<case>.stdout`, `<case>.stderr` | 元の実装が出力したもの |
 | `<case>.in/` | 入力ファイル |
 | `<case>.out/` | 書き込まれたファイル |
+| `<case>.removed` | ケースが削除したパス（1 行に 1 つ） |
+| `<case>.effects` | `--effects` のシンクに届いたもの |
 
 手で読んだり編集したりできます。移植版がバイナリを持てば、Rust のテストから `trycmd` で実行できます。
 

@@ -21,11 +21,17 @@ pub fn line(node: Node) -> u32 {
 /// Every node in the tree, depth first.
 pub fn walk<'t>(root: Node<'t>, mut visit: impl FnMut(Node<'t>)) {
     let mut cursor = root.walk();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        visit(node);
-        let children: Vec<Node> = node.children(&mut cursor).collect();
-        stack.extend(children.into_iter().rev());
+    loop {
+        visit(cursor.node());
+        if cursor.goto_first_child() {
+            continue;
+        }
+        // The cursor never leaves `root`: `goto_parent` fails there.
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
     }
 }
 
@@ -310,6 +316,29 @@ pub fn without_slash_comments(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walk_is_depth_first_and_stays_inside_the_node_it_starts_at() {
+        let source = "def f(a):\n    return a\n\nx = 1\n";
+        let tree = parse(&tree_sitter_python::LANGUAGE.into(), source).expect("grammar");
+        let kinds = |root: Node| {
+            let mut out = Vec::new();
+            walk(root, |n| out.push(n.kind().to_string()));
+            out
+        };
+        let all = kinds(tree.root_node());
+        assert_eq!(
+            all[..4],
+            ["module", "function_definition", "def", "identifier"]
+        );
+        assert_eq!(all.iter().filter(|k| *k == "identifier").count(), 4);
+        // A subtree ends with its own last node, not with the siblings after it.
+        let function = tree.root_node().named_child(0).expect("def");
+        let inside = kinds(function);
+        assert_eq!(inside[0], "function_definition");
+        assert_eq!(inside.last().map(String::as_str), Some("identifier"));
+        assert_eq!(inside.iter().filter(|k| *k == "identifier").count(), 3);
+    }
 
     #[test]
     fn a_line_starting_with_a_dereference_is_code() {
