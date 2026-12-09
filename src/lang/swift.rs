@@ -588,9 +588,47 @@ pub struct SwiftSig {
     pub ret: String,
 }
 
-fn read_signature(function: Node, source: &str) -> Option<SwiftSig> {
+impl SwiftSig {
+    pub(crate) fn parameter_names(&self) -> Vec<String> {
+        let rust_names: std::collections::HashSet<_> = self
+            .params
+            .iter()
+            .map(|param| crate::bridge::snake_case(&param.name))
+            .collect();
+        self.params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| {
+                if param.name != "_" {
+                    return param.name.clone();
+                }
+                let mut name = format!("ra_ignored_{index}");
+                while rust_names.contains(&name)
+                    || self.params.iter().any(|other| {
+                        other.name.trim_matches('`') == name
+                            || other
+                                .label
+                                .as_ref()
+                                .is_some_and(|label| label.trim_matches('`') == name)
+                    })
+                {
+                    name.push('_');
+                }
+                name
+            })
+            .collect()
+    }
+}
+
+pub(crate) struct SwiftParamSpan {
+    pub range: std::ops::Range<usize>,
+    pub has_explicit_label: bool,
+}
+
+fn read_signature(function: Node, source: &str) -> Option<(SwiftSig, Vec<SwiftParamSpan>)> {
     let name = text(function.child_by_field_name("name")?, source).to_string();
     let mut params = Vec::new();
+    let mut spans = Vec::new();
     let mut throws = false;
     let mut rethrows = false;
     let mut thrown_type = None;
@@ -622,7 +660,7 @@ fn read_signature(function: Node, source: &str) -> Option<SwiftSig> {
                     match (f, n.kind()) {
                         (Some("external_name"), _) => label = Some(text(n, source).to_string()),
                         (Some("name"), "simple_identifier") if pname.is_none() => {
-                            pname = Some(text(n, source).to_string());
+                            pname = Some((text(n, source).to_string(), n.byte_range()));
                         }
                         (_, "parameter_modifiers") => {
                             modifiers = format!("{} ", text(n, source));
@@ -632,10 +670,12 @@ fn read_signature(function: Node, source: &str) -> Option<SwiftSig> {
                         _ => {}
                     }
                 }
-                let pname = pname?;
+                let (pname, name_range) = pname?;
+                let has_explicit_label = label.is_some();
                 let label = match label.as_deref() {
                     Some("_") => None,
                     Some(l) => Some(l.to_string()),
+                    None if pname == "_" => None,
                     None => Some(pname.clone()),
                 };
                 params.push(SwiftParam {
@@ -644,6 +684,10 @@ fn read_signature(function: Node, source: &str) -> Option<SwiftSig> {
                     ty: ty.unwrap_or_else(|| "Any".into()),
                     default: None,
                     variadic,
+                });
+                spans.push(SwiftParamSpan {
+                    range: name_range,
+                    has_explicit_label,
                 });
             }
             _ if field == Some("default_value") => {
@@ -683,20 +727,27 @@ fn read_signature(function: Node, source: &str) -> Option<SwiftSig> {
             _ => {}
         }
     }
-    Some(SwiftSig {
-        name,
-        params,
-        throws,
-        rethrows,
-        thrown_type,
-        is_async,
-        generic,
-        ret: ret.unwrap_or_else(|| "Void".into()),
-    })
+    Some((
+        SwiftSig {
+            name,
+            params,
+            throws,
+            rethrows,
+            thrown_type,
+            is_async,
+            generic,
+            ret: ret.unwrap_or_else(|| "Void".into()),
+        },
+        spans,
+    ))
 }
 
 /// Reads a declaration back from an export's `prototype` (`func f(_ a: Int) throws -> Int`).
 pub fn signature(prototype: &str) -> Option<SwiftSig> {
+    signature_with_spans(prototype).map(|(signature, _)| signature)
+}
+
+pub(crate) fn signature_with_spans(prototype: &str) -> Option<(SwiftSig, Vec<SwiftParamSpan>)> {
     let source = format!("{prototype} {{}}\n");
     let tree = syntax::parse(&language(), &source)?;
     let function = named_children(tree.root_node())
@@ -777,7 +828,7 @@ fn function_export(path: &str, function: Node, source: &str) -> Option<ExportedF
     if matches!(vis.as_deref(), Some("private" | "fileprivate")) {
         return None;
     }
-    let sig = read_signature(function, source)?;
+    let (sig, _) = read_signature(function, source)?;
     let mut blocker: Option<String> = None;
     if sig.generic {
         blocker = Some("generic: the wrapper needs concrete types".into());
@@ -809,7 +860,7 @@ fn function_export(path: &str, function: Node, source: &str) -> Option<ExportedF
         });
     }
     let mut params = Vec::new();
-    for p in &sig.params {
+    for (p, name) in sig.params.iter().zip(sig.parameter_names()) {
         if p.variadic {
             blocker.get_or_insert_with(|| format!("takes a variadic parameter `{}`", p.name));
         }
@@ -831,7 +882,7 @@ fn function_export(path: &str, function: Node, source: &str) -> Option<ExportedF
             });
         }
         params.push(Param {
-            name: p.name.clone(),
+            name,
             ts_type,
             native_type: Some(p.ty.clone()),
             ..Default::default()
@@ -861,7 +912,7 @@ fn function_export(path: &str, function: Node, source: &str) -> Option<ExportedF
         declared
     };
     if blocker.is_none() {
-        let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
+        let names: Vec<&str> = sig.params.iter().map(|p| p.name.as_str()).collect();
         blocker = super::effects::reason(super::Lang::Swift, &names, text(function, source));
     }
     Some(ExportedFn {

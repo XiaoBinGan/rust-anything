@@ -71,6 +71,19 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// Hide argument comments in the entries a redacted diff asks the reader to delete.
+    pub fn redact(&mut self) {
+        for fixed in &mut self.fixed {
+            fixed.entry = fixed
+                .entry
+                .split('#')
+                .next()
+                .unwrap_or_default()
+                .trim_end()
+                .to_string();
+        }
+    }
+
     /// `passing 80, known-failing 15, failing 5 of 100 cases`.
     pub fn line(&self) -> String {
         format!(
@@ -185,6 +198,12 @@ pub fn apply(outcome: &mut DiffOutcome, entries: &[Entry]) -> Progress {
         outcome
             .mismatches
             .sort_by_key(|m| m.get("known_failure").is_some());
+        if progress.known_failing > 0 {
+            let unmarked = outcome
+                .mismatches
+                .partition_point(|m| m.get("known_failure").is_none());
+            outcome.groups = crate::mismatch::group_mismatches(&outcome.mismatches[..unmarked]);
+        }
         progress.fixed = entries
             .iter()
             .zip(&used)

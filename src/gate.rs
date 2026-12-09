@@ -2158,7 +2158,8 @@ fn known_failures_check(
     }
     let mut problems = p.fixed_lines();
     let before = tests_baseline(crate_dir).and_then(|b| b.known_failures);
-    let added = before.map(|before| {
+    let has_baseline = before.is_some();
+    let added = before.map_or(p.listed, |before| {
         let before: HashSet<String> = before.into_iter().collect();
         crate::known_failures::read(crate_dir)
             .unwrap_or_default()
@@ -2168,28 +2169,44 @@ fn known_failures_check(
     });
     let said = opts.accept_known_failures.unwrap_or(0);
     match added {
-        Some(added) if added > said => problems.push(format!(
-            "{added} {} added to {FILE} since the last passing gate: a case that fails now and \
-             passed before is a regression, not a known failure. Fix the port; if the cases are \
-             meant to fail for now, run `rust-anything gate {} --accept-known-failures {added}`",
-            if added == 1 {
-                "entry was"
+        added if added > said || (!has_baseline && said != added) => {
+            let detail = if has_baseline {
+                format!(
+                    "{added} {} added to {FILE} since the last passing gate: a case that fails now and \
+                     passed before is a regression, not a known failure. Fix the port; if the cases are \
+                     meant to fail for now, run `rust-anything gate {} --accept-known-failures {added}`",
+                    if added == 1 {
+                        "entry was"
+                    } else {
+                        "entries were"
+                    },
+                    crate::app::cli_path(crate_dir)
+                )
             } else {
-                "entries were"
-            },
-            crate::app::cli_path(crate_dir)
-        )),
-        Some(added) if added > 0 => notes.push(format!(
-            "{added} {} added to {FILE}: accepted with --accept-known-failures",
-            if added == 1 { "entry" } else { "entries" }
-        )),
-        Some(_) => {}
-        None => notes.push(format!(
-            "{} {} in {FILE} not compared with a passing gate (no baseline yet): review the list \
-             like code",
-            p.listed,
-            if p.listed == 1 { "entry" } else { "entries" }
-        )),
+                format!(
+                    "{added} {} in {FILE} cannot be compared because there is no tests baseline \
+                     (as on a fresh clone or CI); every listed failure needs review. Fix the port, or \
+                     if these failures are intentional run `rust-anything gate {} \
+                     --accept-known-failures {added}`",
+                    if added == 1 { "entry" } else { "entries" },
+                    crate::app::cli_path(crate_dir)
+                )
+            };
+            problems.push(detail);
+        }
+        added if added > 0 => notes.push(if has_baseline {
+            format!(
+                "{added} {} added to {FILE}: accepted with --accept-known-failures",
+                if added == 1 { "entry" } else { "entries" }
+            )
+        } else {
+            format!(
+                "{added} {} in {FILE} accepted without a tests baseline (fresh clone or CI) \
+                 with --accept-known-failures",
+                if added == 1 { "entry" } else { "entries" }
+            )
+        }),
+        _ => {}
     }
     let passed = problems.is_empty();
     Some(Check {
@@ -6633,10 +6650,37 @@ mod known_failures_tests {
         let mut notes = Vec::new();
         let none = GateOptions::default();
         let ids = listed(&dir, 5);
-        known_failures_check(&dir, &progress(5, vec![]), &none, &mut notes).unwrap();
+        let c = known_failures_check(&dir, &progress(5, vec![]), &none, &mut notes).unwrap();
+        assert!(!c.passed, "{c:?}");
         assert!(
-            notes[0].contains("5 entries in known-failures.txt not compared"),
-            "{notes:?}"
+            c.detail.contains("no tests baseline")
+                && c.detail.contains("fresh clone or CI")
+                && c.detail.contains("--accept-known-failures 5"),
+            "{}",
+            c.detail
+        );
+        for count in [4, 6] {
+            let inexact = GateOptions {
+                accept_known_failures: Some(count),
+                ..GateOptions::default()
+            };
+            notes.clear();
+            let c = known_failures_check(&dir, &progress(5, vec![]), &inexact, &mut notes).unwrap();
+            assert!(!c.passed, "acceptance count {count} must not pass: {c:?}");
+            assert!(c.detail.contains("--accept-known-failures 5"), "{c:?}");
+        }
+        let accepted = GateOptions {
+            accept_known_failures: Some(5),
+            ..GateOptions::default()
+        };
+        notes.clear();
+        let c = known_failures_check(&dir, &progress(5, vec![]), &accepted, &mut notes).unwrap();
+        assert!(c.passed, "{c:?}");
+        assert_eq!(
+            notes,
+            vec![
+                "5 entries in known-failures.txt accepted without a tests baseline (fresh clone or CI) with --accept-known-failures"
+            ]
         );
         baseline(&dir, Some(ids[..3].to_vec()));
         let c = known_failures_check(&dir, &progress(5, vec![]), &none, &mut notes).unwrap();

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `diff` names a numeric mismatch as `float rounding` only when the values are within a few ULPs,
+  and never for two exact whole numbers below 2^53. Before, its relative `1e-9` threshold could
+  label an off-by-one timestamp, id or byte count as floating-point rounding (#2040).
+- `diff --redact` hides argument comments in fixed `known-failures.txt` entries in text,
+  JSON and MCP output, and keeps the known-failure mark on remaining mismatches. Before,
+  fixed entries could expose arguments and redacted mismatches lost their known-failure mark
+  (#2028).
 - `analyze` and `bridge` warn about a ported function that logs or warns. A function whose only side
   effect is Python `logging` (including a module-level `logger = logging.getLogger(__name__)`),
   Python `warnings.warn` or TS/JS `process.emitWarning` is still ported, and its unit's notes now
@@ -24,6 +31,8 @@
   Without Anneal, gate notes that it exists. `RUST_ANYTHING_ANNEAL` names another program to run.
   The README and the FAQ say how the two differ: Anneal proves Rust code against a spec, Rust
   Anything checks that a port matches the original program.
+- Swift ports preserve call-site argument labels and compile their generated wrappers when a
+  parameter has no internal binding, such as `func pick(_: Int, _ value: Int)` (#2035).
 - New crate `crates/js-compat`: the JS semantics a TS port needs, gathered from the Maskito port
   with their tests. `jsre`, a regex engine that matches V8 (0 differences on 657,180 generated
   cases), and `regexp`, a cached `RegExp` object over it; `string` (UTF-16 `String.prototype`,
@@ -61,6 +70,10 @@
   difference, by the id the grouped output shows, and `last-diff.json` keeps up to three mismatches
   of every difference besides the first 20, each with its `group`, instead of the first 20 only.
   The MCP `diff` tool takes `fn`, `group` and `show` and returns `verdict_line` (#1883, #1884).
+- `diff`'s distinct differences count only the cases `known-failures.txt` does not list, so they
+  show what regressed. Before, a difference whose cases were all listed still appeared, and a
+  difference shared with a new failure counted its listed cases too. `diff --group <id>` (MCP
+  `group`) still finds a difference with listed cases and shows them as known failures (#2030).
 - `record` names the cases where the original hit an engine limit (V8's `Maximum call stack size
   exceeded` or `Invalid string length`, Python's `RecursionError` and `MemoryError`, Ruby's
   `SystemStackError`, Java's `StackOverflowError` and `OutOfMemoryError`, and the like), and `diff`
@@ -243,8 +256,11 @@
   first. `diff --all` (MCP `all`) lists every mismatch instead of the first 20.
 - `cases --minimize` lists the cases that add nothing new: exact duplicates, and generated cases
   whose argument shapes and outcome another case already has. Cases from tests, inputs files and
-  fuzz finds stay, and so does any case `known-diffs.jsonl` names. `--write` drops them
-  and keeps the recording trusted by `diff` and `gate`. JSON schema `rust-anything/minimize@1`.
+  fuzz finds stay, and so does any case `known-diffs.jsonl` names. Any recorded case whose exact
+  identity is listed in `known-failures.txt` is also retained even when it has the same shape and
+  outcome as another case, while true duplicate lines can still be reduced to one matching
+  identity. `--write` drops the reported cases and keeps the recording trusted by `diff` and `gate`. JSON schema
+  `rust-anything/minimize@1`.
 - `known-failures.txt` in a crate lists the recorded cases a port does not match yet, one
   `<function> <case>` per line (the case is the hash `diff --redact` prints). `diff` and `gate` count
   a listed case that fails as a known failure, so a port can land a function at a time. A listed

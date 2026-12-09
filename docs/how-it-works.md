@@ -512,8 +512,11 @@ checks for each of these.
   a port can land a function at a time. A listed case that fails counts as a known failure, not a
   failure, in `diff` and `gate`. A listed case that passes fails the check and names the line to
   delete, so the list only shrinks and progress is never lost. Entries added since the last
-  passing gate fail until `--accept-known-failures <N>`. `diff --write-known-failures` lists every
-  case failing now, and `diff --prune-known-failures` deletes the lines that pass. Each gate
+  passing gate fail until `--accept-known-failures <N>`. With no tests baseline (as on a fresh
+  clone or in CI), every listed entry is treated as new and the check fails closed; review the
+  list and pass the exact count with `--accept-known-failures <N>` only when those failures are
+  intentional. `diff --write-known-failures` lists every case failing now, and
+  `diff --prune-known-failures` deletes the lines that pass. Each gate
   prints `progress` (passing, known-failing and failing cases of the total) and appends it with
   the time and the commit to `.rust-anything/progress.jsonl`; `gate --history` prints the last
   runs without running the gate.

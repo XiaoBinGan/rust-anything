@@ -562,14 +562,29 @@ fn signature(case: &Value) -> Option<String> {
 
 /// The lines of a recording to drop: exact duplicates of an earlier line (any source), and
 /// generated cases whose argument shapes and outcome a kept line already has. Cases from tests,
-/// inputs files, fuzz finds and journals stay, and so does any case a `known-diffs.jsonl` entry
-/// names. Returns the dropped lines and the number of recorded lines.
-fn plan(text: &str, kept: bool, known: &[Value]) -> Result<(Vec<Dropped>, usize)> {
+/// inputs files, fuzz finds and journals stay, and so does any case a `known-diffs.jsonl` or
+/// `known-failures.txt` entry names. Returns the dropped lines and the number of recorded lines.
+fn plan(
+    text: &str,
+    kept: bool,
+    known: &[Value],
+    listed: &[crate::known_failures::Entry],
+) -> Result<(Vec<Dropped>, usize)> {
     let named: std::collections::HashSet<String> = known
         .iter()
         .filter(|e| e.get("args").is_some())
         .map(|e| crate::fuzz::key(&e["fn"], &e["args"]))
         .collect();
+    let lines = parse_plan_lines(text)?;
+    let listed_ids = listed_case_ids(&lines, listed);
+    let mut dropped = Vec::new();
+    let stays = drop_exact_duplicates(&lines, &listed_ids, kept, &mut dropped);
+    drop_shape_duplicates(&lines, &stays, &listed_ids, &named, kept, &mut dropped);
+    dropped.sort_by_key(|d| d.line);
+    Ok((dropped, lines.len()))
+}
+
+fn parse_plan_lines(text: &str) -> Result<Vec<(usize, Value)>> {
     let mut lines = Vec::new();
     let all: Vec<&str> = text.lines().collect();
     for (i, line) in all.iter().enumerate() {
@@ -587,78 +602,139 @@ fn plan(text: &str, kept: bool, known: &[Value]) -> Result<(Vec<Dropped>, usize)
         };
         lines.push((i + 1, case));
     }
-    let source =
-        |case: &Value| crate::recording::source_kind(case.get(crate::recording::FROM), kept);
-    let mut exact: BTreeMap<String, usize> = BTreeMap::new();
-    let mut shapes: BTreeMap<String, usize> = BTreeMap::new();
-    let mut dropped = Vec::new();
-    let name = |case: &Value| {
-        case["fn"]
-            .as_str()
-            .or_else(|| case["class"].as_str())
-            .unwrap_or_default()
-            .to_string()
-    };
+    Ok(lines)
+}
+
+fn listed_case_ids(
+    lines: &[(usize, Value)],
+    listed: &[crate::known_failures::Entry],
+) -> Vec<Option<usize>> {
+    if listed.is_empty() {
+        return vec![None; lines.len()];
+    }
+    let mut index: std::collections::HashMap<&str, std::collections::HashMap<_, usize>> =
+        std::collections::HashMap::new();
+    for (i, entry) in listed.iter().enumerate() {
+        index
+            .entry(entry.name.as_str())
+            .or_default()
+            .entry(entry.case.clone())
+            .or_insert(i);
+    }
+    lines
+        .iter()
+        .map(|(_, case)| {
+            let (name, raw) = crate::fuzz::case_mismatch_input(case);
+            let cases = index.get(name.as_str()?)?;
+            let hash = crate::mismatch::hash(raw.as_ref());
+            cases.get(&hash).copied()
+        })
+        .collect()
+}
+
+fn drop_exact_duplicates(
+    lines: &[(usize, Value)],
+    listed_ids: &[Option<usize>],
+    kept: bool,
+    dropped: &mut Vec<Dropped>,
+) -> Vec<bool> {
+    let mut exact: BTreeMap<(String, Option<usize>), usize> = BTreeMap::new();
     let mut stays = vec![true; lines.len()];
     for (n, (_, case)) in lines.iter().enumerate() {
-        let id = identity(case);
+        let id = (identity(case), listed_ids[n]);
         let Some(&first) = exact.get(&id) else {
             exact.insert(id, n);
             continue;
         };
-        let (gone, stay) = if source(&lines[first].1) == "generated" && source(case) != "generated"
-        {
-            exact.insert(id, n);
-            (first, n)
-        } else {
-            (n, first)
-        };
+        let (gone, stay) =
+            if is_generated_case(&lines[first].1, kept) && !is_generated_case(case, kept) {
+                exact.insert(id, n);
+                (first, n)
+            } else {
+                (n, first)
+            };
         stays[gone] = false;
         dropped.push(Dropped {
             line: lines[gone].0,
-            function: name(case),
+            function: case_display_name(case),
             reason: "exact duplicate".into(),
             same_as: lines[stay].0,
-            source: source(&lines[gone].1),
+            source: crate::recording::source_kind(lines[gone].1.get(crate::recording::FROM), kept),
         });
     }
-    let generated = |case: &Value| source(case) == "generated";
-    let protected = |case: &Value| {
-        crate::fuzz::case_keys(case)
-            .iter()
-            .any(|k| named.contains(k))
-    };
+    stays
+}
+
+fn seed_kept_shapes(
+    lines: &[(usize, Value)],
+    stays: &[bool],
+    kept: bool,
+) -> BTreeMap<String, usize> {
+    let mut shapes = BTreeMap::new();
     for (n, (line, case)) in lines.iter().enumerate() {
         if stays[n]
-            && !generated(case)
+            && !is_generated_case(case, kept)
             && let Some(sig) = signature(case)
         {
             shapes.entry(sig).or_insert(*line);
         }
     }
+    shapes
+}
+
+fn drop_shape_duplicates(
+    lines: &[(usize, Value)],
+    stays: &[bool],
+    listed_ids: &[Option<usize>],
+    named: &std::collections::HashSet<String>,
+    kept: bool,
+    dropped: &mut Vec<Dropped>,
+) {
+    let mut shapes = seed_kept_shapes(lines, stays, kept);
     for (n, (line, case)) in lines.iter().enumerate() {
-        if !stays[n] || !generated(case) {
+        if !stays[n] || !is_generated_case(case, kept) {
             continue;
         }
         let Some(sig) = signature(case) else {
             continue;
         };
-        match shapes.get(&sig) {
-            Some(&first) if !protected(case) => dropped.push(Dropped {
+        let Some(&first) = shapes.get(&sig) else {
+            shapes.insert(sig, *line);
+            continue;
+        };
+        if !is_protected_case(case, listed_ids[n], named) {
+            dropped.push(Dropped {
                 line: *line,
-                function: name(case),
+                function: case_display_name(case),
                 reason: "same shape and outcome".into(),
                 same_as: first,
-                source: source(case),
-            }),
-            Some(_) => {}
-            None => {
-                shapes.insert(sig, *line);
-            }
+                source: crate::recording::source_kind(case.get(crate::recording::FROM), kept),
+            });
         }
     }
-    dropped.sort_by_key(|d| d.line);
-    Ok((dropped, lines.len()))
+}
+
+fn is_generated_case(case: &Value, kept: bool) -> bool {
+    crate::recording::source_kind(case.get(crate::recording::FROM), kept) == "generated"
+}
+
+fn is_protected_case(
+    case: &Value,
+    listed_id: Option<usize>,
+    named: &std::collections::HashSet<String>,
+) -> bool {
+    listed_id.is_some()
+        || crate::fuzz::case_keys(case)
+            .iter()
+            .any(|k| named.contains(k))
+}
+
+fn case_display_name(case: &Value) -> String {
+    case["fn"]
+        .as_str()
+        .or_else(|| case["class"].as_str())
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// `cases --minimize`: what dropping the cases that add nothing new would remove from the
@@ -683,7 +759,28 @@ pub fn minimize(crate_dir: &Path, write: bool) -> Result<Minimized> {
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let kept = crate::recording::sources_kept(crate_dir);
     let known = crate::recording::known_diffs(crate_dir).unwrap_or_default();
-    let (dropped, cases) = plan(&text, kept, &known)?;
+    let listed = crate::known_failures::read(crate_dir)?;
+    let (dropped, cases) = plan(&text, kept, &known, &listed)?;
+    let written = write_minimized(crate_dir, &path, &text, &dropped, cases, write)?;
+    Ok(Minimized {
+        schema: crate::state::schema("minimize"),
+        file: path.display().to_string(),
+        cases,
+        kept: cases - dropped.len(),
+        dropped,
+        written,
+        sources_known: kept,
+    })
+}
+
+fn write_minimized(
+    crate_dir: &Path,
+    path: &Path,
+    text: &str,
+    dropped: &[Dropped],
+    cases: usize,
+    write: bool,
+) -> Result<bool> {
     let written = write && !dropped.is_empty();
     if written {
         let gone: std::collections::HashSet<usize> = dropped.iter().map(|d| d.line).collect();
@@ -696,21 +793,13 @@ pub fn minimize(crate_dir: &Path, write: bool) -> Result<Minimized> {
         }
         let tmp = crate_dir.join(format!(".{CASES}.minimize.{}.tmp", std::process::id()));
         std::fs::write(&tmp, out).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))?;
         crate::recording::rehash_cases(
             crate_dir,
             serde_json::json!({ "dropped": dropped.len(), "from": cases }),
         )?;
     }
-    Ok(Minimized {
-        schema: crate::state::schema("minimize"),
-        file: path.display().to_string(),
-        cases,
-        kept: cases - dropped.len(),
-        dropped,
-        written,
-        sources_known: kept,
-    })
+    Ok(written)
 }
 
 /// The report of `cases --minimize`, largest functions first, with the line each dropped one
@@ -960,7 +1049,7 @@ mod tests {
     }
 
     fn dropped_lines(text: &str, kept: bool, known: &[Value]) -> Vec<(usize, &'static str, usize)> {
-        plan(text, kept, known)
+        plan(text, kept, known, &[])
             .unwrap()
             .0
             .into_iter()
@@ -995,6 +1084,41 @@ mod tests {
         r#"{"fn":"f","args":[0,2],"ok":0}"#,
         "\n",
     );
+
+    #[test]
+    fn minimizing_preserves_listed_known_failures() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "rust-anything-minimize-known-failures-{}-{nanos}",
+            std::process::id()
+        ));
+        let cases_path = dir.join(CASES);
+        let known_path = dir.join(crate::known_failures::FILE);
+        for path in [&cases_path, &known_path] {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+        }
+        let cases = concat!(
+            r#"{"fn":"f","args":[2],"ok":0,"from":{"source":"generated"}}"#,
+            "\n",
+            r#"{"fn":"f","args":[4],"ok":0,"from":{"source":"generated"}}"#,
+            "\n",
+            r#"{"fn":"f","args":[6],"ok":0,"from":{"source":"generated"}}"#,
+            "\n",
+        );
+        std::fs::write(&cases_path, cases).unwrap();
+        let known = crate::known_failures::listing(&[serde_json::json!({"fn":"f","args":[4]})]).0;
+        std::fs::write(&known_path, known).unwrap();
+        let result = minimize(&dir, false);
+        let _ = std::fs::remove_dir_all(&dir);
+        let plan = result.unwrap();
+        assert!(!plan.dropped.iter().any(|case| case.line == 2));
+        assert!(plan.dropped.iter().any(|case| case.line == 3));
+    }
 
     #[test]
     fn minimizing_drops_generated_repeats_and_exact_duplicates_only() {
@@ -1081,6 +1205,7 @@ mod tests {
         let err = plan(
             "{\"fn\":\"f\",\"args\":[],\"ok\":1}\n{\"fn\":\"f\"",
             true,
+            &[],
             &[],
         )
         .unwrap_err();

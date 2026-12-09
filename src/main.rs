@@ -260,7 +260,10 @@ enum Cmd {
         stats: bool,
         /// List the cases that add nothing new: exact duplicates, and generated cases whose
         /// argument shapes and outcome another case already has. Cases from tests, inputs files and
-        /// fuzz finds stay. Writes nothing without `--write`.
+        /// fuzz finds stay. Any recorded case whose exact identity is listed in
+        /// `known-failures.txt` is also retained even when it has the same shape and outcome as
+        /// another case. Exact duplicates can still reduce to one case. Writes nothing without
+        /// `--write`.
         #[arg(long, conflicts_with = "stats")]
         minimize: bool,
         /// With `--minimize`: drop those cases from cases.jsonl.
@@ -2238,7 +2241,7 @@ fn run() -> Result<ExitCode> {
             } else {
                 rust_anything::known_failures::Update::Read
             };
-            let (mut d, known, updated) = match profile {
+            let (mut d, mut known, updated) = match profile {
                 Profile::Host => {
                     if device.is_some() || jni_libs.is_some() {
                         anyhow::bail!("`--device` and `--jni-libs` need `--profile android`");
@@ -2275,6 +2278,9 @@ fn run() -> Result<ExitCode> {
             }
             if redact {
                 rust_anything::mismatch::redact_diff(&mut d);
+                if let Some(p) = &mut known {
+                    p.redact();
+                }
             }
             // The same recording checks as `gate`: a recording whose fingerprint file is gone,
             // whose original changed, or whose lines were edited says nothing about the port.
@@ -2391,7 +2397,12 @@ fn run() -> Result<ExitCode> {
                 for m in &d.mismatches {
                     if m.get("case").is_some() {
                         say!(
-                            "- {} (case {})",
+                            "- {}{} (case {})",
+                            if m["known_failure"] == true {
+                                "(known failure) "
+                            } else {
+                                ""
+                            },
                             m["fn"].as_str().unwrap_or_default(),
                             m["case"].as_str().unwrap_or_default()
                         );

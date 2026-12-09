@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 
 use crate::bridge::Manifest;
-use crate::lang::swift::{SwiftSig, signature};
+use crate::lang::swift::{SwiftParamSpan, SwiftSig, signature_with_spans};
 
 /// The module name the driver is compiled under, removed from recorded error type names.
 pub const DRIVER_MODULE: &str = "RustAnythingDriver";
@@ -447,12 +447,19 @@ fn call(sig: &SwiftSig, args: &[String]) -> String {
     format!("{}({})", sig.name, parts.join(", "))
 }
 
-fn signatures(m: &Manifest) -> Vec<(&crate::ts::exports::ExportedFn, SwiftSig)> {
+fn signatures(
+    m: &Manifest,
+) -> Vec<(
+    &crate::ts::exports::ExportedFn,
+    SwiftSig,
+    Vec<SwiftParamSpan>,
+)> {
     m.exports
         .iter()
         .filter_map(|f| {
             let proto = f.prototype.as_deref()?;
-            Some((f, signature(proto)?))
+            let (signature, spans) = signature_with_spans(proto)?;
+            Some((f, signature, spans))
         })
         .collect()
 }
@@ -499,12 +506,9 @@ pub fn wrapper(m: &Manifest) -> String {
         unit = m.unit,
         codec = codec(),
     );
-    for (f, sig) in signatures(m) {
-        let args: Vec<String> = sig
-            .params
-            .iter()
-            .map(|p| format!("{}.raJSON", p.name))
-            .collect();
+    for (f, sig, spans) in signatures(m) {
+        let names = sig.parameter_names();
+        let args: Vec<String> = names.iter().map(|name| format!("{name}.raJSON")).collect();
         let invoke = format!("raCall(\"{}\", [{}])", f.name, args.join(", "));
         let void = is_void(&sig.ret);
         let body = match (sig.throws, void) {
@@ -515,7 +519,18 @@ pub fn wrapper(m: &Manifest) -> String {
             (false, true) => format!("    _ = raTrap {{ try {invoke}.get() }}"),
             (false, false) => format!("    return raTrap {{ try raDecode({invoke}.get()) }}"),
         };
-        let proto = f.prototype.as_deref().unwrap_or_default();
+        let mut proto = f.prototype.clone().unwrap_or_default();
+        // Replace internal names from the end to keep earlier byte offsets valid.
+        for ((param, span), name) in sig.params.iter().zip(spans).zip(names).rev() {
+            if param.name == "_" {
+                let binding = if span.has_explicit_label {
+                    name
+                } else {
+                    format!("_ {name}")
+                };
+                proto.replace_range(span.range, &binding);
+            }
+        }
         let _ = write!(out, "\n{proto} {{\n{body}\n}}\n");
     }
     out
@@ -569,7 +584,7 @@ const DRIVER_BENCH: &str = r#"
 pub fn driver(m: &Manifest, rust: bool) -> String {
     let bench = DRIVER_BENCH.trim_matches('\n');
     let mut arms = String::new();
-    for (f, sig) in signatures(m) {
+    for (f, sig, _) in signatures(m) {
         let names: Vec<String> = (0..sig.params.len()).map(|i| format!("p{i}")).collect();
         let _ = writeln!(
             arms,
@@ -816,6 +831,38 @@ mod tests {
         let d = driver(&m, true);
         assert!(d.contains("let p0: ContiguousArray<Int>"), "{d}");
         assert!(d.contains("return .ok(total(p0).raJSON)"), "{d}");
+    }
+
+    #[test]
+    fn the_wrapper_binds_unnamed_parameters_without_changing_argument_labels() {
+        let m = manifest(&[(
+            "pick",
+            "public func pick(_: Int, skip _: Int, _ raIgnored_0: Int = 2, _ `ra_ignored_1`: Int = 3) -> Int",
+        )]);
+        let w = wrapper(&m);
+        assert!(
+            w.contains(
+                "func pick(_ ra_ignored_0_: Int, skip ra_ignored_1_: Int, _ raIgnored_0: Int = 2, _ `ra_ignored_1`: Int = 3)"
+            ),
+            "{w}"
+        );
+        assert!(
+            w.contains(
+                "raCall(\"pick\", [ra_ignored_0_.raJSON, ra_ignored_1_.raJSON, raIgnored_0.raJSON, `ra_ignored_1`.raJSON])"
+            ),
+            "{w}"
+        );
+        assert!(driver(&m, true).contains("pick(p0, skip: p1, p2, p3)"));
+
+        let exports = crate::lang::swift::exports(
+            "Pick.swift",
+            "public func pick(_: Int) -> Int {
+                var ra_ignored_0 = [Int]()
+                ra_ignored_0.append(19)
+                return ra_ignored_0[0]
+            }",
+        );
+        assert_eq!(exports[0].blocker, None);
     }
 
     #[test]

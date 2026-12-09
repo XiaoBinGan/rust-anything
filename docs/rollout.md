@@ -100,7 +100,7 @@ last rows are what Rust Anything does not stop.
 | A wrong error type, or an error path the port never reaches | `diff` compares the error class (`record --messages` adds the message); `gate`'s `error cases` and `panics` checks |
 | A forgotten side effect: a webhook, an email, a database row | `app record --effects` and `--db-dump`, compared by `app replay` |
 | The port answers from the recording instead of computing | `gate`'s `literals`, `runtime` and `spawns` checks |
-| The checks were weakened: cases edited, tests deleted, differences accepted, failures listed | `gate`'s `recording`, `tests`, `tests baseline`, `known diffs`, `accepted diffs` and `known failures` checks; a case field nothing reads is refused, so a misspelled check is never skipped |
+| The checks were weakened: cases edited, tests deleted, differences accepted, failures listed | `gate`'s `recording`, `tests`, `tests baseline`, `known diffs`, `accepted diffs` and `known failures` checks; with no tests baseline (fresh clone or CI), every `known-failures.txt` entry is treated as new and needs explicit `--accept-known-failures <N>` acceptance; a case field nothing reads is refused, so a misspelled check is never skipped |
 | A check itself stopped catching what it should | `selftest` plants wrong ports and expects each to be refused |
 | The original changed after it was recorded | `gate`'s `recording` check, `map --check`, and `app drift` for a whole app |
 | A correction the user made is lost in the next unit | `rules`: every later prompt carries `rust/RULES.md` |

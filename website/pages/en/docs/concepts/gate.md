@@ -24,7 +24,7 @@ Done means `gate` passes. It checks:
 - `literals`: no recorded values hard-coded in the port;
 - `spawns` and `runtime`: the port does not run the original, start another program, or read the recording;
 - `tests`: no tests or assertions removed since the last passing gate. If `.rust-anything/tests.json` is gone although the last gate in that folder passed, `tests baseline` fails; `--accept-missing-baseline "<reason>"` passes it and writes the reason into the verdict and the audit log;
-- `known failures`: a case listed in `known-failures.txt` that now passes, or entries added since the last passing gate (until `--accept-known-failures N`);
+- `known failures`: a case listed in `known-failures.txt` that now passes, or entries added since the last passing gate (until `--accept-known-failures N`). With no tests baseline, as on a fresh clone or in CI, every listed entry counts as new and the check fails closed until explicitly accepted;
 - `budgets`: the performance budgets in `gate-settings.json`, checked against the last `bench` of the same port version;
 - `stdlib copies`: hand-written copies of standard-library routines the original calls, listed as notes, or failing with `"block_stdlib_copies": true` in `gate-settings.json`;
 - a recorded case for every export, or a waiver ([coverage](/docs/concepts/coverage)); the line count next to it is information only;
@@ -35,7 +35,7 @@ Each failed check carries a `fix`: run that first.
 
 ## Known failures and progress
 
-`known-failures.txt` lists the recorded cases the port does not match yet ([Diff](/docs/concepts/diff#known-failures)). A listed case that fails does not fail `behavior`, whose line says how many known failures it set aside. Every gate prints `progress`, passing, known-failing and failing cases of the total, and appends it with the time and the commit to `.rust-anything/progress.jsonl` (the last 100 runs):
+`known-failures.txt` lists the recorded cases the port does not match yet ([Diff](/docs/concepts/diff#known-failures)). A listed case that fails does not fail `behavior`, whose line says how many known failures it set aside. Entries added since the last passing gate fail until accepted with `--accept-known-failures N`. If `.rust-anything/tests.json` is absent, as on a fresh clone or in CI, there is no trusted comparison: every listed entry is treated as new, so the `known failures` check fails and prints the exact acceptance count. Review the list before using that flag; for example, five intentional entries require `--accept-known-failures 5`. A listed case that now passes still fails the check until its line is removed. Every gate prints `progress`, passing, known-failing and failing cases of the total, and appends it with the time and the commit to `.rust-anything/progress.jsonl` (the last 100 runs):
 
 ```sh
 rust-anything gate <crate> --history          # the counts of the last runs, without running the gate

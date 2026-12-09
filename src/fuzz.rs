@@ -425,19 +425,24 @@ pub(crate) fn case_id(c: &Value) -> String {
 /// The key a case is reported under by the language drivers' mismatches: the function and its
 /// arguments (with non-empty keyword arguments appended, as Python and Ruby show them), or the
 /// class with its constructor arguments and calls.
-pub(crate) fn case_keys(c: &Value) -> Vec<String> {
+pub(crate) fn case_mismatch_input(c: &Value) -> (&Value, std::borrow::Cow<'_, Value>) {
     if let Some(class) = c.get("class") {
-        return vec![key(
+        return (
             class,
-            &Value::Array(vec![c["ctor"].clone(), c["calls"].clone()]),
-        )];
+            std::borrow::Cow::Owned(Value::Array(vec![c["ctor"].clone(), c["calls"].clone()])),
+        );
     }
     if let (Some(args), Some(kwargs)) = (c["args"].as_array(), non_empty_kwargs(c)) {
         let mut shown = args.clone();
         shown.push(kwargs.clone());
-        return vec![key(&c["fn"], &Value::Array(shown))];
+        return (&c["fn"], std::borrow::Cow::Owned(Value::Array(shown)));
     }
-    vec![key(&c["fn"], &c["args"])]
+    (&c["fn"], std::borrow::Cow::Borrowed(&c["args"]))
+}
+
+pub(crate) fn case_keys(c: &Value) -> Vec<String> {
+    let (target, args) = case_mismatch_input(c);
+    vec![key(target, args.as_ref())]
 }
 
 fn lines(text: &str) -> impl Iterator<Item = (&str, Value)> {

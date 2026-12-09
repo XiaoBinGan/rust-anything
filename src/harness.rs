@@ -2241,9 +2241,9 @@ pub fn group_examples(
     id: &str,
     n: usize,
 ) -> Result<(crate::mismatch::Group, Vec<Value>)> {
-    let Some(group) = outcome.groups.iter().find(|g| g.id == id) else {
-        let known: Vec<String> = outcome
-            .groups
+    let groups = crate::mismatch::group_mismatches(&outcome.mismatches);
+    let Some(group) = groups.iter().find(|g| g.id == id) else {
+        let known: Vec<String> = groups
             .iter()
             .map(|g| format!("{} {}", g.id, g.label()))
             .collect();

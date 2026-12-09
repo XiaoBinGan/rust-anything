@@ -1944,7 +1944,7 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             if show.is_some() && group.is_none() {
                 anyhow::bail!("`show` needs `group`");
             }
-            let (mut d, known, updated) = match profile {
+            let (mut d, mut known, updated) = match profile {
                 Profile::Host => {
                     let (d, p, said) =
                         crate::known_failures::diff_updating(&opts, update, &functions)?;
@@ -1977,6 +1977,9 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             }
             if redact {
                 crate::mismatch::redact_diff(&mut d);
+                if let Some(p) = &mut known {
+                    p.redact();
+                }
             }
             // What the CLI's `diff` says: the recording can be trusted, and what was loosened.
             let verified = bridge::Manifest::load(&crate_dir)
