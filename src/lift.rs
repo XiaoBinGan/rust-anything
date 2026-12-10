@@ -157,6 +157,12 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     copy_tree_inner(from, to, true)
 }
 
+/// Copies the tree `lift` works on into its stage, and — through `sync` — the stage back over the
+/// tree. Symbolic links are refused: `entry.file_type()` does not follow them, so a link is
+/// neither copied nor recursed into, the stage then has no file where the repository has one, and
+/// whichever code reads the stage takes the branch for a file that is not there. A generated file
+/// written into the stage at that path is worse: the copy back follows a link at the destination,
+/// so `std::fs::copy` writes over the file the link points at, outside the tree being lifted.
 fn copy_tree_inner(from: &Path, to: &Path, is_root: bool) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)?.flatten() {
@@ -169,6 +175,17 @@ fn copy_tree_inner(from: &Path, to: &Path, is_root: bool) -> Result<()> {
             copy_tree_inner(&entry.path(), &to.join(&name), false)?;
         } else if kind.is_file() {
             std::fs::copy(entry.path(), to.join(&name))?;
+        } else if kind.is_symlink() {
+            let target = std::fs::read_link(entry.path())
+                .map(|target| target.display().to_string())
+                .unwrap_or_else(|_| "a target this could not read".to_string());
+            bail!(
+                "{} is a symlink to {target}: `lift` copies what it lifts into a stage and copies \
+                 it back, and a link is not copied, so the stage would have no file here and the \
+                 copy back would write over {target} instead; replace it with a regular file, then \
+                 run `rust-anything app lift` again",
+                entry.path().display()
+            );
         }
     }
     Ok(())
@@ -761,6 +778,25 @@ fn lift_app(
     if state.kind == AppKind::Library {
         return lift_library(stage_app, state);
     }
+    // Read before anything is written, because this is what the `mod` lines are kept from: a stage
+    // copied from an app that has no `src/units/mod.rs` yet has none, but one that is there and
+    // cannot be read or decoded is not empty, and `keep_helper_modules` would keep nothing from it
+    // while the write below replaced it, in the stage and then in `rust/app` when the journal
+    // copies the stage back.
+    let units = stage_app.join("src/units/mod.rs");
+    let existing_units = match std::fs::read_to_string(&units) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "reading {}: `lift` keeps the `mod` lines it declares, so nothing was written; \
+                     make it a readable UTF-8 file, then run `rust-anything app lift` again",
+                    units.display()
+                )
+            });
+        }
+    };
     let http = state.kind == AppKind::Http;
     let main = stage_app.join("src/main.rs");
     if is_generated_main(&std::fs::read_to_string(&main)?, state) {
@@ -783,7 +819,6 @@ fn lift_app(
         )?;
     }
     state.lifted = true;
-    let units = stage_app.join("src/units/mod.rs");
     let routing = if http {
         http_door::units_rs(state, true)
     } else {
@@ -795,11 +830,7 @@ fn lift_app(
         .map(|unit| front_door::ident(&unit.name))
         .collect();
     let unit_names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let routing = front_door::keep_helper_modules(
-        &std::fs::read_to_string(&units).unwrap_or_default(),
-        &routing,
-        &unit_names,
-    );
+    let routing = front_door::keep_helper_modules(&existing_units, &routing, &unit_names);
     std::fs::write(&units, routing)?;
     front_door::rustfmt(&units);
     std::fs::write(
@@ -2950,6 +2981,125 @@ mod tests {
         assert!(code.contains("\"words\" | \"tcli\" => Some(wordcount::run(command, matches)),"));
         assert!(!code.contains("RUST_ANYTHING_UNIT"));
         assert!(!LIFTED_MAIN.contains("original"));
+    }
+
+    /// The stage `lift` copies `rust/app` into, with one wired unit, as `lift_app` gets it.
+    fn lift_stage(tag: &str) -> (PathBuf, State) {
+        let stage = crate::app::temp_dir(tag).unwrap();
+        write(&stage, "src/main.rs", MAIN_RS);
+        std::fs::create_dir_all(stage.join("src/units")).unwrap();
+        write(
+            &stage,
+            "Cargo.toml",
+            "[package]\nname = \"tcli\"\nversion = \"0.1.0\"\n\n[dev-dependencies]\n",
+        );
+        let state = State {
+            schema: String::new(),
+            name: "tcli".into(),
+            commands: vec!["words".into()],
+            units: vec![front_door::WiredUnit {
+                name: "wordcount".into(),
+                crate_name: "wordcount-rs".into(),
+                path: "../wordcount-rs".into(),
+                commands: vec!["words".into()],
+                switch: "RUST_ANYTHING_UNIT_WORDCOUNT".into(),
+                routes: Vec::new(),
+                unit: None,
+                shadow: None,
+                kept: Vec::new(),
+            }],
+            lifted: false,
+            kind: AppKind::Cli,
+            routes: Vec::new(),
+            api: Vec::new(),
+        };
+        (stage, state)
+    }
+
+    #[test]
+    fn a_units_mod_a_lift_cannot_read_is_refused_not_written_over() {
+        // Readable: the stage's routing is written and the hand-written `mod` line is kept, which
+        // is what makes the second half about the read and not about the stage being wrong.
+        let (stage, mut state) = lift_stage("lift-readable-units-mod");
+        let mod_rs = stage.join("src/units/mod.rs");
+        write(
+            &stage,
+            "src/units/mod.rs",
+            "//! Written by `rust-anything app wire`.\n\nmod wordcount;\nmod helpers;\n",
+        );
+        lift_app(&stage, &mut state, "tcli", &[], None).unwrap();
+        let lifted = std::fs::read_to_string(&mod_rs).unwrap();
+        let declared: Vec<&str> = lifted
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("mod "))
+            .collect();
+        assert_eq!(declared, ["mod wordcount;", "mod helpers;"], "{lifted}");
+        std::fs::remove_dir_all(&stage).unwrap();
+
+        // A `src/units/mod.rs` that is there but not UTF-8 read as "no file yet", so lift wrote
+        // the generated routing over it and the `mod` lines `keep_helper_modules` keeps were gone.
+        let (stage, mut state) = lift_stage("lift-unreadable-units-mod");
+        let mod_rs = stage.join("src/units/mod.rs");
+        let handwritten =
+            b"mod wordcount;\nmod helpers;\n\n// latin-1 caf\xe9 in a comment\n".to_vec();
+        std::fs::write(&mod_rs, &handwritten).unwrap();
+        let err = lift_app(&stage, &mut state, "tcli", &[], None).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("mod.rs"), "{msg}");
+        assert!(msg.contains("rust-anything app lift"), "{msg}");
+        assert_eq!(std::fs::read(&mod_rs).unwrap(), handwritten, "{msg}");
+        // Refused before it wrote anything: the main it started from is the one still there.
+        assert_eq!(
+            std::fs::read_to_string(stage.join("src/main.rs"))
+                .unwrap()
+                .as_bytes(),
+            MAIN_RS.as_bytes(),
+            "{msg}"
+        );
+        std::fs::remove_dir_all(&stage).unwrap();
+    }
+
+    /// `src/units/mod.rs` as a symlink to a hand-written file kept outside the app: `lift` copies
+    /// the app into its stage before it writes the routing, so the copy is where it has to stop.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_units_mod_is_refused_not_copied_through() {
+        let root = crate::app::temp_dir("lift-symlink-units-mod").unwrap();
+        let app = root.join("rust/app");
+        write(&app, "src/main.rs", MAIN_RS);
+        write(
+            &app,
+            "Cargo.toml",
+            "[package]\nname = \"tcli\"\nversion = \"0.1.0\"\n\n[dev-dependencies]\n",
+        );
+        std::fs::create_dir_all(app.join("src/units")).unwrap();
+        let handwritten = "//! Notes kept next to the app, never inside it.\n\npub fn notes() {}\n";
+        std::fs::write(root.join("handwritten.rs"), handwritten).unwrap();
+        std::os::unix::fs::symlink("../../../../handwritten.rs", app.join("src/units/mod.rs"))
+            .unwrap();
+
+        let err = copy_tree(&app, &root.join("stage")).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("src/units/mod.rs"), "{msg}");
+        assert!(msg.contains("handwritten.rs"), "{msg}");
+        assert!(msg.contains("rust-anything app lift"), "{msg}");
+        // Nothing is written: the stage has no `mod.rs` to write the routing to and to copy back,
+        // and the file the link points at still holds what it held.
+        assert!(!root.join("stage/src/units/mod.rs").exists(), "{msg}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("handwritten.rs")).unwrap(),
+            handwritten,
+            "{msg}"
+        );
+        assert!(
+            std::fs::symlink_metadata(app.join("src/units/mod.rs"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{msg}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A copy of the obligations `ts-cli` repository, in its own folder.
