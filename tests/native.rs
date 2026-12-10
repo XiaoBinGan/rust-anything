@@ -4297,19 +4297,40 @@ fn bench_times_the_port_alone_and_blames_a_slow_port_not_the_crossing() {
     assert!(shout.port_allocations.unwrap() >= 20_000.0, "{report:#?}");
     assert!(row("double").port_ns.is_some(), "{report:#?}");
     assert!(shout.speedup < 0.9, "{report:#?}");
-    let verdict = harness::verdict(&report.rows, rust_anything::lang::Lang::Ts, &dir);
+    // `verdict` answers for every row it is given, and this fixture deliberately carries two
+    // opposite shapes: `shout` (20,000 allocations, genuinely slower in Rust) and `double`
+    // (`n * 2`, thin). Whether `double` also lands under 0.9 picks which of two sentences `shout`
+    // gets — and whether it lands there depends on how loaded the machine is, so asserting on the
+    // whole report made this test fail on a busy CI runner while passing here.
+    //
+    // Over the whole report, only assert what both branches agree on: `shout` is the one blamed.
+    let all = harness::verdict(&report.rows, rust_anything::lang::Lang::Ts, &dir);
+    assert!(all.advice.contains("shout"), "{}", all.advice);
     assert!(
-        verdict
+        !all.advice.contains("For shout, calling across"),
+        "{}",
+        all.advice
+    );
+    // Given `shout` alone, the sentence cannot depend on `double`: its port is slower than the
+    // original, so moving callers would not help and there is no crossing to blame.
+    let shout_row = report
+        .rows
+        .iter()
+        .find(|r| r.name == "shout")
+        .unwrap_or_else(|| panic!("{report:#?}"));
+    let alone = harness::verdict(
+        std::slice::from_ref(shout_row),
+        rust_anything::lang::Lang::Ts,
+        &dir,
+    );
+    assert!(
+        alone
             .advice
             .contains("shout is slower in Rust even without the crossing"),
         "{}",
-        verdict.advice
+        alone.advice
     );
-    assert!(
-        !verdict.advice.contains("For shout, calling across"),
-        "{}",
-        verdict.advice
-    );
+    assert!(!alone.advice.contains("calling across"), "{}", alone.advice);
     let explained = report.explain.join("\n");
     assert!(
         explained.contains("shout: the port itself dominates"),
