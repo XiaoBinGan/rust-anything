@@ -543,6 +543,22 @@ pub fn whole_app(root: &Path, report: &Report) -> WholeApp {
             _ => "Yes: the Rust crate's public API becomes the library's front door".into(),
         },
     );
+    let error_text = match shape {
+        "server" => Some(("error bodies", "--error-bodies status-only")),
+        "cli" => Some(("standard error", "--stderr status-only")),
+        _ => None,
+    };
+    if let Some((what, flag)) = error_text {
+        ask(
+            "error text".into(),
+            format!(
+                "`app replay` compares the original's error messages ({what}) byte for byte. Is their exact wording part of the contract (scripts or users match on it)?"
+            ),
+            format!(
+                "Keep it exact (the default) when anything reads the messages; otherwise record with `{flag}`, so a case that fails with the original's exit code or status passes on other wording"
+            ),
+        );
+    }
     let electron = lang == Lang::Ts
         && serde_json::from_str::<Value>(&read(root, "package.json")).is_ok_and(|pkg| {
             ["dependencies", "devDependencies"]

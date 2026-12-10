@@ -105,7 +105,7 @@ rust-anything app replay . --build "target/release/mytool"
   stdin, environment and files) is not recorded again: the summary counts it and names the case
   it repeats. Each case runs twice; what differs between the two runs becomes a
   `[..]` wildcard (a line of another length, a `...` line), and `app record` fails when the original
-  prints `[..]` or a `...` line itself in a field where its two runs also differ. `--normalize timestamps|uuids|key-order` or `--normalize name=regex` adds
+  prints `[..]` or a `...` line itself in a field where its two runs also differ. `--normalize timestamps|uuids|key-order` (`json` is another name for `key-order`) or `--normalize name=regex` adds
   normalizers, saved with the cases. A normalizer applies to the names of written files
   too: a file the app names by a time or an id (`run-20261128T101500Z.log`) is the same
   file in every run when a normalizer matches that part of its name. The `cargo test` that
@@ -126,6 +126,25 @@ rust-anything app replay . --build "target/release/mytool"
   pass (so `app lift` refuses): record again, or delete the case's entry from the file to accept an
   edit on purpose. A recording without this file (an older one) replays as before, reading `[..]`
   and `...` as wildcards, and says so on standard error.
+- The repository's own path, wherever the original prints it (a Python traceback, a Node stack),
+  is recorded as `[REPO]`, as the case's working folder is recorded as `[CWD]`, so a recording
+  still replays after the repository moves. An older recording that holds the path itself still
+  replays in the folder it was recorded in.
+- Error text is compared byte for byte too, by default: a port that rejects bad input with the
+  same exit code but other words fails that case. A failure says why in plain words. When only
+  standard error differs and the exit code (non-zero) and standard output match, the case reads
+  `stderr (text, error message; exit code 2 matches)`, the replay adds `1 case fails only on its
+  error text: the exit code, standard output and files match. If the wording is part of the
+  contract, print the original's text (see the report); if not, record with --stderr
+  status-only.`, and the report says under the case which exit code and outputs matched. If the
+  wording is not part of the contract, `app record --stderr status-only` saves that: a case that
+  fails with the original's exit code then only needs some error text where the original printed
+  some (and none where it printed none); `--stderr exact` goes back. Servers have the same opt-in
+  for answers with status 400 or above, `--error-bodies status-only` (see Servers). Other
+  differences are named too: `line endings: expected CRLF, got LF` (the diff shows a `\r` as
+  `␍`), `formatting` for JSON that holds the same value written differently (spacing, key order,
+  final newline; `--normalize key-order` if formatting is not part of the contract), and
+  `whitespace`, `letter case` or `unicode` for a changed line.
 - `app record` fails, keeping what was recorded before, when a case timed out or got no answer, or
   when no case was recorded (`RUST_ANYTHING_ALLOW_DROPPED=1` accepts the smaller recording), and
   when the value of an environment variable named like a secret (`TOKEN`, `PASSWORD`, `API_KEY`...)
@@ -265,7 +284,14 @@ rust-anything app lift .
   `Connection`, the framing headers, `Server-Timing` and `X-Powered-By` are never compared. `ETag`
   and `Last-Modified` must be there when the original sent them, with any value. Every other
   header the original sent is compared, and one the build sends that the original did not is a
-  difference (`optional_headers` lists the ones only some runs of the original sent); a case you
+  difference (`optional_headers` lists the ones only some runs of the original sent).
+  `Content-Type` is compared as a media type: letter case, spaces around `;`, the order of the
+  parameters and `charset=utf-8` on JSON do not count. An error answer (status 400 or above)
+  whose status and headers match but whose body differs reads `body (..., error message; status
+  400 matches)`, and the replay says how many cases fail only on their error body; the
+  unknown-route trap, the original framework's 404 page, is named as such in the report.
+  `app record --error-bodies status-only` saves that the body of such an answer only has to be
+  there (or be empty) as the original's is; `--error-bodies exact` goes back. A case you
   wrote by hand lists the headers it cares about and ignores the rest. `curl` examples the recorder
   cannot read are named when recording (and in `--json` as `skipped_examples`). Mail in a charset
   the parser does not know is compared by its bytes; the common charsets are decoded, and
@@ -329,7 +355,9 @@ Recorded cases cover what the docs, `--inputs` and traps thought of. `app shadow
 against real requests too: a proxy sends each request to the original, relays its answer to the
 client byte for byte, then sends the same request to the build and compares the two answers
 (status, headers other than the per-response ones a recording leaves out, body) with the saved
-normalizers:
+normalizers. Headers follow the replay's rules: `Server-Timing` and the framing headers are not
+compared, `ETag` and `Last-Modified` only have to be there, and `Content-Type` is compared as a
+media type:
 
 ```sh
 rust-anything app shadow . --build rust/app/target/release/app --listen 8080
@@ -433,6 +461,8 @@ rebuild, since `app front-door` never overwrites an existing `rust/app`.
 | `effects` | `--effects`, `--effect-env`, `--effect-response`, `--db-reset`, `--db-dump` | Merges with saved sink and database settings; `--effect-response` replaces the saved rules |
 | `float_tolerance` | `--float-tolerance` | Replaces if passed; above `1e-6` needs `--allow-large-tolerance`; `--float-tolerance 0` clears it |
 | `float_files` | `--float-file` | Replaces if passed; keeps saved otherwise |
+| `stderr` | `--stderr exact\|status-only` | CLIs. Replaces if passed; keeps saved otherwise (absent means `exact`) |
+| `error_bodies` | `--error-bodies exact\|status-only` | Servers. Replaces if passed; keeps saved otherwise (absent means `exact`) |
 | `unordered` | *(written by `app record`)* | Recomputed from `order` noise; tells `replay` to compare those lines in any order |
 | `across_lines` | *(written by `app record`)* | Recomputed when a saved normalizer can match a line break: the cases and outputs where one did, which the lifted `cargo test` skips. Absent in an older recording, which skips every case with a `[..]` |
 | `recorded` | *(written by `app record`)* | Tracks generated case names so stale cases are cleaned up on the next `app record` |

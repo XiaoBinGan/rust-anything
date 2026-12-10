@@ -90,15 +90,39 @@ module RustAnythingEffects
     $stdout.write(text) unless text.empty?
     return unless failure
 
+    raise error_of(failure)
+  end
+
+  # The exception a port's `"Kind: text"` stands for, as the extension builds it.
+  def error_of(failure)
+    return failure if failure.is_a?(Exception)
+
     kind, message = failure.split(": ", 2)
     klass = begin
       Object.const_get(kind) if message && kind.match?(/\A[A-Z]\w*(::[A-Z]\w*)*\z/)
     rescue NameError
       nil
     end
-    raise klass, message if klass.is_a?(Class) && klass <= Exception
+    return exception(klass, message) if klass.is_a?(Class) && klass <= Exception
 
-    raise failure
+    RuntimeError.new(failure)
+  end
+
+  # `klass` with exactly `message`: `new(message)` when that keeps it, else allocated and given
+  # the message by Exception#initialize alone.
+  def exception(klass, message)
+    built = begin
+      klass.new(message)
+    rescue StandardError
+      nil
+    end
+    return built if built.is_a?(klass) && built.message == message
+
+    bare = klass.allocate
+    Exception.instance_method(:initialize).bind(bare).call(message)
+    bare
+  rescue StandardError
+    built.is_a?(Exception) ? built : RuntimeError.new(klass.to_s + ": " + message.to_s)
   end
 end
 "#;
@@ -303,9 +327,10 @@ pub fn shadow(m: &Manifest, native: &str) -> String {
         },
     );
     out.push_str(
-        r#"
+        &r#"
 module RustAnythingShadow
   MODE = ENV.fetch("RUST_ANYTHING_MODE", "shadow")
+  MESSAGES = {messages}
   @calls = 0
   @mismatches = 0
 
@@ -320,6 +345,11 @@ module RustAnythingShadow
       warn "[rust-anything] mismatch in #{name}: expected #{expected.inspect}, got #{actual.inspect}" if @mismatches <= 10
     end
 
+    # An error as it is compared: its class, and its message when recorded with --messages.
+    def error(e)
+      MESSAGES ? { "error" => e.class.name, "message" => e.message } : { "error" => e.class.name }
+    end
+
     def same?(expected, actual)
       JSON.generate(RustAnythingCodec.enc(expected)) == JSON.generate(RustAnythingCodec.enc(actual))
     rescue StandardError, SystemStackError
@@ -331,7 +361,8 @@ module RustAnythingShadow
     end
   end
 end
-"#,
+"#
+        .replace("{messages}", if m.messages { "true" } else { "false" }),
     );
     for f in &m.exports {
         let (recv, name) = receiver(f);
@@ -400,10 +431,10 @@ end
       {ret}, {after}, {text}, {failure} = begin
         {call}.{fname}(*ra_copies)
       rescue StandardError => e
-        [nil, [], \"\", e.message]
+        [nil, [], \"\", e]
       end
-      want = [ra_raised ? {{ \"error\" => true }} : {{ \"ok\" => ra_expected }}, [{wanted}], ra_printed.string]
-      got = [{failure} ? {{ \"error\" => true }} : {{ \"ok\" => {ret} }}, [{got}], {text}]
+      want = [ra_raised ? RustAnythingShadow.error(ra_raised) : {{ \"ok\" => ra_expected }}, [{wanted}], ra_printed.string]
+      got = [{failure} ? RustAnythingShadow.error(RustAnythingEffects.error_of({failure})) : {{ \"ok\" => {ret} }}, [{got}], {text}]
       RustAnythingShadow.compare(\"{recv}.{name}\", want, got)
     end
     raise ra_raised if ra_raised
@@ -425,15 +456,24 @@ end)
   def {name}({sig})
     return {call}.{fname}({args}) if RustAnythingShadow::MODE == \"new\"
 
-    ra_expected = super
+    ra_raised = nil
+    begin
+      ra_expected = super
+    rescue StandardError => e
+      ra_raised = e
+    end
     unless RustAnythingShadow::MODE == \"old\"
       ra_actual = begin
         {call}.{fname}({args})
       rescue StandardError => e
         e
       end
-      RustAnythingShadow.compare(\"{recv}.{name}\", ra_expected, ra_actual)
+      ra_want = ra_raised ? RustAnythingShadow.error(ra_raised) : ra_expected
+      ra_got = ra_actual.is_a?(Exception) ? RustAnythingShadow.error(ra_actual) : ra_actual
+      RustAnythingShadow.compare(\"{recv}.{name}\", ra_want, ra_got)
     end
+    raise ra_raised if ra_raised
+
     ra_expected
   end
 end)
@@ -529,6 +569,19 @@ def lines(path)
   File.readlines(path, chomp: true).reject(&:empty?).map { |l| JSON.parse(l) }
 end
 
+# JSON to compare: with object keys sorted when `record --ignore-key-order` asked.
+def canonical(v)
+  JSON.generate(ENV["RUST_ANYTHING_KEY_ORDER"] == "sort" ? sorted(v) : v)
+end
+
+def sorted(v)
+  case v
+  when Hash then v.keys.sort_by(&:to_s).map { |k| [k, sorted(v[k])] }.to_h
+  when Array then v.map { |x| sorted(x) }
+  else v
+  end
+end
+
 def same?(expected, got)
   return false if got["error"].to_s.start_with?("Rust panic:")
   if expected.key?("error")
@@ -536,7 +589,7 @@ def same?(expected, got)
            (ENV["RUST_ANYTHING_MESSAGES"] != "1" || expected["error"] == got["error"])
   end
 
-  !got.key?("error") && JSON.generate(expected["ok"]) == JSON.generate(got["ok"])
+  !got.key?("error") && canonical(expected["ok"]) == canonical(got["ok"])
 end
 
 def wrapper_error(fn_name, wrapper)
@@ -591,7 +644,7 @@ when "diff"
       got.merge!(fx)
       wanted.each_key { |k| got[k] = now[k] if !got.key?(k) && now.key?(k) }
       got["stdout"] = "" if wanted.key?("stdout") && !got.key?("stdout")
-      effects_ok = %w[args_after kwargs_after stdout].all? { |k| JSON.generate(wanted[k]) == JSON.generate(fx[k]) }
+      effects_ok = %w[args_after kwargs_after stdout].all? { |k| canonical(wanted[k]) == canonical(fx[k]) }
     elsif mismatch.nil?
       summary["legacy_cases"] += 1
     end
@@ -864,9 +917,27 @@ pub fn lib_rs(m: &Manifest, api: &crate::codegen::PortApi) -> Result<String, Str
          if let Some((kind, text)) = message.split_once(\": \")\n        \
          && let Some(class) = resolve_exception(ruby, kind)\n    \
          {{\n        \
-         return Error::new(class, text.to_string());\n    \
+         return exception(ruby, class, text).unwrap_or_else(|| Error::new(class, text.to_string()));\n    \
          }}\n    \
          Error::new(ruby.exception_runtime_error(), message)\n\
+         }}\n\n\
+         /// `class` with exactly `text`: `new(text)` when that keeps it, else allocated and given the\n\
+         /// text by `Exception#initialize` alone, so an `initialize` that takes other arguments or\n\
+         /// rewrites the message still raises the original's class with the original's message.\n\
+         fn exception(ruby: &Ruby, class: ExceptionClass, text: &str) -> Option<Error> {{\n    \
+         if let Ok(built) = class.funcall::<_, _, magnus::Value>(\"new\", (text,))\n        \
+         && built.funcall::<_, _, bool>(\"is_a?\", (class,)).unwrap_or(false)\n        \
+         && built.funcall::<_, _, String>(\"message\", ()).ok().as_deref() == Some(text)\n        \
+         && let Some(e) = magnus::Exception::from_value(built)\n    \
+         {{\n        \
+         return Some(e.into());\n    \
+         }}\n    \
+         let bare: magnus::Value = class.funcall(\"allocate\", ()).ok()?;\n    \
+         let base: magnus::Value = ruby.class_object().const_get(\"Exception\").ok()?;\n    \
+         let init: magnus::Value = base.funcall(\"instance_method\", (\"initialize\",)).ok()?;\n    \
+         let bound: magnus::Value = init.funcall(\"bind\", (bare,)).ok()?;\n    \
+         let _: magnus::Value = bound.funcall(\"call\", (text,)).ok()?;\n    \
+         magnus::Exception::from_value(bare).map(Error::from)\n\
          }}\n\n\
          /// Runs the port; a panic becomes a RuntimeError instead of Ruby's uncatchable `fatal`.\n\
          fn guard<T>(ruby: &Ruby, f: impl FnOnce() -> Result<T, String>) -> Result<T, Error> {{\n    \
@@ -1152,6 +1223,33 @@ mod tests {
     }
 
     #[test]
+    fn effects_raise_the_class_with_the_message_whatever_its_initialize_takes() {
+        if std::process::Command::new("ruby")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let script = format!(
+            "{EFFECTS_RB}\nmodule Guard\n  class NotFound < StandardError\n    def initialize(id)\n      super(\"record #{{id}} not found\")\n    end\n  end\n\n  \
+             class Pair < StandardError\n    def initialize(a, b)\n      super(\"#{{a}}/#{{b}}\")\n    end\n  end\nend\n\
+             [\"Guard::NotFound: record 7 not found\", \"Guard::Pair: x/8\", \"ArgumentError: bad\", \"Nope: x\", \"plain\"].each do |f|\n  \
+             begin\n    RustAnythingEffects.finish(\"\", f)\n  rescue StandardError => e\n    puts \"#{{e.class}}|#{{e.message}}\"\n  end\nend\n"
+        );
+        let out = std::process::Command::new("ruby")
+            .args(["-W0", "-e", &script])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "Guard::NotFound|record 7 not found\nGuard::Pair|x/8\nArgumentError|bad\nRuntimeError|Nope: x\nRuntimeError|plain\n",
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
     fn lib_rs_resolves_namespaced_ruby_exceptions() {
         let m = Manifest {
             schema: String::new(),
@@ -1169,6 +1267,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -1177,6 +1276,12 @@ mod tests {
         assert!(rs.contains("split(\"::\")"), "{rs}");
         assert!(rs.contains("value::ReprValue"), "{rs}");
         assert!(rs.contains("const_get\", (part, false)"), "{rs}");
+        assert!(
+            rs.contains("return exception(ruby, class, text).unwrap_or_else(")
+                && rs.contains("class.funcall(\"allocate\", ())")
+                && rs.contains("base.funcall(\"instance_method\", (\"initialize\",))"),
+            "{rs}"
+        );
         // No batch class: `Object` and `method` would be unused imports and fail clippy.
         assert!(
             rs.contains(
@@ -1213,6 +1318,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -1224,15 +1330,24 @@ Tiny::Calc.singleton_class.prepend(Module.new do
   def add(a, b)
     return RustAnythingNativeTinyRs.add(a, b) if RustAnythingShadow::MODE == \"new\"
 
-    ra_expected = super
+    ra_raised = nil
+    begin
+      ra_expected = super
+    rescue StandardError => e
+      ra_raised = e
+    end
     unless RustAnythingShadow::MODE == \"old\"
       ra_actual = begin
         RustAnythingNativeTinyRs.add(a, b)
       rescue StandardError => e
         e
       end
-      RustAnythingShadow.compare(\"Tiny::Calc.add\", ra_expected, ra_actual)
+      ra_want = ra_raised ? RustAnythingShadow.error(ra_raised) : ra_expected
+      ra_got = ra_actual.is_a?(Exception) ? RustAnythingShadow.error(ra_actual) : ra_actual
+      RustAnythingShadow.compare(\"Tiny::Calc.add\", ra_want, ra_got)
     end
+    raise ra_raised if ra_raised
+
     ra_expected
   end
 end)";
@@ -1282,6 +1397,7 @@ end)";
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -1343,6 +1459,86 @@ end)";
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn the_shadow_compares_the_error_class_and_with_messages_the_message() {
+        let param = |name: &str| crate::ts::exports::Param {
+            name: name.into(),
+            ..Default::default()
+        };
+        let export = |name: &str, prints: bool| crate::ts::exports::ExportedFn {
+            name: name.into(),
+            prototype: Some(format!("Check.{name}(n)")),
+            params: vec![param("n")],
+            prints,
+            ..Default::default()
+        };
+        let mut m = Manifest {
+            schema: String::new(),
+            root: std::path::PathBuf::new(),
+            root_written: None,
+            unit: "lib/check.rb".into(),
+            language: crate::lang::Lang::Ruby,
+            kind: crate::bridge::Kind::Ffi,
+            crate_name: "check-rs".into(),
+            exports: vec![export("loud", true), export("quiet", false)],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            no_messages: false,
+            end_state: None,
+            domain: Default::default(),
+        };
+        if !have_ruby() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "rust-anything-ruby-shadow-errors-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("check.rb"),
+            "module Check\n  class Bad < StandardError; end\n\n  \
+             def self.loud(n)\n    puts n\n    raise Bad, \"bad 1\" if n.positive?\n\n    n\n  end\n\n  \
+             def self.quiet(n)\n    raise Bad, \"bad 1\" if n.positive?\n\n    n\n  end\nend\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("check_native.rb"),
+            "module RustAnythingNativeCheckRs\n  FAILURES = [nil, \"Check::Bad: bad 1\", \"ArgumentError: bad 1\", \"Check::Bad: other\"].freeze\n\n  \
+             def self.loud(n)\n    [n, [], \"#{n}\\n\", FAILURES[n]]\n  end\n\n  \
+             def self.quiet(n)\n    RustAnythingEffects.finish(\"\", FAILURES[n]) if FAILURES[n]\n\n    n\n  end\nend\n",
+        )
+        .unwrap();
+        for (messages, mismatches) in [(false, "2"), (true, "4")] {
+            m.messages = messages;
+            std::fs::write(dir.join("check_shadow.rb"), shadow(&m, "check_native")).unwrap();
+            let out = std::process::Command::new("ruby")
+                .args([
+                    "-e",
+                    "require ARGV[0]\nrequire ARGV[1]\n$stdout = StringIO.new\n\
+                     (0..3).each do |n|\n  %i[loud quiet].each do |f|\n    Check.public_send(f, n)\n  rescue Check::Bad\n    nil\n  end\nend\n\
+                     $stdout = STDOUT\np RustAnythingShadow.mismatches\n",
+                ])
+                .arg(dir.join("check.rb"))
+                .arg(dir.join("check_shadow.rb"))
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                mismatches,
+                "messages {messages}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn run_shadow(name: &str, script: &str) -> serde_json::Value {
         let param = |name: &str| crate::ts::exports::Param {
             name: name.into(),
@@ -1378,6 +1574,7 @@ end)";
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -1466,6 +1663,7 @@ end)";
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -1614,6 +1812,7 @@ end)";
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -1650,6 +1849,7 @@ end)";
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };

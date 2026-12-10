@@ -67,6 +67,10 @@ recorded errors were checked that way. With it, the message must match too, in `
   caller sends. On maskito, 946 of 2,630 generated calls threw, many of them V8 regex errors.
 - Narrow the domain first (above), then decide. `record --no-messages` goes back to classes only;
   it loosens the verdict, so only the user decides it.
+- Go and Swift compare an error's text without the flag: a Go error has no class, and a Swift
+  error's text is its enum case. There `record --no-messages` is the way out when no caller reads
+  the text: a Go error then matches any error for the same case (a recorded sentinel still has to
+  be the same one), a Swift error matches on its type and enum case.
 
 ## How values are encoded
 

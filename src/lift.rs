@@ -448,7 +448,12 @@ fn recorded_skips_header(test: &str) -> Option<(BTreeSet<String>, &str)> {
 fn recording_skips(repo: &Path, config: &app::Config) -> Result<BTreeSet<String>> {
     let unordered: Vec<_> = config.unordered.keys().collect();
     let renamed = app::cases_with_normalized_file_names(repo, config)?;
-    let across = app::cases_normalized_across_lines(repo, config);
+    let mut across = app::cases_normalized_across_lines(repo, config);
+    for name in app::cases_with_status_only_stderr(repo, config) {
+        if !across.contains(&name) {
+            across.push(name);
+        }
+    }
     Ok(trycmd_skips(&unordered, &renamed, &across)
         .into_iter()
         .cloned()

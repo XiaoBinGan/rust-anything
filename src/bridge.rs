@@ -200,6 +200,12 @@ pub struct Manifest {
     /// Errors match on their message as well as their class (`record --messages`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub messages: bool,
+    /// Error text is not compared, also for Go, C and Swift, which compare it by default
+    /// (`record --no-messages`): a Go or C error matches any error for the same case, a Swift
+    /// error matches on its type. An error against a return, a Swift trap against a thrown error
+    /// and a different Go sentinel still differ.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_messages: bool,
     /// What the bindings are for once the port is done (`bridge --end-state`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_state: Option<EndState>,
@@ -3110,6 +3116,7 @@ pub fn bridge_as(opts: &Options, batch_flag: &str) -> Result<Outcome> {
         float_tolerance: None,
         ignore_key_order: false,
         messages: false,
+        no_messages: false,
         end_state: None,
         domain: Default::default(),
     };

@@ -595,6 +595,8 @@ enum ExpectedError {
         text: String,
         error_type: Option<String>,
     },
+    /// A Go error of this sentinel, any text (`record --no-messages`).
+    GoSentinel(String),
 }
 
 impl ExpectedError {
@@ -615,6 +617,7 @@ impl ExpectedError {
                 sentinel: None,
             }
             | Self::Listed { text, .. } => format!("Err({text:?})"),
+            Self::GoSentinel(s) => format!("Err({s} / any text)"),
         }
     }
 
@@ -633,6 +636,7 @@ impl ExpectedError {
                 "(error_matches_typed({lang:?}, &err, {error_type:?}) && error_message({lang:?}, &err) == {message:?})",
                 lang = error_lang_tag(lang),
             ),
+            Self::GoSentinel(s) => format!("go_error_is(&err, {s:?}, GO_SENTINELS)"),
             Self::Go { text, sentinel } => match sentinel {
                 Some(s) => format!("go_error_matches(&err, {text:?}, Some({s:?}), GO_SENTINELS)"),
                 None => format!("go_error_matches(&err, {text:?}, None, GO_SENTINELS)"),
@@ -703,8 +707,16 @@ fn recorded_error(obj: &Value, lang: Lang) -> ExpectedError {
 
 /// [`recorded_error`], holding the port to the recorded message as well under `record --messages`:
 /// the text after `Type: ` in a Python recording, the whole `error` in the others.
-fn recorded_error_with(obj: &Value, lang: Lang, messages: bool) -> ExpectedError {
+fn recorded_error_with(
+    obj: &Value,
+    lang: Lang,
+    messages: bool,
+    no_messages: bool,
+) -> ExpectedError {
     match recorded_error(obj, lang) {
+        ExpectedError::Go { sentinel, .. } if no_messages => {
+            sentinel.map_or(ExpectedError::Any, ExpectedError::GoSentinel)
+        }
         ExpectedError::Typed(error_type) if messages => {
             let text = obj["error"].as_str().unwrap_or_default();
             let message = match lang {
@@ -773,6 +785,7 @@ struct EmitContext<'a> {
     tol: Option<f64>,
     sort_keys: bool,
     messages: bool,
+    no_messages: bool,
 }
 
 #[derive(Default)]
@@ -994,7 +1007,7 @@ fn build_batch_test_body(
             }
         } else if case.get("error").is_some() {
             *uses_error_check = true;
-            let primary_err = recorded_error_with(case, ctx.lang, ctx.messages);
+            let primary_err = recorded_error_with(case, ctx.lang, ctx.messages, ctx.no_messages);
             let mut expected_errors = vec![(primary_err, None)];
             for (err, known_idx) in alts.errors {
                 if !expected_errors.iter().any(|(e, _)| e == &err) {
@@ -1849,6 +1862,7 @@ fn sync_generated_tests(
         tol,
         sort_keys,
         messages: manifest.messages,
+        no_messages: manifest.no_messages,
     };
 
     let mut uses_serde = false;
@@ -2555,6 +2569,37 @@ fn go_error_matches(
     }
     !matched_sentinel_name && want_sentinel.is_none() && err == want_text
 }
+
+fn go_error_is(err: &str, want: &str, sentinels: &[(&str, Option<&str>, Option<&str>)]) -> bool {
+    let root = |mut i: usize| -> &str {
+        for _ in 0..sentinels.len() {
+            let Some(alias) = sentinels[i].2 else {
+                break;
+            };
+            let Some(next) = sentinels.iter().position(|s| s.0 == alias) else {
+                break;
+            };
+            i = next;
+        }
+        sentinels[i].0
+    };
+    let want_root = sentinels
+        .iter()
+        .position(|s| s.0 == want)
+        .map_or(want, |i| root(i));
+    !is_rust_panic_err(err)
+        && sentinels.iter().enumerate().any(|(i, &(name, text, _))| {
+            root(i) == want_root
+                && (err == name
+                    || err.strip_prefix(name).is_some_and(|s| s.starts_with(": "))
+                    || text.is_some_and(|t| {
+                        !t.is_empty()
+                            && (err == t
+                                || err.strip_prefix(t).is_some_and(|s| s.starts_with(": "))
+                                || err.strip_suffix(t).is_some_and(|s| s.ends_with(": ")))
+                    }))
+        })
+}
 "#;
 
 const RANK_HELPERS: &str = r#"
@@ -2949,6 +2994,7 @@ mod tests {
             tol: None,
             sort_keys: false,
             messages: false,
+            no_messages: false,
         };
         let (mut serde, mut rank, mut errors) = (false, false, false);
         let (_name, body) = build_batch_test_body(
@@ -3072,6 +3118,7 @@ mod tests {
             tol: None,
             sort_keys: false,
             messages: false,
+            no_messages: false,
         };
         let (_name, empty_body) = build_batch_test_body(
             &empty_ctx,
@@ -3111,6 +3158,7 @@ mod tests {
             tol: None,
             sort_keys: false,
             messages: false,
+            no_messages: false,
         };
         let km_err = known_alternatives(
             &err_ctx,
@@ -3141,6 +3189,7 @@ mod tests {
             tol: None,
             sort_keys: false,
             messages: false,
+            no_messages: false,
         };
         let (_name, body) = build_batch_test_body(
             &body_ctx,
@@ -3217,6 +3266,7 @@ mod tests {
             tol: None,
             sort_keys: false,
             messages: false,
+            no_messages: false,
         };
         let (_name, body) = build_batch_test_body(
             &ctx,
@@ -3309,6 +3359,7 @@ mod tests {
             tol: None,
             sort_keys: false,
             messages: false,
+            no_messages: false,
         };
         let (_name, body) = build_batch_test_body(
             &ctx,
@@ -3372,6 +3423,7 @@ mod tests {
             tol: None,
             sort_keys: false,
             messages: false,
+            no_messages: false,
         };
         let (_name, body1) = build_batch_test_body(
             &ctx1,
@@ -3419,6 +3471,7 @@ mod tests {
             tol: None,
             sort_keys: false,
             messages: false,
+            no_messages: false,
         };
         let (_name, body2) = build_batch_test_body(
             &ctx2,
@@ -3501,10 +3554,10 @@ mod tests {
     fn with_messages_a_recorded_error_holds_the_port_to_its_message() {
         let typed = json!({"error": "out of range", "error_type": "RangeError"});
         assert_eq!(
-            recorded_error_with(&typed, Lang::Ts, false),
+            recorded_error_with(&typed, Lang::Ts, false, false),
             ExpectedError::Typed("RangeError".into())
         );
-        let held = recorded_error_with(&typed, Lang::Ts, true);
+        let held = recorded_error_with(&typed, Lang::Ts, true, false);
         assert_eq!(
             held,
             ExpectedError::TypedMessage {
@@ -3520,7 +3573,8 @@ mod tests {
             recorded_error_with(
                 &json!({"error": "ValueError: negative"}),
                 Lang::Python,
-                true
+                true,
+                false
             ),
             ExpectedError::TypedMessage {
                 error_type: "ValueError".into(),
@@ -3529,9 +3583,23 @@ mod tests {
         );
         // A recording without a class stays "any error": there is no class to hold the text to.
         assert_eq!(
-            recorded_error_with(&json!({"error": "legacy"}), Lang::Ts, true),
+            recorded_error_with(&json!({"error": "legacy"}), Lang::Ts, true, false),
             ExpectedError::Any
         );
+        let go = json!({"error": "invalid age \"x\""});
+        assert!(matches!(
+            recorded_error_with(&go, Lang::Go, false, true),
+            ExpectedError::Any
+        ));
+        assert!(matches!(
+            recorded_error_with(&go, Lang::Go, false, false),
+            ExpectedError::Go { .. }
+        ));
+        let sentinel = json!({"error": "not found", "sentinel": "ErrNotFound"});
+        assert!(matches!(
+            recorded_error_with(&sentinel, Lang::Go, false, true),
+            ExpectedError::GoSentinel(ref s) if s == "ErrNotFound"
+        ));
     }
 
     #[test]
@@ -3623,6 +3691,11 @@ fn main() {{\n\
     assert!(!go_error_matches(\"runtime text\", \"runtime text\", Some(\"ErrDyn\"), sentinels));\n\
     assert!(go_error_matches(\"plain err\", \"plain err\", None, sentinels));\n\
     assert!(!go_error_matches(\"Rust panic: x\", \"Rust panic: x\", None, sentinels));\n\
+    assert!(go_error_is(\"ErrBad\", \"ErrBad\", sentinels));\n\
+    assert!(go_error_is(\"ErrAlias: other words\", \"ErrBad\", sentinels));\n\
+    assert!(go_error_is(\"bad input\", \"ErrBad\", sentinels));\n\
+    assert!(!go_error_is(\"ErrDyn\", \"ErrBad\", sentinels));\n\
+    assert!(!go_error_is(\"another text\", \"ErrBad\", sentinels));\n\
 \n\
     // Overlapping Go sentinel name/message across candidate orderings.\n\
     let overlapping: &[(&str, Option<&str>, Option<&str>)] = &[\n\
@@ -4205,6 +4278,7 @@ fn main() {{\n\
             tol: None,
             sort_keys: false,
             messages: false,
+            no_messages: false,
         };
         let mut uses_serde = false;
         let (plain_expr, _) =

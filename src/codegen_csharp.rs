@@ -649,19 +649,62 @@ const CODEC_CS: &str = r#"    __VISIBILITY__ static class __CODEC__
                 }
                 if (type != null && typeof(global::System.Exception).IsAssignableFrom(type))
                 {
+                    var text = message.Substring(i + 2);
+                    var parameter = global::System.Text.RegularExpressions.Regex.Match(text, @"^(.*) \(Parameter '([^']*)'\)$", global::System.Text.RegularExpressions.RegexOptions.Singleline);
+                    if (parameter.Success && typeof(global::System.ArgumentException).IsAssignableFrom(type)
+                        && Bare(type, parameter.Groups[1].Value, parameter.Groups[2].Value) is global::System.Exception named
+                        && named.Message == text)
+                    {
+                        return named;
+                    }
+                    global::System.Exception? built = null;
                     try
                     {
-                        if (global::System.Activator.CreateInstance(type, message.Substring(i + 2)) is global::System.Exception e)
-                        {
-                            return e;
-                        }
+                        built = global::System.Activator.CreateInstance(type, text) as global::System.Exception;
                     }
                     catch (global::System.Exception)
                     {
                     }
+                    if (built != null && built.Message == text)
+                    {
+                        return built;
+                    }
+                    if (Bare(type, text, null) is global::System.Exception bare && bare.Message == text)
+                    {
+                        return bare;
+                    }
+                    if (built != null)
+                    {
+                        return built;
+                    }
                 }
             }
             return new global::System.InvalidOperationException(message);
+        }
+
+        /// <summary>
+        /// <paramref name="type"/> built without its constructors, with <paramref name="text"/> as
+        /// its message (and <paramref name="parameter"/> as an ArgumentException's ParamName): a
+        /// constructor that takes a parameter name or rewrites the message cannot hand the
+        /// original's message back. Null where the runtime refuses.
+        /// </summary>
+        private static global::System.Exception? Bare(global::System.Type type, string text, string? parameter)
+        {
+            try
+            {
+                var e = (global::System.Exception)global::System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type);
+                var flags = global::System.Reflection.BindingFlags.NonPublic | global::System.Reflection.BindingFlags.Instance;
+                typeof(global::System.Exception).GetField("_message", flags)!.SetValue(e, text);
+                if (parameter != null)
+                {
+                    typeof(global::System.ArgumentException).GetField("_paramName", flags)!.SetValue(e, parameter);
+                }
+                return e;
+            }
+            catch (global::System.Exception)
+            {
+                return null;
+            }
         }
     }
 "#;
@@ -810,6 +853,58 @@ const DRIVER_CS: &str = r#"namespace RustAnything.Driver
             catch (Exception)
             {
                 return e.GetRawText();
+            }
+        }
+
+        private static readonly bool SortKeys = Environment.GetEnvironmentVariable("RUST_ANYTHING_KEY_ORDER") == "sort";
+
+        /// <summary>JSON to compare: with object keys sorted when `record --ignore-key-order` asked.</summary>
+        private static string Sorted(string json)
+        {
+            if (!SortKeys)
+            {
+                return json;
+            }
+            try
+            {
+                using var doc = JsonDocument.Parse(json, DriverCodec.DocumentOptions);
+                var buffer = new MemoryStream();
+                using (var w = new Utf8JsonWriter(buffer, WriterOptions))
+                {
+                    WriteSorted(w, doc.RootElement);
+                }
+                return global::System.Text.Encoding.UTF8.GetString(buffer.ToArray());
+            }
+            catch (Exception)
+            {
+                return json;
+            }
+        }
+
+        private static void WriteSorted(Utf8JsonWriter w, JsonElement e)
+        {
+            switch (e.ValueKind)
+            {
+                case JsonValueKind.Object:
+                    w.WriteStartObject();
+                    foreach (var p in global::System.Linq.Enumerable.OrderBy(e.EnumerateObject(), p => p.Name, StringComparer.Ordinal))
+                    {
+                        w.WritePropertyName(p.Name);
+                        WriteSorted(w, p.Value);
+                    }
+                    w.WriteEndObject();
+                    break;
+                case JsonValueKind.Array:
+                    w.WriteStartArray();
+                    foreach (var x in e.EnumerateArray())
+                    {
+                        WriteSorted(w, x);
+                    }
+                    w.WriteEndArray();
+                    break;
+                default:
+                    e.WriteTo(w);
+                    break;
             }
         }
 
@@ -974,8 +1069,8 @@ const DRIVER_CS: &str = r#"namespace RustAnything.Driver
                         {
                             var wanted = c.TryGetProperty("args_after", out var aa) ? aa.GetRawText() : null;
                             var got = r.ArgsAfter;
-                            effectsSame = (wanted == null ? "null" : JsonSerializer.Serialize(JsonDocument.Parse(wanted).RootElement)) ==
-                                (got == null ? "null" : JsonSerializer.Serialize(JsonDocument.Parse(got).RootElement));
+                            effectsSame = Sorted(wanted == null ? "null" : JsonSerializer.Serialize(JsonDocument.Parse(wanted).RootElement)) ==
+                                Sorted(got == null ? "null" : JsonSerializer.Serialize(JsonDocument.Parse(got).RootElement));
                         }
                         else
                         {
@@ -1002,7 +1097,7 @@ const DRIVER_CS: &str = r#"namespace RustAnything.Driver
                         else
                         {
                             same = r.ErrorType == null && c.TryGetProperty("ok", out var ok)
-                                && Canonical(m, ok) == Canonical(m, r.Ok!.Value);
+                                && Sorted(Canonical(m, ok)) == Sorted(Canonical(m, r.Ok!.Value));
                         }
                         if (same)
                         {
@@ -1236,6 +1331,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -1297,6 +1393,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -1376,6 +1473,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
