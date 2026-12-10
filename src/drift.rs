@@ -228,6 +228,38 @@ fn matched(passed: usize, total: usize) -> String {
     )
 }
 
+/// The words of `## Recording changed` that agree with how many cases were touched.
+///
+/// `matched` settles one noun and leaves the verb to it; here the pronoun (`this`/`these`), the
+/// possessive (`case's`/`cases'`) and the noun (`file`/`files`) agree with the count too, and so
+/// do `restore` and `again` later in the same sentence. That is why `#2086` left this one out
+/// rather than routing it through `report::count`: one case is the only singular, so the set is
+/// closed here and nowhere else.
+struct Touched {
+    /// `This case's file in the recording was edited, marked skipped or removed`
+    lead: &'static str,
+    /// `Restore the file` / `Restore the files`
+    restore: &'static str,
+    /// `record it again` / `record them again`
+    again: &'static str,
+}
+
+fn touched(cases: usize) -> Touched {
+    if cases == 1 {
+        Touched {
+            lead: "This case's file in the recording was edited, marked skipped or removed",
+            restore: "Restore the file",
+            again: "record it",
+        }
+    } else {
+        Touched {
+            lead: "These cases' files in the recording were edited, marked skipped or removed",
+            restore: "Restore the files",
+            again: "record them",
+        }
+    }
+}
+
 fn report(
     outcome: &DriftOutcome,
     original: &ReplayOutcome,
@@ -262,8 +294,10 @@ fn report(
         diffs(&mut out, &outcome.changed, original);
     }
     if !outcome.recording.is_empty() {
+        let wording = touched(outcome.recording.len());
         out += &format!(
-            "\n## Recording changed\n\nThese cases' files in the recording were edited, marked skipped or removed, so the original was not compared with what `record` wrote, and whether it changed upstream is not known. Restore the files and run `rust-anything app drift {repo}` again, or record them again (`rust-anything app record {repo}`; {inputs_note}) after checking what the original gives.\n"
+            "\n## Recording changed\n\n{}, so the original was not compared with what `record` wrote, and whether it changed upstream is not known. {} and run `rust-anything app drift {repo}` again, or {} again (`rust-anything app record {repo}`; {inputs_note}) after checking what the original gives.\n",
+            wording.lead, wording.restore, wording.again
         );
         diffs(&mut out, &outcome.recording, original);
     }
@@ -385,6 +419,57 @@ mod tests {
         assert!(!text.contains("1/1 cases"), "{text}");
     }
 
+    /// A recording of one case whose files were edited read "These cases' files … were edited" and
+    /// "record them again" — the plural, for a single case — because the sentence was a constant
+    /// with `{repo}` and `{inputs_note}` in it. The count decides every word that agrees with it
+    /// now, which is what `#2086` left to this change (`src/drift.rs:266` there).
+    #[test]
+    fn one_touched_recording_reads_one_case() {
+        let with = |verdicts: &[&str]| {
+            let mut out = outcome(vec![], vec![], vec![]);
+            out.recording = verdicts
+                .iter()
+                .map(|verdict| Drifted {
+                    verdict: (*verdict).into(),
+                    ..drifted("greet")
+                })
+                .collect();
+            out.drifted = true;
+            report(&out, &replay(&["node", "cli.js"], 3, vec![]), None, "cli")
+        };
+        // Anchored on the heading the sentence follows: prose inserted before it cannot stand in.
+        let one = with(&["recording edited"]);
+        assert!(
+            one.contains(
+                "\n## Recording changed\n\nThis case's file in the recording was edited, marked skipped or removed, so the original was not compared with what `record` wrote"
+            ),
+            "{one}"
+        );
+        assert!(
+            one.contains(
+                ". Restore the file and run `rust-anything app drift cli` again, or record it again (`rust-anything app record cli`;"
+            ),
+            "{one}"
+        );
+        assert!(!one.contains("These cases'"), "{one}");
+        assert!(!one.contains("Restore the files"), "{one}");
+
+        // Two touched cases keep the plural in all of them.
+        let two = with(&["recording edited", "recording removed"]);
+        assert!(
+            two.contains(
+                "\n## Recording changed\n\nThese cases' files in the recording were edited, marked skipped or removed, so the original was not compared with what `record` wrote"
+            ),
+            "{two}"
+        );
+        assert!(
+            two.contains(
+                ". Restore the files and run `rust-anything app drift cli` again, or record them again (`rust-anything app record cli`;"
+            ),
+            "{two}"
+        );
+    }
+
     #[test]
     fn a_touched_recording_has_its_own_heading() {
         let mut out = outcome(vec![], vec![], vec![]);
@@ -403,7 +488,7 @@ mod tests {
         assert!(text.contains("### greet (recording edited)"), "{text}");
         assert!(
             text.contains(
-                "run `rust-anything app drift cli` again, or record them again (`rust-anything app record cli`; pass the same `--inputs <file>` if the recording used one, or the cases that came from it are removed)"
+                "run `rust-anything app drift cli` again, or record it again (`rust-anything app record cli`; pass the same `--inputs <file>` if the recording used one, or the cases that came from it are removed)"
             ),
             "{text}"
         );
