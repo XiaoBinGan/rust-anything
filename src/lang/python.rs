@@ -1429,6 +1429,14 @@ pub fn dataclass_types(source: &str) -> Vec<crate::ts::exports::LocalType> {
     out
 }
 
+pub(crate) fn is_main_guard(statement: Node, source: &str) -> bool {
+    statement.kind() == "if_statement"
+        && statement.child_by_field_name("condition").is_some_and(|c| {
+            let c = text(c, source).replace(' ', "").replace('\'', "\"");
+            c == "__name__==\"__main__\"" || c == "\"__main__\"==__name__"
+        })
+}
+
 /// Functions the file runs as a program: the calls inside `if __name__ == "__main__":`, or
 /// every top-level call in a package's `__main__.py`.
 fn entry_calls<'s>(root: Node, source: &'s str, main_module: bool) -> Vec<&'s str> {
@@ -1444,12 +1452,7 @@ fn entry_calls<'s>(root: Node, source: &'s str, main_module: bool) -> Vec<&'s st
         });
     };
     for statement in named_children(root) {
-        let guard = statement.kind() == "if_statement"
-            && statement.child_by_field_name("condition").is_some_and(|c| {
-                let c = text(c, source).replace(' ', "").replace('\'', "\"");
-                c == "__name__==\"__main__\"" || c == "\"__main__\"==__name__"
-            });
-        if guard {
+        if is_main_guard(statement, source) {
             if let Some(body) = statement.child_by_field_name("consequence") {
                 collect(body);
             }

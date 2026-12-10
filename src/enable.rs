@@ -14,8 +14,6 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use tree_sitter::Node;
-
 use crate::bridge::{Kind, Manifest};
 use crate::lang::Lang;
 use crate::walk::Canonical;
@@ -840,44 +838,8 @@ fn python_main_guard(text: &str) -> Option<usize> {
     };
     let guard = crate::lang::syntax::named_children(tree.root_node())
         .into_iter()
-        .find(|statement| {
-            statement.kind() == "if_statement"
-                && statement
-                    .child_by_field_name("condition")
-                    .is_some_and(|condition| compares_name_to_main(condition, text))
-        })?;
+        .find(|statement| crate::lang::python::is_main_guard(*statement, text))?;
     Some(text[..guard.start_byte()].rfind('\n').map_or(0, |i| i + 1))
-}
-
-/// Whether `node` holds `__name__ == "__main__"`, in either order and with either quote. The
-/// condition is read as comparisons, so parentheses, `and`/`or` and clauses beside the guard do
-/// not hide it, and the `==` has to be there: `__name__ is not None` is not a guard.
-fn compares_name_to_main(node: Node<'_>, text: &str) -> bool {
-    let mut found = false;
-    crate::lang::syntax::walk(node, |n| {
-        if n.kind() != "comparison_operator" {
-            return;
-        }
-        let (Some(left), Some(op), Some(right)) = (n.child(0), n.child(1), n.child(2)) else {
-            return;
-        };
-        if op.kind() != "==" {
-            return;
-        }
-        found = found
-            || (is_name(left, text) && is_main_string(right, text))
-            || (is_main_string(left, text) && is_name(right, text));
-    });
-    found
-}
-
-fn is_name(node: Node<'_>, text: &str) -> bool {
-    node.kind() == "identifier" && crate::lang::syntax::text(node, text) == "__name__"
-}
-
-fn is_main_string(node: Node<'_>, text: &str) -> bool {
-    node.kind() == "string"
-        && crate::lang::syntax::text(node, text).trim_matches(['"', '\'']) == "__main__"
 }
 
 /// Puts the block on its own lines: Python before a top-level `if __name__ == "__main__":`
@@ -1300,6 +1262,14 @@ mod tests {
             on.starts_with(text),
             "the block is inside the docstring, so it never runs:\n{on}"
         );
+        assert_eq!(remove(&on, "fuzzy-rs").unwrap(), text);
+    }
+
+    #[test]
+    fn python_goes_at_the_end_when_the_only_guard_like_if_is_not_the_guard() {
+        let text = "if not (__name__ == \"__main__\"):\n    pass\n\n\ndef f(a):\n    return a\n";
+        let on = insert(text, BLOCK, Lang::Python);
+        assert!(on.starts_with(text), "{on}");
         assert_eq!(remove(&on, "fuzzy-rs").unwrap(), text);
     }
 
