@@ -2677,13 +2677,46 @@ struct StagedCases {
     keep: bool,
 }
 
+/// Puts back the recording a stopped `swap_in` left in `staged/previous`. `dest` missing is the
+/// state it leaves when the process stops between its two renames, and `previous` then holds the
+/// only copy; with both present the staged one is what a swap that finished both renames left, so
+/// it goes.
+fn restore_stopped_swap(root: &Path, dest: &Path) -> Result<bool> {
+    let previous = root.join("previous");
+    if dest.symlink_metadata().is_ok() || previous.symlink_metadata().is_err() {
+        return Ok(false);
+    }
+    std::fs::rename(&previous, dest).with_context(|| {
+        format!(
+            "putting the recording in {} back to {}",
+            previous.display(),
+            dest.display()
+        )
+    })?;
+    Ok(true)
+}
+
 impl StagedCases {
+    /// Copies the recording aside, and gives back one that a stopped `swap_in` left staged before
+    /// it clears the folder those halves live in.
     fn take(repo: &Path, replaced: Option<&Path>) -> Result<Self> {
         let dest = cases_dir(repo);
         let root = repo.join("rust/.app-record/staged");
         if std::fs::symlink_metadata(&root).is_ok() {
+            let restored = restore_stopped_swap(&root, &dest)?;
             std::fs::remove_dir_all(&root)
                 .with_context(|| format!("removing {}", root.display()))?;
+            if restored {
+                // This run read the folder before the recording was back, so it has no command,
+                // normalizers or case list of its own to record against; publishing now would
+                // write a recording built from this run's flags alone over the one it keeps.
+                bail!(
+                    "the last `app record` stopped after it moved the recording aside: it is back \
+                     in {}, and this run stopped before it recorded over it; run `app record` \
+                     again to record against it",
+                    dest.display()
+                );
+            }
         }
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
         std::fs::write(root.join(".gitignore"), "*\n")
@@ -5241,6 +5274,55 @@ mod tests {
             Some("old"),
             "the previous recording is kept"
         );
+    }
+
+    #[test]
+    fn a_record_that_stopped_between_the_swaps_puts_the_recording_back() {
+        let repo = temp_dir("staged-crash-window").unwrap();
+        let dest = cases_dir(&repo);
+        let root = repo.join("rust/.app-record/staged");
+        std::fs::create_dir_all(dest.join("hand.in")).unwrap();
+        std::fs::write(dest.join("a.toml"), "old").unwrap();
+        std::fs::write(dest.join("hand.stdout"), "42\n").unwrap();
+        std::fs::write(dest.join("hand.in/seed.txt"), "seed").unwrap();
+        // The state `swap_in` leaves when the process stops between its two renames: the recording
+        // is staged and the folder `record` reads is gone.
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::rename(&dest, root.join("previous")).unwrap();
+        let refused = StagedCases::take(&repo, None).err();
+        let back = std::fs::read_to_string(dest.join("a.toml")).ok();
+        let hand = std::fs::read_to_string(dest.join("hand.stdout")).ok();
+        let seed = std::fs::read_to_string(dest.join("hand.in/seed.txt")).ok();
+        let cleared = !root.exists();
+        // The folder is the whole recording again, so the run the error asks for copies it.
+        let staged = StagedCases::take(&repo, None).ok();
+        let copied = staged
+            .as_ref()
+            .and_then(|staged| std::fs::read_to_string(staged.dir.join("a.toml")).ok());
+        let _ = std::fs::remove_dir_all(&repo);
+        let err = format!(
+            "{:#}",
+            refused.expect("the run that found the folder empty stops")
+        );
+        assert!(err.contains(&dest.display().to_string()), "{err}");
+        assert!(err.contains("run `app record` again"), "{err}");
+        assert_eq!(
+            back.as_deref(),
+            Some("old"),
+            "the recording is back where record reads it"
+        );
+        assert_eq!(
+            hand.as_deref(),
+            Some("42\n"),
+            "a written case comes back too"
+        );
+        assert_eq!(
+            seed.as_deref(),
+            Some("seed"),
+            "the input folder comes back too"
+        );
+        assert!(cleared, "the staged folder is cleared");
+        assert_eq!(copied.as_deref(), Some("old"));
     }
 
     #[test]
