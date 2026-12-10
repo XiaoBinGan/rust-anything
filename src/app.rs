@@ -2668,6 +2668,62 @@ impl Drop for PendingSnapshot {
     }
 }
 
+/// Where `StagedCases::publish` keeps the recording it replaces, under the staging root, until the
+/// rest of the publish worked.
+const PREVIOUS: &str = "previous";
+
+/// Puts back the recording an interrupted publish left in `root/PREVIOUS`, before `take` deletes
+/// the staging root it is in.
+///
+/// [`StagedCases::publish`] switches the new folder in with two renames ([`swap_in`]): the
+/// recording in place moves to `root/PREVIOUS`, then the staged folder takes its name. A record
+/// stopped between the two (Ctrl-C, a CI timeout, a machine going down) leaves no `dest` at all,
+/// and the only copy of the recording in `root/PREVIOUS`, where nothing names it: `app replay`
+/// reads `dest` as a folder with no cases and tells the user to `app record` again, and the
+/// `take` that record starts with removed the staging root, so that copy went with it — the cases
+/// written by hand and the `--inputs` ones whose file is gone, plus the `run`, `normalizers`,
+/// `timeout_secs` and `fresh` the config saved, all before anything read them. Putting it back
+/// first makes the recording the thing the next record starts from, as a publish that fails on its
+/// own does ([`StagedCases::put_back`], issue #1118).
+fn restore_previous(root: &Path, repo: &Path) -> Result<Option<PathBuf>> {
+    let previous = root.join(PREVIOUS);
+    if !previous.is_dir() {
+        return Ok(None);
+    }
+    let dest = interrupted_dest(root, repo);
+    if dest.exists() {
+        return Ok(None);
+    }
+    std::fs::rename(&previous, &dest).with_context(|| {
+        format!(
+            "putting the recording an interrupted record left in {} back in {}",
+            previous.display(),
+            dest.display()
+        )
+    })?;
+    Ok(Some(dest))
+}
+
+/// The folder the interrupted publish was filling, read from the staging root rather than from
+/// [`cases_dir`].
+///
+/// [`StagedCases::take`] names the staged copy after the folder it will fill (`staged/cases` for a
+/// new app, `staged/app-cases` for the legacy layout), and a publish interrupted between its two
+/// renames leaves that copy in place. [`cases_dir`] cannot answer here: the first rename moved
+/// `spec/cases` away together with its config, so [`crate::spec::is_new_app`] is false and
+/// `cases_dir` names the legacy folder. Restoring a new app's recording into `rust/app-cases`
+/// would leave it there — `spec approve` and `spec check` refuse a folder that is not a new app,
+/// and the restored folder keeps `is_new_app` false even after the config comes back.
+fn interrupted_dest(root: &Path, repo: &Path) -> PathBuf {
+    for dir in [crate::spec::CASES, CASES_DIR] {
+        let name = Path::new(dir).file_name().unwrap_or_default();
+        if root.join(name).is_dir() {
+            return repo.join(dir);
+        }
+    }
+    cases_dir(repo)
+}
+
 /// A new recording, written into a copy of the cases folder and switched in with one swap, so a
 /// failure before the swap leaves the previous recording exactly as it was (issue #1118).
 struct StagedCases {
@@ -2714,7 +2770,7 @@ impl StagedCases {
     /// Swaps the staged folder in, then runs `after`, which reads the published cases. When
     /// `after` fails, the previous recording goes back in place.
     fn publish<T>(mut self, after: impl FnOnce() -> Result<T>) -> Result<T> {
-        let previous = self.root.join("previous");
+        let previous = self.root.join(PREVIOUS);
         let replaced = match swap_in(&self.dir, &self.dest, &previous) {
             Ok(replaced) => replaced,
             Err(e) if previous.exists() => {
@@ -2976,6 +3032,18 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
     }
     let repo = crate::walk::resolve_root(opts.repo)?;
     let _record_lock = AppRecordLock::take(&repo)?;
+    // Before anything reads the recording: a publish stopped between its two renames left it in
+    // the staging folder, where this record would delete it. Putting it back and then carrying on
+    // would record against this run's flags alone — the command, the normalizers, `--fresh` — all
+    // of which were decided against a folder that had nothing in it, so the run stops here and
+    // asks for one more, which then starts from the recording that came back.
+    if let Some(dest) = restore_previous(&repo.join("rust/.app-record/staged"), &repo)? {
+        bail!(
+            "the last `app record` stopped after it moved the recording aside: it is back in {}, \
+             and this run was decided before that; run `app record` again to record against it",
+            dest.display()
+        );
+    }
     let existing = Config::load(&repo)?;
     let previous_skips = crate::lift::previous_cases_test_skips(&repo, existing.as_ref());
     let run = if !opts.run.is_empty() {
@@ -5174,6 +5242,212 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(committed.is_err());
         assert_eq!(kept.as_deref(), Some("{}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_app_keeps_its_layout_when_a_publish_is_interrupted() {
+        let repo = temp_dir("staged-interrupted-new-app").unwrap();
+        let run = [
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "echo hello".to_string(),
+        ];
+        let opts = |timeout_secs: Option<u64>| RecordOptions {
+            repo: &repo,
+            run: &run,
+            inputs: None,
+            normalize: &[],
+            name: None,
+            traps: false,
+            timeout_secs,
+            http: None,
+            server_args: None,
+            fresh: None,
+            pace_ms: None,
+            port: None,
+            float_tolerance: None,
+            float_files: &[],
+            effects: None,
+            ready_secs: None,
+            ready_request: None,
+            sandbox: false,
+        };
+        record(&opts(Some(7))).unwrap();
+        // Move the recording where `rust-anything new` puts it: a folder named after the config it
+        // holds, with no legacy `rust/app-cases` beside it.
+        let legacy = cases_dir(&repo);
+        let new_app = repo.join(crate::spec::CASES);
+        std::fs::create_dir_all(new_app.parent().unwrap()).unwrap();
+        std::fs::rename(&legacy, &new_app).unwrap();
+        assert!(crate::spec::is_new_app(&repo), "the fixture is a new app");
+        // A publish stopped between its two renames: the recording is in `previous`, the staged copy
+        // it was going to swap in is still beside it, and the live folder is gone.
+        let root = repo.join("rust/.app-record/staged");
+        std::fs::create_dir_all(root.join(PREVIOUS)).unwrap();
+        std::fs::rename(&new_app, root.join(PREVIOUS)).unwrap();
+        std::fs::create_dir_all(root.join("cases")).unwrap();
+        assert!(
+            !crate::spec::is_new_app(&repo),
+            "the interruption hides the layout"
+        );
+        // It stops, having put the recording back, and names the new-app folder it went to.
+        let stopped = record(&opts(None))
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(
+            stopped.contains(&new_app.display().to_string()),
+            "restored to spec/cases, not to the folder `cases_dir` names while the config is \
+             missing: {stopped}"
+        );
+        record(&opts(None)).unwrap();
+        // Back under `spec/cases`, not under the folder `cases_dir` would name while the config is
+        // missing: a recording restored into `rust/app-cases` leaves `is_new_app` false for good,
+        // and `spec approve` refuses to run there.
+        assert!(
+            crate::spec::is_new_app(&repo),
+            "the new app is still a new app"
+        );
+        assert!(new_app.join(CONFIG_FILE).is_file(), "the config came back");
+        assert!(
+            !repo.join(CASES_DIR).exists(),
+            "nothing was left in the legacy folder"
+        );
+        let config = Config::load(&repo).unwrap().unwrap();
+        assert_eq!(
+            config.timeout_secs, 7,
+            "the next record started from the recording"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_after_an_interrupted_publish_asks_for_one_more_run() {
+        let repo = temp_dir("staged-interrupted-publish").unwrap();
+        let run = [
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "echo hello".to_string(),
+        ];
+        let first = record(&RecordOptions {
+            repo: &repo,
+            run: &run,
+            inputs: None,
+            normalize: &[],
+            name: None,
+            traps: false,
+            timeout_secs: Some(7),
+            http: None,
+            server_args: None,
+            fresh: None,
+            pace_ms: None,
+            port: None,
+            float_tolerance: None,
+            float_files: &[],
+            effects: None,
+            ready_secs: None,
+            ready_request: None,
+            sandbox: false,
+        })
+        .unwrap();
+        let dest = first.dir.clone();
+        let name = Config::load(&repo).unwrap().unwrap().name;
+        // A case nobody recorded: it lives only in the recording on disk.
+        std::fs::write(
+            dest.join("hand.toml"),
+            format!("bin.name = \"{name}\"\nargs = [\"--hand\"]\nstatus.code = 0\n"),
+        )
+        .unwrap();
+        // What a publish stopped between its two renames leaves: the recording moved into the
+        // staging folder, and nothing put where it was.
+        let root = repo.join("rust/.app-record/staged");
+        std::fs::create_dir_all(root.join(PREVIOUS)).unwrap();
+        std::fs::rename(&dest, root.join(PREVIOUS)).unwrap();
+        // No `--timeout`, no `--normalize`: what comes back is what the next record starts from.
+        // The run that finds the recording staged stops and puts it back: its own `run`,
+        // `normalizers` and `--fresh` were decided against a folder that had nothing in it.
+        let first_after = record(&RecordOptions {
+            repo: &repo,
+            run: &[],
+            inputs: None,
+            normalize: &[],
+            name: None,
+            traps: false,
+            timeout_secs: None,
+            http: None,
+            server_args: None,
+            fresh: None,
+            pace_ms: None,
+            port: None,
+            float_tolerance: None,
+            float_files: &[],
+            effects: None,
+            ready_secs: None,
+            ready_request: None,
+            sandbox: false,
+        });
+        let stopped = first_after
+            .as_ref()
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        // Put back before it stopped, so the keystroke it asks for finds the recording in place.
+        let hand = std::fs::read_to_string(dest.join("hand.toml")).ok();
+        let nothing_live = Config::load(&repo).ok().flatten().map(|c| c.timeout_secs);
+        // The run it asks for starts from the recording that came back.
+        let again = record(&RecordOptions {
+            repo: &repo,
+            run: &[],
+            inputs: None,
+            normalize: &[],
+            name: None,
+            traps: false,
+            timeout_secs: None,
+            http: None,
+            server_args: None,
+            fresh: None,
+            pace_ms: None,
+            port: None,
+            float_tolerance: None,
+            float_files: &[],
+            effects: None,
+            ready_secs: None,
+            ready_request: None,
+            sandbox: false,
+        });
+        let timeout = Config::load(&repo).ok().flatten().map(|c| c.timeout_secs);
+        let kept = again.as_ref().map(|o| o.kept.clone()).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&repo);
+        assert!(
+            stopped.contains("stopped after it moved the recording aside"),
+            "the run that found it staged says so: {stopped}"
+        );
+        assert!(
+            stopped.contains(&dest.display().to_string()),
+            "and names where the recording is: {stopped}"
+        );
+        assert!(
+            first_after.is_err(),
+            "and does not go on to record over it: {:?}",
+            first_after.map(|o| o.kept)
+        );
+        assert!(
+            hand.is_some(),
+            "the hand-written case the staging folder would have deleted is back"
+        );
+        assert_eq!(
+            nothing_live,
+            Some(7),
+            "the config came back with it, before the run that was stopped"
+        );
+        assert!(again.is_ok(), "{:?}", again.err().map(|e| format!("{e:#}")));
+        assert_eq!(
+            timeout,
+            Some(7),
+            "and the second run started from the recording, not the default"
+        );
+        assert_eq!(kept, vec!["hand".to_string()], "kept, not recorded over");
     }
 
     #[test]
