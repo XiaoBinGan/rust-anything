@@ -977,6 +977,7 @@ pub(crate) fn save_recorded_from(
         "float_tolerance": m.float_tolerance,
         "ignore_key_order": m.ignore_key_order,
         "messages": m.messages,
+        "no_messages": m.no_messages,
     });
     saved["time_zone"] = time_zone(crate_dir);
     saved["locale"] = locale();
@@ -1484,7 +1485,7 @@ pub struct VerifyOptions {
 /// `missing`) and what the call did besides (`post`, `args_after`, `kwargs_after`, `stdout`,
 /// `stdout_empty`, and `output` from PHP, C# and PowerShell), and [`FROM`], where the case came
 /// from.
-pub const CASE_FIELDS: [&str; 21] = [
+pub const CASE_FIELDS: [&str; 22] = [
     "fn",
     "args",
     "kwargs",
@@ -1496,6 +1497,7 @@ pub const CASE_FIELDS: [&str; 21] = [
     "ok",
     "error",
     "error_type",
+    "error_base",
     "post",
     "args_after",
     "kwargs_after",
@@ -1509,7 +1511,7 @@ pub const CASE_FIELDS: [&str; 21] = [
 ];
 
 /// The fields of one step in a class scenario's `results`.
-pub const STEP_FIELDS: [&str; 3] = ["ok", "error", "error_type"];
+pub const STEP_FIELDS: [&str; 4] = ["ok", "error", "error_type", "error_base"];
 
 /// The first field of a recorded case that no recorder writes, as `` `name` `` or
 /// `` `results[2].name` ``: a misspelled field is never compared, so the case would check less than
@@ -1700,6 +1702,17 @@ pub fn verify(crate_dir: &Path, m: &Manifest, opts: VerifyOptions) -> Verificati
                         m.ignore_key_order
                     ));
                 }
+                if m.no_messages
+                    && was.get("no_messages").and_then(Value::as_bool) != Some(true)
+                    && by_text(m.language)
+                {
+                    v.problems.push(
+                        "the comparison was loosened after `record`: error text was compared and \
+                         no longer is; record again with `--no-messages`, so the recording and its \
+                         verdicts agree"
+                            .into(),
+                    );
+                }
                 if was.get("messages").and_then(Value::as_bool) == Some(true) && !m.messages {
                     v.problems.push(
                         "the comparison was loosened after `record`: error messages were compared \
@@ -1826,6 +1839,15 @@ impl Settings {
     }
 }
 
+/// Languages whose errors are compared by their text unless the crate was recorded with
+/// `--no-messages`: Go and C errors have no class, and a Swift error's text is its enum case.
+pub fn by_text(lang: crate::lang::Lang) -> bool {
+    matches!(
+        lang,
+        crate::lang::Lang::Go | crate::lang::Lang::C | crate::lang::Lang::Swift
+    )
+}
+
 /// The comparison settings a recording is judged under, for the first lines of every verdict.
 #[derive(Debug, Default, Clone, PartialEq, serde::Serialize)]
 pub struct Loosening {
@@ -1834,8 +1856,16 @@ pub struct Loosening {
     /// Error messages are compared as well as error classes (`record --messages`).
     pub messages: bool,
     /// Recorded errors whose message was not compared, only their class: 0 with `messages` on,
-    /// and for languages whose errors always match on their text (Go, C, Swift).
+    /// and for Go, C and Swift unless recorded with `--no-messages`.
     pub unchecked_messages: usize,
+    /// Go recorded with `--no-messages`: an error matches any error, not a class.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub errors_by_outcome: bool,
+    /// Recorded Go or Swift errors whose text the port must reproduce (no `--no-messages`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub text_compared: usize,
+    #[serde(skip)]
+    pub language: Option<crate::lang::Lang>,
     /// Entries in `known-diffs.jsonl`.
     pub known_diffs: usize,
     /// Entries in `known-failures.txt`: cases the port is allowed to fail for now.
@@ -1850,15 +1880,24 @@ impl Loosening {
         let m = Manifest::load(crate_dir).ok();
         let messages = m.as_ref().is_some_and(|m| m.messages);
         let by_class = m.as_ref().is_some_and(|m| {
-            !matches!(
-                m.language,
-                crate::lang::Lang::Go | crate::lang::Lang::C | crate::lang::Lang::Swift
-            )
+            m.language != crate::lang::Lang::C && (!by_text(m.language) || m.no_messages)
+        });
+        let by_text_now = m.as_ref().is_some_and(|m| {
+            matches!(m.language, crate::lang::Lang::Go | crate::lang::Lang::Swift) && !m.no_messages
         });
         Self {
             float_tolerance: m.as_ref().and_then(|m| m.float_tolerance),
             ignore_key_order: m.as_ref().is_some_and(|m| m.ignore_key_order),
             messages,
+            errors_by_outcome: m
+                .as_ref()
+                .is_some_and(|m| m.no_messages && m.language == crate::lang::Lang::Go),
+            text_compared: if by_text_now {
+                recorded_errors(crate_dir)
+            } else {
+                0
+            },
+            language: m.as_ref().map(|m| m.language),
             unchecked_messages: if by_class && !messages {
                 recorded_errors(crate_dir)
             } else {
@@ -1916,14 +1955,43 @@ impl Loosening {
         format!("comparison loosened: {}", parts.join(", "))
     }
 
-    /// One line when recorded errors were matched on their class only.
+    /// One line when recorded errors were matched on their class only, or, in Go and Swift, on
+    /// their whole text.
     pub fn messages_line(&self) -> Option<String> {
+        if self.text_compared > 0 {
+            let n = crate::report::count(self.text_compared, "recorded error");
+            return Some(if self.language == Some(crate::lang::Lang::Swift) {
+                format!(
+                    "error text compared: each of the {n} must have the same type and text in the \
+                     port (`record --no-messages` compares the type and enum case only)"
+                )
+            } else {
+                format!(
+                    "error text compared: Go errors have no class, so each of the {n} must have \
+                     the same text in the port (`record --no-messages` checks only that it fails)"
+                )
+            });
+        }
         (self.unchecked_messages > 0).then(|| {
-            format!(
-                "error messages not compared: {} checked by class only (`record --messages` \
-                 compares the text too)",
-                crate::report::count(self.unchecked_messages, "recorded error")
-            )
+            if self.errors_by_outcome {
+                format!(
+                    "error text not compared: {} only have to fail in the port too, a recorded \
+                     Go sentinel still the same one (`record --messages` compares the text again)",
+                    crate::report::count(self.unchecked_messages, "recorded error")
+                )
+            } else if self.language == Some(crate::lang::Lang::Swift) {
+                format!(
+                    "error text not compared: {} checked by type and enum case only \
+                     (`record --messages` compares the text again)",
+                    crate::report::count(self.unchecked_messages, "recorded error")
+                )
+            } else {
+                format!(
+                    "error messages not compared: {} checked by class only (`record --messages` \
+                     compares the text too)",
+                    crate::report::count(self.unchecked_messages, "recorded error")
+                )
+            }
         })
     }
 }
@@ -1941,7 +2009,7 @@ fn recorded_errors(crate_dir: &Path) -> usize {
         .filter(|l| !l.trim().is_empty())
         .filter_map(|l| crate::harness::parse_deep(l).ok())
         .filter(|c| {
-            c.get("error").is_some()
+            (c.get("error").is_some() && c["error_type"].as_str() != Some("trap"))
                 || c["results"]
                     .as_array()
                     .is_some_and(|r| r.iter().any(|step| step.get("error").is_some()))
@@ -3978,9 +4046,46 @@ mod verify_tests {
         m.save(&dir).unwrap();
         let read = Loosening::read(&dir);
         assert_eq!((read.messages, read.messages_line()), (true, None));
-        // Go, C and Swift compare an error's text already: nothing to say.
         m.messages = false;
         m.language = crate::lang::Lang::Go;
+        m.save(&dir).unwrap();
+        let read = Loosening::read(&dir);
+        assert_eq!((read.unchecked_messages, read.text_compared), (0, 2));
+        assert!(
+            read.messages_line()
+                .unwrap()
+                .starts_with("error text compared: Go errors have no class, so each of the 2"),
+            "{:?}",
+            read.messages_line()
+        );
+        m.no_messages = true;
+        m.save(&dir).unwrap();
+        let read = Loosening::read(&dir);
+        assert!(read.errors_by_outcome);
+        assert!(
+            read.messages_line()
+                .unwrap()
+                .starts_with("error text not compared: 2 recorded errors only have to fail"),
+        );
+        m.language = crate::lang::Lang::Swift;
+        m.no_messages = false;
+        m.save(&dir).unwrap();
+        assert!(
+            Loosening::read(&dir)
+                .messages_line()
+                .unwrap()
+                .contains("same type and text")
+        );
+        m.no_messages = true;
+        m.save(&dir).unwrap();
+        assert!(
+            Loosening::read(&dir)
+                .messages_line()
+                .unwrap()
+                .contains("type and enum case only")
+        );
+        // C errors are the driver's own (a crash, a conversion): nothing to say.
+        m.language = crate::lang::Lang::C;
         m.save(&dir).unwrap();
         assert_eq!(Loosening::read(&dir).messages_line(), None);
     }

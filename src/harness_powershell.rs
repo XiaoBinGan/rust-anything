@@ -32,13 +32,6 @@ fn run(cmd: &mut Command, what: &str) -> Result<()> {
 }
 
 fn files(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<Vec<PathBuf>> {
-    if rust {
-        return Ok(vec![
-            crate_dir
-                .join(crate::codegen_powershell::wrapper_path(m))
-                .canonical()?,
-        ]);
-    }
     let mut files: Vec<PathBuf> = m
         .exports
         .iter()
@@ -47,7 +40,61 @@ fn files(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<Vec<PathBuf>> {
         .collect();
     files.sort();
     files.dedup();
+    if rust {
+        let wrapper = crate_dir
+            .join(crate::codegen_powershell::wrapper_path(m))
+            .canonical()?;
+        let (using, types): (Vec<String>, Vec<String>) = files
+            .iter()
+            .filter_map(|file| std::fs::read_to_string(file).ok())
+            .map(|source| type_definitions(&source))
+            .unzip();
+        let types = types.concat();
+        if types.is_empty() {
+            return Ok(vec![wrapper]);
+        }
+        let path = crate_dir.join(WORK_DIR).join("types.ps1");
+        std::fs::create_dir_all(crate_dir.join(WORK_DIR))?;
+        std::fs::write(&path, using.concat() + &types)?;
+        return Ok(vec![path.canonical()?, wrapper]);
+    }
     Ok(files)
+}
+
+/// The `using` lines and the classes and enums of an original file. The port raises a class the
+/// original defines, and in production the wrapper runs after the original has defined it; under
+/// `diff` the wrapper runs alone, so these run first.
+fn type_definitions(source: &str) -> (String, String) {
+    use crate::lang::syntax::{named_children, parse, text};
+    let Some(tree) = parse(&tree_sitter_powershell::LANGUAGE.into(), source) else {
+        return Default::default();
+    };
+    let mut types = String::new();
+    for statement in named_children(tree.root_node())
+        .into_iter()
+        .filter(|n| n.kind() == "statement_list")
+        .flat_map(named_children)
+        .filter(|n| matches!(n.kind(), "class_statement" | "enum_statement"))
+    {
+        types.push_str(text(statement, source));
+        types.push('\n');
+    }
+    if types.is_empty() {
+        return Default::default();
+    }
+    let using: String = source
+        .lines()
+        .map(str::trim)
+        .take_while(|l| l.is_empty() || l.starts_with('#') || is_using(l))
+        .filter(|l| is_using(l))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    (using, types)
+}
+
+fn is_using(line: &str) -> bool {
+    line.get(..6)
+        .is_some_and(|w| w.eq_ignore_ascii_case("using "))
 }
 
 fn driver_command(
@@ -198,6 +245,26 @@ mod tests {
     use crate::lang::Lang;
     use crate::ts::exports::ExportedFn;
 
+    #[test]
+    fn type_definitions_keep_classes_enums_and_using_lines_only() {
+        let source = "using namespace System.Collections.Generic\n\n\
+                      class ValidationError : System.ArgumentException {\n    ValidationError([string]$m) : base($m) {}\n}\n\n\
+                      enum Level { Low; High }\n\n\
+                      function Test-Age { param([int]$Age) $Age }\n\
+                      Write-Output 'loaded'\n";
+        let (using, types) = type_definitions(source);
+        assert_eq!(using, "using namespace System.Collections.Generic\n");
+        assert_eq!(
+            types,
+            "class ValidationError : System.ArgumentException {\n    ValidationError([string]$m) : base($m) {}\n}\n\
+             enum Level { Low; High }\n"
+        );
+        assert_eq!(
+            type_definitions("function Test-Age { param([int]$Age) $Age }\n"),
+            (String::new(), String::new())
+        );
+    }
+
     fn export(name: &str, file: &str) -> ExportedFn {
         ExportedFn {
             name: name.into(),
@@ -223,6 +290,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         }

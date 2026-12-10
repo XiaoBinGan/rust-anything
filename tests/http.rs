@@ -1270,7 +1270,10 @@ fn check_language(lang: &Lang) {
     }
     assert_eq!(bug.groups.len(), 1, "{:?}", bug.groups);
     assert_eq!(bug.groups[0].cases, bug.failures.len());
-    assert_eq!(bug.groups[0].label(), "body (text)");
+    assert_eq!(
+        bug.groups[0].label(),
+        "body (text, error message; status 400 matches)"
+    );
     let report = std::fs::read_to_string(&bug.report).unwrap();
     assert!(report.contains("## Distinct differences"), "{report}");
     assert!(
@@ -1284,7 +1287,7 @@ fn check_language(lang: &Lang) {
         "{report}"
     );
     assert!(
-        report.contains("body (text), line 1, column 12"),
+        report.contains("body (text, error message; status 400 matches), line 1, column 12"),
         "{report}"
     );
     std::fs::remove_dir_all(&repo).unwrap();

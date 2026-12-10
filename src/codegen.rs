@@ -1731,9 +1731,30 @@ pub(crate) fn changed_params<'a>(
 
 /// `wired` functions already check their arguments and errors in their wire wrapper.
 pub fn guard_cjs(api: &PortApi, wired: &[String]) -> String {
-    if api.functions.is_empty() {
+    if api.functions.is_empty() && api.classes.is_empty() {
         return String::new();
     }
+    let strings_of = |f: &PortFn| -> String {
+        let strings: Vec<String> = string_params(f).iter().map(ToString::to_string).collect();
+        format!("[{}]", strings.join(", "))
+    };
+    let classes: Vec<String> = api
+        .classes
+        .iter()
+        .map(|c| {
+            let methods: Vec<String> = c
+                .methods
+                .iter()
+                .map(|(m, _)| format!("{}: [{}, {}]", m.js_name, m.is_async, strings_of(m)))
+                .collect();
+            format!(
+                "  {}: [{}, {{ {} }}],",
+                c.js_name,
+                strings_of(&c.constructor),
+                methods.join(", ")
+            )
+        })
+        .collect();
     let guards: Vec<String> = api
         .functions
         .iter()
@@ -1748,7 +1769,11 @@ pub fn guard_cjs(api: &PortApi, wired: &[String]) -> String {
             )
         })
         .collect();
-    format!("const guards = {{\n{}\n}}\n{GUARD_CJS}", guards.join("\n"))
+    format!(
+        "const guards = {{\n{}\n}}\nconst guardedClasses = {{\n{}\n}}\n{GUARD_CJS}",
+        guards.join("\n"),
+        classes.join("\n")
+    )
 }
 
 pub fn adapter_guard_cjs(api: &PortApi, require: &str) -> String {
@@ -1782,27 +1807,51 @@ const ADAPTER_GUARD_CJS: &str = r#"for (const [name, isAsync] of Object.entries(
 }
 "#;
 
-const GUARD_CJS: &str = r#"const JS_ERRORS = /^(TypeError|RangeError|SyntaxError|ReferenceError|URIError|EvalError): ([\s\S]*)$/
+const GUARD_CJS: &str = r#"const JS_ERRORS = /^(Error|TypeError|RangeError|SyntaxError|ReferenceError|URIError|EvalError|AggregateError): ([\s\S]*)$/
 const jsError = e => {
   const message = typeof e?.message === 'string' ? e.message : ''
   const typed = JS_ERRORS.exec(message)
-  if (typed) return new globalThis[typed[1]](typed[2])
+  if (typed) return typed[1] === 'AggregateError' ? new AggregateError([], typed[2]) : new globalThis[typed[1]](typed[2])
   if (/Expected$/.test(e?.code)) return Object.assign(new TypeError(message), { code: e.code })
   if (message.startsWith('Rust panic:')) e.code = 'RUST_PANIC'
   return e
 }
 const illFormed = v => typeof v === 'string' ? !v.isWellFormed() : Array.isArray(v) && v.some(illFormed)
+const checkLone = (label, strings, a) => {
+  for (const i of strings) {
+    if (illFormed(a[i])) throw new TypeError(`argument ${i + 1} of ${label} has a lone surrogate, which a Rust String cannot hold`)
+  }
+}
 for (const [name, [isAsync, strings]] of Object.entries(guards)) {
   const f = module.exports[name]
   if (typeof f !== 'function') continue
-  const check = a => {
-    for (const i of strings) {
-      if (illFormed(a[i])) throw new TypeError(`argument ${i + 1} of ${name} has a lone surrogate, which a Rust String cannot hold`)
-    }
-  }
+  const check = a => checkLone(name, strings, a)
   module.exports[name] = isAsync
     ? { [name]: async function (...a) { check(a); try { return await f(...a) } catch (e) { throw jsError(e) } } }[name]
     : { [name]: function (...a) { check(a); try { return f(...a) } catch (e) { throw jsError(e) } } }[name]
+}
+// Classes: [constructor string arguments, { method: [async, string arguments] }]. The methods are
+// guarded on the prototype and `new` through a proxy, so `instanceof` and subclasses still work.
+for (const [name, [ctorStrings, methods]] of Object.entries(guardedClasses)) {
+  const Native = module.exports[name]
+  if (typeof Native !== 'function') continue
+  for (const [method, [isAsync, strings]] of Object.entries(methods)) {
+    const d = Object.getOwnPropertyDescriptor(Native.prototype, method)
+    const f = d?.value
+    if (typeof f !== 'function' || !(d.writable || d.configurable)) continue
+    const label = `${name}.${method}`
+    const value = isAsync
+      ? { [method]: async function (...a) { checkLone(label, strings, a); try { return await f.apply(this, a) } catch (e) { throw jsError(e) } } }[method]
+      : { [method]: function (...a) { checkLone(label, strings, a); try { return f.apply(this, a) } catch (e) { throw jsError(e) } } }[method]
+    Object.defineProperty(Native.prototype, method, { ...d, value })
+  }
+  const guarded = new Proxy(Native, {
+    construct(target, a, newTarget) {
+      checkLone(`new ${name}`, ctorStrings, a)
+      try { return Reflect.construct(target, a, newTarget === guarded ? target : newTarget) } catch (e) { throw jsError(e) }
+    },
+  })
+  module.exports[name] = guarded
 }
 "#;
 
@@ -2512,6 +2561,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         }

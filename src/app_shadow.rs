@@ -114,15 +114,20 @@ fn compare(
         ));
     }
     for (k, expected) in &original.headers {
-        if http::is_skipped_header(k) {
+        if http::never_compared(k) {
             continue;
         }
         let at = match build.headers.get(k) {
             None => At::new("missing key"),
-            Some(_) if noisy.contains(k) => continue,
+            Some(_) if noisy.contains(k) || http::presence_only(k) => continue,
             Some(actual) => {
                 let (e, a) = (norm.apply(expected), norm.apply(actual));
-                if app::line_matches(&e, &a) {
+                let same = if k == "content-type" {
+                    http::same_media_type(&e, &a)
+                } else {
+                    app::line_matches(&e, &a)
+                };
+                if same {
                     continue;
                 }
                 text_at("text", e.split("[..]").next().unwrap_or_default(), &a)
@@ -409,6 +414,34 @@ mod tests {
             problems[2].detail,
             "body (text), line 1, column 4, char 3, length 16 expected, 14 got\n"
         );
+    }
+
+    #[test]
+    fn shadow_skips_the_headers_replay_skips_and_checks_tags_by_presence() {
+        let norm = Normalizers::new(&config(&[])).unwrap();
+        let none = BTreeSet::new();
+        let original = resp(
+            200,
+            &[
+                ("content-type", "application/json; charset=utf-8"),
+                ("server-timing", "app;dur=0.412"),
+                ("etag", "\"abc\""),
+            ],
+            "{}",
+        );
+        let build = resp(
+            200,
+            &[
+                ("content-type", "application/json"),
+                ("server-timing", "app;dur=0.007"),
+                ("etag", "\"def\""),
+            ],
+            "{}",
+        );
+        assert!(compare(&norm, &none, &original, &build).is_empty());
+        let untagged = resp(200, &[("content-type", "application/json")], "{}");
+        let problems = compare(&norm, &none, &original, &untagged);
+        assert_eq!(fields(&problems), ["header etag"]);
     }
 
     #[test]

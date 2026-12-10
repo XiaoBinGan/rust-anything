@@ -87,19 +87,23 @@ fn driver_command(
     });
     std::fs::write(&classmap, serde_json::to_vec(&types)?)?;
     cmd.env("RUST_ANYTHING_PHP_CLASSMAP", classmap);
+    let autoload = m.root.join("vendor/autoload.php");
+    if autoload.is_file() {
+        cmd.env("RUST_ANYTHING_PHP_AUTOLOAD", autoload);
+    } else {
+        cmd.env_remove("RUST_ANYTHING_PHP_AUTOLOAD");
+    }
     let files = if rust {
+        let ported: Vec<_> = m.exports.iter().map(|f| m.root.join(&f.file)).collect();
         cmd.args(["-d", "ffi.enable=1"])
-            .env_remove("RUST_ANYTHING_PHP_AUTOLOAD");
+            .env("RUST_ANYTHING_PHP_PORTED", serde_json::to_string(&ported)?);
         vec![
             crate_dir
                 .join(crate::codegen_php::wrapper_path(m))
                 .canonical()?,
         ]
     } else {
-        let autoload = m.root.join("vendor/autoload.php");
-        if autoload.is_file() {
-            cmd.env("RUST_ANYTHING_PHP_AUTOLOAD", autoload);
-        }
+        cmd.env_remove("RUST_ANYTHING_PHP_PORTED");
         let mut files: Vec<_> = originals.iter().map(|file| m.root.join(file)).collect();
         files.sort();
         files.dedup();
@@ -250,6 +254,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         }
