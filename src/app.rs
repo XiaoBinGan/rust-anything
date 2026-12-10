@@ -28,7 +28,7 @@ pub const FALLBACK_ENV: &str = "RUST_ANYTHING_FALLBACK_LOG";
 /// The variable that makes a generated front door journal its fallbacks (`obligations fallbacks`
 /// reads the file). The writer is `front_door_journal.rs.in`, which spells the same name.
 pub const JOURNAL_ENV: &str = "RUST_ANYTHING_FALLBACK_JOURNAL";
-pub const BUILTIN_NORMALIZERS: [&str; 3] = ["timestamps", "uuids", "key-order"];
+pub const BUILTIN_NORMALIZERS: [&str; 4] = ["timestamps", "uuids", "key-order", "json"];
 pub(crate) const SCHEMA: &str = "rust-anything/app-cases@1";
 pub(crate) const MAX_TRAPS: usize = 300;
 pub(crate) const FRESH_DIR: &str = "files";
@@ -125,6 +125,99 @@ pub struct Config {
     /// writes without touching cases written by hand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recorded: Vec<String>,
+    /// CLIs: how standard error is compared when the case failed with the exit code the original
+    /// failed with (`app record --stderr`). Exact unless `status-only` was saved.
+    #[serde(default, skip_serializing_if = "ErrorText::is_exact")]
+    pub stderr: ErrorText,
+    /// Servers: how the body of an answer with status 400 or above is compared when the status
+    /// matches (`app record --error-bodies`). Exact unless `status-only` was saved.
+    #[serde(default, skip_serializing_if = "ErrorText::is_exact")]
+    pub error_bodies: ErrorText,
+}
+
+/// How the text of an error (a failing CLI's standard error, a server's error body) is compared.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ErrorText {
+    /// Byte for byte, like every other output.
+    #[default]
+    Exact,
+    /// Only that there is one: both sides print some error text, or both print none.
+    StatusOnly,
+}
+
+impl ErrorText {
+    pub fn is_exact(&self) -> bool {
+        *self == ErrorText::Exact
+    }
+
+    /// `exact` or `status-only`, as `app record --stderr` and `--error-bodies` take it.
+    pub fn parse(text: &str) -> Result<ErrorText> {
+        match text {
+            "exact" => Ok(ErrorText::Exact),
+            "status-only" => Ok(ErrorText::StatusOnly),
+            other => bail!("`{other}`: use `exact` or `status-only`"),
+        }
+    }
+
+    /// Whether two error texts pass under this mode once the status matched: never for `exact`
+    /// (the caller compares them), and for `status-only` when both or neither are empty.
+    pub(crate) fn passes(self, expected: &[u8], actual: &[u8]) -> bool {
+        self == ErrorText::StatusOnly && expected.is_empty() == actual.is_empty()
+    }
+}
+
+/// The cause a difference in error text alone carries: `error message; exit code 2 matches`.
+pub(crate) const ERROR_TEXT_CAUSE: &str = "error message";
+
+/// Save how error text is compared (`app record --stderr`, `--error-bodies`, each `exact` or
+/// `status-only`) in the recording's config. The lines to print: what is now saved, or why a
+/// setting for the other kind of app was left out.
+pub fn save_error_text(
+    repo: &Path,
+    stderr: Option<&str>,
+    error_bodies: Option<&str>,
+) -> Result<Vec<String>> {
+    if stderr.is_none() && error_bodies.is_none() {
+        return Ok(Vec::new());
+    }
+    let repo = crate::walk::resolve_root(repo)?;
+    let _record_lock = AppRecordLock::take(&repo)?;
+    let Some(mut config) = Config::load(&repo)? else {
+        bail!("{}", no_recorded_command(&repo, None));
+    };
+    let server = config.http.is_some();
+    let mut said = Vec::new();
+    if let Some(mode) = stderr {
+        let mode = ErrorText::parse(mode).context("--stderr")?;
+        if server {
+            said.push(
+                "--stderr applies to a CLI, and this recording is a server's, so it was not saved: use --error-bodies for the bodies of error answers.".to_string(),
+            );
+        } else {
+            config.stderr = mode;
+            said.push(match mode {
+                ErrorText::StatusOnly => "Saved: when a case fails with the original's exit code, its standard error only has to be there (or be empty) as the original's is. `--stderr exact` compares it byte for byte again.".to_string(),
+                ErrorText::Exact => "Saved: standard error is compared byte for byte.".to_string(),
+            });
+        }
+    }
+    if let Some(mode) = error_bodies {
+        let mode = ErrorText::parse(mode).context("--error-bodies")?;
+        if server {
+            config.error_bodies = mode;
+            said.push(match mode {
+                ErrorText::StatusOnly => "Saved: when an answer has the original's status, 400 or above, its body only has to be there (or be empty) as the original's is. `--error-bodies exact` compares it byte for byte again.".to_string(),
+                ErrorText::Exact => "Saved: the bodies of error answers are compared byte for byte.".to_string(),
+            });
+        } else {
+            said.push(
+                "--error-bodies applies to a server, and this recording is a CLI's, so it was not saved: use --stderr for a failing command's standard error.".to_string(),
+            );
+        }
+    }
+    write_config(&cases_dir(&repo), &config)?;
+    Ok(said)
 }
 
 pub(crate) fn default_timeout() -> u64 {
@@ -156,6 +249,8 @@ impl Config {
             effects: None,
             fresh: Vec::new(),
             recorded: Vec::new(),
+            stderr: ErrorText::Exact,
+            error_bodies: ErrorText::Exact,
         }
     }
 
@@ -379,6 +474,8 @@ pub(crate) struct Normalizers {
     float_tolerance: Option<f64>,
     float_files: BTreeMap<PathBuf, usize>,
     unordered: BTreeMap<String, Vec<String>>,
+    pub(crate) stderr: ErrorText,
+    pub(crate) error_bodies: ErrorText,
 }
 
 impl Normalizers {
@@ -389,7 +486,7 @@ impl Normalizers {
             match name.as_str() {
                 "timestamps" => sources.push((name, TIMESTAMP)),
                 "uuids" => sources.push((name, UUID)),
-                "key-order" => key_order = true,
+                "key-order" | "json" => key_order = true,
                 other => bail!(
                     "unknown normalizer `{other}`: use {} or define it as `name=regex`",
                     BUILTIN_NORMALIZERS.join(", ")
@@ -423,6 +520,8 @@ impl Normalizers {
             float_tolerance,
             float_files,
             unordered: config.unordered.clone(),
+            stderr: config.stderr,
+            error_bodies: config.error_bodies,
         })
     }
 
@@ -806,9 +905,10 @@ fn run_in(
     };
 
     let cwd_forms = cwd_forms(&work);
+    let repo_forms = repo_forms(repo);
     let redact = |bytes: Vec<u8>| -> Vec<u8> {
         match String::from_utf8(bytes) {
-            Ok(text) => redact_cwd(text, &cwd_forms).into_bytes(),
+            Ok(text) => redact_repo(&redact_cwd(text, &cwd_forms), &repo_forms).into_bytes(),
             Err(e) => e.into_bytes(),
         }
     };
@@ -1185,6 +1285,56 @@ fn redact_cwd(mut text: String, forms: &[String]) -> String {
     text
 }
 
+/// The spellings of the repository's root that become `[REPO]`: resolved and as given (when it is
+/// absolute), and each of those with its backslashes doubled. A root of one component (`/`) has
+/// none: every absolute path would hold it.
+pub(crate) fn repo_forms(repo: &Path) -> Vec<String> {
+    let mut forms = Vec::new();
+    if let Ok(real) = repo.canonical() {
+        forms.push(real.to_string_lossy().into_owned());
+    }
+    if repo.is_absolute() {
+        forms.push(repo.to_string_lossy().into_owned());
+    }
+    forms.retain(|f| Path::new(f).components().count() > 1);
+    forms.dedup();
+    with_escaped_backslashes(forms)
+}
+
+/// `text` with each of `forms` that stands as a whole path (not part of a longer name, such as
+/// `/work/app` in `/work/app-old`) replaced by `[REPO]`.
+pub(crate) fn redact_repo(text: &str, forms: &[String]) -> String {
+    let name_char = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    let mut text = text.to_string();
+    for form in forms.iter().filter(|f| !f.is_empty()) {
+        if !text.contains(form.as_str()) {
+            continue;
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(form.as_str()) {
+            let before = rest[..at].chars().last().or_else(|| out.chars().last());
+            let after = rest[at + form.len()..].chars().next();
+            out.push_str(&rest[..at]);
+            let whole = !before.is_some_and(|c| name_char(c) || matches!(c, '.' | '/' | '\\'))
+                && !after.is_some_and(name_char);
+            out.push_str(if whole { "[REPO]" } else { form });
+            rest = &rest[at + form.len()..];
+        }
+        out.push_str(rest);
+        text = out;
+    }
+    text
+}
+
+/// `bytes` with the repository's root as `[REPO]` (`redact_repo`), when they are text.
+pub(crate) fn redact_repo_bytes(bytes: &[u8], forms: &[String]) -> Vec<u8> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) if !forms.is_empty() => redact_repo(text, forms).into_bytes(),
+        _ => bytes.to_vec(),
+    }
+}
+
 /// The lines of `text`, each as it is: a `\r` stays, and a lone `\n` is one empty line, not none.
 /// Whether the text ends with a newline is for the caller to compare.
 fn lines(text: &str) -> Vec<&str> {
@@ -1410,6 +1560,15 @@ fn text_matches(expected: &str, actual: &str, tol: Option<f64>) -> bool {
     next[0]
 }
 
+/// A diff line with its carriage returns shown as `␍`, so a CRLF line and an LF line read apart.
+fn shown_cr(line: &str) -> std::borrow::Cow<'_, str> {
+    if line.contains('\r') {
+        line.replace('\r', "\u{240d}").into()
+    } else {
+        line.into()
+    }
+}
+
 fn render_diff(expected: &str, actual: &str, tol: Option<f64>) -> String {
     let (e, a) = (lines(expected), lines(actual));
     let ops = diff_ops(&e, &a, |x, y| line_matches_within(x, y, tol));
@@ -1425,7 +1584,7 @@ fn render_diff(expected: &str, actual: &str, tol: Option<f64>) -> String {
         match op {
             Op::Equal(_, j) if near(k) => {
                 skipped = false;
-                out += &format!("  {}\n", a[*j]);
+                out += &format!("  {}\n", shown_cr(a[*j]));
             }
             Op::Equal(..) => {
                 if !skipped {
@@ -1435,11 +1594,11 @@ fn render_diff(expected: &str, actual: &str, tol: Option<f64>) -> String {
             }
             Op::Delete(i) => {
                 skipped = false;
-                out += &format!("- {}\n", e[*i]);
+                out += &format!("- {}\n", shown_cr(e[*i]));
             }
             Op::Insert(j) => {
                 skipped = false;
-                out += &format!("+ {}\n", a[*j]);
+                out += &format!("+ {}\n", shown_cr(a[*j]));
             }
         }
     }
@@ -2998,10 +3157,11 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         .map(|c| c.normalizers.clone())
         .unwrap_or_default();
     for n in opts.normalize {
+        let n = if n == "json" { "key-order" } else { n.as_str() };
         if let Some((name, pattern)) = custom_normalizer(n)? {
             normalizers.insert(name.to_string(), pattern.to_string());
-        } else if !normalize.contains(n) {
-            normalize.push(n.clone());
+        } else if !normalize.iter().any(|saved| saved == n) {
+            normalize.push(n.to_string());
         }
     }
     let inferred = |run: &[String]| {
@@ -3064,6 +3224,11 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         ),
         fresh: Vec::new(),
         recorded: Vec::new(),
+        stderr: existing.as_ref().map(|c| c.stderr).unwrap_or_default(),
+        error_bodies: existing
+            .as_ref()
+            .map(|c| c.error_bodies)
+            .unwrap_or_default(),
     };
     if let Some(http) = config.http.as_mut() {
         if let Some(fresh) = opts.fresh {
@@ -3704,6 +3869,24 @@ pub(crate) fn cases_normalized_across_lines(repo: &Path, config: &Config) -> Vec
         .collect()
 }
 
+/// Cases whose standard error `replay` checks only for being there, under `--stderr status-only`:
+/// a failing case with error text. The lifted `cargo test` compares it byte for byte, so it
+/// leaves them out.
+pub(crate) fn cases_with_status_only_stderr(repo: &Path, config: &Config) -> Vec<String> {
+    if config.stderr.is_exact() {
+        return Vec::new();
+    }
+    load_specs(&cases_dir(repo))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|spec| {
+            !matches!(spec.status, Expect::Code(0) | Expect::Skip)
+                && spec.texts.get("stderr").is_some_and(|t| !t.is_empty())
+        })
+        .map(|spec| spec.name)
+        .collect()
+}
+
 /// What the top of a case's `.toml` says: the arguments, the environment and the expected exit.
 /// The one reader of these keys, for `replay` (through `load_spec`) and for the obligation
 /// evidence, which reads nothing else of a case.
@@ -4041,7 +4224,14 @@ pub(crate) fn compare_with(
                 ))
             });
         }
-        return (!text_matches(&e, &a, tol)).then(|| shown(render_diff(&e, &a, tol)));
+        if text_matches(&e, &a, tol) {
+            return None;
+        }
+        let diff = shown(render_diff(&e, &a, tol));
+        if same_json(&shown(e), &shown(a)) {
+            return Some(format!("{SAME_JSON}\n{diff}"));
+        }
+        return Some(diff);
     }
     (expected != actual).then(|| {
         format!(
@@ -4075,12 +4265,48 @@ pub(crate) fn locate_with(
     wild: bool,
 ) -> crate::mismatch::At {
     let mut at = locate_in_text(norm, expected, actual, binary, unordered, wild);
-    if !wild && let Some(context) = at.context.as_mut() {
-        context.expected = unescape_literal(&context.expected);
-        context.actual = unescape_literal(&context.actual);
+    if let (Ok(e), Ok(a)) = (std::str::from_utf8(expected), std::str::from_utf8(actual))
+        && !binary
+        && let Some(cause) = line_ending_cause(&norm.apply(e), &norm.apply(a))
+    {
+        at.cause = Some(cause);
     }
     at
 }
+
+/// `line endings: expected CRLF, got LF` when two texts differ only in how their lines end.
+fn line_ending_cause(expected: &str, actual: &str) -> Option<String> {
+    let lf = |text: &str| text.replace("\r\n", "\n");
+    if expected == actual || lf(expected) != lf(actual) {
+        return None;
+    }
+    let ending = |text: &str| {
+        let crlf = text.matches("\r\n").count();
+        match (crlf, text.matches('\n').count() - crlf) {
+            (0, _) => "LF",
+            (_, 0) => "CRLF",
+            _ => "mixed CRLF and LF",
+        }
+    };
+    Some(format!(
+        "line endings: expected {}, got {}",
+        ending(expected),
+        ending(actual)
+    ))
+}
+
+/// Two texts that hold the same JSON object or array, written differently.
+fn same_json(expected: &str, actual: &str) -> bool {
+    let parse = |text: &str| {
+        serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .filter(|v| v.is_object() || v.is_array())
+    };
+    expected != actual && parse(expected).is_some_and(|e| parse(actual) == Some(e))
+}
+
+/// What a JSON output that differs only in how it is written is told, above its diff.
+const SAME_JSON: &str = "Same JSON value, written differently (spacing, key order or final newline). If formatting is not part of the contract, record with --normalize key-order.";
 
 fn locate_in_text(
     norm: &Normalizers,
@@ -4104,10 +4330,24 @@ fn locate_in_text(
     };
     let e = norm.canonical(&norm.apply(e));
     let a = norm.canonical(&norm.apply(a));
+    if !unordered && same_json(&e, &a) {
+        return At {
+            expected_len: Some(e.chars().count()),
+            actual_len: Some(a.chars().count()),
+            ..At::new("formatting")
+        };
+    }
     let (e, a) = if wild {
         (e, a)
     } else {
         (escape_literal(&e), escape_literal(&a))
+    };
+    let plain = |text: &str| {
+        if wild {
+            text.to_string()
+        } else {
+            unescape_literal(text)
+        }
     };
     let structured = |v: &serde_json::Value| v.is_object() || v.is_array();
     if !unordered
@@ -4118,7 +4358,12 @@ fn locate_in_text(
         && structured(&ej)
         && structured(&aj)
     {
-        return crate::mismatch::locate_in(&ej, &aj);
+        let mut at = crate::mismatch::locate_in(&ej, &aj);
+        if let Some(context) = at.context.as_mut() {
+            context.expected = plain(&context.expected);
+            context.actual = plain(&context.actual);
+        }
+        return at;
     }
     let tol = norm.float_tolerance;
     let (mut el, mut al) = (lines(&e), lines(&a));
@@ -4127,9 +4372,10 @@ fn locate_in_text(
         al.sort_unstable();
     }
     let ops = diff_ops(&el, &al, |x, y| line_matches_within(x, y, tol));
+    let (pe, pa) = (plain(&e), plain(&a));
     let lengths = |at: At| At {
-        expected_len: Some(e.chars().count()),
-        actual_len: Some(a.chars().count()),
+        expected_len: Some(pe.chars().count()),
+        actual_len: Some(pa.chars().count()),
         ..at
     };
     let changed = ops.iter().position(|op| !matches!(op, Op::Equal(..)));
@@ -4160,12 +4406,22 @@ fn locate_in_text(
                     ..At::new("lines missing")
                 });
             };
-            let literal = el[i].split("[..]").next().unwrap_or_default();
-            let at = text_at("text", literal, al[j]);
+            let (expected_line, actual_line) = (plain(el[i]), plain(al[j]));
+            let literal = if wild {
+                expected_line.split("[..]").next().unwrap_or_default()
+            } else {
+                expected_line.as_str()
+            };
+            let at = text_at("text", literal, &actual_line);
             let column = at.column.unwrap_or(1);
-            let before: usize = el[..i].iter().map(|l| l.chars().count() + 1).sum();
-            let before_bytes: usize = el[..i].iter().map(|l| l.len() + 1).sum();
+            let before: usize = el[..i].iter().map(|l| plain(l).chars().count() + 1).sum();
+            let before_bytes: usize = el[..i].iter().map(|l| plain(l).len() + 1).sum();
             let offset = at.offset.unwrap_or_default();
+            let cause = if wild && expected_line.contains("[..]") {
+                None
+            } else {
+                crate::mismatch::string_cause(&expected_line, &actual_line)
+            };
             lengths(At {
                 line: Some(i + 1),
                 column: Some(column),
@@ -4174,6 +4430,7 @@ fn locate_in_text(
                     byte: before_bytes + offset.byte,
                 }),
                 context: at.context,
+                cause: cause.map(str::to_string),
                 ..At::new("text")
             })
         }
@@ -4289,12 +4546,18 @@ fn check(
     // A case `app record` wrote reads wildcards only where it made them; a legacy or hand-written
     // case reads them everywhere, as it always did.
     let wild_in = |field: &str| wild_in(entry, field);
+    let repo_forms = repo_forms(repo);
+    let recorded_text = |bytes: &[u8]| redact_repo_bytes(bytes, &repo_forms);
     let mut problems = Vec::new();
     let status_ok = match (&spec.status, &run.status) {
         (Expect::Code(e), Status::Code(a)) => e == a,
         (Expect::Failed, Status::Code(a)) => *a != 0,
         (Expect::Killed, Status::Killed) | (Expect::Skip, _) => true,
         _ => false,
+    };
+    let failed_alike = match (&spec.status, &run.status) {
+        (Expect::Code(e), Status::Code(a)) if e == a && *a != 0 => Some(*a),
+        _ => None,
     };
     if !status_ok {
         let expected = match &spec.status {
@@ -4332,12 +4595,16 @@ fn check(
         };
         let unordered = norm.unordered(&spec.name, field);
         let wild = wild_in(field);
-        if let Some(expected) = spec.texts.get(field)
-            && let Some(detail) = compare_with(norm, expected, actual, spec.binary, unordered, wild)
-        {
+        let Some(expected) = spec.texts.get(field).map(|e| recorded_text(e)) else {
+            continue;
+        };
+        if field == "stderr" && failed_alike.is_some() && norm.stderr.passes(&expected, actual) {
+            continue;
+        }
+        if let Some(detail) = compare_with(norm, &expected, actual, spec.binary, unordered, wild) {
             problems.push(Problem::new(field, detail).at(locate_with(
                 norm,
-                expected,
+                &expected,
                 actual,
                 spec.binary,
                 unordered,
@@ -4407,6 +4674,7 @@ fn check(
         let recorded = read_files(out_dir);
         let pairs = norm.pair_files(recorded.keys(), run.files.keys());
         for (path, expected) in recorded {
+            let expected = recorded_text(&expected);
             let field = file_field(&path);
             if let Some(other) = pairs.get(&path) {
                 paired.insert(other.clone());
@@ -4462,7 +4730,79 @@ fn check(
             );
         }
     }
+    if let (Some(code), [only]) = (failed_alike, problems.as_mut_slice())
+        && only.field == "stderr"
+        && let Some(at) = only.at.as_mut()
+    {
+        at.cause = Some(if norm.stderr.is_exact() {
+            format!("{ERROR_TEXT_CAUSE}; exit code {code} matches")
+        } else {
+            format!("error text on one side only; exit code {code} matches")
+        });
+    }
     Ok((problems, run.fallback))
+}
+
+/// Whether a failing case differs only in its error text (`check` and the HTTP replay mark it),
+/// and the exit code or status that matched: `("exit code", "2")` or `("status", "400")`.
+fn error_text_only(f: &Failure) -> Option<(&str, &str)> {
+    let [only] = f.problems.as_slice() else {
+        return None;
+    };
+    let cause = only.at.as_ref()?.cause.as_deref()?;
+    let matched = cause
+        .strip_prefix(ERROR_TEXT_CAUSE)?
+        .strip_prefix("; ")?
+        .strip_suffix(" matches")?;
+    matched.rsplit_once(' ')
+}
+
+/// What the report says under a case that differs only in its error text.
+fn error_text_note(f: &Failure) -> Option<String> {
+    let note = match error_text_only(f)? {
+        ("exit code", code) => format!(
+            "The exit code ({code}) and standard output match; only standard error differs."
+        ),
+        (what, code) => {
+            format!("The {what} ({code}) and headers match; only the body differs.")
+        }
+    };
+    Some(note)
+}
+
+/// The summary lines `app replay` prints when cases fail only on their error text: how many, and
+/// the two ways forward.
+pub fn error_text_lines(outcome: &ReplayOutcome) -> Vec<String> {
+    let count = |what: &str| {
+        outcome
+            .failures
+            .iter()
+            .filter(|f| error_text_only(f).is_some_and(|(w, _)| w == what))
+            .count()
+    };
+    let fail = |n: usize, field: &str| {
+        if n == 1 {
+            format!("1 case fails only on its {field}")
+        } else {
+            format!("{n} cases fail only on their {field}")
+        }
+    };
+    let mut lines = Vec::new();
+    let cli = count("exit code");
+    if cli > 0 {
+        lines.push(format!(
+            "{}: the exit code, standard output and files match. If the wording is part of the contract, print the original's text (see the report); if not, record with --stderr status-only.",
+            fail(cli, "error text")
+        ));
+    }
+    let http = count("status");
+    if http > 0 {
+        lines.push(format!(
+            "{}: the status and headers match. If the wording is part of the contract, answer with the original's body (see the report); if not, record with --error-bodies status-only.",
+            fail(http, "error body")
+        ));
+    }
+    lines
 }
 
 pub(crate) fn report_markdown(outcome: &ReplayOutcome) -> String {
@@ -4522,12 +4862,16 @@ fn report_body(outcome: &ReplayOutcome) -> String {
                 Some(path) => format!("{} {path}", g.channel),
                 None => g.channel.clone(),
             };
+            let kind = match &g.cause {
+                Some(cause) => format!("{}, {cause}", g.kind),
+                None => g.kind.clone(),
+            };
             out += &format!(
                 "| {} | `{}` | `{}` | {} |\n",
                 g.cases,
                 g.id,
                 place.replace('`', "'").replace('|', "\\|"),
-                g.kind
+                kind.replace('|', "\\|")
             );
         }
         out += "\n";
@@ -4535,6 +4879,17 @@ fn report_body(outcome: &ReplayOutcome) -> String {
     out += "## Failing cases\n";
     for f in &outcome.failures {
         out += &format!("\n### {}\n\nArguments: {}\n", f.case, arguments(&f.args));
+        if crate::http::is_unknown_route_trap(&f.args) {
+            out += "\nThis is the unknown-route trap: the original's framework 404 page.";
+            out += if f.problems.iter().any(|p| p.field == "body") {
+                " Answer a route the app does not have with the same page, or, if that page is not part of the contract, record with --error-bodies status-only.\n"
+            } else {
+                " Answer a route the app does not have with the same status and headers.\n"
+            };
+        }
+        if let Some(note) = error_text_note(f) {
+            out += &format!("\n{note}\n");
+        }
         for p in &f.problems {
             if let Some(at) = &p.at {
                 out += &format!("\n{}\n", at.describe().replace("```", "`\u{200b}``"));
@@ -5533,6 +5888,8 @@ mod tests {
             effects: None,
             fresh: Vec::new(),
             recorded: Vec::new(),
+            stderr: ErrorText::Exact,
+            error_bodies: ErrorText::Exact,
         })
         .unwrap()
     }
@@ -5958,6 +6315,8 @@ mod tests {
             effects: None,
             fresh: Vec::new(),
             recorded: Vec::new(),
+            stderr: ErrorText::Exact,
+            error_bodies: ErrorText::Exact,
         })
         .unwrap();
         let kind = |a: &str, b: &str| settle_text(&norm, a.as_bytes(), b.as_bytes()).1;
@@ -5986,6 +6345,8 @@ mod tests {
             effects: None,
             fresh: Vec::new(),
             recorded: Vec::new(),
+            stderr: ErrorText::Exact,
+            error_bodies: ErrorText::Exact,
         })
         .unwrap();
         assert!(norm.unordered("c", "stdout"));
@@ -6081,6 +6442,8 @@ mod tests {
             effects: None,
             fresh: Vec::new(),
             recorded: Vec::new(),
+            stderr: ErrorText::Exact,
+            error_bodies: ErrorText::Exact,
         };
         let norm = Normalizers::new(&config).unwrap();
         assert_eq!(
@@ -6216,6 +6579,8 @@ mod tests {
             effects: None,
             fresh: Vec::new(),
             recorded: Vec::new(),
+            stderr: ErrorText::Exact,
+            error_bodies: ErrorText::Exact,
         };
         assert!(cases_normalized_across_lines(&repo, &config).is_empty());
         config.normalizers.insert(
@@ -6757,5 +7122,202 @@ mod tests {
         );
         // A partial value in the expected file is a mismatch too, even against itself.
         assert!(compare_floats(&two[..12], &two[..12], 8, None).is_some());
+    }
+
+    #[test]
+    fn json_written_differently_is_named_formatting() {
+        let norm = norm_with_tolerance(None);
+        let (e, a) = (
+            &b"{\"id\": 7, \"ok\": true}\n"[..],
+            &b"{\"ok\":true,\"id\":7}"[..],
+        );
+        let detail = compare(&norm, e, a, false, false).unwrap();
+        assert!(detail.starts_with(SAME_JSON), "{detail}");
+        assert!(detail.contains("--normalize key-order"), "{detail}");
+        let at = locate(&norm, e, a, false, false);
+        assert_eq!(at.kind, "formatting", "{at:?}");
+        assert_eq!(at.path, None, "{at:?}");
+        // A different value is still located inside the JSON.
+        let at = locate(&norm, e, b"{\"id\": 8, \"ok\": true}\n", false, false);
+        assert_eq!(at.path.as_deref(), Some("$.id"), "{at:?}");
+        // `json` is the alias of `key-order`: the two pass then.
+        let config = Config {
+            normalize: vec!["json".into()],
+            ..Config::new("app")
+        };
+        let keyed = Normalizers::new(&config).unwrap();
+        assert!(compare(&keyed, e, a, false, false).is_none());
+    }
+
+    #[test]
+    fn line_endings_are_named_and_shown() {
+        let norm = norm_with_tolerance(None);
+        let (e, a) = (
+            &b"total: 3\r\nitems: a\r\n"[..],
+            &b"total: 3\nitems: a\n"[..],
+        );
+        let at = locate(&norm, e, a, false, false);
+        assert_eq!(
+            at.cause.as_deref(),
+            Some("line endings: expected CRLF, got LF"),
+            "{at:?}"
+        );
+        assert_eq!(at.kind, "text");
+        let detail = compare(&norm, e, a, false, false).unwrap();
+        assert!(detail.contains("- total: 3\u{240d}\n"), "{detail}");
+        assert!(detail.contains("+ total: 3\n"), "{detail}");
+        assert_eq!(
+            line_ending_cause("a\nb\n", "a\r\nb\r\n").as_deref(),
+            Some("line endings: expected LF, got CRLF")
+        );
+        assert_eq!(
+            line_ending_cause("a\nb\n", "a\r\nb\n").as_deref(),
+            Some("line endings: expected LF, got mixed CRLF and LF")
+        );
+        assert_eq!(line_ending_cause("a\n", "b\n"), None);
+    }
+
+    #[test]
+    fn a_changed_line_names_its_likely_cause() {
+        let norm = norm_with_tolerance(None);
+        let cause = |e: &str, a: &str| {
+            locate(&norm, e.as_bytes(), a.as_bytes(), false, false)
+                .cause
+                .map(|c| c.to_string())
+        };
+        assert_eq!(
+            cause("ok\nError: bad  value\n", "ok\nError: bad value\n").as_deref(),
+            Some("whitespace")
+        );
+        assert_eq!(
+            cause("Error: Bad Value\n", "error: bad value\n").as_deref(),
+            Some("letter case")
+        );
+        assert_eq!(cause("naïve\n", "naive\n").as_deref(), Some("unicode"));
+        assert_eq!(cause("bad value\n", "no such file\n"), None);
+    }
+
+    #[test]
+    fn a_literal_wildcard_line_keeps_its_text_in_the_context() {
+        let norm = norm_with_tolerance(None);
+        let at = locate_with(&norm, b"a\n...\n", b"a\nxyz\n", false, false, false);
+        let context = at.context.unwrap();
+        assert_eq!(context.expected, "⟨.⟩..");
+        assert_eq!(context.actual, "⟨x⟩yz");
+        assert_eq!(at.column, Some(1));
+        let at = locate_with(&norm, b"src/[..]/x\n", b"src/a/x\n", false, false, false);
+        let context = at.context.unwrap();
+        assert_eq!(context.expected, "src/⟨[⟩..]/x");
+        assert_eq!(at.column, Some(5));
+    }
+
+    #[test]
+    fn the_repository_root_becomes_repo_only_as_a_whole_path() {
+        let forms = vec!["/work/app".to_string()];
+        assert_eq!(
+            redact_repo("File \"/work/app/cli.py\", line 2", &forms),
+            "File \"[REPO]/cli.py\", line 2"
+        );
+        assert_eq!(redact_repo("at /work/app.", &forms), "at [REPO].");
+        assert_eq!(
+            redact_repo("/work/app-old/x /srv/work/app/x", &forms),
+            "/work/app-old/x /srv/work/app/x"
+        );
+        let windows = with_escaped_backslashes(vec![r"C:\work\app".to_string()]);
+        assert_eq!(
+            redact_repo(r#"{"path":"C:\\work\\app\\x"}"#, &windows),
+            r#"{"path":"[REPO]\\x"}"#
+        );
+        assert!(repo_forms(Path::new("/")).is_empty());
+        assert_eq!(redact_repo_bytes(&[0xff, 0xfe], &forms), [0xff, 0xfe]);
+    }
+
+    #[test]
+    fn error_text_status_only_needs_text_on_both_sides_or_neither() {
+        use ErrorText::*;
+        assert!(StatusOnly.passes(b"usage: x\n", b"error: y\n"));
+        assert!(StatusOnly.passes(b"", b""));
+        assert!(!StatusOnly.passes(b"usage: x\n", b""));
+        assert!(!StatusOnly.passes(b"", b"warning\n"));
+        assert!(!Exact.passes(b"same\n", b"same\n"));
+        assert_eq!(ErrorText::parse("status-only").unwrap(), StatusOnly);
+        assert!(ErrorText::parse("loose").is_err());
+        let json = serde_json::to_value(Config::new("app")).unwrap();
+        assert!(json.get("stderr").is_none() && json.get("error_bodies").is_none());
+        let saved: Config = serde_json::from_value(serde_json::json!({
+            "schema": SCHEMA, "name": "app", "run": [], "stderr": "status-only"
+        }))
+        .unwrap();
+        assert_eq!(saved.stderr, StatusOnly);
+        assert_eq!(saved.error_bodies, Exact);
+    }
+
+    #[test]
+    fn a_case_that_fails_only_on_its_error_text_is_summed_up() {
+        let failure = |field: &str, cause: Option<&str>| Failure {
+            case: "bad".into(),
+            args: vec!["abc".into()],
+            problems: vec![Problem::new(field, "- a\n+ b\n").at(crate::mismatch::At {
+                cause: cause.map(str::to_string),
+                ..crate::mismatch::At::new("text")
+            })],
+        };
+        let outcome = |failures| ReplayOutcome {
+            build: vec!["port".into()],
+            passed: 0,
+            total: 2,
+            skipped: 0,
+            failures,
+            fallback: None,
+            report: PathBuf::from("r.md"),
+            groups: Vec::new(),
+        };
+        let cli = outcome(vec![
+            failure("stderr", Some("error message; exit code 2 matches")),
+            failure("stdout", Some("whitespace")),
+        ]);
+        assert_eq!(
+            error_text_lines(&cli),
+            [
+                "1 case fails only on its error text: the exit code, standard output and files match. If the wording is part of the contract, print the original's text (see the report); if not, record with --stderr status-only."
+            ]
+        );
+        let report = report_body(&cli);
+        assert!(
+            report.contains(
+                "The exit code (2) and standard output match; only standard error differs."
+            ),
+            "{report}"
+        );
+        let http = outcome(vec![
+            failure("body", Some("error message; status 400 matches")),
+            failure("body", Some("error message; status 404 matches")),
+        ]);
+        let lines = error_text_lines(&http);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with(
+                "2 cases fail only on their error body: the status and headers match."
+            ) && lines[0].ends_with("record with --error-bodies status-only."),
+            "{lines:?}"
+        );
+        assert!(
+            report_body(&http)
+                .contains("The status (400) and headers match; only the body differs.")
+        );
+        let mut trap = failure("body", Some("error message; status 404 matches"));
+        trap.args = vec!["GET".into(), "/rust-anything-missing".into()];
+        let report = report_body(&outcome(vec![trap]));
+        assert!(
+            report.contains("This is the unknown-route trap: the original's framework 404 page."),
+            "{report}"
+        );
+        assert!(
+            error_text_lines(&outcome(vec![failure(
+                "stderr",
+                Some("error text on one side only; exit code 2 matches")
+            )]))
+            .is_empty()
+        );
     }
 }

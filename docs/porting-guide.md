@@ -67,13 +67,16 @@ An error is behavior. In a port:
 
 - Return the original's error type: `Err("TypeName: message")`, which the bindings raise as that
   type. `diff` compares the error's class on every case, and `record --messages` holds the port
-  to the message too.
+  to the message too. Copy the original's message word for word anyway: Go, C and Swift errors
+  are compared by their text, and callers that log or match on it see the difference. A case that
+  fails only on the text is labelled `error wording only`, and `record --no-messages` is the way
+  to say the text does not matter.
 - Do not wrap an error in a new one on the way out (a retry helper, a generic `anyhow` context, a
   `map_err` to a catch-all variant) unless the original does the same. A `return vs throw`
   mismatch, or a different error type, is usually a wrapper.
 - When reading a mismatch, read the raw error on both sides: `diff --json` gives the expected
   and the actual result of each of the first mismatches (`--all` for every one), and groups
-  them by likely cause, `error class` or `error message` among them. Do not summarize a mismatch
+  them by likely cause, `error class` or `error wording only` among them. Do not summarize a mismatch
   as "failed".
 
 ## Find the cases nobody wrote

@@ -1262,6 +1262,7 @@ pub fn real_after_tests(v: Option<i64>) -> i64 {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };

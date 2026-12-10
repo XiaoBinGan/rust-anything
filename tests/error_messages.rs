@@ -120,6 +120,14 @@ fn wrong_then_right(dir: &Path, inputs: &Path, wrong: (&str, &str), right: &str)
     );
     assert_eq!(report["comparison"]["messages"], true, "{report:#}");
     assert!(!text.contains("error messages not compared"), "{text}");
+    assert_eq!(report["wording_only"], 1, "{report:#}");
+    assert!(text.contains("(value, error wording only)"), "{text}");
+    assert!(
+        text.contains("Every failing case differs only in error wording")
+            && text.contains("--no-messages` to compare the error class only")
+            && text.contains("ask the user whether to run"),
+        "{text}"
+    );
 
     port_with(dir, wrong.1, right);
     let (report, _) = diff(dir);
@@ -692,4 +700,156 @@ fn python_exception_messages_keep_lone_surrogates_distinct_from_literal_text() {
         (Some(1), Some(1)),
         "{report:#}"
     );
+}
+
+const GO_GUARD: &str = "package guard
+
+import (
+\t\"errors\"
+\t\"fmt\"
+)
+
+var ErrInvalid = errors.New(\"invalid\")
+
+var ErrEmpty = fmt.Errorf(\"%w: empty input\", ErrInvalid)
+
+func Check(n int64) (int64, error) {
+\tif n < 0 {
+\t\treturn 0, errors.New(\"negative input\")
+\t}
+\treturn n, nil
+}
+
+func Name(s string) (string, error) {
+\tif s == \"\" {
+\t\treturn \"\", ErrEmpty
+\t}
+\treturn s, nil
+}
+";
+
+/// The complaint behind this test: a Go port that rejects the same inputs with other wording
+/// failed every error case, and nothing said why. Go errors have no class, so their text is
+/// compared by default; the verdict now names the wording, and `record --no-messages` checks
+/// only that the port fails where the original does, still holding it to returns, to the
+/// sentinel and to failing at all.
+#[test]
+fn go_ports_that_fail_with_other_wording_are_named_and_pass_with_no_messages() {
+    if !common::have("go") || !common::have("cargo") {
+        return;
+    }
+    let root = project(
+        "go",
+        &[
+            ("go.mod", "module example.com/guard\n\ngo 1.21\n"),
+            ("guard/guard.go", GO_GUARD),
+        ],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "guard/",
+        kind: None,
+        out: Some(dir.clone()),
+        name: Some("guard-go-messages-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let inputs = root.join("inputs.jsonl");
+    std::fs::write(
+        &inputs,
+        "{\"fn\": \"Check\", \"args\": [-1]}\n{\"fn\": \"Check\", \"args\": [-7]}\n\
+         {\"fn\": \"Check\", \"args\": [2]}\n{\"fn\": \"Name\", \"args\": [\"\"]}\n\
+         {\"fn\": \"Name\", \"args\": [\"a\"]}\n",
+    )
+    .unwrap();
+    let port = |check: &str, name: &str| {
+        std::fs::write(
+            dir.join("src/port.rs"),
+            format!(
+                "#![forbid(unsafe_code)]\n\n\
+                 pub fn check(n: i64) -> Result<i64, String> {{\n    {check}\n}}\n\n\
+                 pub fn name(s: String) -> Result<String, String> {{\n    {name}\n}}\n"
+            ),
+        )
+        .unwrap();
+        harness::build(&dir).unwrap();
+    };
+    let empty = "if s.is_empty() { return Err(\"ErrEmpty\".into()); }\n    Ok(s)";
+    port(
+        "if n < 0 { return Err(format!(\"n must not be negative, got {n}\")); }\n    Ok(n)",
+        empty,
+    );
+    record(&dir, &inputs, &[]);
+    let cases = std::fs::read_to_string(dir.join(harness::CASES)).unwrap();
+    assert!(cases.contains("\"sentinel\":\"ErrEmpty\""), "{cases}");
+    let (report, text) = diff(&dir);
+    assert_eq!(
+        (report["passed"].as_u64(), report["failed"].as_u64()),
+        (Some(3), Some(2)),
+        "{report:#}"
+    );
+    assert_eq!(report["wording_only"], 2, "{report:#}");
+    assert!(
+        text.contains("Check: throw $ (value, error wording only)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Every failing case differs only in error wording")
+            && text.contains("Go errors have no class, so their text is compared")
+            && text.contains("--no-messages` to check only that the port fails"),
+        "{text}"
+    );
+    let gate = common::cli().arg("gate").arg(&dir).output().unwrap();
+    let gate = String::from_utf8_lossy(&gate.stdout);
+    assert!(
+        gate.contains("every failing case differs only in error wording"),
+        "{gate}"
+    );
+
+    record(&dir, &inputs, &["--no-messages"]);
+    let saved = std::fs::read_to_string(dir.join(bridge::MANIFEST)).unwrap();
+    assert!(saved.contains("\"no_messages\": true"), "{saved}");
+    let (report, text) = diff(&dir);
+    assert_eq!(
+        (report["passed"].as_u64(), report["failed"].as_u64()),
+        (Some(5), Some(0)),
+        "{report:#}"
+    );
+    assert!(
+        text.contains(
+            "error text not compared: 3 recorded errors only have to fail in the port too"
+        ),
+        "{text}"
+    );
+
+    // Still a mismatch: another sentinel, or none.
+    port(
+        "if n < 0 { return Err(format!(\"n must not be negative, got {n}\")); }\n    Ok(n)",
+        "if s.is_empty() { return Err(\"empty\".into()); }\n    Ok(s)",
+    );
+    let (report, text) = diff(&dir);
+    assert_eq!(report["failed"].as_u64(), Some(1), "{report:#}");
+    assert!(text.contains("sentinel error"), "{text}");
+
+    // Still a mismatch: a return where the original failed.
+    port("Ok(n)", empty);
+    let (report, text) = diff(&dir);
+    assert_eq!(report["failed"].as_u64(), Some(2), "{report:#}");
+    assert!(text.contains("return vs throw"), "{text}");
+    assert_eq!(report["wording_only"], 0, "{report:#}");
+
+    // `--messages` holds the text again.
+    port(
+        "if n < 0 { return Err(format!(\"n must not be negative, got {n}\")); }\n    Ok(n)",
+        empty,
+    );
+    record(&dir, &inputs, &["--messages"]);
+    let (report, _) = diff(&dir);
+    assert_eq!(report["failed"].as_u64(), Some(2), "{report:#}");
 }

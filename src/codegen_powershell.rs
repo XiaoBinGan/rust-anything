@@ -184,11 +184,31 @@ const CODEC_PS1: &str = r#"if ($null -eq $script:RustAnythingCodec) {
         param([string]$Message)
         if ($Message -match '(?s)^([A-Za-z_][\w.+]*): (.*)$') {
             $type = $Matches[1] -as [type]
+            $text = $Matches[2]
             if ($null -ne $type -and [Exception].IsAssignableFrom($type)) {
-                try { return [Activator]::CreateInstance($type, [object[]]@($Matches[2])) } catch { }
+                if ([ArgumentException].IsAssignableFrom($type) -and $text -match "(?s)^(.*) \(Parameter '([^']*)'\)$") {
+                    $named = & $script:RustAnythingCodec.Bare $type $Matches[1] $Matches[2]
+                    if ($null -ne $named -and $named.Message -ceq $text) { return $named }
+                }
+                $built = $null
+                try { $built = [Activator]::CreateInstance($type, [object[]]@($text)) } catch { }
+                if ($null -ne $built -and $built.Message -ceq $text) { return $built }
+                $bare = & $script:RustAnythingCodec.Bare $type $text $null
+                if ($null -ne $bare -and $bare.Message -ceq $text) { return $bare }
+                if ($null -ne $built) { return $built }
             }
         }
         [System.Management.Automation.RuntimeException]::new($Message)
+    }
+    $script:RustAnythingCodec.Bare = {
+        param([type]$Type, [string]$Text, $Parameter)
+        try {
+            $e = [System.Runtime.CompilerServices.RuntimeHelpers]::GetUninitializedObject($Type)
+            $flags = [System.Reflection.BindingFlags]'NonPublic,Instance'
+            [Exception].GetField('_message', $flags).SetValue($e, $Text)
+            if ($null -ne $Parameter) { [ArgumentException].GetField('_paramName', $flags).SetValue($e, [string]$Parameter) }
+            $e
+        } catch { }
     }
     $script:RustAnythingCodec.Load = {
         param([string]$Path)
@@ -413,6 +433,42 @@ function RustAnythingExpected($Case) {
     $fields
 }
 
+# JSON to compare: with object keys sorted when `record --ignore-key-order` asked.
+function RustAnythingSorted([string]$Json) {
+    if ($env:RUST_ANYTHING_KEY_ORDER -cne 'sort') { return $Json }
+    $document = [System.Text.Json.JsonDocument]::Parse($Json, $codec.DocumentOptions)
+    try {
+        $stream = [System.IO.MemoryStream]::new()
+        $writer = [System.Text.Json.Utf8JsonWriter]::new($stream)
+        RustAnythingWriteSorted $writer $document.RootElement
+        $writer.Flush()
+        [System.Text.Encoding]::UTF8.GetString($stream.ToArray())
+    } catch {
+        $Json
+    } finally {
+        $document.Dispose()
+    }
+}
+
+function RustAnythingWriteSorted($Writer, [System.Text.Json.JsonElement]$Element) {
+    if ($Element.ValueKind -eq [System.Text.Json.JsonValueKind]::Object) {
+        $names = [string[]]@(foreach ($p in $Element.EnumerateObject()) { $p.Name })
+        [Array]::Sort($names, [StringComparer]::Ordinal)
+        $Writer.WriteStartObject()
+        foreach ($name in $names) {
+            $Writer.WritePropertyName($name)
+            RustAnythingWriteSorted $Writer $Element.GetProperty($name)
+        }
+        $Writer.WriteEndObject()
+    } elseif ($Element.ValueKind -eq [System.Text.Json.JsonValueKind]::Array) {
+        $Writer.WriteStartArray()
+        foreach ($x in $Element.EnumerateArray()) { RustAnythingWriteSorted $Writer $x }
+        $Writer.WriteEndArray()
+    } else {
+        $Element.WriteTo($Writer)
+    }
+}
+
 function RustAnythingSame($Expected, $Got) {
     if ($Got.Contains('error') -and $Got['error'].StartsWith('"Rust panic:')) { return $false }
     $eo = if ($Expected.Contains('output')) { $Expected['output'] } else { '""' }
@@ -422,7 +478,7 @@ function RustAnythingSame($Expected, $Got) {
         return $Got.Contains('error') -and $Expected['error_type'] -ceq $Got['error_type'] -and
             ($env:RUST_ANYTHING_MESSAGES -ne '1' -or $Expected['error'] -ceq $Got['error'])
     }
-    -not $Got.Contains('error') -and $Expected['ok'] -ceq $Got['ok']
+    -not $Got.Contains('error') -and (RustAnythingSorted $Expected['ok']) -ceq (RustAnythingSorted $Got['ok'])
 }
 
 switch ($Mode) {
@@ -534,6 +590,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         }

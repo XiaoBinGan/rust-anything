@@ -2,6 +2,88 @@
 
 ## Unreleased
 
+## 5.3.1 (2026-12-10)
+
+- A port that fails on the same inputs as the original, with other error text, is now told so.
+  Go, C and Swift compare an error's text by default, and a Go port with other wording failed
+  every error case under a bare `throw $ (value, error message)`, with a generic fix that
+  pointed at `known-diffs.jsonl`. Now:
+  - the mismatch is labelled `error wording only` (`throw $ (value, error wording only)`, plus
+    `whitespace` or `letter case` when that is all), and a class mismatch names both classes
+    (`expected RangeError, got TypeError`) instead of showing message characters;
+  - `diff` adds a line saying how many failing cases differ only in wording and the two ways out
+    (return the original's text, built the same way, or ask the user about
+    `record --no-messages`), `gate`'s `behavior` check says it in its detail and fix, and
+    `diff --json` and MCP `diff` carry `wording_only` and `wording_hint`;
+  - Go and Swift say up front that error text is compared (`error text compared: Go errors have
+    no class, so each of the N recorded errors must have the same text in the port`), and
+    `brief` no longer claims "errors by class only" for them.
+- `record --no-messages` now works for Go and Swift. A Go error then matches any error the port
+  returns for the same case (a recorded sentinel must still be the same one, a return where the
+  original failed and a Rust panic still fail), in `diff`, `gate`, the float-tolerance pass and
+  the `--batch` index checks. A Swift error matches on its type and enum case. Strict text stays
+  the default, and turning it on after `record` by hand fails the recording. MCP `record` with
+  `messages: false` sets it too.
+- Go: a sentinel derived from another (`ErrEmpty = fmt.Errorf("%w: empty", ErrInvalid)`) is
+  recorded as itself, not as the base it wraps, and a port that returns `Err("ErrEmpty")`
+  matches it. Before, no port could match such a case.
+- Swift: a private or `fileprivate` error type matches (its reflected name carried a build
+  address, so every error case failed), another enum case is labelled
+  `error case: expected outOfRange, got negative`, a case the driver could not run no longer
+  counts as a trap, and errors whose description holds a dictionary are recorded and compared
+  with stable hashing.
+- Python: an error mismatch names both exception types, so a wrong class is no longer reported
+  as wording.
+- TS/JS: a class constructor or method that returns `Err("RangeError: text")` throws a
+  `RangeError` with that message, as functions already did; before, it threw a plain `Error`
+  whose message held the prefix, so a faithful port of a class that throws failed every error
+  case. `AggregateError` can be thrown, `Err("Error: text")` gives a plain `Error` with message
+  `text`, and an original that throws a subclass of a built-in (`ParseError extends
+  SyntaxError`) is matched by a port that throws the built-in (the recording keeps
+  `error_base`).
+- Java and Kotlin: a port can raise any `Throwable` the original throws, checked ones
+  (`IOException`, a `ValidationException extends Exception`) included, and classes without a
+  `(String)` constructor (`DateTimeParseException`, `UncheckedIOException`, a custom
+  `FieldError(field, msg)`) are built with the recorded message. Before, all of these came out
+  as `RuntimeException("Type: message")` and no port could match them. `java.time.format`,
+  `java.util.regex`, `java.text` and `java.nio.file` names resolve without their package.
+- PHP, Ruby, C# and PowerShell: an exception whose constructor takes other arguments
+  (`__construct($field, $reason)`, `initialize(tok, pos)`, a C# type without a `(string)`
+  constructor) is raised with the recorded message instead of a fallback class, and a Ruby
+  `super("record #{id} not found")` no longer doubles the text. `ArgumentOutOfRangeException`,
+  `ArgumentNullException` and `ObjectDisposedException` reproduce `... (Parameter 'x')`
+  messages. PHP keeps the classes declared in a ported file (and Composer's autoload) in the
+  wrapper, and PowerShell loads `class X : System.Exception` from the original script, so a
+  custom exception class can be raised at all; run `refresh` on an existing PHP port.
+- `record --ignore-key-order` now reaches the Java, Kotlin, Ruby, PHP, C# and PowerShell
+  drivers, which compared serialised JSON and so still compared key order while `diff` said it
+  was ignored. The Ruby shadow compares the error class (and the message under `--messages`),
+  and compares at all when the original raised in a function that changes nothing.
+- The TS and Python shadow modules compare errors as `diff` does (class, and the message only
+  under `record --messages`; a Rust panic never agrees) and use the saved float tolerance and
+  key order. Before, they compared the error text and ignored both settings, so a port that
+  passed `gate` was journaled as mismatching on every reworded error.
+- Whole apps: a CLI case that fails with the original's exit code and differs only in its
+  standard error is labelled `stderr (text, error message; exit code 2 matches)`, and `app
+  replay` sums it up with the way out; a server answer with the original's status (400 or above)
+  and another body reads `error message; status 400 matches`. Byte for byte stays the default:
+  `app record --stderr status-only` and `--error-bodies status-only` (saved, also in MCP
+  `app_record`) let such a case pass when the port prints some error text where the original
+  does, and the lifted `cargo test` leaves those cases out. The unknown-route trap is named in
+  the report.
+- Whole apps: `Content-Type` compares as a media type (`application/json; charset=utf-8` matches
+  `application/json`, `text/html;charset=utf-8` matches `text/html; charset=utf-8`); the
+  repository's own path is recorded as `[REPO]`, so a moved checkout or a CI runner no longer
+  reads as "changed upstream"; `app shadow` skips `Server-Timing` and checks `ETag` and
+  `Last-Modified` by presence, as `replay` does; JSON written with other spacing is labelled
+  `formatting` and points at `--normalize key-order` (alias `json`); CRLF against LF is labelled
+  `line endings` and shown as `␍`; a changed line names `whitespace`, `letter case` or
+  `unicode`; and a literal `...` line no longer shows as `⟨⟩2`.
+- `diff` labels `-0 vs 0` and a returned object whose keys are in another order (`key order`),
+  which both read as a bare `(value)` before. `enable` prints the error comparison line too.
+- The skill tells the agent to copy the original's error text, built the same way, and never
+  reword an error; the Go notes cover `%q` against Rust's `{:?}`.
+
 ## 5.3.0 (2026-12-10)
 
 - Python: an export that calls `os.getcwdb()` or `os.path.realpath()` stays in Python, and
