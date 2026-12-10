@@ -1372,6 +1372,24 @@ fn wire_unit(opts: &WireOptions) -> Result<WireOutcome> {
             main.display()
         );
     }
+    // Read before anything is written, because this is what the `mod` lines are kept from: a
+    // missing file is a fresh app and has none yet, but a file that is there and cannot be read or
+    // decoded is not empty, and `keep_helper_modules` would keep nothing from it while the write
+    // below replaced it. A library never reaches this: it wires through `library_wire`.
+    let units_path = app_dir.join("src/units/mod.rs");
+    let existing_units = match std::fs::read_to_string(&units_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!(
+                    "reading {}: `wire` keeps the `mod` lines it declares, so nothing was written; \
+                     make it a readable UTF-8 file, then run `rust-anything app wire` again",
+                    units_path.display()
+                )
+            });
+        }
+    };
     let crate_dir = find_unit(&repo, opts.unit)?;
     let manifest_text = std::fs::read_to_string(crate_dir.join("Cargo.toml"))?;
     let unit_doc: DocumentMut = manifest_text.parse()?;
@@ -1512,13 +1530,9 @@ fn wire_unit(opts: &WireOptions) -> Result<WireOutcome> {
     };
     let names: Vec<String> = state.units.iter().map(|unit| ident(&unit.name)).collect();
     let unit_names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let units = keep_helper_modules(
-        &std::fs::read_to_string(app_dir.join("src/units/mod.rs")).unwrap_or_default(),
-        &units,
-        &unit_names,
-    );
-    std::fs::write(app_dir.join("src/units/mod.rs"), units)?;
-    rustfmt(&app_dir.join("src/units/mod.rs"));
+    let units = keep_helper_modules(&existing_units, &units, &unit_names);
+    std::fs::write(&units_path, units)?;
+    rustfmt(&units_path);
     state.save(&repo)?;
     let glue_pending = is_stub(&std::fs::read_to_string(&glue)?);
     let replay = if opts.check {
@@ -2003,6 +2017,23 @@ mod tests {
             ),
             "{code}"
         );
+    }
+
+    #[test]
+    fn a_units_mod_that_does_not_read_is_refused_instead_of_written_over() {
+        // A file that is there but not UTF-8 read as "no file yet", so the write replaced it and
+        // the `mod` lines `keep_helper_modules` keeps were gone while wire reported it wired.
+        let repo = wire_repo("wire-unreadable-units-mod", &["chat"], &["hello-rs"]);
+        let mod_rs = repo.join(APP_DIR).join("src/units/mod.rs");
+        let handwritten = b"mod helpers;\n\n// latin-1 caf\xe9 in a comment\n".to_vec();
+        std::fs::write(&mod_rs, &handwritten).unwrap();
+        let err = wire_one(&repo, "hello-rs", "chat").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("mod.rs"), "{msg}");
+        assert!(msg.contains("rust-anything app wire"), "{msg}");
+        assert_eq!(std::fs::read(&mod_rs).unwrap(), handwritten, "{msg}");
+        // Refused before writing anything: the unit never reached the front door's state.
+        assert!(State::load(&repo).unwrap().units.is_empty());
     }
 
     #[test]
