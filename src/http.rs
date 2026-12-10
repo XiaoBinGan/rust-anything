@@ -48,11 +48,54 @@ const VOLATILE_HEADERS: [&str; 1] = ["server-timing"];
 const PRESENCE_HEADERS: [&str; 2] = ["etag", "last-modified"];
 
 /// A header neither its value nor its presence is compared.
-fn never_compared(name: &str) -> bool {
+pub(crate) fn never_compared(name: &str) -> bool {
     VOLATILE_HEADERS.contains(&name)
         || (SKIP_HEADERS.contains(&name) && !PRESENCE_HEADERS.contains(&name))
 }
 const LOCAL_HOSTS: [&str; 4] = ["localhost", "127.0.0.1", "0.0.0.0", "[::1]"];
+
+/// A header that must be there when the original sent it, with any value (a tag, a date).
+pub(crate) fn presence_only(name: &str) -> bool {
+    PRESENCE_HEADERS.contains(&name)
+}
+
+/// The path of the unknown-route trap, the request `app record` adds for a route the app does
+/// not have.
+const UNKNOWN_ROUTE: &str = "/rust-anything-missing";
+
+/// Whether a failing case's arguments (method and path) are the unknown-route trap's.
+pub(crate) fn is_unknown_route_trap(args: &[String]) -> bool {
+    matches!(args, [method, path] if method == "GET" && path == UNKNOWN_ROUTE)
+}
+
+/// Whether two `Content-Type` values name the same media type: the type, the subtype and the
+/// parameter names in any letter case, the charset's value too, spaces around `;` and `=` and the
+/// order of the parameters ignored, quotes around a value dropped, and `charset=utf-8` on JSON
+/// the same as no charset (JSON is UTF-8).
+pub(crate) fn same_media_type(expected: &str, actual: &str) -> bool {
+    fn parse(value: &str) -> (String, BTreeMap<String, String>) {
+        let mut parts = value.split(';');
+        let essence = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+        let mut params = BTreeMap::new();
+        for part in parts.map(str::trim).filter(|p| !p.is_empty()) {
+            let (name, val) = part.split_once('=').unwrap_or((part, ""));
+            let name = name.trim().to_ascii_lowercase();
+            let val = val.trim().trim_matches('"');
+            let val = if name == "charset" {
+                val.to_ascii_lowercase()
+            } else {
+                val.to_string()
+            };
+            params.insert(name, val);
+        }
+        let json = essence == "application/json" || essence.ends_with("+json");
+        if json && params.get("charset").is_some_and(|c| c == "utf-8") {
+            params.remove("charset");
+        }
+        (essence, params)
+    }
+    expected == actual || parse(expected) == parse(actual)
+}
 
 /// `http` in `rust/app-cases/rust-anything.json`: the app is a server.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1220,6 +1263,7 @@ fn run_all(
         }
     }
     let mut bindings = Bindings::default();
+    let repo_forms = app::repo_forms(repo);
     let mut server = match fixed_port {
         Some(port) => Server::start(command, launch, repo, port)?,
         None => start_ephemeral(command, launch, repo, free_port)?,
@@ -1245,7 +1289,15 @@ fn run_all(
                 .response(flow, answer)
                 .with_context(|| format!("flow case {name}"))?;
         }
-        let resp = resp.map_err(|e| format!("{e:#}"));
+        let resp = resp
+            .map(|mut r| {
+                r.body = app::redact_repo_bytes(&r.body, &repo_forms);
+                for v in r.headers.values_mut() {
+                    *v = app::redact_repo(v, &repo_forms);
+                }
+                r
+            })
+            .map_err(|e| format!("{e:#}"));
         if let Some(pace) = launch.pace {
             std::thread::sleep(pace);
         }
@@ -1877,7 +1929,7 @@ fn traps(bases: &[Req]) -> (Vec<Req>, usize) {
     }
     let unknown_route = Req {
         method: "GET".to_string(),
-        path: "/rust-anything-missing".to_string(),
+        path: UNKNOWN_ROUTE.to_string(),
         headers: BTreeMap::new(),
         body: None,
         body_base64: None,
@@ -2589,10 +2641,6 @@ pub(crate) fn noisy_headers(repo: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-pub(crate) fn is_skipped_header(name: &str) -> bool {
-    SKIP_HEADERS.contains(&name)
-}
-
 /// A recorded HTTP case, as much as the obligation ledger reads of it.
 #[derive(Debug, Clone)]
 pub(crate) struct RecordedRequest {
@@ -2720,6 +2768,7 @@ pub(crate) fn replay(
         sandbox: false,
     };
     let answers = run_all(command, &launch, repo, fixed_port, &reqs, timeout)?;
+    let repo_forms = app::repo_forms(repo);
     let mut outcome = ReplayOutcome {
         build: command.to_vec(),
         passed: 0,
@@ -2754,6 +2803,7 @@ pub(crate) fn replay(
                 .at(crate::mismatch::At::new("removed")),
             );
         }
+        let mut failed_alike = None;
         match answer {
             Err(e) => problems.push(
                 Problem::new("response", format!("no response: {e}\n"))
@@ -2781,8 +2831,14 @@ pub(crate) fn replay(
                                 .at(crate::mismatch::At::new("missing key")),
                         ),
                         Some(actual) => {
-                            let (e, a) = (norm.apply(expected), norm.apply(actual));
-                            if !app::line_matches(&e, &a) {
+                            let expected = app::redact_repo(expected, &repo_forms);
+                            let (e, a) = (norm.apply(&expected), norm.apply(actual));
+                            let same = if key == "content-type" && !e.contains("[..]") {
+                                same_media_type(&e, &a)
+                            } else {
+                                app::line_matches(&e, &a)
+                            };
+                            if !same {
                                 let literal = e.split("[..]").next().unwrap_or_default();
                                 let at = crate::mismatch::text_at("text", literal, &a);
                                 problems
@@ -2821,11 +2877,19 @@ pub(crate) fn replay(
                     }
                 }
                 let unordered = norm.unordered(&spec.name, "body");
-                if let Some(expected) = &spec.body
+                if resp.status == spec.status && spec.status >= 400 {
+                    failed_alike = Some(spec.status);
+                }
+                let expected = spec
+                    .body
+                    .as_deref()
+                    .map(|e| app::redact_repo_bytes(e, &repo_forms));
+                if let Some(expected) = expected
+                    && !(failed_alike.is_some() && norm.error_bodies.passes(&expected, &resp.body))
                     && let Some(detail) =
-                        app::compare(norm, expected, &resp.body, spec.binary, unordered)
+                        app::compare(norm, &expected, &resp.body, spec.binary, unordered)
                 {
-                    let at = app::locate(norm, expected, &resp.body, spec.binary, unordered);
+                    let at = app::locate(norm, &expected, &resp.body, spec.binary, unordered);
                     problems.push(Problem::new("body", detail).at(at));
                 }
             }
@@ -2846,6 +2910,16 @@ pub(crate) fn replay(
         {
             let at = app::locate(norm, expected, got, false, unordered);
             problems.push(Problem::new(crate::effects::EXT, detail).at(at));
+        }
+        if let (Some(status), [only]) = (failed_alike, problems.as_mut_slice())
+            && only.field == "body"
+            && let Some(at) = only.at.as_mut()
+        {
+            at.cause = Some(if norm.error_bodies.is_exact() {
+                format!("{}; status {status} matches", app::ERROR_TEXT_CAUSE)
+            } else {
+                format!("a body on one side only; status {status} matches")
+            });
         }
         if problems.is_empty() {
             outcome.passed += 1;
@@ -2983,6 +3057,45 @@ fn skipped_curl_warning(lines: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_types_compare_as_media_types() {
+        let same = |e: &str, a: &str| same_media_type(e, a);
+        assert!(same("application/json; charset=utf-8", "application/json"));
+        assert!(same("application/json", "application/json;charset=UTF-8"));
+        assert!(same("Text/HTML;Charset=UTF-8", "text/html; charset=utf-8"));
+        assert!(same(
+            "text/plain; charset=\"utf-8\"",
+            "text/plain;charset=utf-8"
+        ));
+        assert!(same(
+            "multipart/form-data; boundary=x; charset=utf-8",
+            "multipart/form-data; charset=utf-8; boundary=x"
+        ));
+        assert!(same(
+            "application/problem+json; charset=utf-8",
+            "application/problem+json"
+        ));
+        assert!(!same(
+            "text/html; charset=utf-8",
+            "text/plain; charset=utf-8"
+        ));
+        assert!(!same("text/plain; charset=utf-8", "text/plain"));
+        assert!(!same(
+            "text/plain; charset=utf-8",
+            "text/plain; charset=latin1"
+        ));
+        assert!(!same(
+            "multipart/form-data; boundary=X",
+            "multipart/form-data; boundary=x"
+        ));
+        assert!(!same(
+            "application/json; charset=latin1",
+            "application/json"
+        ));
+        assert!(is_unknown_route_trap(&["GET".into(), UNKNOWN_ROUTE.into()]));
+        assert!(!is_unknown_route_trap(&["GET".into(), "/nope".into()]));
+    }
 
     #[test]
     fn the_skipped_curl_warning_agrees_with_its_count() {

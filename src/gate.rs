@@ -2826,16 +2826,28 @@ fn run(crate_dir: &Path, node_args: &[String], opts: &GateOptions) -> Result<Gat
                         format!("missing exports: {}", d.missing.join(", "))
                     },
                 });
+                let wording = crate::mismatch::wording_cases(&d.groups);
                 checks.push(Check {
-                    fix: None,
+                    fix: (d.failed > 0)
+                        .then(|| harness::wording_line(&d.groups, d.failed, &manifest, crate_dir))
+                        .flatten(),
                     name: "behavior",
                     passed: d.failed == 0,
                     detail: {
                         let detail = format!(
-                            "{}{}{}",
+                            "{}{}{}{}",
                             behavior_detail(d.passed, d.total, d.accepted),
                             harness::compared_of_available(d.total, &d.left_out),
-                            engine_limits_note(d.engine_limits)
+                            engine_limits_note(d.engine_limits),
+                            if wording == 0 || d.failed == 0 {
+                                String::new()
+                            } else if wording >= d.failed {
+                                "; every failing case differs only in error wording".into()
+                            } else {
+                                format!(
+                                    "; {wording} of the failing cases differ only in error wording"
+                                )
+                            }
                         );
                         if known.known_failing == 0 {
                             detail

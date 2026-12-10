@@ -70,9 +70,26 @@ const CODEC_PHP: &str = r#"namespace RustAnything {
                     && \class_exists($m[1])
                     && \is_subclass_of($m[1], \Throwable::class)
                 ) {
+                    $built = null;
                     try {
-                        return new $m[1]($m[2]);
+                        $built = new $m[1]($m[2]);
+                        if ($built->getMessage() === $m[2]) {
+                            return $built;
+                        }
                     } catch (\Throwable $e) {
+                    }
+                    try {
+                        $bare = (new \ReflectionClass($m[1]))->newInstanceWithoutConstructor();
+                        $property = new \ReflectionProperty($bare instanceof \Exception ? \Exception::class : \Error::class, 'message');
+                        if (\PHP_VERSION_ID < 80100) {
+                            $property->setAccessible(true);
+                        }
+                        $property->setValue($bare, $m[2]);
+                        return $bare;
+                    } catch (\Throwable $e) {
+                    }
+                    if ($built !== null) {
+                        return $built;
                     }
                 }
                 return new \RuntimeException($message);
@@ -204,6 +221,7 @@ pub fn wrapper(m: &Manifest, api: &crate::codegen::PortApi) -> String {
          throw Codec::error((string) $answer['error']);\n        }}\n    }}\n}}\n",
         unit = m.unit,
     );
+    out.push_str(&kept_types(m));
     let mut by_ns: Vec<(String, Vec<Def>)> = Vec::new();
     for f in &m.exports {
         let (ns, _) = qualified(f);
@@ -296,6 +314,93 @@ pub fn wrapper(m: &Manifest, api: &crate::codegen::PortApi) -> String {
     out
 }
 
+/// The classes, interfaces, traits and enums the ported files declare besides the classes this
+/// wrapper defines, each with its namespace and imports: the wrapper replaces those files, so the
+/// exception classes their functions throw must stay declared.
+fn kept_types(m: &Manifest) -> String {
+    use crate::lang::syntax::{named_children, parse, text};
+    let defined: Vec<String> = m
+        .exports
+        .iter()
+        .filter_map(|f| {
+            let (_, full) = qualified(f);
+            full.split_once("::")
+                .map(|(class, _)| class.to_ascii_lowercase())
+        })
+        .collect();
+    let mut files: Vec<&str> = m.exports.iter().map(|f| f.file.as_str()).collect();
+    files.sort_unstable();
+    files.dedup();
+    let mut out = String::new();
+    for file in files {
+        let Ok(source) = std::fs::read_to_string(m.root.join(file)) else {
+            continue;
+        };
+        let Some(tree) = parse(&tree_sitter_php::LANGUAGE_PHP.into(), &source) else {
+            continue;
+        };
+        let mut groups: Vec<(String, Vec<&str>, Vec<&str>)> = vec![(String::new(), vec![], vec![])];
+        let mut items = named_children(tree.root_node());
+        items.reverse();
+        while let Some(item) = items.pop() {
+            match item.kind() {
+                "namespace_definition" => {
+                    let ns = item
+                        .child_by_field_name("name")
+                        .map_or("", |n| text(n, &source));
+                    groups.push((ns.to_string(), vec![], vec![]));
+                    if let Some(body) = item.child_by_field_name("body") {
+                        let mut body = named_children(body);
+                        body.reverse();
+                        items.extend(body);
+                    }
+                }
+                "namespace_use_declaration" => {
+                    if let Some(group) = groups.last_mut() {
+                        group.1.push(text(item, &source));
+                    }
+                }
+                "class_declaration"
+                | "interface_declaration"
+                | "trait_declaration"
+                | "enum_declaration" => {
+                    let Some(group) = groups.last_mut() else {
+                        continue;
+                    };
+                    let name = item
+                        .child_by_field_name("name")
+                        .map_or("", |n| text(n, &source));
+                    let full = if group.0.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{}\\{name}", group.0)
+                    };
+                    if !defined.contains(&full.to_ascii_lowercase()) {
+                        group.2.push(text(item, &source));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (ns, uses, types) in groups {
+            if types.is_empty() {
+                continue;
+            }
+            let head = if ns.is_empty() {
+                "namespace {".to_string()
+            } else {
+                format!("namespace {ns} {{")
+            };
+            let _ = writeln!(out, "\n// Declared in `{file}`.\n{head}");
+            for line in uses.iter().chain(&types) {
+                let _ = writeln!(out, "{line}");
+            }
+            out.push_str("}\n");
+        }
+    }
+    out
+}
+
 pub fn targets(m: &Manifest) -> serde_json::Value {
     serde_json::Value::Object(
         m.exports
@@ -316,6 +421,16 @@ const DRIVER_PHP: &str = r#"namespace {
     [, $mode, $targetsPath, $casesPath, $outPath, $minMs] = $argv;
     $autoload = \getenv('RUST_ANYTHING_PHP_AUTOLOAD');
     if ($autoload !== false && $autoload !== '') {
+        $ported = \getenv('RUST_ANYTHING_PHP_PORTED');
+        $files = \dirname($autoload) . '/composer/autoload_files.php';
+        if ($ported !== false && $ported !== '' && \is_file($files)) {
+            $skip = \array_filter(\array_map('realpath', \json_decode($ported, true, Codec::DEPTH, \JSON_THROW_ON_ERROR)));
+            foreach ((require $files) as $id => $file) {
+                if (\in_array(\realpath($file), $skip, true)) {
+                    $GLOBALS['__composer_autoload_files'][$id] = true;
+                }
+            }
+        }
         require_once $autoload;
     }
     $classmapPath = \getenv('RUST_ANYTHING_PHP_CLASSMAP');
@@ -401,6 +516,21 @@ const DRIVER_PHP: &str = r#"namespace {
         return $result;
     }
 
+    // JSON to compare: with object keys sorted when `record --ignore-key-order` asked.
+    function rust_anything_json($v): string
+    {
+        $sort = static function ($v) use (&$sort) {
+            if (!\is_array($v)) {
+                return $v;
+            }
+            if (\getenv('RUST_ANYTHING_KEY_ORDER') === 'sort') {
+                \ksort($v, \SORT_STRING);
+            }
+            return \array_map($sort, $v);
+        };
+        return \json_encode($sort($v), Codec::FLAGS);
+    }
+
     function rust_anything_lines(string $path): array
     {
         $out = [];
@@ -422,7 +552,7 @@ const DRIVER_PHP: &str = r#"namespace {
                 && (\getenv('RUST_ANYTHING_MESSAGES') !== '1' || $expected['error'] === $got['error']);
         }
         return !\array_key_exists('error', $got)
-            && \json_encode($expected['ok'], Codec::FLAGS) === \json_encode($got['ok'], Codec::FLAGS);
+            && rust_anything_json($expected['ok']) === rust_anything_json($got['ok']);
     }
 
     switch ($mode) {
@@ -481,7 +611,7 @@ const DRIVER_PHP: &str = r#"namespace {
                     if (\array_key_exists('output', $c)) {
                         $got['output'] = $got['output'] ?? '';
                     }
-                    $effectsSame = \json_encode($c['args_after'] ?? null, Codec::FLAGS) === \json_encode($fx['args_after'] ?? null, Codec::FLAGS)
+                    $effectsSame = rust_anything_json($c['args_after'] ?? null) === rust_anything_json($fx['args_after'] ?? null)
                         && ($c['output'] ?? '') === ($got['output'] ?? '');
                 } else {
                     $summary['legacy_cases']++;
@@ -554,6 +684,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         }
@@ -570,6 +701,40 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_wrapper_keeps_the_types_its_ported_files_declare() {
+        let root = std::env::temp_dir().join(format!(
+            "rust-anything-php-kept-types-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/Words.php"),
+            "<?php\nnamespace Acme\\Text;\n\nuse Acme\\Base\\Problem;\n\n\
+             /** Thrown on bad input. */\nclass BadWord extends Problem {}\n\
+             interface Counts {}\n\
+             final class Words\n{\n    public static function count(string $text): int { return 0; }\n}\n\
+             function helper(): void {}\n",
+        )
+        .unwrap();
+        let mut m = manifest();
+        m.root = root.clone();
+        let mut f = method("count", r"Acme\Text\Words::count(string $text): int");
+        f.file = "src/Words.php".into();
+        m.exports = vec![f];
+        let php = wrapper(&m, &Default::default());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            php.contains(
+                "\n// Declared in `src/Words.php`.\nnamespace Acme\\Text {\nuse Acme\\Base\\Problem;\n\
+                 class BadWord extends Problem {}\ninterface Counts {}\n}\n"
+            ),
+            "{php}"
+        );
+        assert_eq!(php.matches("class Words").count(), 1, "{php}");
+        assert!(!php.contains("function helper"), "{php}");
     }
 
     #[test]
@@ -914,6 +1079,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -966,6 +1132,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };

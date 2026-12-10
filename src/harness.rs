@@ -2179,6 +2179,16 @@ pub(crate) fn pass_error_text(cmd: &mut Command, m: &Manifest) {
     } else {
         cmd.env_remove("RUST_ANYTHING_MESSAGES");
     }
+    if m.no_messages && crate::recording::by_text(m.language) {
+        cmd.env("RUST_ANYTHING_ERROR_TEXT", "ignore");
+    } else {
+        cmd.env_remove("RUST_ANYTHING_ERROR_TEXT");
+    }
+    if m.ignore_key_order {
+        cmd.env("RUST_ANYTHING_KEY_ORDER", "sort");
+    } else {
+        cmd.env_remove("RUST_ANYTHING_KEY_ORDER");
+    }
 }
 
 /// The first mismatches a diff reports.
@@ -2280,6 +2290,57 @@ pub fn engine_limits_line(n: usize) -> String {
         },
         crate::recording::KNOWN_DIFFS
     )
+}
+
+/// Why the failing cases fail when some only differ in the error text, and the two ways out.
+pub fn wording_line(
+    groups: &[crate::mismatch::Group],
+    failed: usize,
+    m: &Manifest,
+    crate_dir: &Path,
+) -> Option<String> {
+    let n = crate::mismatch::wording_cases(groups);
+    if n == 0 {
+        return None;
+    }
+    let q = crate::app::cli_path(crate_dir);
+    let which = if n >= failed {
+        "Every failing case differs only in error wording".to_string()
+    } else {
+        format!("{n} of the {failed} failing cases differ only in error wording")
+    };
+    let (compared, loosened) = match m.language {
+        _ if m.messages => (
+            "`record --messages` compares the error text".to_string(),
+            "compare the error class only",
+        ),
+        crate::lang::Lang::Swift => (
+            "Swift errors are compared by type and text".to_string(),
+            "compare the type and enum case only",
+        ),
+        lang if crate::recording::by_text(lang) => (
+            format!(
+                "{} errors have no class, so their text is compared",
+                lang.name()
+            ),
+            "check only that the port fails where the original does",
+        ),
+        _ => (
+            "the error text is compared".to_string(),
+            "compare the error class only",
+        ),
+    };
+    let quoting = if m.language == crate::lang::Lang::Go {
+        " (Go's `%q` is not Rust's `{:?}`: see the Go notes)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "{which}: the port fails on the same inputs as the original, with other text. {compared}. \
+         Return the original's text, built the same way{quoting}; each mismatch shows it. If no \
+         caller reads the text, ask the user whether to run `rust-anything record {q} \
+         --no-messages` to {loosened}. Do not list these cases in known-diffs.jsonl"
+    ))
 }
 
 /// What `diff` says when values differ only by a wire marker (`marker not revived`): the
@@ -2560,19 +2621,14 @@ pub(crate) fn settle(opts: &DiffOptions, exact: DiffOutcome) -> Result<DiffOutco
                 )
             });
         let before = outcome.passed;
-        let apply = if manifest
-            .as_ref()
-            .is_some_and(|m| m.language == crate::lang::Lang::Go)
-        {
-            crate::tolerance::apply_go
-        } else {
-            crate::tolerance::apply
+        let tolerance = crate::tolerance::check(t)?;
+        let any_order = ignores_key_order(opts) || !preserve_key_order;
+        outcome = match manifest.as_ref() {
+            Some(m) if m.language == crate::lang::Lang::Go => {
+                crate::tolerance::apply_go(outcome, tolerance, any_order, m.no_messages)
+            }
+            _ => crate::tolerance::apply(outcome, tolerance, any_order),
         };
-        outcome = apply(
-            outcome,
-            crate::tolerance::check(t)?,
-            ignores_key_order(opts) || !preserve_key_order,
-        );
         let forgiven = outcome.passed - before;
         outcome.notes.push(format!(
             "float tolerance {t} is on ({}): {forgiven} case{} matched only within it",
@@ -4759,7 +4815,8 @@ const same = (a, b, sort = false) => JSON.stringify(canon(a, sort)) === JSON.str
 /// A recording keeps the class of each error the original threw (`error_type`); `diff` requires
 /// the port's error to be that class where the port can raise it (the built-in ones: the glue turns
 /// `Err("RangeError: ...")` into a `RangeError`), and a plain `Error` for a class of the original's
-/// own, which the port cannot create. A throw of anything but an `Error` counts as `Error`.
+/// own, which the port cannot create, or the built-in class that one extends (`error_base`, kept
+/// when it is not `Error`). A throw of anything but an `Error` counts as `Error`.
 const ERROR_JS: &str = r#"
 const errorType = (e) => {
   if (!(e instanceof Error)) return 'Error'
@@ -4781,8 +4838,24 @@ const portThrown = (e) => {
   const message = thrownMessage(e)
   return { error: isPanic(e) && !message.startsWith('Rust panic:') ? `Rust panic: ${message}` : message, error_type: e instanceof Error && e.name ? e.name : 'Error' }
 }
-// Whether the port's error class `got` agrees with the recorded `want` (absent in old recordings).
-const errorTypeOk = (want, got) => want === undefined || (BUILT_IN_ERRORS.includes(want) ? got === want : got === 'Error' || got === want)
+// The nearest built-in class a class of the original's own extends, when that is not `Error`
+// (`class ParseError extends SyntaxError` gives `SyntaxError`): a port can throw that one.
+const errorBase = (e) => {
+  if (!(e instanceof Error) || BUILT_IN_ERRORS.includes(errorType(e))) return undefined
+  for (let p = Object.getPrototypeOf(e); p; p = Object.getPrototypeOf(p)) {
+    const name = BUILT_IN_ERRORS.find(n => globalThis[n]?.prototype === p)
+    if (name) return name === 'Error' ? undefined : name
+  }
+  return undefined
+}
+// What the original threw, as a recording keeps it.
+const thrownRecord = (e) => {
+  const base = errorBase(e)
+  return { error: thrownMessage(e), error_type: errorType(e), ...(base ? { error_base: base } : {}) }
+}
+// Whether the port's error class `got` agrees with the recorded `want` (absent in old recordings),
+// or with `base`, the built-in class `want` extends (absent in recordings from before it was kept).
+const errorTypeOk = (want, got, base) => want === undefined || (BUILT_IN_ERRORS.includes(want) ? got === want : got === 'Error' || got === want || (base !== undefined && got === base))
 "#;
 
 /// What a call did besides returning, for the record and diff scripts: its arguments after it
@@ -4850,7 +4923,7 @@ const callRecord = async (call) => {
     value = await call()
   }
   catch (error) {
-    return { error: thrownMessage(error), error_type: errorType(error) }
+    return thrownRecord(error)
   }
   try {
     return { ok: enc(value) }
@@ -4880,7 +4953,7 @@ const runScenario = async (Class, c) => {
     results.push({ ok: true })
   }
   catch (error) {
-    results.push({ error: thrownMessage(error), error_type: errorType(error) })
+    results.push(thrownRecord(error))
     return { results, state }
   }
   for (const [i, call] of c.calls.entries()) {
@@ -5108,7 +5181,7 @@ const scenario = async (Class, c) => {
 // the message must be the recorded one too.
 const errorsAgree = (want, got) => {
   if (want.error_type === undefined) summary.untyped_errors++
-  return !got.error.startsWith('Rust panic:') && errorTypeOk(want.error_type, got.error_type) && (errorText !== 'messages' || got.error === want.error)
+  return !got.error.startsWith('Rust panic:') && errorTypeOk(want.error_type, got.error_type, want.error_base) && (errorText !== 'messages' || got.error === want.error)
 }
 const stepsMatch = (want, got) => want.length === got.length && want.every((w, i) =>
   ('error' in w && 'error' in got[i] && errorsAgree(w, got[i])) || ('ok' in w && 'ok' in got[i] && same(w.ok, got[i].ok, keyOrder === 'sort')))
@@ -5162,7 +5235,7 @@ for (const [index, c] of cases.entries()) {
       summary.legacy_cases++
     }
   }
-  const expected = 'error' in c ? { error: c.error, ...('error_type' in c ? { error_type: c.error_type } : {}) } : { ok: c.ok }
+  const expected = 'error' in c ? { error: c.error, ...('error_type' in c ? { error_type: c.error_type } : {}), ...('error_base' in c ? { error_base: c.error_base } : {}) } : { ok: c.ok }
   if (c.post) {
     if ('args_after' in c) expected.args_after = c.args_after
     if ('stdout' in c) expected.stdout = c.stdout

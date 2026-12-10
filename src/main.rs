@@ -186,11 +186,15 @@ enum Cmd {
         #[arg(long, overrides_with = "ignore_key_order")]
         no_ignore_key_order: bool,
         /// Compare error messages as well as error classes, now and in every later `diff` and
-        /// `gate`. Off by default: a thrown error matches on its class only. `--no-messages` saves
-        /// the opposite.
+        /// `gate`. Off by default: a thrown error matches on its class only, except in Go, C and
+        /// Swift, whose errors have no class and match on their text. `--no-messages` saves the
+        /// opposite.
         #[arg(long, overrides_with = "no_messages")]
         messages: bool,
-        /// Save "compare errors by class only", undoing an earlier `--messages`.
+        /// Save "do not compare error text", undoing an earlier `--messages`. In Go and C an error
+        /// then matches any error the port returns for the same case (a Go sentinel still has to
+        /// be the same one), a Swift error matches on its type, and elsewhere errors match on
+        /// their class.
         #[arg(long, overrides_with = "messages")]
         no_messages: bool,
         /// Also record every call the original's own test suite makes to the unit's functions:
@@ -1024,10 +1028,21 @@ enum AppCmd {
         /// "remove": [paths]}`. `remove` deletes paths from the `--fresh` copy before the case runs.
         #[arg(long)]
         inputs: Option<PathBuf>,
-        /// Normalizer: `timestamps`, `uuids`, `key-order`, or `name=regex` for your own. Repeatable;
-        /// saved with the cases.
+        /// Normalizer: `timestamps`, `uuids`, `key-order` (or its alias `json`: JSON compared as
+        /// values, not as written), or `name=regex` for your own. Repeatable; saved with the cases.
         #[arg(long)]
         normalize: Vec<String>,
+        /// CLIs: how standard error is compared when a case fails with the exit code the original
+        /// failed with. `exact` (the default) compares it byte for byte; `status-only` only asks
+        /// that the build prints some error text where the original did (and none where it did
+        /// not). Saved with the cases.
+        #[arg(long, value_name = "MODE", value_parser = ["exact", "status-only"])]
+        stderr: Option<String>,
+        /// Servers: how the body of an answer with status 400 or above is compared when the build
+        /// answers with the same status. `exact` (the default) compares it byte for byte;
+        /// `status-only` only asks for a body where the original sent one. Saved with the cases.
+        #[arg(long, value_name = "MODE", value_parser = ["exact", "status-only"])]
+        error_bodies: Option<String>,
         /// The name the app is invoked by in its docs (found from the command and manifests when omitted).
         #[arg(long)]
         name: Option<String>,
@@ -1340,6 +1355,9 @@ fn say_replay(replay: &app::ReplayOutcome) {
         );
     }
     say_groups(&replay.groups, replay.failures.len());
+    for line in app::error_text_lines(replay) {
+        say!("{line}");
+    }
     for f in replay.failures.iter().take(20) {
         let fields: Vec<String> = f
             .problems
@@ -1893,6 +1911,7 @@ fn run() -> Result<ExitCode> {
                 if messages || no_messages {
                     let mut manifest = bridge::Manifest::load(&crate_dir)?;
                     manifest.messages = messages;
+                    manifest.no_messages = no_messages;
                     manifest.save(&crate_dir)?;
                 }
                 if (pin_clock || no_pin_clock)
@@ -2315,6 +2334,12 @@ fn run() -> Result<ExitCode> {
                     report["group"] = serde_json::to_value(g)?;
                 }
                 report["comparison"] = serde_json::to_value(&loosening)?;
+                report["wording_only"] = rust_anything::mismatch::wording_cases(&d.groups).into();
+                if let Ok(m) = rust_anything::bridge::Manifest::load(&crate_dir)
+                    && let Some(line) = harness::wording_line(&d.groups, d.failed, &m, &crate_dir)
+                {
+                    report["wording_hint"] = line.into();
+                }
                 report["recording"] = serde_json::to_value(&verified)?;
                 if let Some(p) = &known {
                     report["progress"] = serde_json::to_value(p)?;
@@ -2342,6 +2367,11 @@ fn run() -> Result<ExitCode> {
                     say!("{}", harness::engine_limits_line(d.engine_limits));
                 }
                 if let Some(line) = harness::marker_line(&d.groups) {
+                    say!("{line}");
+                }
+                if let Ok(m) = rust_anything::bridge::Manifest::load(&crate_dir)
+                    && let Some(line) = harness::wording_line(&d.groups, d.failed, &m, &crate_dir)
+                {
                     say!("{line}");
                 }
                 if let Some(said) = &updated {
@@ -3400,6 +3430,8 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
             repo,
             inputs,
             normalize,
+            stderr,
+            error_bodies,
             name,
             no_traps,
             timeout,
@@ -3474,9 +3506,18 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                 ready_request: ready.as_deref(),
                 sandbox,
             })?;
+            let error_text =
+                app::save_error_text(&repo, stderr.as_deref(), error_bodies.as_deref())?;
             if json {
+                let mut outcome = serde_json::to_value(&outcome)?;
+                if !error_text.is_empty() {
+                    outcome["error_text"] = error_text.into();
+                }
                 say!("{}", serde_json::to_string_pretty(&outcome)?);
                 return Ok(ExitCode::SUCCESS);
+            }
+            for line in &error_text {
+                say!("{line}");
             }
             if let Some(note) = &outcome.trycmd_test {
                 say!("{note}");
