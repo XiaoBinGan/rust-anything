@@ -9,7 +9,6 @@
 //! `target/release`, where every loader reads them. Front doors keep their own `target/`.
 
 use std::collections::BTreeMap;
-use std::io::{Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -68,15 +67,27 @@ pub fn target_in(shared: &Path, crate_dir: &Path) -> Result<Target> {
     };
     std::fs::create_dir_all(shared).with_context(|| format!("creating {}", shared.display()))?;
     let lock = lock(shared)?;
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(shared.join(OWNERS))?;
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    let mut owners: BTreeMap<String, PathBuf> = serde_json::from_str(&text).unwrap_or_default();
+    let path = shared.join(OWNERS);
+    let mut owners: BTreeMap<String, PathBuf> = match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(owners) => owners,
+            Err(e) => {
+                // Bytes that do not read back are not the folder nobody owns yet: that reading
+                // hands a name to a second crate, and its build lands on the first one's
+                // artifacts. Until the list reads again no crate takes a name here, and the
+                // file is left as it is, for whoever wrote it to look at.
+                eprintln!(
+                    "warning: {} does not read back ({e}), so {} builds in its own target: delete that file to start the list over",
+                    path.display(),
+                    me.display()
+                );
+                lock.unlock()?;
+                return Ok(own);
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
     owners.retain(|n, dir| {
         names(dir).map_or_else(
             || dir.join("Cargo.toml").is_file(),
@@ -93,10 +104,7 @@ pub fn target_in(shared: &Path, crate_dir: &Path) -> Result<Target> {
         }
     }
     let text = serde_json::to_string_pretty(&owners)? + "\n";
-    file.set_len(0)?;
-    file.rewind()?;
-    file.write_all(text.as_bytes())?;
-    drop(file);
+    write_owners(shared, text.as_bytes())?;
     lock.unlock()?;
     Ok(if mine {
         Target {
@@ -106,6 +114,20 @@ pub fn target_in(shared: &Path, crate_dir: &Path) -> Result<Target> {
     } else {
         own
     })
+}
+
+/// Writes the list in one step, under the lock the reader holds too. A write that stops part way
+/// (a full disk, a killed process) on the file itself would leave bytes that do not read back, and
+/// the names with them; the list is written beside it and put in its place.
+fn write_owners(shared: &Path, text: &[u8]) -> Result<()> {
+    let path = shared.join(OWNERS);
+    let tmp = shared.join(format!("{OWNERS}.{}.tmp", std::process::id()));
+    let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
+    Ok(())
 }
 
 fn lock(shared: &Path) -> Result<std::fs::File> {
@@ -740,6 +762,56 @@ mod tests {
         assert!(c.removed);
         assert!(!target.join("file.txt").exists());
 
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_owners_list_never_hands_its_names_to_a_second_crate() {
+        let root = scratch("damaged-list");
+        let shared = root.join("shared");
+        let (a, b) = (root.join("a"), root.join("b"));
+        krate(&a, "fuzzy-rs");
+        krate(&b, "fuzzy-rs");
+        assert!(target_in(&shared, &a).unwrap().shared);
+
+        // What a write that stopped part way (a full disk, a killed process) or a hand edit
+        // leaves: the list, cut short.
+        let list = std::fs::read_to_string(shared.join(OWNERS)).unwrap();
+        let cut = (0..=list.len() / 2)
+            .rev()
+            .find(|&at| list.is_char_boundary(at))
+            .unwrap();
+        let damaged = &list[..cut];
+        std::fs::write(shared.join(OWNERS), damaged).unwrap();
+
+        let second = target_in(&shared, &b).unwrap();
+        assert!(
+            !second.shared,
+            "`fuzzy-rs` would build in the folder a builds in ({})",
+            second.dir.display()
+        );
+        assert_eq!(
+            std::fs::read_to_string(shared.join(OWNERS)).unwrap(),
+            damaged,
+            "the damaged list is left for whoever wrote it to look at"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_deleted_owners_list_starts_over() {
+        let root = scratch("deleted-list");
+        let shared = root.join("shared");
+        let (a, b) = (root.join("a"), root.join("b"));
+        krate(&a, "fuzzy-rs");
+        krate(&b, "fuzzy-rs");
+        assert!(target_in(&shared, &a).unwrap().shared);
+
+        std::fs::remove_file(shared.join(OWNERS)).unwrap();
+        assert!(
+            target_in(&shared, &b).unwrap().shared,
+            "a deleted list is the folder to share again, as the warning says"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }
