@@ -1113,6 +1113,9 @@ def diff(cases_path, out_path, package_dir, name, key_order, sources_path=None, 
             summary["passed"] += 1
         else:
             summary["failed"] += 1
+            if "error" in expected and "error" in actual:
+                for side in (expected, actual):
+                    side.setdefault("error_type", error_type(side["error"]))
             summary["mismatches"].append({"fn": name_, "args": shown_args(c), "expected": expected, "actual": actual})
     if progress is not None:
         os.write(progress, b"end\n")
@@ -1220,6 +1223,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         }

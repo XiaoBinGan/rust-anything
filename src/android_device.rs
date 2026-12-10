@@ -413,6 +413,9 @@ pub fn diff(
     if m.messages {
         properties.push(("rust-anything.messages", "true"));
     }
+    if m.ignore_key_order {
+        properties.push(("rust-anything.keyorder", "sort"));
+    }
     device.driver(
         &remote_jar,
         &properties,

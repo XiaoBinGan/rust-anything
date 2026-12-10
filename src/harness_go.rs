@@ -226,13 +226,9 @@ pub fn diff(crate_dir: &Path, m: &Manifest) -> Result<DiffOutcome> {
     let _lock = crate::harness_c::driver_lock(crate_dir)?;
     let bin = build_driver(crate_dir, m, true)?;
     let out = crate::harness::fresh_result(crate_dir, "diff")?;
-    run(
-        driver_command(crate_dir, &bin)
-            .arg("diff")
-            .arg(&cases)
-            .arg(&out),
-        "Go driver (diff)",
-    )?;
+    let mut cmd = driver_command(crate_dir, &bin);
+    crate::harness::pass_error_text(&mut cmd, m);
+    run(cmd.arg("diff").arg(&cases).arg(&out), "Go driver (diff)")?;
     crate::harness::read_result(crate_dir, &out, "Go driver (diff)")
 }
 
@@ -304,6 +300,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };

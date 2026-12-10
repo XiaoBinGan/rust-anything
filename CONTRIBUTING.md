@@ -137,6 +137,14 @@ container. While you work, and when a port you are making needs a fix in rust-an
     command's `--help`. `UPDATE_CLI_HELP=1 cargo test --test cli_help` rewrites it.
   - `tests/types_doc.rs`: every row of `docs/types.md` matches what the type mappings give. Update
     the table there when a mapping changes.
+  - `tests/app_error_text.rs`: a case that fails only on the wording of its error says which exit
+    code or status matched, and `app record --stderr status-only` / `--error-bodies status-only`
+    saves the looser comparison.
+  - `tests/error_classes_jvm_php_ruby_cs.rs`: a port whose errors behave like the original's passes
+    `diff --messages` in Java, PHP, Ruby, C# and PowerShell, including checked exceptions and
+    classes the ported file declares.
+  - `tests/js_error_classes.rs`: a JS port's errors arrive as the original's — a thrown class
+    constructor, an `AggregateError` prefix, and a returned built-in class.
   - `tests/plugin.rs`: the plugin ships the same skill and MCP server, at the crate version.
   - `tests/skill.rs`: every command the skill names exists in the CLI, and this guide names every
     file in `tests/`.

@@ -870,6 +870,30 @@ public final class RustAnythingDriver {
 
     private static final Map<String, Method> METHODS = new LinkedHashMap<>();
     private static final boolean MESSAGES = Boolean.getBoolean("rust-anything.messages");
+    private static final boolean SORT_KEYS = "sort".equals(System.getProperty("rust-anything.keyorder", System.getenv("RUST_ANYTHING_KEY_ORDER")));
+
+    /** JSON of `v` to compare, with object keys sorted when `record --ignore-key-order` asked. */
+    private static String canonical(Object v) {
+        return RustAnythingJson.write(SORT_KEYS ? sorted(v) : v);
+    }
+
+    private static Object sorted(Object v) {
+        if (v instanceof Map) {
+            java.util.TreeMap<String, Object> out = new java.util.TreeMap<>();
+            for (Map.Entry<?, ?> e : ((Map<?, ?>) v).entrySet()) {
+                out.put(String.valueOf(e.getKey()), sorted(e.getValue()));
+            }
+            return out;
+        }
+        if (v instanceof List) {
+            List<Object> out = new ArrayList<>();
+            for (Object item : (List<?>) v) {
+                out.add(sorted(item));
+            }
+            return out;
+        }
+        return v;
+    }
 
     @SuppressWarnings("unchecked")
     private static void load(String targetsPath) throws Exception {
@@ -972,7 +996,7 @@ public final class RustAnythingDriver {
                 && (!MESSAGES || String.valueOf(expected.get("error")).equals(String.valueOf(got.get("error"))));
         }
         return expected.containsKey("ok") && got.containsKey("ok")
-            && RustAnythingJson.write(expected.get("ok")).equals(RustAnythingJson.write(got.get("ok")));
+            && canonical(expected.get("ok")).equals(canonical(got.get("ok")));
     }
 
     @SuppressWarnings("unchecked")
@@ -1047,7 +1071,7 @@ public final class RustAnythingDriver {
                         if (fx.containsKey(k)) {
                             got.put(k, fx.get(k));
                         }
-                        if (!RustAnythingJson.write(c.get(k)).equals(RustAnythingJson.write(fx.get(k)))) {
+                        if (!canonical(c.get(k)).equals(canonical(fx.get(k)))) {
                             effectsSame = false;
                         }
                     }
@@ -1500,7 +1524,8 @@ fn rust_anything_error(env: &mut jni::JNIEnv) -> Option<Exception> {
         .clone()
 }
 
-/// Splits `"Type: message"`; anything else is a RuntimeException with the whole message.
+/// Splits `"Type: message"`; anything else has no type, and Java decides from the whole message
+/// (a bare `"Type"` is that exception, the rest a RuntimeException).
 fn split_error(message: &str) -> (&str, &str) {
     message
         .split_once(": ")
@@ -1508,7 +1533,7 @@ fn split_error(message: &str) -> (&str, &str) {
             k.starts_with(|c: char| c.is_ascii_alphabetic())
                 && k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '$'))
         })
-        .unwrap_or(("RuntimeException", message))
+        .unwrap_or(("", message))
 }
 
 #[allow(dead_code)]
@@ -1979,6 +2004,8 @@ fn java_dec(t: &Ty, used: &mut BTreeSet<String>) -> Option<String> {
 pub const ERROR_JAVA: &str = r#"package rustanything;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -1986,9 +2013,10 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class RustAnythingError extends RuntimeException {
     private static final long serialVersionUID = 1L;
     private static final String[] PREFIXES = {
-        "", "java.lang.", "java.util.", "java.io.", "java.time.", "java.util.concurrent."
+        "", "java.lang.", "java.util.", "java.io.", "java.time.", "java.util.concurrent.",
+        "java.time.format.", "java.util.regex.", "java.text.", "java.nio.file."
     };
-    private static final ConcurrentHashMap<String, Optional<Constructor<? extends RuntimeException>>> CONSTRUCTORS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Optional<Class<? extends Throwable>>> CLASSES = new ConcurrentHashMap<>();
 
     public final String type;
 
@@ -1999,15 +2027,12 @@ public final class RustAnythingError extends RuntimeException {
 
     // Plain reflection, not MethodHandle: Android only supports MethodHandle.invokeExact from
     // API 26, and these libraries run on older phones too.
-    private static Optional<Constructor<? extends RuntimeException>> constructor(String type) {
+    private static Optional<Class<? extends Throwable>> resolve(String type) {
         for (String prefix : PREFIXES) {
             try {
                 Class<?> c = Class.forName(prefix + type);
-                if (RuntimeException.class.isAssignableFrom(c)) {
-                    @SuppressWarnings("unchecked")
-                    Constructor<? extends RuntimeException> ctor =
-                        (Constructor<? extends RuntimeException>) c.getConstructor(String.class);
-                    return Optional.of(ctor);
+                if (Throwable.class.isAssignableFrom(c)) {
+                    return Optional.of(c.asSubclass(Throwable.class));
                 }
             } catch (ReflectiveOperationException | IllegalArgumentException | LinkageError e) {
                 // try the next package
@@ -2016,15 +2041,31 @@ public final class RustAnythingError extends RuntimeException {
         return Optional.empty();
     }
 
-    /** Turns {@code "Type: message"} into that RuntimeException; anything else a RuntimeException. */
+    /**
+     * Turns {@code "Type: message"} into that exception, and a bare {@code "Type"} into it with
+     * no message; anything else is a RuntimeException. A checked exception is thrown from here.
+     */
     public static RuntimeException from(String message) {
         if (message != null) {
             int colon = message.indexOf(": ");
             if (colon > 0 && isTypeName(message, colon)) {
                 return make(message.substring(0, colon), message.substring(colon + 2));
             }
+            if (colon < 0 && !message.isEmpty() && isTypeName(message, message.length())
+                && CLASSES.computeIfAbsent(message, RustAnythingError::resolve).isPresent()) {
+                return make(message, null);
+            }
         }
         return new RuntimeException(message);
+    }
+
+    /** Like {@link #from}, but returns a checked exception instead of throwing it. */
+    public static Throwable of(String message) {
+        try {
+            return from(message);
+        } catch (Throwable t) {
+            return t;
+        }
     }
 
     private static boolean isTypeName(String s, int end) {
@@ -2070,16 +2111,69 @@ public final class RustAnythingError extends RuntimeException {
         }
     }
 
+    /**
+     * `type` with exactly `message`: built by its (String) or (String, Throwable) constructor
+     * when that keeps the message, else without running its constructors, with only Throwable's
+     * (so a constructor that takes other arguments or rewrites the message still works). A
+     * checked exception is thrown from here; an unknown type is a RuntimeException.
+     */
     private static RuntimeException make(String type, String message) {
-        Optional<Constructor<? extends RuntimeException>> ctor = CONSTRUCTORS.computeIfAbsent(type, RustAnythingError::constructor);
-        if (ctor.isPresent()) {
+        if (type.isEmpty()) {
+            return from(message);
+        }
+        Optional<Class<? extends Throwable>> c = CLASSES.computeIfAbsent(type, RustAnythingError::resolve);
+        Throwable t = c.isPresent() ? build(c.get(), message) : null;
+        if (t == null) {
+            return new RuntimeException(message == null ? type : type + ": " + message);
+        }
+        if (t instanceof RuntimeException) {
+            return (RuntimeException) t;
+        }
+        throw RustAnythingError.<RuntimeException>sneaky(t);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> T sneaky(Throwable t) throws T {
+        throw (T) t;
+    }
+
+    private static Throwable build(Class<? extends Throwable> c, String message) {
+        Throwable first = null;
+        Class<?>[][] signatures = {{String.class}, {String.class, Throwable.class}};
+        for (Class<?>[] signature : signatures) {
             try {
-                return ctor.get().newInstance(message);
-            } catch (ReflectiveOperationException | LinkageError | SecurityException e) {
-                // fall through
+                Constructor<? extends Throwable> ctor = c.getConstructor(signature);
+                Throwable t = signature.length == 1 ? ctor.newInstance(message) : ctor.newInstance(message, null);
+                if (Objects.equals(t.getMessage(), message)) {
+                    return t;
+                }
+                if (first == null) {
+                    first = t;
+                }
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+                // try the next way
             }
         }
-        return new RuntimeException(type + ": " + message);
+        Throwable bare = withoutConstructor(c, message);
+        if (first == null || (bare != null && Objects.equals(bare.getMessage(), message))) {
+            return bare;
+        }
+        return first;
+    }
+
+    /** `c` built by Throwable's (String) constructor alone, or null where the JVM has no way. */
+    private static Throwable withoutConstructor(Class<? extends Throwable> c, String message) {
+        try {
+            Class<?> factory = Class.forName("sun.reflect.ReflectionFactory");
+            Object rf = factory.getMethod("getReflectionFactory").invoke(null);
+            Method serial = factory.getMethod("newConstructorForSerialization", Class.class, Constructor.class);
+            Constructor<?> ctor = (Constructor<?>) serial.invoke(rf, c, Throwable.class.getDeclaredConstructor(String.class));
+            Throwable t = (Throwable) ctor.newInstance(message);
+            t.getMessage();
+            return t;
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+            return null;
+        }
     }
 }
 "#;
@@ -2543,6 +2637,7 @@ public class Wildcards {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -2578,6 +2673,7 @@ public class Wildcards {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -2616,6 +2712,7 @@ public class Config {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -2676,6 +2773,7 @@ public class Sets {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -2739,6 +2837,7 @@ public class Sets {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -2795,6 +2894,7 @@ public class Sets {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -2882,6 +2982,7 @@ public class Ping {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -2896,6 +2997,7 @@ public class Ping {
         assert!(!rs.contains("run(|| port::pong())"), "{rs}");
         assert!(rs.contains("match run(|| Ok(port::pure_pong()))"), "{rs}");
         assert!(rs.contains("match run(|| port::echo(arg0))"), "{rs}");
+        assert!(rs.contains(".unwrap_or((\"\", message))"), "{rs}");
     }
 
     #[test]
@@ -2926,6 +3028,7 @@ public class Parser {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };

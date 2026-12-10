@@ -1621,6 +1621,18 @@ pub fn driver(m: &Manifest, import_path: &str) -> String {
     }
     let sentinels = crate::lang::go::sentinel_errors(&sentinel_sources(m));
     let mut sentinel_fn = String::from("func rustAnythingSentinelName(err error) string {\n");
+    if !sentinels.is_empty() {
+        sentinel_fn.push_str("\tfor e := err; e != nil; e = errors.Unwrap(e) {\n");
+        for s in &sentinels {
+            let name_q = serde_json::to_string(&s.name).unwrap_or_else(|_| format!("{:?}", s.name));
+            let _ = writeln!(
+                sentinel_fn,
+                "\t\tif e == pkg.{} {{\n\t\t\treturn {name_q}\n\t\t}}",
+                s.name
+            );
+        }
+        sentinel_fn.push_str("\t}\n");
+    }
     for s in &sentinels {
         let name_q = serde_json::to_string(&s.name).unwrap_or_else(|_| format!("{:?}", s.name));
         let _ = writeln!(
@@ -1629,7 +1641,15 @@ pub fn driver(m: &Manifest, import_path: &str) -> String {
             s.name
         );
     }
-    sentinel_fn.push_str("\treturn \"\"\n}\n");
+    sentinel_fn.push_str("\treturn \"\"\n}\n\nvar rustAnythingDynamic = map[string]bool{");
+    for s in sentinels
+        .iter()
+        .filter(|s| s.message.is_none() && s.alias_of.is_none())
+    {
+        let name_q = serde_json::to_string(&s.name).unwrap_or_else(|_| format!("{:?}", s.name));
+        let _ = write!(sentinel_fn, "{name_q}: true, ");
+    }
+    sentinel_fn.push_str("}\n");
     DRIVER_GO
         .replace("IMPORT_PATH", import_path)
         .replace("// CASES\n", &cases)
@@ -2157,6 +2177,27 @@ func diff(cases, out string) {
 			delete(got, "effects_error")
 			legacy++
 		}
+		if s, ok := got["sentinel"].(string); ok && rustAnythingDynamic[s] {
+			var wantS, wantE string
+			json.Unmarshal(c["sentinel"], &wantS)
+			json.Unmarshal(c["error"], &wantE)
+			if e, ok := got["error"].(string); ok && wantS == s {
+				rest, wrapped := strings.CutPrefix(e, s+": ")
+				if e == s || (wrapped && strings.HasSuffix(wantE, ": "+rest)) {
+					got["error"] = c["error"]
+				}
+			}
+		}
+		if e, ok := got["error"]; ok && os.Getenv("RUST_ANYTHING_ERROR_TEXT") == "ignore" {
+			if want, ok := expected["error"]; ok && !strings.Contains(fmt.Sprint(e), "Rust panic:") {
+				got["error"] = want
+				if canon(expected) == canon(got) {
+					passed++
+					continue
+				}
+				got["error"] = e
+			}
+		}
 		same := false
 		if p, panicked := got["panic"]; panicked {
 			if want, ok := expected["panic"]; ok && !strings.Contains(fmt.Sprint(p), "Rust panic:") {
@@ -2484,6 +2525,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -2645,6 +2687,7 @@ func Json(raw uint64) uint64 { return raw }"#,
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -2688,6 +2731,7 @@ func Label(mode string, orig string) string { return mode + orig }"#,
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -2768,6 +2812,7 @@ func Lookup(id int) (string, error) {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -2865,6 +2910,7 @@ func Lookup(id int) (string, error) {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -2944,6 +2990,7 @@ func Echo(s string) (string, error) { return s, nil }
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -3003,6 +3050,7 @@ func Check(items []Item) {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -3172,6 +3220,7 @@ func Sum32(xs []float32) float64 {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };

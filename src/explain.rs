@@ -371,10 +371,16 @@ fn brief(crate_dir: &Path) -> Result<String> {
         let _ = writeln!(out, "batches: {}", batches.join(", "));
     }
     let mut compared = vec![
-        if m.messages {
-            "errors by class and message"
-        } else {
-            "errors by class only"
+        match m.language {
+            _ if m.messages => "errors by class and message",
+            Lang::Go if m.no_messages => {
+                "errors by outcome only (a recorded sentinel still has to agree)"
+            }
+            Lang::Go => "errors by text (Go errors have no class)",
+            Lang::Swift if m.no_messages => "errors by type and enum case",
+            Lang::Swift => "errors by type and text",
+            Lang::C => "errors by text",
+            _ => "errors by class only",
         }
         .to_string(),
     ];
