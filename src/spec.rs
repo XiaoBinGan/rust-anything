@@ -213,9 +213,19 @@ fn files_in(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn case_hash(cases: &Path, name: &str) -> String {
+/// The hash `spec approve` records and `spec check` compares: whole, or an error.
+///
+/// Every byte this reads is a decision the user made, so a file that is there but cannot be read
+/// stops it, as [`read_optional_text`] stops `spec/approved.json`: reading one as empty recorded
+/// an approval the user never gave (`spec approve` saved the hash of "no config" or of an empty
+/// input file over the approval it had), and the file's own contents then read as changed on the
+/// next `spec check`. The config decides how a case replays, so its bytes are part of the hash.
+fn case_hash(cases: &Path, name: &str) -> Result<String> {
     let mut h = Sha256::new();
-    h.update(std::fs::read(cases.join(app::CONFIG_FILE)).unwrap_or_default());
+    h.update(
+        read_optional_text(&cases.join(app::CONFIG_FILE))?
+            .map_or_else(Vec::new, String::into_bytes),
+    );
     let mut files: Vec<PathBuf> = CASE_FILES
         .iter()
         .map(|ext| cases.join(format!("{name}.{ext}")))
@@ -247,9 +257,9 @@ fn case_hash(cases: &Path, name: &str) -> String {
         h.update([0]);
         h.update(rel.to_string_lossy().replace('\\', "/").as_bytes());
         h.update([0]);
-        h.update(std::fs::read(&file).unwrap_or_default());
+        h.update(std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?);
     }
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[derive(Debug, Serialize)]
@@ -315,7 +325,7 @@ pub fn approve(dir: &Path, cases: &[String]) -> Result<ApproveOutcome> {
         if !picked.contains(&name) {
             continue;
         }
-        let hash = case_hash(&cases_dir, &name);
+        let hash = case_hash(&cases_dir, &name)?;
         if approvals.cases.get(&name).is_some_and(|a| a.hash == hash) {
             unchanged.push(name);
             continue;
@@ -708,16 +718,19 @@ pub fn check(dir: &Path, case: Option<&str>) -> Result<CheckOutcome> {
     let approvals = load_approvals(&dir)?;
     let cases: Vec<CaseResult> = names
         .iter()
-        .map(|name| CaseResult {
-            name: name.clone(),
-            standing: match approvals.cases.get(name) {
-                Some(a) if a.hash == case_hash(&cases_dir, name) => Standing::Approved,
+        .map(|name| {
+            let standing = match approvals.cases.get(name) {
+                Some(a) if a.hash == case_hash(&cases_dir, name)? => Standing::Approved,
                 Some(_) => Standing::Changed,
                 None => Standing::Draft,
-            },
-            passed: built && !failing.contains(name.as_str()),
+            };
+            Ok(CaseResult {
+                name: name.clone(),
+                standing,
+                passed: built && !failing.contains(name.as_str()),
+            })
         })
-        .collect();
+        .collect::<Result<Vec<CaseResult>>>()?;
     let removed: Vec<String> = if case.is_none() {
         approvals
             .cases
@@ -1204,5 +1217,100 @@ fn real() {
             after, misencoded,
             "approve wrote over the approvals it could not read"
         );
+    }
+
+    /// A case's hash covers the config that says how it replays, so a config that is there but
+    /// cannot be read is an error naming it, not a hash of "no config": that hash is what an
+    /// approval was recorded against, and the config's own bytes then read as changed.
+    #[test]
+    fn a_case_hash_of_a_config_that_cannot_be_read_is_an_error() {
+        let root = crate::app::temp_dir("spec-unreadable-config").unwrap();
+        let cases = root.join(CASES);
+        std::fs::create_dir_all(&cases).unwrap();
+        let config = cases.join(app::CONFIG_FILE);
+        std::fs::write(&config, "{\"schema\":\"x\",\"name\":\"demo\"}\n").unwrap();
+        std::fs::write(cases.join("hello.stdout"), "Hello, world!\n").unwrap();
+        let readable = case_hash(&cases, "hello");
+        std::fs::remove_file(&config).unwrap();
+        // A folder where the file was: reading it as bytes fails on every platform, no mode bits.
+        std::fs::create_dir(&config).unwrap();
+        let unreadable = case_hash(&cases, "hello");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(readable.is_ok(), "{:?}", readable.err());
+        let err = unreadable
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_else(|| "a hash came back for a config that cannot be read".to_string());
+        assert!(err.contains("rust-anything.json"), "{err}");
+    }
+
+    /// `spec approve` on a config it cannot read saved the hash of an empty config over the
+    /// approval the user had, with no error: `spec check` then said the case "changed since the
+    /// user approved it" although nothing in the case moved. Approve must stop and keep the file.
+    #[cfg(unix)]
+    #[test]
+    fn an_approve_that_cannot_read_the_config_keeps_the_approvals_it_had() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::app::temp_dir("spec-unreadable-config-approve").unwrap();
+        let app = root.join("demo");
+        new_app(&app, Some("demo")).unwrap();
+        approve(&app, &[]).unwrap();
+        let path = app.join(APPROVED);
+        let before = std::fs::read(&path).unwrap();
+        let config = app.join(CASES).join(app::CONFIG_FILE);
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let hidden = std::fs::read(&config);
+        let again = approve(&app, &["hello".to_string()]);
+        let after = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        if hidden.is_ok() {
+            return; // Running as root: the mode does not hide the file.
+        }
+        let err = again
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_else(|| "approve recorded a hash it could not read".to_string());
+        assert!(err.contains("rust-anything.json"), "{err}");
+        assert_eq!(after, before, "approve wrote over the approval it had");
+    }
+
+    /// The same for a case's own input: an `fs.base` file that cannot be read was hashed as an
+    /// empty file, so the approval saved over the real one and the input then read as changed.
+    #[cfg(unix)]
+    #[test]
+    fn an_approve_that_cannot_read_a_case_input_keeps_the_approvals_it_had() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::app::temp_dir("spec-unreadable-input-approve").unwrap();
+        let app = root.join("demo");
+        new_app(&app, Some("demo")).unwrap();
+        let cases = app.join(CASES);
+        std::fs::create_dir_all(cases.join("shared")).unwrap();
+        let input = cases.join("shared/input.txt");
+        std::fs::write(&input, "one\ntwo\nthree\n").unwrap();
+        std::fs::write(
+            cases.join("count.toml"),
+            "bin.name = \"demo\"\nargs = [\"input.txt\"]\nfs.base = \"shared\"\nfs.sandbox = true\n",
+        )
+        .unwrap();
+        std::fs::write(cases.join("count.stdout"), "3\n").unwrap();
+        approve(&app, &[]).unwrap();
+        let path = app.join(APPROVED);
+        let before = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let hidden = std::fs::read(&input);
+        let again = approve(&app, &["count".to_string()]);
+        let after = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        if hidden.is_ok() {
+            return; // Running as root: the mode does not hide the file.
+        }
+        let err = again
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_else(|| "approve recorded a hash it could not read".to_string());
+        assert!(err.contains("input.txt"), "{err}");
+        assert_eq!(after, before, "approve wrote over the approval it had");
     }
 }
