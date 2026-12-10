@@ -56,8 +56,15 @@ pub struct BatchDiff {
     /// the check built them, so they were not compared either.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub not_decoded: usize,
+    /// The differences the check found, up to the 20 its report keeps (see `mismatches_total`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mismatches: Vec<Value>,
+    /// Every difference the check found, the ones `mismatches` does not hold included: the
+    /// generated report keeps the first 20 so a batch with hundreds of failing items stays
+    /// readable, and the line `diff` prints says how many that left out instead of ending at 20
+    /// in silence (`anneal`'s check counts its receipt the same way).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub mismatches_total: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing)]
@@ -1446,6 +1453,9 @@ fn build_batch_test_body(
     let report_lit = format!("{report_file:?}");
     let left_out_why_lit = format!("{left_out_why:?}");
     let tmp_report_lit = format!("{:?}", format!(".{report_file}.tmp"));
+    // The report keeps the first 20 differences and counts the rest, so the caller can say how
+    // many it left out rather than printing 20 as if they were all.
+    let _ = writeln!(out, "    let found = mismatches.len();");
     let _ = writeln!(
         out,
         "    let shown: Vec<String> = mismatches.iter().take(20).cloned().collect();"
@@ -1465,6 +1475,7 @@ fn build_batch_test_body(
          \x20       (\"left_out\", left_out.to_string()),\n\
          \x20       (\"left_out_why\", {left_out_why_lit}.to_string()),\n\
          \x20       (\"not_decoded\", skipped.to_string()),\n\
+         \x20       (\"mismatches_total\", found.to_string()),\n\
          \x20       (\"mismatches\", format!(\"[{{}}]\", shown.join(\",\"))),\n\
          \x20       (\"used_known_diffs\", format!(\"[{{}}]\", used_known.iter().map(ToString::to_string).collect::<Vec<_>>().join(\",\"))),\n\
          \x20   ]);"
@@ -2127,6 +2138,16 @@ pub fn diff_line(b: &BatchDiff) -> String {
     );
     if b.failed > 0 {
         let _ = write!(line, " ({} failed)", b.failed);
+    }
+    // The report keeps the first 20 differences; the ones it left out are named by their count,
+    // never dropped in silence (an `anneal` refusal counts its receipt's entries the same way).
+    let listed = b.mismatches.len();
+    if b.mismatches_total > listed {
+        let _ = write!(
+            line,
+            ", {} not listed",
+            crate::report::count(b.mismatches_total - listed, "more difference")
+        );
     }
     line.push_str(&crate::harness::compared_of_available(
         b.cases,
@@ -3025,6 +3046,97 @@ mod tests {
             parsed.left_out_why.get("items not readable as `u8`"),
             Some(&1)
         );
+    }
+
+    /// The report keeps the first 20 differences of an index. A batch whose check found 30 of them
+    /// printed 20 lines and said nothing of the other 10, so a reader took the list as complete;
+    /// the report now counts every difference and the line says how many it left out.
+    #[test]
+    fn a_batch_line_says_how_many_differences_the_report_left_out() {
+        let f = PortFn {
+            js_name: "score".into(),
+            rust_name: "score".into(),
+            params: vec![("text".into(), "String".into())],
+            ret: "f64".into(),
+            fallible: false,
+            is_async: false,
+        };
+        let batch = Batch {
+            function: "score".into(),
+            param: "text".into(),
+        };
+        let api = PortApi {
+            functions: vec![f],
+            ..Default::default()
+        };
+        let mut spec = spec_with(&batch, &api, false).unwrap();
+        spec.custom = true;
+        let cb = CustomBatch {
+            batch: &batch,
+            spec,
+            export: None,
+            api_uses_json_value: false,
+        };
+        let cases = vec![json!({"fn": "score", "args": ["a"], "ok": 1.0})];
+        let mut uses_serde = false;
+        let mut uses_rank = false;
+        let mut uses_error_check = false;
+        let ctx = EmitContext {
+            crate_ident: "demo",
+            lang: Lang::Ts,
+            cases: &cases,
+            known_diffs: &[],
+            tol: None,
+            sort_keys: false,
+            messages: false,
+        };
+        let (_name, body) = build_batch_test_body(
+            &ctx,
+            &cb,
+            "0_score.json",
+            &mut uses_serde,
+            &mut uses_rank,
+            &mut uses_error_check,
+        );
+        // The report holds the count the line prints, taken before the list is cut to 20.
+        assert!(body.contains("let found = mismatches.len();"), "{body}");
+        assert!(
+            body.contains(r#"("mismatches_total", found.to_string())"#),
+            "{body}"
+        );
+        assert!(
+            body.contains(r#"("mismatches", format!("[{}]", shown.join(",")))"#),
+            "{body}"
+        );
+
+        // The report as `diff` reads it: `listed` differences kept, `total` found.
+        fn reported(listed: usize, total: usize) -> BatchDiff {
+            BatchDiff {
+                function: "score".into(),
+                index: "ScoreIndex".into(),
+                groups: total,
+                cases: total,
+                failed: total,
+                mismatches: (0..listed)
+                    .map(|i| {
+                        json!({ "fn": "score", "index": "ScoreIndex", "expected": "1", "actual": i })
+                    })
+                    .collect(),
+                mismatches_total: total,
+                ..Default::default()
+            }
+        }
+        // Everything the check found is in the report: the line adds nothing.
+        assert_eq!(
+            diff_line(&reported(3, 3)),
+            "Batch ScoreIndex (score): 0/3 cases match across 3 groups (3 failed)"
+        );
+        // Ten of the 30 stayed out of the report, and the line says so.
+        let line = diff_line(&reported(20, 30));
+        assert!(line.ends_with(", 10 more differences not listed"), "{line}");
+        // One left out reads in the singular.
+        let one = diff_line(&reported(20, 21));
+        assert!(one.ends_with(", 1 more difference not listed"), "{one}");
     }
 
     #[test]
