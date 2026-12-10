@@ -438,7 +438,8 @@ fn run_cases(exe: &Path, cases: &[Value], what: &str, sandbox: Option<&Path>) ->
         let mut cmd = Command::new(exe);
         cmd.arg(&inputs)
             .arg(&part)
-            .env("RUST_ANYTHING_PROGRESS", &progress);
+            .env("RUST_ANYTHING_PROGRESS", &progress)
+            .env("SWIFT_DETERMINISTIC_HASHING", "1");
         let scratch = crate::harness::scratch_cwd(&mut cmd)?;
         if let Some(read_only) = sandbox {
             cmd = crate::process::Sandbox {
@@ -641,20 +642,78 @@ pub fn record(
 
 /// The fields of a recorded case that `diff` compares.
 fn expected(case: &Value) -> Map<String, Value> {
-    ["ok", "error", "error_type"]
+    let mut fields: Map<String, Value> = ["ok", "error", "error_type"]
         .iter()
         .filter_map(|k| case.get(*k).map(|v| ((*k).to_string(), v.clone())))
-        .collect()
+        .collect();
+    if let Some(ty) = fields.get("error_type").and_then(Value::as_str) {
+        let plain = plain_type(ty);
+        fields.insert("error_type".into(), Value::from(plain));
+    }
+    fields
 }
 
-fn same(expected: &Map<String, Value>, actual: &Map<String, Value>) -> bool {
+/// A private or `fileprivate` error type's name as the caller writes it: Swift reflects it as
+/// `(unknown context at $100a2b848).PrivErr`, with an address that changes on every build.
+fn plain_type(ty: &str) -> String {
+    let mut out = ty.to_string();
+    while let Some(start) = out.find("(unknown context at $") {
+        let Some(len) = out[start..].find(").") else {
+            break;
+        };
+        out.replace_range(start..start + len + 2, "");
+    }
+    out
+}
+
+/// The case of a Swift enum error, as `String(describing:)` prints it: `outOfRange` for
+/// `outOfRange(150)`, none for text of another shape.
+fn enum_case(text: &str) -> Option<&str> {
+    let name = text.split_once('(').map_or(text, |(name, _)| name);
+    let mut chars = name.chars();
+    (chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && (name.len() == text.len() || text.ends_with(')')))
+    .then_some(name)
+}
+
+/// Where a thrown error of the recorded type differs, when it is another case of the enum:
+/// another error, not other wording.
+fn other_case(expected: &Map<String, Value>, actual: &Map<String, Value>) -> Option<Value> {
+    let text = |m: &Map<String, Value>| m.get("error").and_then(Value::as_str).map(str::to_string);
+    let (want, got) = (text(expected)?, text(actual)?);
+    let (want_case, got_case) = (enum_case(&want)?, enum_case(&got)?);
+    if want_case == got_case
+        || expected.get("error_type") != actual.get("error_type")
+        || expected.get("error_type").and_then(Value::as_str) == Some(TRAP)
+    {
+        return None;
+    }
+    let mut at = crate::mismatch::locate_value(
+        &Value::Object(expected.clone()),
+        &Value::Object(actual.clone()),
+    );
+    at.cause = Some(format!("error case: expected {want_case}, got {got_case}"));
+    serde_json::to_value(at).ok()
+}
+
+fn same(expected: &Map<String, Value>, actual: &Map<String, Value>, text: bool) -> bool {
     match expected.get("error_type").and_then(Value::as_str) {
         // A trap agrees with a trap (DECISIONS M14): an `Int` overflow traps in Swift, and the port
         // reproduces it by panicking, which the wrapper turns into `fatalError`.
         Some(TRAP) => actual.get("error_type").and_then(Value::as_str) == Some(TRAP),
         Some(_) => {
             actual.get("error_type") == expected.get("error_type")
-                && actual.get("error") == expected.get("error")
+                && if text {
+                    actual.get("error") == expected.get("error")
+                } else {
+                    fn case(m: &Map<String, Value>) -> Option<&str> {
+                        m.get("error").and_then(Value::as_str).and_then(enum_case)
+                    }
+                    case(expected).is_none_or(|c| case(actual) == Some(c))
+                }
         }
         None => !actual.contains_key("error") && actual.get("ok") == expected.get("ok"),
     }
@@ -692,7 +751,13 @@ pub fn diff(crate_dir: &Path, m: &Manifest) -> Result<DiffOutcome> {
             Ran::Fields(fields) => fields,
             Ran::Trap(message) => trap_fields(&message),
             Ran::Inapplicable | Ran::Skipped => {
-                trap_fields("the recorded arguments do not convert any more")
+                let mut fields = Map::new();
+                fields.insert(
+                    "error".into(),
+                    Value::from("the recorded arguments do not convert any more"),
+                );
+                fields.insert("error_type".into(), Value::from("not run"));
+                fields
             }
             Ran::TimedOut => {
                 let mut fields = Map::new();
@@ -700,17 +765,26 @@ pub fn diff(crate_dir: &Path, m: &Manifest) -> Result<DiffOutcome> {
                 fields
             }
         };
+        let mut actual = actual;
+        if let Some(ty) = actual.get("error_type").and_then(Value::as_str) {
+            let plain = plain_type(ty);
+            actual.insert("error_type".into(), Value::from(plain));
+        }
         let expected = expected(case);
-        if same(&expected, &actual) {
+        if same(&expected, &actual, !m.no_messages) {
             outcome.passed += 1;
         } else {
             outcome.failed += 1;
-            outcome.mismatches.push(json!({
+            let mut mismatch = json!({
                 "fn": case["fn"],
                 "args": case["args"],
                 "expected": expected,
                 "actual": actual,
-            }));
+            });
+            if let Some(at) = other_case(&expected, &actual) {
+                mismatch["at"] = at;
+            }
+            outcome.mismatches.push(mismatch);
         }
     }
     Ok(outcome)
@@ -804,22 +878,60 @@ mod tests {
     }
 
     #[test]
+    fn private_error_types_lose_their_build_address() {
+        assert_eq!(
+            plain_type("(unknown context at $100a2b848).PrivErr"),
+            "PrivErr"
+        );
+        assert_eq!(
+            plain_type("Outer.(unknown context at $1).Inner"),
+            "Outer.Inner"
+        );
+        assert_eq!(plain_type("ScoreError"), "ScoreError");
+        assert_eq!(enum_case("outOfRange(150)"), Some("outOfRange"));
+        assert_eq!(enum_case("empty"), Some("empty"));
+        assert_eq!(enum_case("FileErr(code: 3)"), None);
+        assert_eq!(enum_case("bad input"), None);
+    }
+
+    #[test]
     fn traps_match_traps_and_errors_match_type_and_message() {
         let fields = |v: Value| v.as_object().unwrap().clone();
         let trap = fields(json!({"error": "stopped by signal 5", "error_type": "trap"}));
         let panic =
             fields(json!({"error": "Fatal error: Rust panic: overflow", "error_type": "trap"}));
         // A port that panics where Swift traps reproduces the trap (DECISIONS M14).
-        assert!(same(&trap, &panic));
+        assert!(same(&trap, &panic, true));
         let thrown = fields(json!({"error": "empty", "error_type": "ParseError"}));
-        assert!(same(&thrown, &thrown.clone()));
+        assert!(same(&thrown, &thrown.clone(), true));
         let other = fields(json!({"error": "tooLong", "error_type": "ParseError"}));
-        assert!(!same(&thrown, &other));
-        assert!(!same(&thrown, &trap));
+        assert!(!same(&thrown, &other, true));
+        assert!(!same(&thrown, &other, false));
+        assert!(!same(
+            &thrown,
+            &fields(json!({"error": "empty", "error_type": "IOError"})),
+            false
+        ));
+        let range = fields(json!({"error": "outOfRange(150)", "error_type": "ScoreError"}));
+        let range_other = fields(json!({"error": "outOfRange(151)", "error_type": "ScoreError"}));
+        let negative = fields(json!({"error": "negative(1)", "error_type": "ScoreError"}));
+        assert!(same(&range, &range_other, false));
+        assert!(!same(&range, &negative, false));
+        assert!(!same(&range, &range_other, true));
+        let file = fields(json!({"error": "FileErr(code: 3)", "error_type": "FileErr"}));
+        let reworded = fields(json!({"error": "bad code", "error_type": "FileErr"}));
+        assert!(same(&file, &reworded, false));
+        let at = other_case(&range, &negative).unwrap();
+        assert_eq!(at["cause"], "error case: expected outOfRange, got negative");
+        assert!(other_case(&range, &range_other).is_none());
+        assert!(!same(&thrown, &trap, true));
         let ok = fields(json!({"ok": 3}));
-        assert!(same(&ok, &fields(json!({"ok": 3}))));
-        assert!(!same(&ok, &fields(json!({"ok": 4}))));
-        assert!(!same(&ok, &trap));
+        assert!(same(&ok, &fields(json!({"ok": 3})), true));
+        assert!(!same(&ok, &fields(json!({"ok": 4})), true));
+        assert!(!same(&ok, &trap, true));
+        assert!(!same(&ok, &thrown, false));
+        assert!(!same(&trap, &thrown, false));
+        assert!(!same(&thrown, &ok, false));
     }
 
     #[test]
@@ -879,6 +991,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };
@@ -931,6 +1044,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         }

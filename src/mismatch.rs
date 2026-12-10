@@ -134,6 +134,37 @@ impl At {
     }
 }
 
+/// The cause of a mismatch where both sides failed the same way and only the error text differs.
+pub const WORDING: &str = "error wording only";
+
+/// Cases among `groups` that differ only in the error text.
+pub fn wording_cases(groups: &[Group]) -> usize {
+    groups
+        .iter()
+        .filter(|g| g.cause.as_deref().is_some_and(|c| c.starts_with(WORDING)))
+        .map(|g| g.cases)
+        .sum()
+}
+
+/// Whether the port's error class `got` stands for the recorded `want`, as the drivers decide:
+/// the same class, or for a JS class that is not built in (one the glue cannot raise), a plain
+/// `Error` or the built-in class it extends (`base`).
+fn class_agrees(want: &str, base: Option<&str>, got: Option<&str>) -> bool {
+    const JS_BUILT_IN: [&str; 8] = [
+        "Error",
+        "TypeError",
+        "RangeError",
+        "SyntaxError",
+        "ReferenceError",
+        "URIError",
+        "EvalError",
+        "AggregateError",
+    ];
+    got == Some(want)
+        || got.is_some_and(|g| base == Some(g))
+        || (got == Some("Error") && !JS_BUILT_IN.contains(&want) && !want.contains(['.', ':']))
+}
+
 /// `value` or `value, float rounding`.
 fn kind_text(kind: &str, cause: Option<&str>) -> String {
     match cause {
@@ -149,7 +180,7 @@ fn is_undefined(v: &Value) -> bool {
 
 /// Why two strings that differ might: only in whitespace, only in letter case, or at a character
 /// outside ASCII.
-fn string_cause(expected: &str, actual: &str) -> Option<&'static str> {
+pub(crate) fn string_cause(expected: &str, actual: &str) -> Option<&'static str> {
     if expected.split_whitespace().eq(actual.split_whitespace()) {
         return Some("whitespace");
     }
@@ -214,7 +245,8 @@ fn float_rounding(x: f64, y: f64) -> Option<&'static str> {
 fn value_cause(expected: &Value, actual: &Value) -> Option<&'static str> {
     if number_marker(expected).is_some() || number_marker(actual).is_some() {
         if non_finite_or_negative_zero(expected) || non_finite_or_negative_zero(actual) {
-            return None;
+            let zero = |v: &Value| number_of(v).is_some_and(|(_, x)| x == 0.0);
+            return (zero(expected) && zero(actual)).then_some("-0 vs 0");
         }
         let ((expected_kind, x), (actual_kind, y)) = (number_of(expected)?, number_of(actual)?);
         if x == y {
@@ -650,6 +682,7 @@ fn locate_result(expected: &Value, actual: &Value) -> At {
     if result_agrees {
         let mut reordered = None;
         for (key, channel) in [
+            ("ok", "return"),
             ("args_after", "arguments after the call"),
             ("kwargs_after", "keyword arguments after the call"),
             ("stdout", "stdout"),
@@ -684,20 +717,43 @@ fn locate_result(expected: &Value, actual: &Value) -> At {
             channel: "return".into(),
             ..locate_in(e, a)
         },
-        (_, _, Some(e), Some(a)) => At {
-            channel: "throw".into(),
-            cause: Some(
-                if expected.get("error_type").is_some()
-                    && expected.get("error_type") != actual.get("error_type")
-                {
-                    "error class"
-                } else {
-                    "error message"
+        (_, _, Some(e), Some(a)) => {
+            fn class(side: &Value) -> Option<&str> {
+                side.get("error_type").and_then(Value::as_str)
+            }
+            if let Some(want) = class(expected)
+                && !class_agrees(
+                    want,
+                    expected.get("error_base").and_then(Value::as_str),
+                    class(actual),
+                )
+            {
+                return At {
+                    channel: "throw".into(),
+                    path: Some("$".into()),
+                    cause: Some("error class".into()),
+                    expected_type: Some(want.into()),
+                    actual_type: Some(class(actual).unwrap_or("none").into()),
+                    ..At::new("value")
+                };
+            }
+            let at = locate_in(e, a);
+            let cause = if expected.get("sentinel") != actual.get("sentinel") {
+                "sentinel error".to_string()
+            } else if a.as_str().is_some_and(|t| t.contains("Rust panic:")) {
+                "Rust panic".to_string()
+            } else {
+                match &at.cause {
+                    Some(detail) => format!("{WORDING}, {detail}"),
+                    None => WORDING.to_string(),
                 }
-                .into(),
-            ),
-            ..locate_in(e, a)
-        },
+            };
+            At {
+                channel: "throw".into(),
+                cause: Some(cause),
+                ..at
+            }
+        }
         (Some(_), None, _, Some(_)) | (None, Some(_), Some(_), _) => At {
             channel: "return vs throw".into(),
             expected_type: Some(if e_ok.is_some() { "return" } else { "throw" }.into()),
@@ -1678,8 +1734,23 @@ mod tests {
             &json!({ "error": "bad", "error_type": "TypeError" }),
             &json!({ "error": "worse", "error_type": "TypeError" }),
         );
-        assert_eq!(message.cause.as_deref(), Some("error message"));
-        assert_eq!(message.label(), "throw $ (value, error message)");
+        assert_eq!(message.cause.as_deref(), Some(WORDING));
+        assert_eq!(message.label(), "throw $ (value, error wording only)");
+        let go_text = locate_value(
+            &json!({ "error": "invalid age \"x\": not a whole number" }),
+            &json!({ "error": "age must be a whole number, got \"x\"" }),
+        );
+        assert_eq!(go_text.cause.as_deref(), Some(WORDING));
+        let sentinel = locate_value(
+            &json!({ "error": "not found", "sentinel": "ErrNotFound" }),
+            &json!({ "error": "not found" }),
+        );
+        assert_eq!(sentinel.cause.as_deref(), Some("sentinel error"));
+        let panic = locate_value(
+            &json!({ "error": "bad", "error_type": "TypeError" }),
+            &json!({ "error": "Rust panic: index out of bounds", "error_type": "TypeError" }),
+        );
+        assert_eq!(panic.cause.as_deref(), Some("Rust panic"));
     }
 
     #[test]
@@ -1702,10 +1773,20 @@ mod tests {
             &json!({ "ok": { "$num": "-Infinity" } }),
         );
         assert_eq!(both_markers.label(), "return $ (value)");
-        // -0 and 0 compare equal as numbers, but the original returned -0: no int-vs-float cause.
+        // -0 and 0 compare equal as numbers, but the original returned -0: no int-vs-float cause,
+        // its own one.
         let negative_zero = locate_value(&json!({ "ok": { "$num": "-0" } }), &json!({ "ok": 0 }));
-        assert_eq!(negative_zero.label(), "return $ (value)");
-        assert_eq!(cause(json!({ "$num": "-0" }), json!(0)), None);
+        assert_eq!(negative_zero.label(), "return $ (value, -0 vs 0)");
+        assert_eq!(
+            cause(json!({ "$num": "-0" }), json!(0)).as_deref(),
+            Some("-0 vs 0")
+        );
+        assert_eq!(cause(json!({ "$num": "NaN" }), json!(0)), None);
+        let reordered = locate_value(
+            &json!({ "ok": { "b": 0, "a": 1 } }),
+            &json!({ "ok": { "a": 1, "b": 0 } }),
+        );
+        assert_eq!(reordered.label(), "return $ (key order)");
         // A `$num` the glue passed on as an object keeps its own diagnosis.
         let not_revived = locate_value(
             &json!({ "ok": { "$num": "NaN" } }),

@@ -92,6 +92,7 @@ pub fn guard_as(
     if !comparison.is_exact() {
         notes.push(comparison.line());
     }
+    notes.extend(comparison.messages_line());
     Ok(notes)
 }
 
@@ -1090,6 +1091,7 @@ mod tests {
             float_tolerance: None,
             ignore_key_order: false,
             messages: false,
+            no_messages: false,
             end_state: None,
             domain: Default::default(),
         };

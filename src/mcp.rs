@@ -1051,7 +1051,7 @@ fn tool_schemas() -> Value {
                 "float_tolerance": { "type": "number", "description": "Numeric code: floats match when they differ by at most this times the larger magnitude (absolute below 1), e.g. 1e-9. Saved with the crate for diff and gate; 0 removes it. Above 1e-6 needs allow_large_tolerance: it forgives differences that are not rounding." },
                 "allow_large_tolerance": { "type": "boolean", "description": "Allow a float_tolerance above 1e-6." },
                 "ignore_key_order": { "type": "boolean", "description": "Compare objects regardless of key order, now and in every later diff, gate, enable and report; false saves the opposite." },
-                "messages": { "type": "boolean", "description": "Compare error messages as well as error classes, now and in every later diff and gate. Off by default: a thrown error matches on its class only. false saves the opposite." },
+                "messages": { "type": "boolean", "description": "Compare error messages as well as error classes, now and in every later diff and gate. Off by default: a thrown error matches on its class only, except in Go, C and Swift, whose errors match on their text. false saves the opposite, and in Go also lets an error match any error (a recorded sentinel still has to agree) and in Swift compares the type and enum case only: ask the user before setting it to false." },
                 "node_args": { "type": "array", "items": { "type": "string" }, "description": "Extra arguments for node, e.g. [\"--import=tsx\"]." },
                 "test_command": { "type": "array", "items": { "type": "string" }, "description": "TS/JS or Python: also record every call the original's own test suite makes to the unit's functions, e.g. [\"npx\", \"jest\"] or [\"pytest\"]. Runs in the original's folder." },
                 "profile": { "type": "string", "enum": ["host", "android"], "description": "Record on this machine (default) or on a connected Android device (JVM crates)." },
@@ -1280,7 +1280,9 @@ fn tool_schemas() -> Value {
                 "repo": { "type": "string", "description": "Repository root." },
                 "run": { "type": "array", "items": { "type": "string" }, "description": "Command that runs the original, paths relative to repo: [\"python3\", \"cli.py\"]. Optional after the first record." },
                 "inputs": { "type": "string", "description": "JSONL of extra cases: {\"name\", \"args\": [...], \"stdin\", \"env\": {...}, \"files\": {path: text}, \"remove\": [paths]}; `remove` deletes paths from the `fresh` copy before the case runs." },
-                "normalize": { "type": "array", "items": { "type": "string" }, "description": "Normalizers: timestamps, uuids, key-order, or name=regex." },
+                "normalize": { "type": "array", "items": { "type": "string" }, "description": "Normalizers: timestamps, uuids, key-order (or json), or name=regex." },
+                "stderr": { "type": "string", "enum": ["exact", "status-only"], "description": "CLIs: status-only lets a case that fails with the original's exit code pass when its standard error is there (or empty) as the original's is, in any wording. Saved; exact by default. It loosens the verdict: ask the user first." },
+                "error_bodies": { "type": "string", "enum": ["exact", "status-only"], "description": "Servers: status-only lets an answer with the original's status, 400 or above, pass when its body is there (or empty) as the original's is, in any wording. Saved; exact by default. It loosens the verdict: ask the user first." },
                 "name": { "type": "string", "description": "Name the app is invoked by in its docs." },
                 "timeout": { "type": "integer", "description": "Seconds before a run is killed. Saved with the cases and used by replay; a later record keeps the saved one (30 seconds unless it was changed)." },
                 "traps": { "type": "boolean", "description": "Add semantic-trap cases (default true)." },
@@ -1795,6 +1797,7 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                 if let Some(on) = messages {
                     let mut manifest = bridge::Manifest::load(&crate_dir)?;
                     manifest.messages = on;
+                    manifest.no_messages = !on;
                     manifest.save(&crate_dir)?;
                 }
                 let helper = match pin_clock {
@@ -2001,8 +2004,25 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             }
             comparison.ignore_key_order |= opts.ignore_key_order;
             let verdict_line = d.verdict();
+            let wording_only = crate::mismatch::wording_cases(&d.groups);
+            let wording_hint = bridge::Manifest::load(&crate_dir)
+                .ok()
+                .and_then(|m| crate::harness::wording_line(&d.groups, d.failed, &m, &crate_dir));
+            let engine_line =
+                (d.engine_limits > 0).then(|| crate::harness::engine_limits_line(d.engine_limits));
+            let marker = crate::harness::marker_line(&d.groups);
             let mut value = serde_json::to_value(d)?;
             value["verdict_line"] = json!(verdict_line);
+            value["wording_only"] = json!(wording_only);
+            if let Some(line) = wording_hint {
+                value["wording_hint"] = json!(line);
+            }
+            if let Some(line) = engine_line {
+                value["engine_limits_line"] = json!(line);
+            }
+            if let Some(line) = marker {
+                value["marker_line"] = json!(line);
+            }
             if let Some((g, _)) = &picked {
                 value["group"] = serde_json::to_value(g)?;
             }
@@ -2346,7 +2366,15 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                 effects,
                 sandbox: opt_bool(args, "sandbox")?.unwrap_or(false),
             })?;
-            serde_json::to_value(outcome)?
+            let stderr = opt_string(args, "stderr")?;
+            let error_bodies = opt_string(args, "error_bodies")?;
+            let error_text =
+                app::save_error_text(&repo, stderr.as_deref(), error_bodies.as_deref())?;
+            let mut value = serde_json::to_value(outcome)?;
+            if !error_text.is_empty() {
+                value["error_text"] = json!(error_text);
+            }
+            value
         }
         "app_replay" => {
             let repo = path("repo")?;

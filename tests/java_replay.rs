@@ -430,11 +430,17 @@ public class CheckErrors {
         checkBoth("java.time.DateTimeException", "empty year", java.time.DateTimeException.class);
         checkBoth("RejectedExecutionException", "busy", java.util.concurrent.RejectedExecutionException.class);
 
-        // Non-resolving: checked, non-exception, missing (String) ctor, unknown, malformed.
-        checkBoth("java.io.IOException", "checked", RuntimeException.class);
+        // Built without a (String) constructor, the message set directly.
+        checkBoth("com.example.NoMsgException", "no string ctor", com.example.NoMsgException.class);
+        checkBoth("UncheckedIOException", "disk", java.io.UncheckedIOException.class);
+        // A checked exception is raised as itself.
+        Throwable checked = RustAnythingError.of("java.io.IOException: checked");
+        if (checked.getClass() != java.io.IOException.class || !"checked".equals(checked.getMessage())) {
+            throw new AssertionError("unexpected checked error: " + checked);
+        }
+
+        // Non-resolving: non-exception, unknown, malformed.
         checkBoth("java.lang.String", "not an exception", RuntimeException.class);
-        checkBoth("com.example.NoMsgException", "no string ctor", RuntimeException.class);
-        checkBoth("UncheckedIOException", "disk", RuntimeException.class);
         checkBoth("NoSuchException", "oops", RuntimeException.class);
         checkBoth("bad name", "msg", RuntimeException.class);
         checkBoth("com.example..Bad", "msg", RuntimeException.class);

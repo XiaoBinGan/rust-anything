@@ -243,6 +243,9 @@ fn driver_command(
     if m.messages {
         cmd.arg("-Drust-anything.messages=true");
     }
+    if m.ignore_key_order {
+        cmd.arg("-Drust-anything.keyorder=sort");
+    }
     if rust {
         let lib = crate::harness_c::built_library(crate_dir, m)?;
         cmd.arg(format!(

@@ -184,8 +184,17 @@ pub(crate) fn apply_go(
     outcome: crate::harness::DiffOutcome,
     tolerance: f64,
     ignore_key_order: bool,
+    any_error_text: bool,
 ) -> crate::harness::DiffOutcome {
     apply_with(outcome, |expected, actual| {
+        if any_error_text
+            && let (Some(want), Some(got)) = (expected.get("error"), actual.get("error"))
+            && !got.as_str().is_some_and(|t| t.contains("Rust panic:"))
+        {
+            let mut comparable = actual.clone();
+            comparable["error"] = want.clone();
+            return values_close_with_order(expected, &comparable, tolerance, ignore_key_order);
+        }
         if let Some(panic) = actual.get("panic").and_then(Value::as_str) {
             // Go's driver matches panics at the Go boundary without comparing the message.
             if panic.contains("Rust panic:") {
@@ -356,7 +365,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let out = apply_go(outcome, 1e-9, true);
+        let out = apply_go(outcome, 1e-9, true, false);
         assert_eq!((out.passed, out.failed), (1, 3));
         assert_eq!(out.mismatches[0]["actual"]["args_after"], json!([[1.26]]));
         assert_eq!(out.mismatches[0]["actual"]["panic"], "port");
