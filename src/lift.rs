@@ -157,6 +157,12 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     copy_tree_inner(from, to, true)
 }
 
+/// Copies the tree `lift` works on into its stage, and — through `sync` — the stage back over the
+/// tree. Symbolic links are refused: `entry.file_type()` does not follow them, so a link is
+/// neither copied nor recursed into, the stage then has no file where the repository has one, and
+/// whichever code reads the stage takes the branch for a file that is not there. A generated file
+/// written into the stage at that path is worse: the copy back follows a link at the destination,
+/// so `std::fs::copy` writes over the file the link points at, outside the tree being lifted.
 fn copy_tree_inner(from: &Path, to: &Path, is_root: bool) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)?.flatten() {
@@ -169,6 +175,17 @@ fn copy_tree_inner(from: &Path, to: &Path, is_root: bool) -> Result<()> {
             copy_tree_inner(&entry.path(), &to.join(&name), false)?;
         } else if kind.is_file() {
             std::fs::copy(entry.path(), to.join(&name))?;
+        } else if kind.is_symlink() {
+            let target = std::fs::read_link(entry.path())
+                .map(|target| target.display().to_string())
+                .unwrap_or_else(|_| "a target this could not read".to_string());
+            bail!(
+                "{} is a symlink to {target}: `lift` copies what it lifts into a stage and copies \
+                 it back, and a link is not copied, so the stage would have no file here and the \
+                 copy back would write over {target} instead; replace it with a regular file, then \
+                 run `rust-anything app lift` again",
+                entry.path().display()
+            );
         }
     }
     Ok(())
@@ -3041,6 +3058,48 @@ mod tests {
             "{msg}"
         );
         std::fs::remove_dir_all(&stage).unwrap();
+    }
+
+    /// `src/units/mod.rs` as a symlink to a hand-written file kept outside the app: `lift` copies
+    /// the app into its stage before it writes the routing, so the copy is where it has to stop.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_units_mod_is_refused_not_copied_through() {
+        let root = crate::app::temp_dir("lift-symlink-units-mod").unwrap();
+        let app = root.join("rust/app");
+        write(&app, "src/main.rs", MAIN_RS);
+        write(
+            &app,
+            "Cargo.toml",
+            "[package]\nname = \"tcli\"\nversion = \"0.1.0\"\n\n[dev-dependencies]\n",
+        );
+        std::fs::create_dir_all(app.join("src/units")).unwrap();
+        let handwritten = "//! Notes kept next to the app, never inside it.\n\npub fn notes() {}\n";
+        std::fs::write(root.join("handwritten.rs"), handwritten).unwrap();
+        std::os::unix::fs::symlink("../../../../handwritten.rs", app.join("src/units/mod.rs"))
+            .unwrap();
+
+        let err = copy_tree(&app, &root.join("stage")).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("src/units/mod.rs"), "{msg}");
+        assert!(msg.contains("handwritten.rs"), "{msg}");
+        assert!(msg.contains("rust-anything app lift"), "{msg}");
+        // Nothing is written: the stage has no `mod.rs` to write the routing to and to copy back,
+        // and the file the link points at still holds what it held.
+        assert!(!root.join("stage/src/units/mod.rs").exists(), "{msg}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("handwritten.rs")).unwrap(),
+            handwritten,
+            "{msg}"
+        );
+        assert!(
+            std::fs::symlink_metadata(app.join("src/units/mod.rs"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "{msg}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A copy of the obligations `ts-cli` repository, in its own folder.
