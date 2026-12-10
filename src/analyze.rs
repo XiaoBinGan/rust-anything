@@ -383,6 +383,43 @@ fn files_of(counts: &[(Lang, usize)]) -> String {
         .join(", ")
 }
 
+/// C++ sources and plain C sources under `root`: `.h` files count for neither, since both
+/// languages use them.
+fn cpp_and_c_sources(root: &Path) -> (usize, usize) {
+    let (mut cpp, mut c) = (0, 0);
+    for entry in crate::walk::builder(root)
+        .hidden(true)
+        .require_git(false)
+        .build()
+        .flatten()
+    {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        match entry.path().extension().and_then(|e| e.to_str()) {
+            Some("cpp" | "cc" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" | "mm") => {
+                cpp += 1
+            }
+            Some("c") => c += 1,
+            _ => {}
+        }
+    }
+    (cpp, c)
+}
+
+fn cpp_hint(root: &Path, cpp: usize, c: usize) -> String {
+    format!(
+        "{} holds {} and {}: it is a C++ codebase, and rust-anything has no C++ adapter yet \
+         (requested in #200). Its C adapter would read only the `.h` and `.c` files and come out \
+         as parse errors and a wrong plan. To port the whole program, record it as a black box \
+         with `rust-anything app record` and check the Rust version with `app replay`. To port \
+         its plain C parts, point `analyze` at a folder of them",
+        root.display(),
+        crate::report::count(cpp, "C++ file"),
+        crate::report::count(c, "C file"),
+    )
+}
+
 pub fn analyze(root: &Path) -> Result<Report> {
     // A crate folder made by `bridge` stands for the repository its manifest names, as it does for
     // `map`, `rules` and `log` (#1743). `analyze_lang` is `bridge`'s entry point and does not
@@ -432,6 +469,15 @@ fn analyze_inner(
             root.display()
         );
     }
+    let cpp_warning = if lang == Lang::C {
+        let (cpp, c) = cpp_and_c_sources(root);
+        if cpp > c && requested_lang.is_none() {
+            bail!("{}", cpp_hint(root, cpp, c));
+        }
+        (cpp > c).then(|| cpp_hint(root, cpp, c))
+    } else {
+        None
+    };
     let ws = match lang {
         Lang::Ts => discover::discover(root)?,
         _ => crate::lang::discover(lang, root)?,
@@ -538,6 +584,7 @@ fn analyze_inner(
         );
     }
     check_bridgeable(root, &mut report, lang, seam_input);
+    report.warnings.extend(cpp_warning);
     if plan {
         if lang == Lang::Ts {
             report.warnings.extend(crate::ts::engines::check(root));
@@ -711,6 +758,24 @@ fn check_bridgeable(root: &Path, report: &mut Report, lang: Lang, seam_input: Op
             }
             ts_memo.insert(file.clone(), defs);
         }
+        // `bridge` keeps every default export in TS when a unit has more than one.
+        let mut dup_defaults = false;
+        if lang == Lang::Ts {
+            let defaults: usize = unit
+                .files
+                .iter()
+                .filter_map(|f| ts_memo.get(f))
+                .map(|defs| {
+                    defs.iter()
+                        .filter(|d| d.name == "default" && d.reason.is_none())
+                        .count()
+                })
+                .sum();
+            if defaults > 1 {
+                bridgeable -= defaults;
+                dup_defaults = true;
+            }
+        }
         // The same call chain `bridge` follows: a helper in another unit carries the state it reads
         // (issue #1042), so `bridgeable` has to count the same exports as `bridge`.
         let outside = crate::bridge::outside_state_calls(lang, root, &mut outside_index, &foreign);
@@ -758,6 +823,12 @@ fn check_bridgeable(root: &Path, report: &mut Report, lang: Lang, seam_input: Op
                     "No export can cross the C ABI bridge (contexts, function pointers, \
                      structs by value, pointers it cannot pair with a length): bridge a wrapper \
                      with plain arguments, an API change."
+                        .to_string()
+                }
+                Lang::Ts if dup_defaults && bridgeable == 0 => {
+                    "The unit has more than one default \
+                     export, and `bridge` keeps them all in TypeScript: bridge each file \
+                     on its own (`rust-anything bridge <root> <file>`)."
                         .to_string()
                 }
                 Lang::Ts => "Every export is JS-shaped (functions, plugin objects, iterators): \
@@ -2061,6 +2132,50 @@ mod tests {
             vec![(Lang::Python, 1)],
             "the directory is not a file"
         );
+    }
+
+    #[test]
+    fn a_cpp_codebase_is_not_analyzed_as_c() {
+        // Issue #2078: JavaScriptCore (C++ with `.h` headers) was detected as C, and the C adapter
+        // read its headers, failed on 1,992 of 2,014 files and planned around the errors.
+        let dir = std::env::temp_dir().join(format!("rust-anything-cpp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+        std::fs::write(
+            dir.join("runtime/JSObject.h"),
+            "namespace JSC {\nclass JSObject { public: int size() const; };\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("runtime/JSObject.cpp"),
+            "#include \"JSObject.h\"\nnamespace JSC { int JSObject::size() const { return 0; } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("runtime/Lexer.cpp"),
+            "namespace JSC { int lex() { return 1; } }\n",
+        )
+        .unwrap();
+        let err = analyze_opts(&dir, None).unwrap_err().to_string();
+        assert!(err.contains("2 C++ files and 0 C files"), "{err}");
+        assert!(err.contains("no C++ adapter"), "{err}");
+        assert!(err.contains("app record"), "{err}");
+        let forced = analyze_opts(&dir, Some(Lang::C)).unwrap();
+        assert!(
+            forced.warnings.iter().any(|w| w.contains("no C++ adapter")),
+            "{:?}",
+            forced.warnings
+        );
+        std::fs::write(dir.join("runtime/a.c"), "int a(void) { return 1; }\n").unwrap();
+        std::fs::write(dir.join("runtime/b.c"), "int b(void) { return 2; }\n").unwrap();
+        std::fs::write(dir.join("runtime/c.c"), "int c(void) { return 3; }\n").unwrap();
+        let c = analyze_opts(&dir, None).unwrap();
+        assert!(
+            !c.warnings.iter().any(|w| w.contains("C++")),
+            "a C library with a C++ binding is still C: {:?}",
+            c.warnings
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
