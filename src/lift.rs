@@ -586,7 +586,11 @@ fn update_cases_test(
     let matches_before = |reset| {
         [false, true].into_iter().any(|fresh| {
             let expected = cases_test_body(old_name, binary, &old_refs, reset, &marked, fresh);
-            cases_test_tokens(body).eq(cases_test_tokens(&expected))
+            // A `--fresh` test lifted by an earlier version carries that version's helper.
+            let earlier = fresh.then(|| expected.replace(&fresh_helper(), FRESH_HELPER_BEFORE));
+            std::iter::once(expected)
+                .chain(earlier)
+                .any(|expected| cases_test_tokens(body).eq(cases_test_tokens(&expected)))
         })
     };
     let generated = old.len() == existing.len()
@@ -720,7 +724,7 @@ fn cases_test_body(
         (
             "    let cases = fresh_cases();\n",
             "cases.join(\"*.toml\")",
-            format!("\n{FRESH_CASES_FN}\n{FRESH_CASES}"),
+            fresh_helper(),
         )
     } else {
         ("", "\"../app-cases/*.toml\"", String::new())
@@ -742,16 +746,47 @@ fn cases_test_body(
 /// A recording made with `--fresh` starts every case from a snapshot, which trycmd does not: the
 /// lifted test runs the cases from a copy that gives each case the snapshot (issue #2123).
 const FRESH_CASES_FN: &str = "/// `app record --fresh` starts every case from the snapshot in `app-cases/files`, as `app\n\
-/// replay` does: trycmd runs a copy of the cases in which each case's files hold it.\n\
-fn fresh_cases() -> std::path::PathBuf {\n    \
-    let cases = std::path::Path::new(env!(\"CARGO_TARGET_TMPDIR\")).join(\"app-cases\");\n    \
+/// replay` does: trycmd runs a copy of the cases in which each case's files hold it. The copy is\n\
+/// this run's own, so two runs at once do not delete each other's files, and it is removed when\n\
+/// the test ends, whether its cases pass or fail.\n\
+fn fresh_cases() -> StagedCases {\n    \
+    // The guard comes first, so a copy that fails halfway is removed too.\n    \
+    let cases = StagedCases(\n        \
+        std::path::Path::new(env!(\"CARGO_TARGET_TMPDIR\"))\n            \
+            .join(format!(\"app-cases-{}\", std::process::id())),\n    \
+    );\n    \
     stage_fresh_cases(std::path::Path::new(\"../app-cases\"), &cases)\n        \
         .expect(\"copying ../app-cases with its --fresh snapshot\");\n    \
     cases\n\
+}\n\
+\n\
+struct StagedCases(std::path::PathBuf);\n\
+\n\
+impl std::ops::Deref for StagedCases {\n    \
+    type Target = std::path::Path;\n\
+\n    \
+    fn deref(&self) -> &std::path::Path {\n        \
+        &self.0\n    \
+    }\n\
+}\n\
+\n\
+impl Drop for StagedCases {\n    \
+    fn drop(&mut self) {\n        \
+        let _ = std::fs::remove_dir_all(&self.0);\n    \
+    }\n\
 }\n";
 
 /// What [`FRESH_CASES_FN`] calls, written into the lifted test and tested here.
 const FRESH_CASES: &str = include_str!("lift_fresh_cases.rs.in");
+
+/// What a lifted `--fresh` test carries after its `recorded_cases`.
+fn fresh_helper() -> String {
+    format!("\n{FRESH_CASES_FN}\n{FRESH_CASES}")
+}
+
+/// [`fresh_helper`] as it was first written, before each run staged its own copy: a test lifted
+/// with it still reads as generated, so a refresh moves it to the current helper.
+const FRESH_HELPER_BEFORE: &str = concat!("\n", include_str!("lift_fresh_cases_v1.rs.in"));
 
 fn same_code(a: &str, b: &str) -> bool {
     let squash = |s: &str| s.split_whitespace().collect::<String>();
@@ -3351,6 +3386,26 @@ mod fresh_cases_tests {
         );
         write(&from.join("no-config.in/extra.txt"), "x\n");
         write(&from.join("no-config.in/keep.txt"), "the case's own\n");
+        // A comment after the table header still names the `fs` table.
+        write(
+            &from.join("commented.toml"),
+            "bin.name = \"tool\"\n[fs] # filesystem\nsandbox = true\nremove = [\"config.txt\"]\n",
+        );
+        // A multiline stdin whose lines read like an `[fs]` table is the case's input, not its table.
+        write(
+            &from.join("quoted.toml"),
+            "bin.name = \"tool\"\nstdin = \"\"\"\n[fs] # note\nbase = \"common\"\n\"\"\"\nfs.sandbox = true\n",
+        );
+        // A delimiter in a comment or a one-line string opens no multiline string.
+        write(
+            &from.join("noted.toml"),
+            "bin.name = \"tool\"\n# note \"\"\"\nargs = [\"it's '''\"]\nfs.sandbox = true\nfs.remove = [\"config.txt\"]\n",
+        );
+        // Inside a basic multiline string, `'''` is text: only `"""` closes it.
+        write(
+            &from.join("marker.toml"),
+            "bin.name = \"tool\"\nstdin = \"\"\"The marker ''' is text\nhello\n\"\"\"\nfs.sandbox = true\nfs.remove = [\"config.txt\"]\n",
+        );
         // Written by hand: an `[fs]` table naming a folder other cases may share.
         write(
             &from.join("shared.toml"),
@@ -3383,6 +3438,27 @@ mod fresh_cases_tests {
         );
 
         assert_eq!(
+            read("commented.in/config.txt"),
+            None,
+            "{:?}",
+            read("commented.toml")
+        );
+        assert_eq!(read("commented.in/keep.txt").as_deref(), Some("same\n"));
+        assert_eq!(read("quoted.toml"), read("../app-cases/quoted.toml"));
+        assert_eq!(
+            read("noted.in/config.txt"),
+            None,
+            "{:?}",
+            read("noted.toml")
+        );
+        assert_eq!(
+            read("marker.in/config.txt"),
+            None,
+            "{:?}",
+            read("marker.toml")
+        );
+        assert_eq!(read("quoted.in/keep.txt").as_deref(), Some("same\n"));
+        assert_eq!(
             read("shared.in/config.txt").as_deref(),
             Some("name = demo\n")
         );
@@ -3413,10 +3489,10 @@ mod fresh_cases_tests {
             test.contains(".skip(cases.join(\"listing.toml\"))"),
             "{test}"
         );
-        assert!(
-            test.contains("fn fresh_cases() -> std::path::PathBuf"),
-            "{test}"
-        );
+        assert!(test.contains("fn fresh_cases() -> StagedCases"), "{test}");
+        // Each run stages its own copy and removes it when the test ends, even when a case fails.
+        assert!(test.contains("std::process::id()"), "{test}");
+        assert!(test.contains("impl Drop for StagedCases"), "{test}");
         assert!(test.contains("pub fn stage_fresh_cases("), "{test}");
         assert!(!test.contains("../app-cases/*.toml"), "{test}");
         // Without `--fresh` the test is the one it always was.
@@ -3481,6 +3557,59 @@ mod fresh_cases_tests {
         // The new shape reads as generated: a second refresh keeps it and both skips.
         assert_eq!(refresh_cases_test(&repo).unwrap(), Some(2));
         assert_eq!(std::fs::read_to_string(&test).unwrap(), refreshed);
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn a_fresh_test_lifted_with_the_first_helper_is_refreshed_and_a_hand_edit_is_kept() {
+        let repo = crate::app::temp_dir("lift-refresh-fresh-v1").unwrap();
+        let app_dir = repo.join(APP_DIR);
+        let cases = repo.join(crate::app::CASES_DIR);
+        std::fs::create_dir_all(app_dir.join("tests")).unwrap();
+        std::fs::create_dir_all(&cases).unwrap();
+        std::fs::write(
+            app_dir.join("Cargo.toml"),
+            "[package]\nname = \"tool-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app_dir.join(STATE_FILE),
+            "{\"schema\":\"rust-anything/front-door@1\",\"name\":\"tool\",\"commands\":[],\"units\":[],\"lifted\":true,\"kind\":\"cli\"}\n",
+        )
+        .unwrap();
+        // The new recording adds an unordered case the old test has no skip for.
+        std::fs::write(
+            cases.join(crate::app::CONFIG_FILE),
+            r#"{"schema":"s","name":"tool","run":["x"],"fresh":["fixtures/"],"unordered":{"listing":["stdout"]}}"#,
+        )
+        .unwrap();
+        let first = cases_test_rs("tool", "tool-app", &[], None, true)
+            .replace(&fresh_helper(), FRESH_HELPER_BEFORE);
+        assert!(
+            first.contains("fn fresh_cases() -> std::path::PathBuf"),
+            "{first}"
+        );
+        let test = app_dir.join(CASES_TEST);
+
+        // Edited by hand: left as it is.
+        let edited = first.replace(".expect(\"copying", ".expect(\"staging");
+        std::fs::write(&test, &edited).unwrap();
+        refresh_cases_test(&repo).unwrap();
+        assert_eq!(std::fs::read_to_string(&test).unwrap(), edited);
+
+        // As it was lifted: moved to the current helper, with the new skip.
+        std::fs::write(&test, &first).unwrap();
+        assert_eq!(refresh_cases_test(&repo).unwrap(), Some(1));
+        let refreshed = std::fs::read_to_string(&test).unwrap();
+        assert!(
+            refreshed.contains(".skip(cases.join(\"listing.toml\"))"),
+            "{refreshed}"
+        );
+        assert!(
+            refreshed.contains("fn fresh_cases() -> StagedCases"),
+            "{refreshed}"
+        );
+        assert!(!refreshed.contains("-> std::path::PathBuf"), "{refreshed}");
         std::fs::remove_dir_all(&repo).unwrap();
     }
 }

@@ -34,6 +34,9 @@
   temporary folder and gives each case the snapshot, less what its `fs.remove` names, with the
   case's own files over it. Before, trycmd ran every case in an empty folder, so each case that
   read the snapshot failed in the lift stage while `app replay` passed it (#2123).
+  Each run stages its own copy and removes it afterwards. `TRYCMD=overwrite` updates that copy,
+  not `app-cases`: record the case again to change what it expects, or edit the expected output
+  in `app-cases` by hand for a case you wrote yourself.
 - `analyze`: escaped or character-class regex text like `\(?=a\)`, `[(?=]`, and `\\k<name>` is no
   longer flagged as needing fancy regex features (`Risk::RegexSyntax`).
 - Swift: comments inside a function signature (`//` or `/* ... */`) are stripped from the stored
