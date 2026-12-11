@@ -56,12 +56,16 @@ fn resolve(env: Option<OsString>, installed: bool) -> Option<Program> {
     }
 }
 
-fn mode(crate_dir: &Path) -> Mode {
-    crate::gate_settings::Settings::load(crate_dir)
-        .ok()
-        .flatten()
+/// The mode `gate-settings.json` asks for, or the reason it could not be read.
+///
+/// `gate` runs this unless the file says `off`, and `require` turns a missing Anneal into a failed
+/// check. Reading an unreadable file as absent would fall back to [`Mode::default`], which is
+/// `report`: a setting that says `require` would be downgraded to a note and the gate would pass
+/// with Anneal never consulted (#2090's file reload from `gate_settings`).
+fn mode(crate_dir: &Path) -> anyhow::Result<Mode> {
+    Ok(crate::gate_settings::Settings::load(crate_dir)?
         .map(|s| s.anneal)
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 pub fn check(crate_dir: &Path, allowed_unsafe: usize, notes: &mut Vec<String>) -> Option<Check> {
@@ -69,14 +73,21 @@ pub fn check(crate_dir: &Path, allowed_unsafe: usize, notes: &mut Vec<String>) -
         std::env::var_os(PROGRAM_ENV),
         crate::setup::on_path("cargo-anneal"),
     );
-    check_with(
-        crate_dir,
-        allowed_unsafe,
-        mode(crate_dir),
-        program,
-        PLATFORM,
-        notes,
-    )
+    let mode = match mode(crate_dir) {
+        Ok(mode) => mode,
+        Err(e) => {
+            return Some(Check {
+                name: NAME,
+                passed: false,
+                detail: format!("{e:#}"),
+                fix: Some(format!(
+                    "fix {} in the crate folder",
+                    crate::gate_settings::FILE
+                )),
+            });
+        }
+    };
+    check_with(crate_dir, allowed_unsafe, mode, program, PLATFORM, notes)
 }
 
 fn check_with(
@@ -574,13 +585,13 @@ mod tests {
     #[test]
     fn require_in_gate_settings_turns_a_failure_into_a_failed_check() {
         let dir = crate_dir("settings", true);
-        assert_eq!(mode(&dir), Mode::Report);
+        assert_eq!(mode(&dir).unwrap(), Mode::Report);
         std::fs::write(
             dir.join(crate::gate_settings::FILE),
             r#"{ "anneal": "off" }"#,
         )
         .unwrap();
-        assert_eq!(mode(&dir), Mode::Off);
+        assert_eq!(mode(&dir).unwrap(), Mode::Off);
         std::fs::write(
             dir.join(crate::gate_settings::FILE),
             r#"{ "anneal": "required" }"#,
@@ -597,7 +608,7 @@ mod tests {
         let c = check_with(
             &dir,
             1,
-            mode(&dir),
+            mode(&dir).unwrap(),
             Some(fake(&dir, 1, Some(receipt))),
             true,
             &mut notes,

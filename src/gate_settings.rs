@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::bridge::Manifest;
@@ -48,12 +48,33 @@ pub struct Budget {
     pub max_ms: Option<f64>,
 }
 
+/// `path` read as text, `None` when there is no such file.
+///
+/// A file that is there but cannot be read is an error naming it, not "no settings": a
+/// `gate-settings.json` saved as UTF-16 (PowerShell's `>` on Windows), or one whose mode a restore
+/// dropped, is not a file the user deleted, and reading it as none turns the budgets check,
+/// `block_stdlib_copies` and `anneal: require` off on a crate whose settings ask for them — a passing
+/// `gate` on settings no one could read. `spec/approved.json`, `known-failures.txt` and
+/// `known-diffs.jsonl` are read the same way, for the same reason.
+fn read_optional_text(path: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => bail!(
+            "{} is not UTF-8 (UTF-16 from PowerShell?): save it as UTF-8",
+            path.display()
+        ),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
 impl Settings {
     /// The crate's settings, `None` without a file. A field it does not know is an error, so a
-    /// misspelled budget is never skipped.
+    /// misspelled budget is never skipped, and so is a file that is there but cannot be read: see
+    /// [`read_optional_text`].
     pub fn load(crate_dir: &Path) -> Result<Option<Settings>> {
         let path = crate_dir.join(FILE);
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Some(text) = read_optional_text(&path)? else {
             return Ok(None);
         };
         let settings: Settings =
@@ -77,6 +98,17 @@ impl Settings {
         }
         Ok(Some(settings))
     }
+}
+
+/// The bytes of `text` as PowerShell's `>` on Windows writes it: UTF-16LE, with a BOM. A settings
+/// file saved that way was read as "no settings" before [`read_optional_text`].
+#[cfg(test)]
+pub(crate) fn utf16(text: &str) -> Vec<u8> {
+    let mut bytes = vec![0xFF, 0xFE];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -465,6 +497,32 @@ mod tests {
             assert!(c.detail.contains(says), "{text}: {}", c.detail);
         }
         std::fs::write(crate_dir.join(FILE), r#"{ "block_stdlib_copies": true }"#).unwrap();
+        assert!(budgets_check(&crate_dir, &manifest).is_none());
+        let _ = std::fs::remove_dir_all(crate_dir.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_read_is_an_error_and_not_an_absent_one() {
+        let (crate_dir, manifest) = crate_with("unreadable", None);
+        let path = crate_dir.join(FILE);
+        std::fs::write(
+            &path,
+            utf16(r#"{ "budgets": { "*": { "max_ms": 1 } }, "block_stdlib_copies": true }"#),
+        )
+        .unwrap();
+        let names_it = path.display().to_string();
+
+        let unread = Settings::load(&crate_dir).expect_err("a file it cannot read");
+        assert!(format!("{unread:#}").starts_with(&names_it), "{unread:#}");
+
+        let check = budgets_check(&crate_dir, &manifest).unwrap();
+        assert!(!check.passed, "{}", check.detail);
+        assert!(check.detail.starts_with(&names_it), "{}", check.detail);
+        assert!(check.fix.as_deref().is_some_and(|f| f.contains(FILE)));
+
+        // A file the user removed is still no settings at all.
+        std::fs::remove_file(&path).unwrap();
+        assert!(Settings::load(&crate_dir).unwrap().is_none());
         assert!(budgets_check(&crate_dir, &manifest).is_none());
         let _ = std::fs::remove_dir_all(crate_dir.parent().unwrap().parent().unwrap());
     }

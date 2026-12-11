@@ -307,10 +307,22 @@ pub fn check(
     if findings.is_empty() {
         return None;
     }
-    let block = crate::gate_settings::Settings::load(crate_dir)
-        .ok()
-        .flatten()
-        .is_some_and(|s| s.block_stdlib_copies);
+    let block = match crate::gate_settings::Settings::load(crate_dir) {
+        Ok(settings) => settings.is_some_and(|s| s.block_stdlib_copies),
+        // `gate-settings.json` is there and cannot be read, so whether these fail `gate` is a
+        // decision no one can see: saying they are notes would pass the gate on it.
+        Err(e) => {
+            return Some(Check {
+                name: "stdlib copies",
+                passed: false,
+                detail: format!("{e:#}"),
+                fix: Some(format!(
+                    "fix {} in the crate folder",
+                    crate::gate_settings::FILE
+                )),
+            });
+        }
+    };
     if !block {
         notes.extend(findings.iter().map(Finding::line));
         return None;
@@ -630,6 +642,23 @@ mod tests {
         assert!(!blocked.passed);
         assert!(notes.is_empty());
         assert!(blocked.detail.contains("\"..png\""), "{}", blocked.detail);
+        // The same settings saved as UTF-16 (PowerShell's `>` on Windows) read as "no settings":
+        // the block turned itself off and these went back to being notes under a passing gate.
+        let path = crate_dir.join(crate::gate_settings::FILE);
+        std::fs::write(
+            &path,
+            crate::gate_settings::utf16(r#"{ "block_stdlib_copies": true }"#),
+        )
+        .unwrap();
+        let mut notes = Vec::new();
+        let unread = check(&crate_dir, &manifest, &ports, &originals, &mut notes).unwrap();
+        assert!(!unread.passed, "{}", unread.detail);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(
+            unread.detail.starts_with(&path.display().to_string()),
+            "{}",
+            unread.detail
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }
