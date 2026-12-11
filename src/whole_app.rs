@@ -120,8 +120,13 @@ fn fit_label(fit: Option<Fit>) -> &'static str {
     }
 }
 
+/// A file of the app as `analyze` reads it, so the plan and the whole-app plan see the same
+/// text: one that is not UTF-8 (a PowerShell script the ISE saved as UTF-16, a Latin-1 source
+/// file) is decoded, not read as empty and taken for a file with no entry point in it.
 fn read(root: &Path, file: &str) -> String {
-    let text = std::fs::read_to_string(root.join(file)).unwrap_or_default();
+    let text = crate::analyze::read_source(&root.join(file))
+        .map(|(text, _)| text)
+        .unwrap_or_default();
     crate::lang::without_bom(&text).to_string()
 }
 
@@ -904,6 +909,29 @@ mod tests {
         )]);
         let found: Vec<String> = declared(&dir, Lang::Kotlin).into_iter().collect();
         assert_eq!(found, ["com.google.code.gson:gson"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_script_saved_as_utf16_is_still_its_entry_point() {
+        // Windows PowerShell and the ISE write UTF-16LE with a byte-order mark. `analyze` decodes
+        // that text, so the whole-app plan reads the same file and finds the same entry point.
+        let dir = repo(&[("deploy.ps1", "")]);
+        let script = "param([string]$Name)\nWrite-Output \"hi $Name\"\n";
+        let mut bytes = vec![0xff, 0xfe];
+        for unit in script.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(dir.join("deploy.ps1"), bytes).unwrap();
+        let report = crate::analyze::analyze(&dir).unwrap();
+        let plan = whole_app(&dir, &report);
+        let found: Vec<(&str, &str)> = plan
+            .entry_points
+            .iter()
+            .map(|e| (e.kind, e.path.as_str()))
+            .collect();
+        assert_eq!(plan.shape, "cli", "{found:?}");
+        assert_eq!(found, [("cli", "deploy.ps1")], "{found:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
