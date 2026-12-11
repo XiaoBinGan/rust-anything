@@ -470,6 +470,7 @@ pub fn go_prototypes(m: &Manifest, api: &PortApi) -> String {
     out
 }
 
+/// The helper every Go batch calls: a slice from the pointer and length Go passes.
 const GO_BATCH_RS: &str = r#"
 /// A slice from a pointer and length that may be null and 0.
 ///
@@ -484,7 +485,12 @@ unsafe fn batch_in<'a, T>(ptr: *const T, len: usize) -> &'a [T] {
     // SAFETY: the caller passes a valid pointer and length (see above).
     unsafe { std::slice::from_raw_parts(ptr, len) }
 }
+"#;
 
+/// The Go helper a batch needs only when its items cross as strings (`go_item_params`'s
+/// `string`): a batch over numbers calls nothing here, and an unused helper fails `gate`'s
+/// clippy (`dead_code` is an error there).
+const GO_BATCH_STRINGS_RS: &str = r#"
 /// Strings packed by Go: their bytes, one after another, and each one's length.
 ///
 /// # Safety
@@ -504,7 +510,10 @@ unsafe fn batch_strings(bytes: *const u8, bytes_len: usize, lens: *const usize, 
         })
         .collect()
 }
+"#;
 
+/// The helpers every Go batch calls: values out, and the results Go takes as one buffer.
+const GO_BATCH_OUT_RS: &str = r#"
 /// Writes up to `cap` values to a Go slice.
 ///
 /// # Safety
@@ -568,7 +577,14 @@ pub fn go_rs(m: &Manifest, api: &PortApi) -> Result<String, String> {
     if batches.is_empty() {
         return Ok(String::new());
     }
+    // What a Go batch reads its items with: strings cross as their bytes and lengths, everything
+    // else as its own values. The helper is emitted once, and only for a batch that calls it.
+    let strings_in = |g: &GoBatch| g.item.c == "string";
     let mut out = GO_BATCH_RS.to_string();
+    if batches.iter().any(strings_in) {
+        out.push_str(GO_BATCH_STRINGS_RS);
+    }
+    out.push_str(GO_BATCH_OUT_RS);
     for g in &batches {
         let s = &g.s;
         if !s.custom {
@@ -577,7 +593,7 @@ pub fn go_rs(m: &Manifest, api: &PortApi) -> Result<String, String> {
         let name = &g.e.name;
         let index = &s.index;
         let (_, items) = go_item_params(g.item.c);
-        let read_items = if g.item.c == "string" {
+        let read_items = if strings_in(g) {
             "batch_strings(bytes, bytes_len, lens, count)".to_string()
         } else {
             "batch_in(items, count).to_vec()".to_string()
@@ -978,6 +994,7 @@ fn jni_symbol(package: &str, class: &str, method: &str) -> String {
     format!("Java_{}", parts.join("_"))
 }
 
+/// The helper every Java batch calls: a batch's handle as the port borrows it.
 const JAVA_BATCH_RS: &str = r#"
 /// A batch's handle as Java holds it.
 ///
@@ -989,7 +1006,12 @@ unsafe fn batch_ref<'a, T>(handle: jni::sys::jlong) -> &'a T {
     // SAFETY: as documented above.
     unsafe { &*(handle as *const T) }
 }
+"#;
 
+/// The helper a Java batch needs only when its items cross as a `String[]`; a batch over
+/// numbers calls nothing here, and an unused helper fails `gate`'s clippy (`dead_code` is an
+/// error there).
+const JAVA_BATCH_STRINGS_RS: &str = r#"
 /// A Java `String[]` as strings; `None` with a NullPointerException pending for a null element.
 fn batch_strings(env: &mut jni::JNIEnv, items: &jni::objects::JObjectArray) -> Option<Vec<String>> {
     let n = env.get_array_length(items).ok()?;
@@ -1002,7 +1024,10 @@ fn batch_strings(env: &mut jni::JNIEnv, items: &jni::objects::JObjectArray) -> O
     }
     Some(out)
 }
+"#;
 
+/// The helper a Java batch needs only when its results cross as one `char[]` (strings).
+const JAVA_BATCH_UTF16_RS: &str = r#"
 /// String results as one `char[]` of UTF-16, each result's length written to `lens`: Java
 /// slices it into strings, instead of one JNI call per string. Encoding and freeing run on all
 /// cores.
@@ -1039,7 +1064,10 @@ fn batch_utf16(env: &mut jni::JNIEnv, values: Vec<String>, lens: &jni::objects::
         Err(_) => std::ptr::null_mut(),
     }
 }
+"#;
 
+/// The scalar conversions a Java array hands back as it is, with no helper of its own.
+const JAVA_BATCH_SCALARS_RS: &str = r#"
 /// A port's integer as a Java `int`, wrapping like a Java cast.
 #[allow(dead_code)]
 fn batch_jint(v: i64) -> jni::sys::jint {
@@ -1051,7 +1079,11 @@ fn batch_jint(v: i64) -> jni::sys::jint {
 fn batch_bool(v: jni::sys::jboolean) -> bool {
     v != 0
 }
+"#;
 
+/// The helper a ranked Java batch needs; a batch whose results are not ranked calls nothing
+/// here.
+const JAVA_BATCH_ORDER_RS: &str = r#"
 /// Indexes as a Java `int[]`.
 fn batch_int_array(env: &mut jni::JNIEnv, order: &[u32]) -> jni::sys::jintArray {
     let values: Vec<jni::sys::jint> = order.iter().map(|&i| jni::sys::jint::try_from(i).unwrap_or(jni::sys::jint::MAX)).collect();
@@ -1096,7 +1128,26 @@ pub fn java_rs(m: &Manifest, api: &PortApi) -> Result<String, String> {
     if batches.is_empty() {
         return Ok(String::new());
     }
+    // Each helper is emitted only for a batch that calls it: `gate` runs
+    // `cargo clippy --all-targets -- -D warnings` on the crate, so one that no batch calls
+    // fails `dead_code` there.
+    let strings_in = |g: &JavaBatch| g.item.port == "String";
+    let strings_out = |g: &JavaBatch| g.result.port == "String";
+    let ranked_out = |g: &JavaBatch| {
+        let names: Vec<&str> = g.fixed.iter().map(|(n, _, _)| n.as_str()).collect();
+        rank_for(&g.s, &names).is_some()
+    };
     let mut out = JAVA_BATCH_RS.to_string();
+    if batches.iter().any(strings_in) {
+        out.push_str(JAVA_BATCH_STRINGS_RS);
+    }
+    if batches.iter().any(strings_out) {
+        out.push_str(JAVA_BATCH_UTF16_RS);
+    }
+    out.push_str(JAVA_BATCH_SCALARS_RS);
+    if batches.iter().any(ranked_out) {
+        out.push_str(JAVA_BATCH_ORDER_RS);
+    }
     for g in &batches {
         let s = &g.s;
         if !s.custom {
@@ -1104,7 +1155,7 @@ pub fn java_rs(m: &Manifest, api: &PortApi) -> Result<String, String> {
         }
         let index = &s.index;
         let sym = |method: &str| jni_symbol(&g.package, &s.class, method);
-        let read_items = if g.item.port == "String" {
+        let read_items = if strings_in(g) {
             "    let Some(items) = batch_strings(&mut env, &items) else {\n        return 0;\n    };\n".to_string()
         } else {
             format!(
@@ -1138,7 +1189,7 @@ pub fn java_rs(m: &Manifest, api: &PortApi) -> Result<String, String> {
             }
             args.push(n.as_str());
         }
-        let (array_ty, write) = if g.result.port == "String" {
+        let (array_ty, write) = if strings_out(g) {
             (
                 "jni::sys::jcharArray".to_string(),
                 format!("crate::batch_utf16(&mut {}, values, &{})", l.env, l.lens),
@@ -1839,5 +1890,81 @@ pub fn score(text: String, opts: serde_json::Value, error: i64, guard: i64) -> f
             java_rank_src.contains(", double min, String[] slot_);"),
             "{java_rank_src}"
         );
+    }
+
+    /// `gate` runs `cargo clippy --all-targets -- -D warnings` on a generated crate, so a helper
+    /// no batch calls fails `dead_code` there; the tree's own clippy never sees it, because a
+    /// template only reaches a compiler once a crate is generated. A batch over numbers called
+    /// neither the string helpers nor, when its results are not ranked, the order one.
+    #[test]
+    fn a_native_batch_helper_is_emitted_only_for_the_batches_that_call_it() {
+        use crate::lang::Lang;
+        // Go: numbers cross as their own values, strings as their bytes and lengths.
+        let go = manifest(
+            Lang::Go,
+            "names.go",
+            "package names\n\nfunc Twice(n int64) int64 {\n\treturn n * 2\n}\n",
+            "Twice:n",
+        );
+        let rs = generated(&go, |m, api| go_rs(m, api).unwrap());
+        assert!(rs.contains("unsafe fn batch_in<"), "{rs}");
+        assert!(rs.contains("unsafe fn batch_out<"), "{rs}");
+        assert!(
+            !rs.contains("unsafe fn batch_strings("),
+            "a batch over numbers calls no string helper:\n{rs}"
+        );
+        let go_str = manifest(
+            Lang::Go,
+            "names.go",
+            "package names\n\nfunc Label(s string) string {\n\treturn s\n}\n",
+            "Label:s",
+        );
+        let rs = generated(&go_str, |m, api| go_rs(m, api).unwrap());
+        assert!(rs.contains("unsafe fn batch_strings("), "{rs}");
+        assert!(
+            rs.contains("batch_strings(bytes, bytes_len, lens, count)"),
+            "{rs}"
+        );
+
+        // Java: a `String[]` in, one `char[]` out, and indexes only where the batch is ranked.
+        let java = manifest(
+            Lang::Java,
+            "com/example/Textkit.java",
+            "package com.example;\n\npublic final class Textkit {\n    public static boolean flip(boolean b) {\n        return !b;\n    }\n}\n",
+            "flip:b",
+        );
+        let rs = generated(&java, |m, api| java_rs(m, api).unwrap());
+        assert!(rs.contains("unsafe fn batch_ref<"), "{rs}");
+        for unused in [
+            "fn batch_strings(",
+            "fn batch_utf16(",
+            "fn batch_int_array(",
+        ] {
+            assert!(
+                !rs.contains(unused),
+                "a boolean batch calls no `{unused}`:\n{rs}"
+            );
+        }
+        // A ranked batch over numbers has no strings on either side, but does rank.
+        let java_ranked = manifest(
+            Lang::Java,
+            "com/example/Textkit.java",
+            "package com.example;\n\npublic final class Textkit {\n    public static int twice(int n) {\n        return n * 2;\n    }\n}\n",
+            "twice:n",
+        );
+        let rs = generated(&java_ranked, |m, api| java_rs(m, api).unwrap());
+        assert!(rs.contains("fn batch_int_array("), "{rs}");
+        assert!(!rs.contains("fn batch_strings("), "{rs}");
+        assert!(!rs.contains("fn batch_utf16("), "{rs}");
+        let java_strings = manifest(
+            Lang::Java,
+            "com/example/Textkit.java",
+            "package com.example;\n\npublic final class Textkit {\n    public static String join(String s) {\n        return s;\n    }\n}\n",
+            "join:s",
+        );
+        let rs = generated(&java_strings, |m, api| java_rs(m, api).unwrap());
+        assert!(rs.contains("fn batch_strings("), "{rs}");
+        assert!(rs.contains("fn batch_utf16("), "{rs}");
+        assert!(!rs.contains("fn batch_int_array("), "{rs}");
     }
 }
