@@ -360,6 +360,16 @@ fn count(c: Option<Count>) -> String {
     c.map_or_else(String::new, |c| format!("{}/{}", c.matched, c.total))
 }
 
+/// `12/14 checks`, or `1/1 check`: the word is the one `report::count` gives the total, so a
+/// count of one is never written `1 checks`. Only the number in front of it changes.
+fn ratio(matched: usize, total: usize, word: &str) -> String {
+    let counted = crate::report::count(total, word);
+    match counted.split_once(' ') {
+        Some((_, noun)) => format!("{matched}/{total} {noun}"),
+        None => format!("{matched}/{total} {word}"),
+    }
+}
+
 /// One line on what the entry changed, for `log` and the map.
 pub fn summary(e: &Entry) -> String {
     let mut out = match e.change.as_str() {
@@ -376,20 +386,22 @@ pub fn summary(e: &Entry) -> String {
                     Some(c) => format!(", last diff {}", count(Some(c))),
                     None => ", never diffed".to_string(),
                 });
-            } else if e.cases.is_some() {
-                s.push_str(&format!(", {} cases match", count(e.cases)));
+            } else if let Some(c) = e.cases {
+                let verb = if c.total == 1 { "matches" } else { "match" };
+                s.push_str(&format!(", {} {verb}", ratio(c.matched, c.total, "case")));
             }
             s
         }
         "off" if e.files.is_empty() => "switched off (it was not on)".to_string(),
         "off" => "switched off".to_string(),
         "gate" => match &e.gate {
-            Some(g) if g.passed => format!("gate passed, {}/{} checks", g.checks_passed, g.checks),
+            Some(g) if g.passed => {
+                format!("gate passed, {}", ratio(g.checks_passed, g.checks, "check"))
+            }
             Some(g) => format!(
-                "gate FAILED ({}), {}/{} checks",
+                "gate FAILED ({}), {}",
                 g.failed.join(", "),
-                g.checks_passed,
-                g.checks
+                ratio(g.checks_passed, g.checks, "check")
             ),
             None => "gate".to_string(),
         },
@@ -407,7 +419,11 @@ pub fn summary(e: &Entry) -> String {
         other => other.to_string(),
     };
     match e.change.as_str() {
-        "gate" if e.cases.is_some() => out.push_str(&format!(", {} cases", count(e.cases))),
+        "gate" => {
+            if let Some(c) = e.cases {
+                out.push_str(&format!(", {}", ratio(c.matched, c.total, "case")));
+            }
+        }
         "wire" | "lift" if e.cases.is_some() => {
             out.push_str(&format!(", replay {}", count(e.cases)));
         }
@@ -651,6 +667,69 @@ mod tests {
             serde_json::json!({ "matched": 880, "total": 900 })
         );
         assert!(json.get("forced").is_none());
+    }
+
+    #[test]
+    fn a_count_of_one_reads_check_and_case_in_the_singular() {
+        let cases = Some(Count {
+            matched: 1,
+            total: 1,
+        });
+        let passed = Entry {
+            time: "2026-01-01T00:00:00Z".into(),
+            command: "gate".into(),
+            change: "gate".into(),
+            cases,
+            gate: Some(GateResult {
+                passed: true,
+                checks_passed: 1,
+                checks: 1,
+                failed: Vec::new(),
+            }),
+            ..Entry::default()
+        };
+        assert_eq!(summary(&passed), "gate passed, 1/1 check, 1/1 case");
+        // What `log` prints for it, in full.
+        let log = Log {
+            file: PathBuf::from(FILE),
+            entries: vec![passed.clone()],
+            unreadable: 0,
+        };
+        assert_eq!(
+            text(&log).lines().next().unwrap(),
+            "2026-01-01T00:00:00Z  gate  rust/app  gate passed, 1/1 check, 1/1 case"
+        );
+
+        let failed = Entry {
+            gate: Some(GateResult {
+                passed: false,
+                checks_passed: 0,
+                checks: 1,
+                failed: vec!["behavior".into()],
+            }),
+            ..passed.clone()
+        };
+        assert_eq!(
+            summary(&failed),
+            "gate FAILED (behavior), 0/1 check, 1/1 case"
+        );
+
+        // The verb agrees with the cases too: one matches, two match.
+        let on = Entry {
+            change: "on".into(),
+            files: vec!["a.py".into()],
+            cases,
+            ..Entry::default()
+        };
+        assert_eq!(summary(&on), "switched on, 1/1 case matches");
+        let some = Entry {
+            cases: Some(Count {
+                matched: 1,
+                total: 2,
+            }),
+            ..on.clone()
+        };
+        assert_eq!(summary(&some), "switched on, 1/2 cases match");
     }
 
     #[test]
