@@ -5,6 +5,7 @@
 //! Existing settings are kept: only the `rust-anything` entries are added or replaced, and a file
 //! that does not parse is left alone with an error. `--remove` takes the entries out again.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -147,14 +148,17 @@ impl Agent {
     }
 }
 
+/// Whether `command` would run from `PATH`. The same lookup `process` uses, so agent detection
+/// and `spawn` cannot disagree about what is installed.
 pub(crate) fn on_path(command: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| {
-            let file = dir.join(command);
-            file.is_file()
-                || file.with_extension("exe").is_file()
-                || file.with_extension("cmd").is_file()
-        })
+    on_path_in(command, std::env::var_os("PATH").as_deref())
+}
+
+/// `on_path` with the `PATH` value passed in, so the rule can be tested without rewriting the
+/// process environment.
+fn on_path_in(command: &str, paths: Option<&OsStr>) -> bool {
+    paths.is_some_and(|paths| {
+        crate::process::find_on_path(OsStr::new(command), paths, None).is_some()
     })
 }
 
@@ -1198,6 +1202,36 @@ mod tests {
         assert_eq!(r.changes[0].action, "added");
         assert!(!home.join(".gemini").exists());
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    // A file wearing another platform's executable suffix is not the command: `spawn` does not
+    // resolve it, so detecting it would report an agent that cannot start.
+    #[cfg(unix)]
+    #[test]
+    fn a_windows_suffixed_file_on_path_is_not_the_command() {
+        let dir = temp_home("path-lookup");
+        let command = format!("rust-anything-probe-{}", std::process::id());
+        std::fs::write(dir.join(format!("{command}.exe")), b"x").unwrap();
+        let paths = dir.clone().into_os_string();
+
+        assert!(
+            !on_path_in(&command, Some(&paths)),
+            "`{command}.exe` on PATH is not `{command}`"
+        );
+        // The same `PATH` for `spawn`: no such file, which is what `on_path` must report.
+        let err = match std::process::Command::new(&command)
+            .env("PATH", &paths)
+            .output()
+        {
+            Ok(_) => panic!("`{command}.exe` must not satisfy `spawn` either"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "{err}");
+
+        // The command itself is on PATH once it is the file the lookup looks for.
+        std::fs::write(dir.join(&command), "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(on_path_in(&command, Some(&paths)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(not(windows))]

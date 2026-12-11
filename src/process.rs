@@ -310,7 +310,22 @@ fn find_program(cmd: &Command) -> Option<PathBuf> {
     } else {
         base
     };
-    std::env::split_paths(&paths).find_map(|dir| {
+    find_on_path(program, &paths, path_base.as_deref())
+}
+
+/// Where `program` is on the `PATH`-shaped `paths`: the first directory holding a file
+/// `Command::spawn` would run. Relative entries resolve against `base`, or the current directory
+/// when `base` is `None`. The single `PATH` lookup: `find_program` and `setup::on_path` both come
+/// through here, so "is it on `PATH`" cannot drift from "would `spawn` find it".
+///
+/// `file_exists_as_executable` models the name resolution only; it does not check the execute
+/// bit, so a non-runnable candidate still counts as found (and `spawn` then fails with `EACCES`
+/// rather than `ENOENT`).
+pub(crate) fn find_on_path(program: &OsStr, paths: &OsStr, base: Option<&Path>) -> Option<PathBuf> {
+    let path_base = base
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_dir().ok());
+    std::env::split_paths(paths).find_map(|dir| {
         let resolved = if dir.is_absolute() {
             dir
         } else if let Some(cwd) = &path_base {
