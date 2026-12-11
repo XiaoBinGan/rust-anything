@@ -695,12 +695,21 @@ pub fn read_value(r: &mut Reader, schema: &Schema) -> Result<Value, String> {
 }
 
 /// A JS number as JSON, as the JSON bridge reads it: integers as integers, markers for the rest.
+///
+/// `JSON.stringify` writes an integral number as its digits and `serde_json` reads those digits
+/// back as an integer, so the port must get the same `Value` here: an `i64` in its range, a
+/// `u64` above it, and a float past `u64::MAX` (or where the text has a fractional part). The
+/// bounds are the ones `write_value`'s `Schema::I64` arm keeps, so both directions agree.
 fn js_number(x: f64) -> Value {
-    if x.is_finite() && !(x == 0.0 && x.is_sign_negative()) && x.fract() == 0.0 && x.abs() < 9_007_199_254_740_992.0 {
-        json!(x as i64)
-    } else {
-        float_value(x)
+    if x.is_finite() && !(x == 0.0 && x.is_sign_negative()) && x.fract() == 0.0 {
+        if ((i64::MIN as f64)..9_223_372_036_854_775_808.0).contains(&x) {
+            return json!(x as i64);
+        }
+        if (0.0..18_446_744_073_709_551_616.0).contains(&x) {
+            return json!(x as u64);
+        }
     }
+    float_value(x)
 }
 
 /// A JS string as JSON: lone surrogates as `{"$utf16": [...]}`.
@@ -1298,6 +1307,70 @@ mod tests {
             rust_read(&Ty::Dyn, "String", "S")
                 .unwrap()
                 .contains("from_value")
+        );
+    }
+
+    /// The body of the `fn` that starts with `header` in `source`, doc comment included.
+    fn fn_source<'a>(source: &'a str, header: &str) -> &'a str {
+        let start = source
+            .find(header)
+            .unwrap_or_else(|| panic!("no `{header}` in\n{source}"));
+        let end = source[start + header.len()..]
+            .find("\n}\n")
+            .map_or(source.len(), |at| start + header.len() + at + 3);
+        &source[start..end]
+    }
+
+    /// Review of a port of a JS function that takes an `unknown`: a JS number of `2^53` or more
+    /// into an `i64` port read as a float through the wire, and `serde_json::from_value` refused
+    /// it with `invalid type: floating point …, expected i64`, where the JSON bridge reads
+    /// `JSON.stringify`'s digits back as an integer and hands the port a value. IDs, hashes and
+    /// nanosecond timestamps are all above `2^53`, so the batch/tag path failed on every one.
+    ///
+    /// The bound `js_number` keeps is the one `write_value`'s `Schema::I64` arm keeps for the same
+    /// cast, so a number the port wrote comes back as it wrote it.
+    #[test]
+    fn an_integral_number_reads_as_the_integer_the_json_bridge_gives() {
+        let js_number = fn_source(WIRE_RS, "fn js_number(x: f64) -> Value {");
+        // The digits `JSON.stringify` writes for `2^53`, `1e18` and `u64::MAX` are integers to
+        // serde: the wire keeps the whole `i64` range, and `u64` above it, as `write_value` does.
+        // Written as ranges: the generated crate runs clippy with `-D warnings`, and a pair of
+        // comparisons is `manual_range_contains`, which this template cannot see from here.
+        for bound in [
+            "(i64::MIN as f64)..9_223_372_036_854_775_808.0",
+            "0.0..18_446_744_073_709_551_616.0",
+        ] {
+            assert!(
+                js_number.contains(bound),
+                "js_number keeps {bound}:\n{js_number}"
+            );
+        }
+        // The bound where consecutive integers run out is not where the JSON bridge stops
+        // reading an integer: keeping it loses `2^53` and everything above it.
+        assert!(
+            !js_number.contains("9_007_199_254_740_992.0"),
+            "{js_number}"
+        );
+        // The bound is the one `write_value`'s `Schema::I64` arm keeps, and no other: the two
+        // places that turn a JS number into an integer agree on the range.
+        assert_eq!(
+            WIRE_RS.matches("9_223_372_036_854_775_808.0").count(),
+            2,
+            "js_number and write_value keep one i64 range"
+        );
+        // Why those bounds: `serde_json` reads `JSON.stringify`'s digits back as an integer
+        // there, and the float `Value` the old bound built is not one.
+        assert_eq!(
+            serde_json::from_str::<i64>("9007199254740992").unwrap(),
+            1 << 53
+        );
+        assert_eq!(
+            serde_json::from_str::<i64>("1000000000000000000").unwrap(),
+            1_000_000_000_000_000_000
+        );
+        assert!(
+            serde_json::from_value::<i64>(serde_json::json!(1e18)).is_err(),
+            "a float `Value` is not an `i64`"
         );
     }
 
