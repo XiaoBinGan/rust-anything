@@ -72,12 +72,21 @@ fn fs_entry(text: &str, key: &str) -> Option<(usize, Vec<String>)> {
     let wanted = format!("fs.{key}");
     let mut table = String::new();
     let mut offset = 0;
+    // A multiline string is a value: lines inside it are neither headers nor keys.
+    let mut open: Option<&'static str> = None;
     for (at, line) in text.split_inclusive('\n').enumerate() {
         let start = offset;
         offset += line.len();
+        let inside = open.is_some();
+        open = multiline_after(line, open);
+        if inside {
+            continue;
+        }
         let trimmed = line.trim();
         if let Some(header) = trimmed.strip_prefix('[') {
-            table = header.trim_end_matches(']').trim().to_string();
+            // `[fs]`, `[ fs ] # a comment`: the name ends at the first `]`.
+            let name = header.split(']').next().unwrap_or_default();
+            table = name.trim_start_matches('[').trim().to_string();
             continue;
         }
         let Some((name, _)) = trimmed.split_once('=') else {
@@ -96,6 +105,61 @@ fn fs_entry(text: &str, key: &str) -> Option<(usize, Vec<String>)> {
         }
     }
     None
+}
+
+/// Whether a multiline string is still open at the end of `line`, and which: `"""` or `'''`.
+/// `open` is the one open where the line starts. Reads the line left to right as TOML does, so a
+/// delimiter inside a comment, a one-line string or the other kind of multiline string is text.
+fn multiline_after(line: &str, mut open: Option<&'static str>) -> Option<&'static str> {
+    let mut rest = line;
+    loop {
+        if let Some(delimiter) = open {
+            // Inside a basic string a backslash escapes the next character; a literal one has none.
+            let basic = delimiter == "\"\"\"";
+            let mut chars = rest.char_indices();
+            let mut closed = None;
+            while let Some((at, c)) = chars.next() {
+                if basic && c == '\\' {
+                    chars.next();
+                } else if rest[at..].starts_with(delimiter) {
+                    // Up to two quotes of the string's own may stand before the closing three.
+                    let quote = delimiter.as_bytes()[0];
+                    let run = rest.as_bytes()[at..].iter().take_while(|&&b| b == quote).count();
+                    closed = Some(at + run.min(5));
+                    break;
+                }
+            }
+            let Some(end) = closed else {
+                return Some(delimiter);
+            };
+            rest = &rest[end..];
+        }
+        let mut chars = rest.char_indices();
+        loop {
+            let (at, c) = chars.next()?;
+            match c {
+                '#' => return None,
+                '"' | '\'' => {
+                    let triple = if c == '"' { "\"\"\"" } else { "'''" };
+                    if rest[at..].starts_with(triple) {
+                        open = Some(triple);
+                        rest = &rest[at + 3..];
+                        break;
+                    }
+                    // A one-line string: skip to its closing quote.
+                    while let Some((_, inner)) = chars.next() {
+                        if inner == c {
+                            break;
+                        }
+                        if c == '"' && inner == '\\' {
+                            chars.next();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// The string at the start of `value`, or the strings of the array there.
