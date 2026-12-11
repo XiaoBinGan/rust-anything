@@ -54,10 +54,21 @@ pub fn supported(m: &Manifest) -> bool {
 }
 
 /// The crate's pinned values, if it records with a pinned clock.
+///
+/// Only a crate without `pinned.json` is not pinned: a file that is there and cannot be read is
+/// an error. Read as absent, `record`, `diff` and `fuzz` started the original and the port
+/// unpinned without saying so (every clock and random read in the recording went to the real
+/// ones), and [`set`] wrote the default over the `now_ms` and `seed` it could not read.
 pub fn load(crate_dir: &Path) -> Result<Option<Pin>> {
     let path = crate_dir.join(FILE);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Ok(None);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => bail!(
+            "{} is not UTF-8 (UTF-16 from PowerShell?): save it as UTF-8",
+            path.display()
+        ),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
     serde_json::from_str(&text)
         .map(Some)
@@ -349,6 +360,76 @@ mod tests {
         )
         .unwrap();
         dir
+    }
+
+    /// A `pinned.json` that is there but cannot be read is not a crate without one: read as
+    /// absent, `record` pinned nothing (the cases came from the real clock) and
+    /// `record --pin-clock` wrote the default over the values it could not read.
+    #[test]
+    fn a_pinned_file_that_cannot_be_read_is_an_error_not_a_crate_without_one() {
+        let dir = crate_dir("pin-unreadable");
+        let path = dir.join(FILE);
+        // A Windows editor's default: the same JSON, UTF-16 with its BOM, which is not text to
+        // `read_to_string` (without the BOM the NULs are valid UTF-8 and the parse below refuses).
+        let mut utf16: Vec<u8> = vec![0xFF, 0xFE];
+        utf16.extend(
+            "{\"now_ms\": 1111111111111, \"seed\": 4242}\n"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        std::fs::write(&path, &utf16).unwrap();
+        assert!(
+            matches!(
+                std::fs::read_to_string(&path),
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData
+            ),
+            "the file this test writes must be one `read_to_string` refuses"
+        );
+
+        let read = load(&dir);
+        let reset = set(&dir, true);
+        let after = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let error = read
+            .expect_err("a `pinned.json` it could not read was read as no `pinned.json`")
+            .to_string();
+        assert_eq!(
+            error,
+            format!(
+                "{} is not UTF-8 (UTF-16 from PowerShell?): save it as UTF-8",
+                path.display()
+            )
+        );
+        assert!(
+            reset.is_err(),
+            "`--pin-clock` rewrote the setting it could not read"
+        );
+        assert_eq!(after, utf16, "the values it could not read were kept");
+    }
+
+    /// The same for a file this process may not read.
+    #[cfg(unix)]
+    #[test]
+    fn a_pinned_file_the_process_cannot_read_is_an_error() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate_dir("pin-unreadable-mode");
+        let path = dir.join(FILE);
+        std::fs::write(&path, "{\"now_ms\": 1, \"seed\": 2}\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_to_string(&path).is_ok() {
+            // root reads it anyway: there is no unreadable file to test with here.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let read = load(&dir);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            read.is_err(),
+            "a `pinned.json` the process cannot read was read as no `pinned.json`"
+        );
     }
 
     /// A run stopped between emptying `pinned.json` and writing it (Ctrl-C, a CI timeout, a full
