@@ -865,6 +865,17 @@ fn previous(saved_port: &str, p: &Port) -> &'static str {
     }
 }
 
+/// `229/229 cases match`, `1/1 case matches`: the noun comes from `report::count` and only the
+/// verb is left to agree with the same `total`, as `diff` prints its verdict, so a port recorded
+/// with one case does not read `1/1 cases match` on the `- **Last diff:**` line.
+fn matched_cases(matched: usize, total: usize) -> String {
+    format!(
+        "{matched}/{} {}",
+        crate::report::count(total, "case"),
+        if total == 1 { "matches" } else { "match" }
+    )
+}
+
 fn date(at: &str) -> &str {
     at.get(..10).unwrap_or(at)
 }
@@ -1111,9 +1122,10 @@ fn details(out: &mut String, map: &PortMap, links: &Links) -> std::fmt::Result {
         writeln!(out, "- **Original:** {}", original_cell(p))?;
         let last_diff = match (p.last_diff, &p.last_diff_at) {
             (None, _) => "not run".to_string(),
-            (Some((m, t)), None) => format!("{m}/{t} cases match"),
+            (Some((m, t)), None) => matched_cases(m, t),
             (Some((m, t)), Some(at)) => format!(
-                "{m}/{t} cases match, {}{}",
+                "{}, {}{}",
+                matched_cases(m, t),
                 date(&at.at),
                 previous(&at.port, p)
             ),
@@ -1703,6 +1715,37 @@ mod tests {
             text.contains("- **Last diff:** 40/40 cases match, 2026-12-05 (previous port)\n"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn one_case_reads_one_case_matches_on_the_last_diff_line() {
+        // The whole line, so the noun and the verb are both pinned: `report::count` gives the
+        // noun and one case is the only singular, which is a closed set.
+        for (last_diff, last_diff_at, line) in [
+            (None, None, "- **Last diff:** not run"),
+            (Some((1, 1)), None, "- **Last diff:** 1/1 case matches"),
+            (Some((0, 1)), None, "- **Last diff:** 0/1 case matches"),
+            (
+                Some((1, 1)),
+                Some(saved("now")),
+                "- **Last diff:** 1/1 case matches, 2026-12-05",
+            ),
+            (Some((40, 40)), None, "- **Last diff:** 40/40 cases match"),
+        ] {
+            let mut map = empty_map();
+            map.ports = vec![Port {
+                cases: 1,
+                last_diff,
+                last_diff_at,
+                ..sample_port("src/a.ts", "rust/a-rs")
+            }];
+            let text = markdown(&map);
+            let printed: Vec<&str> = text
+                .lines()
+                .filter(|l| l.starts_with("- **Last diff:**"))
+                .collect();
+            assert_eq!(printed, [line], "{text}");
+        }
     }
 
     #[test]
