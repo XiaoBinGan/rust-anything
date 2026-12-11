@@ -706,6 +706,13 @@ const FAILURES: &[FailureKind] = &[
         next_for_repo: None,
     },
     FailureKind {
+        code: "program_not_found",
+        retryable: false,
+        matches: |t| t.contains("check the workload command ("),
+        next: None,
+        next_for_repo: None,
+    },
+    FailureKind {
         code: "missing_tool",
         retryable: false,
         matches: |t| t.contains("` not found") && t.contains("`rust-anything doctor`"),
@@ -1122,7 +1129,7 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "go",
-            "description": "The hot-path loop in one call: profile the workload, pick the top portable function (the outermost loop; batched where profile says so), bridge it into `rust/<function>-rs`, record generated cases plus the calls the workload makes, write TASK.md, hand the port to `agent` (claude, codex, or a command reading the prompt on stdin), then build, diff and gate, and switch the unit on with `enable` only when every case matches, gate passes and `bench` shows it is not slower as its callers call it. Without `agent` it stops at `waiting_for_port`: port src/port.rs as TASK.md says and call go again; finished steps are kept. Returns the stage (waiting_for_port, thin, mismatch, gate_failed, slower, on, passed): `thin` means too few recorded cases to trust a port against; cases accepted through known-diffs.jsonl stop it at `mismatch`; `slower` means it matches but `bench` times it slower than the original as its callers call it, so it stays off; `on` means everything passed and the unit is switched on; `passed` means everything passed, but the caller still has to switch the unit with the shadow module (`next` says how) because this language is switched that way rather than by `enable`. Also returns the speedup, the pick, the steps and what to do next. TASK.md includes the repository's port rules (`rules`).",
+            "description": "The hot-path loop in one call: profile the workload, pick the top portable function (the outermost loop; batched where profile says so), bridge it into `rust/<function>-rs`, record generated cases plus the calls the workload makes, write TASK.md, hand the port to `agent` (claude, codex, or a command reading the prompt on stdin), then build, diff and gate, and switch the unit on with `enable` only when every case matches, gate passes and `bench` shows it is not slower as its callers call it. Without `agent` it stops at `waiting_for_port`: port src/port.rs as TASK.md says and call go again; finished steps are kept. Returns the stage (waiting_for_port, thin, mismatch, gate_failed, slower, setup, on, passed): `thin` means too few recorded cases to trust a port against; `setup` means the build needs a tool this machine lacks or has in another version (the wasm-bindgen CLI, the wasm target, a C linker), checked before the port is handed out for wasm, and `next` names the install command: the port is not at fault and no agent turn is spent on it; cases accepted through known-diffs.jsonl stop it at `mismatch`; `slower` means it matches but `bench` times it slower than the original as its callers call it, so it stays off; `on` means everything passed and the unit is switched on; `passed` means everything passed, but the caller still has to switch the unit with the shadow module (`next` says how) because this language is switched that way rather than by `enable`. Also returns the speedup, the pick, the steps and what to do next. TASK.md includes the repository's port rules (`rules`).",
             "inputSchema": { "type": "object", "properties": {
                 "root": { "type": "string", "description": "Repository root." },
                 "command": { "type": "array", "items": { "type": "string" }, "description": "The workload, run in root: [\"python3\", \"app.py\"]." },
@@ -3973,6 +3980,12 @@ mod tests {
                 "stale_recording",
                 false,
                 Some("rust-anything record rust/slug"),
+            ),
+            (
+                "running ./bench.sh: check the workload command (`./bench.sh` not found in /tmp/app)",
+                "program_not_found",
+                false,
+                None,
             ),
             (
                 "`cargo` not found on PATH; run `rust-anything doctor`",

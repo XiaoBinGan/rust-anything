@@ -1546,6 +1546,124 @@ pub fn build_android(
 }
 
 pub fn build(crate_dir: &Path) -> Result<PathBuf> {
+    build_unit(crate_dir)
+        .map_err(|err| explain_linker(err, crate::doctor::missing_command("cc").as_deref()))
+}
+
+const NO_LINKER: &str = "linker `cc` not found";
+
+/// A build that failed on the machine's set-up, not on the crate's code: a tool it needs is
+/// missing or is the wrong version. `fix` is the command that sets it up, when there is one.
+#[derive(Debug)]
+pub struct SetupError {
+    /// What to install or fix: `wasm-bindgen 0.2.100`, `the C linker cc`.
+    pub tool: String,
+    pub fix: Option<String>,
+    message: String,
+}
+
+impl std::fmt::Display for SetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SetupError {}
+
+impl SetupError {
+    pub fn new(tool: impl Into<String>, fix: Option<String>, message: String) -> Self {
+        Self {
+            tool: tool.into(),
+            fix,
+            message,
+        }
+    }
+}
+
+fn setup_error(tool: impl Into<String>, fix: Option<String>, message: String) -> anyhow::Error {
+    anyhow::Error::new(SetupError::new(tool, fix, message))
+}
+
+fn explain_linker(err: anyhow::Error, fix: Option<&str>) -> anyhow::Error {
+    let text = format!("{err:#}");
+    let cause = if text.contains(crate::doctor::NO_DEVELOPER_PATH) {
+        "`cc`, the C linker cargo links with, is Xcode's shim, and the Command Line Tools it runs \
+         are not installed"
+    } else if text.contains(NO_LINKER) {
+        "cargo links with the C linker `cc`, which is not installed"
+    } else {
+        return err;
+    };
+    let line = fix.map(|fix| format!("\nfix: {fix}")).unwrap_or_default();
+    setup_error(
+        "the C linker `cc`",
+        fix.map(str::to_string),
+        format!("{text}\n\n{cause}.{line}"),
+    )
+}
+
+/// A wasm build whose standard library is missing: the `wasm32-unknown-unknown` target was never
+/// added to the toolchain.
+fn explain_wasm_target(err: anyhow::Error) -> anyhow::Error {
+    let text = format!("{err:#}");
+    if !(text.contains("target may not be installed")
+        || text.contains("can't find crate for `core`")
+        || text.contains("can't find crate for `std`"))
+    {
+        return err;
+    }
+    let fix = crate::doctor::wasm_target_fix();
+    setup_error(
+        "the wasm32-unknown-unknown target",
+        Some(fix.clone()),
+        format!(
+            "{text}\n\nthe wasm32-unknown-unknown target is not installed, so the wasm build has \
+             no standard library.\nfix: {fix}"
+        ),
+    )
+}
+
+/// Why the `wasm-bindgen` CLI cannot build a crate that locks wasm-bindgen `wanted`: it is
+/// missing (`installed` is `None`) or another version. `None` when it matches.
+pub fn wasm_bindgen_mismatch(wanted: &str, installed: Option<&str>) -> Option<anyhow::Error> {
+    if installed == Some(wanted) {
+        return None;
+    }
+    let fix = format!("cargo install wasm-bindgen-cli --version {wanted} --locked");
+    let message = match installed {
+        Some(v) => format!(
+            "the crate uses wasm-bindgen {wanted}; the CLI must match:\n  {fix} (found {v})"
+        ),
+        None => format!(
+            "the crate uses wasm-bindgen {wanted}, and no `wasm-bindgen` CLI is on PATH; it must \
+             be the same version:\n  {fix}"
+        ),
+    };
+    Some(setup_error(
+        format!("wasm-bindgen {wanted}"),
+        Some(fix),
+        message,
+    ))
+}
+
+/// The version the `wasm-bindgen` on PATH reports, `None` when it does not run.
+pub fn wasm_bindgen_version() -> Option<String> {
+    Command::new("wasm-bindgen")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .rsplit(' ')
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        })
+}
+
+fn build_unit(crate_dir: &Path) -> Result<PathBuf> {
     let manifest = Manifest::load(crate_dir)?;
     match manifest.kind {
         Kind::Pyo3 => crate::harness_py::build(crate_dir, &manifest),
@@ -1605,30 +1723,16 @@ pub fn build(crate_dir: &Path) -> Result<PathBuf> {
                     .arg(crate_dir.join("Cargo.toml"))
                     .env("CARGO_TARGET_DIR", &target),
                 "cargo build --target wasm32-unknown-unknown (needs `rustup target add wasm32-unknown-unknown`)",
-            )?;
+            )
+            .map_err(explain_wasm_target)?;
             // wasm-bindgen's CLI must match the crate's wasm-bindgen version exactly.
             let lock = std::fs::read_to_string(crate_dir.join("Cargo.lock")).unwrap_or_default();
             let wanted = locked_version(&lock, "wasm-bindgen")
                 .context("wasm-bindgen missing from Cargo.lock")?;
-            let installed = Command::new("wasm-bindgen")
-                .arg("--version")
-                .output()
-                .ok()
-                .map(|o| {
-                    String::from_utf8_lossy(&o.stdout)
-                        .trim()
-                        .rsplit(' ')
-                        .next()
-                        .unwrap_or_default()
-                        .to_string()
-                });
-            if installed.as_deref() != Some(wanted.as_str()) {
-                bail!(
-                    "the crate uses wasm-bindgen {wanted}; the CLI must match:\n  cargo install wasm-bindgen-cli --version {wanted} --locked{}",
-                    installed
-                        .map(|v| format!(" (found {v})"))
-                        .unwrap_or_default()
-                );
+            if let Some(mismatch) =
+                wasm_bindgen_mismatch(&wanted, wasm_bindgen_version().as_deref())
+            {
+                return Err(mismatch);
             }
             let lib = manifest.lib_name();
             let wasm = target
@@ -2980,7 +3084,7 @@ fn ruby_closure(root: &Path, files: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 /// The version of `package` in a Cargo.lock.
-fn locked_version(lock: &str, package: &str) -> Option<String> {
+pub(crate) fn locked_version(lock: &str, package: &str) -> Option<String> {
     let mut lines = lock.lines();
     while let Some(line) = lines.next() {
         if line.trim() == format!("name = \"{package}\"") {
@@ -6367,7 +6471,7 @@ assert(enc(o).count === 1 && reads === 4, 'answers still read getters')
             msg.contains(&format!("`{program}` not found on PATH")),
             "{msg}"
         );
-        assert!(msg.contains("rust-anything doctor"), "{msg}");
+        assert!(msg.contains("check the workload command"), "{msg}");
         assert!(!msg.contains("os error"), "{msg}");
     }
 
@@ -6712,6 +6816,88 @@ mod libnode_tests {
         );
         let msvc = explain_libnode_with(failed(), Some("stable-msvc")).to_string();
         assert!(msvc.ends_with("\nrustup default stable-msvc"), "{msvc}");
+    }
+
+    #[test]
+    fn a_build_without_a_linker_names_the_fix() {
+        let missing = anyhow::anyhow!(
+            "cargo build failed (exit status: 101):\nerror: linker `cc` not found\n  |\n  = note: \
+             No such file or directory (os error 2)\n\nerror: could not compile `proc-macro2` \
+             (build script) due to 1 previous error"
+        );
+        let explained =
+            explain_linker(missing, Some("sudo apt install build-essential")).to_string();
+        assert!(
+            explained.starts_with("cargo build failed (exit status: 101):\nerror: linker `cc`"),
+            "{explained}"
+        );
+        assert!(
+            explained.ends_with(
+                "\n\ncargo links with the C linker `cc`, which is not installed.\nfix: sudo apt \
+                 install build-essential"
+            ),
+            "{explained}"
+        );
+        let shim = anyhow::anyhow!(
+            "cargo build failed (exit status: 101):\nerror: linking with `cc` failed: exit \
+             status: 1\n  = note: xcrun: error: invalid active developer path \
+             (/Library/Developer/CommandLineTools), missing xcrun at: \
+             /Library/Developer/CommandLineTools/usr/bin/xcrun"
+        );
+        let explained = explain_linker(shim, Some("xcode-select --install")).to_string();
+        assert!(
+            explained
+                .contains("is Xcode's shim, and the Command Line Tools it runs are not installed.")
+                && explained.ends_with("\nfix: xcode-select --install"),
+            "{explained}"
+        );
+        let other = anyhow::anyhow!("cargo build failed (exit status: 101):\nerror[E0308]");
+        assert_eq!(
+            explain_linker(other, Some("xcode-select --install")).to_string(),
+            "cargo build failed (exit status: 101):\nerror[E0308]"
+        );
+    }
+
+    #[test]
+    fn a_missing_tool_is_a_setup_error_and_a_compile_error_is_not() {
+        let linker = explain_linker(
+            anyhow::anyhow!("cargo build failed:\nerror: linker `cc` not found"),
+            Some("xcode-select --install"),
+        );
+        let setup = linker.downcast_ref::<SetupError>().unwrap();
+        assert_eq!(setup.tool, "the C linker `cc`");
+        assert_eq!(setup.fix.as_deref(), Some("xcode-select --install"));
+
+        let target = explain_wasm_target(anyhow::anyhow!(
+            "cargo build --target wasm32-unknown-unknown failed (exit status: 101):\nerror[E0463]: \
+             can't find crate for `core`\n  = note: the `wasm32-unknown-unknown` target may not be \
+             installed"
+        ));
+        let setup = target.downcast_ref::<SetupError>().unwrap();
+        assert_eq!(setup.tool, "the wasm32-unknown-unknown target");
+        assert!(setup.fix.as_deref().unwrap().contains("rustup"), "{target}");
+
+        let missing = wasm_bindgen_mismatch("0.2.130", None).unwrap();
+        assert_eq!(
+            missing.to_string(),
+            "the crate uses wasm-bindgen 0.2.130, and no `wasm-bindgen` CLI is on PATH; it must be \
+             the same version:\n  cargo install wasm-bindgen-cli --version 0.2.130 --locked"
+        );
+        let old = wasm_bindgen_mismatch("0.2.130", Some("0.2.99")).unwrap();
+        let setup = old.downcast_ref::<SetupError>().unwrap();
+        assert_eq!(setup.tool, "wasm-bindgen 0.2.130");
+        assert!(
+            old.to_string().ends_with("--locked (found 0.2.99)"),
+            "{old}"
+        );
+        assert!(wasm_bindgen_mismatch("0.2.130", Some("0.2.130")).is_none());
+
+        for compile in [
+            explain_wasm_target(anyhow::anyhow!("cargo build failed:\nerror[E0308]")),
+            explain_linker(anyhow::anyhow!("cargo build failed:\nerror[E0308]"), None),
+        ] {
+            assert!(compile.downcast_ref::<SetupError>().is_none(), "{compile}");
+        }
     }
 }
 

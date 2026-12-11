@@ -851,7 +851,7 @@ fn run_in(
     }
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("running `{}`", command.join(" ")))?;
+        .map_err(|e| crate::process::spawn_error(&cmd, &format!("`{}`", command.join(" ")), e))?;
     let _tracked = crate::mcp::track(child.id());
     let stdin = child.stdin.take();
     let input = case.stdin.clone().unwrap_or_default();
@@ -2361,6 +2361,32 @@ pub struct RecordOutcome {
     pub kept: Vec<String>,
 }
 
+/// What to do when the recording holds only the run with no arguments (no example was found and
+/// no `--inputs` given): for a CLI that takes arguments that run is its usage error, which says
+/// nothing about what it does. The line names `--inputs` with its format and the command to run.
+pub fn only_no_args_hint(outcome: &RecordOutcome, repo: &Path) -> Option<String> {
+    if outcome.cases == 0
+        || outcome.no_args != outcome.cases
+        || outcome.examples + outcome.inputs > 0
+    {
+        return None;
+    }
+    let run = outcome
+        .run
+        .iter()
+        .map(|w| shell_quote(w))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(format!(
+        "Only the run with no arguments was recorded: for a command that takes arguments, that is \
+         its usage message, not what it does. Write the command lines to record into a JSONL file, \
+         one case per line, for example `{{\"args\": [\"word\", \"--flag\"]}}` (also \"stdin\", \
+         \"env\" and \"files\"), then record again: `rust-anything app record {} --inputs \
+         inputs.jsonl -- {run}`",
+        cli_path(repo)
+    ))
+}
+
 /// What each case's files are called after its name.
 const CASE_FILES: [&str; 9] = [
     "toml",
@@ -3184,6 +3210,44 @@ pub fn record(opts: &RecordOptions) -> Result<RecordOutcome> {
         custom_normalizer(n)?;
     }
     let repo = crate::walk::resolve_root(opts.repo)?;
+    let created = [repo.join("rust/.app-record"), repo.join("rust")]
+        .into_iter()
+        .filter(|dir| !dir.exists())
+        .collect::<Vec<_>>();
+    let recorded = record_locked(opts, &repo);
+    if let Err(e) = &recorded
+        && e.downcast_ref::<crate::process::SpawnError>()
+            .is_some_and(|s| s.missing)
+    {
+        remove_created(&created);
+    }
+    recorded
+}
+
+/// What `app record` made before a command that could not start: the lock folder (and `rust/`
+/// when it made that too), when nothing else has been put in them since.
+fn remove_created(created: &[PathBuf]) {
+    for dir in created {
+        if dir.ends_with(".app-record") {
+            let only_ours = std::fs::read_dir(dir).is_ok_and(|entries| {
+                entries.flatten().all(|e| {
+                    matches!(
+                        e.file_name().to_str(),
+                        Some("app-record.lock" | ".gitignore" | "staged")
+                    )
+                })
+            });
+            if only_ours {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        } else {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+fn record_locked(opts: &RecordOptions, repo: &Path) -> Result<RecordOutcome> {
+    let repo = repo.to_path_buf();
     let _record_lock = AppRecordLock::take(&repo)?;
     // Before anything reads the recording: a publish stopped between its two renames left it in
     // the staging folder, where this record would delete it. Putting it back and then carrying on
@@ -5949,6 +6013,51 @@ mod tests {
             Path::new("stale").join("nested").join("old.txt"),
         ];
         assert_eq!(removed_list(&paths), "top.txt\nstale/nested/old.txt\n");
+    }
+
+    #[test]
+    fn a_recording_of_only_the_run_without_arguments_points_to_inputs() {
+        let mut outcome = RecordOutcome {
+            trycmd_test: None,
+            dir: PathBuf::new(),
+            run: vec!["python3".into(), "cli.py".into()],
+            cases: 1,
+            examples: 0,
+            inputs: 0,
+            duplicate_inputs: Vec::new(),
+            no_args: 1,
+            traps: 0,
+            traps_dropped: 0,
+            noisy: Vec::new(),
+            noise: Vec::new(),
+            unstable: Vec::new(),
+            same_failure: None,
+            timed_out: Vec::new(),
+            recorded: vec!["no-args".to_string()],
+            skipped_examples: Vec::new(),
+            stale: Vec::new(),
+            kept: Vec::new(),
+        };
+        let hint = only_no_args_hint(&outcome, Path::new("my app")).unwrap();
+        assert!(
+            hint.starts_with("Only the run with no arguments was recorded"),
+            "{hint}"
+        );
+        assert!(
+            hint.ends_with(&format!(
+                "`rust-anything app record {} --inputs inputs.jsonl -- python3 cli.py`",
+                cli_path(Path::new("my app"))
+            )),
+            "{hint}"
+        );
+        assert!(hint.contains(r#"`{"args": ["word", "--flag"]}`"#), "{hint}");
+        outcome.inputs = 2;
+        outcome.cases = 3;
+        assert_eq!(only_no_args_hint(&outcome, Path::new(".")), None);
+        outcome.inputs = 0;
+        outcome.cases = 0;
+        outcome.no_args = 0;
+        assert_eq!(only_no_args_hint(&outcome, Path::new(".")), None);
     }
 
     #[test]

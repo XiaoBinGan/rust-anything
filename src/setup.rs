@@ -186,12 +186,23 @@ pub struct Change {
     pub backup: Option<PathBuf>,
 }
 
+/// An agent `setup` could not change, and why: the others are still set up.
+#[derive(Debug, Serialize)]
+pub struct Failure {
+    pub agent: Agent,
+    pub file: PathBuf,
+    pub error: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub command: PathBuf,
     pub args: Vec<String>,
     pub agents: Vec<Agent>,
     pub changes: Vec<Change>,
+    /// Agents whose settings or skill could not be written; `setup` exits non-zero when any did.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<Failure>,
     pub remove: bool,
     pub dry_run: bool,
 }
@@ -228,6 +239,51 @@ pub fn launcher(exe: &Path) -> Launcher {
     }
 }
 
+/// The command `setup` writes for the MCP server: the `rust-anything` on `PATH` when it runs this
+/// same executable (a Homebrew, Scoop or npm link, which an upgrade keeps), else `exe` resolved.
+/// The resolved path of a versioned install (`Cellar/rust-anything/5.3.2/bin`) breaks at the
+/// next upgrade. An npx run keeps its cache path, which [`launcher`] turns into an `npx` command.
+pub fn command_path(exe: &Path) -> PathBuf {
+    command_path_in(exe, std::env::var_os("PATH").as_deref())
+}
+
+fn command_path_in(exe: &Path, paths: Option<&OsStr>) -> PathBuf {
+    use crate::walk::Canonical as _;
+    let real = exe.canonical().unwrap_or_else(|_| exe.to_path_buf());
+    if real.components().any(|c| c.as_os_str() == "_npx") {
+        return real;
+    }
+    paths
+        .and_then(|paths| crate::process::find_on_path(OsStr::new(NAME), paths, None))
+        .filter(|link| runs_this(link, &real))
+        .unwrap_or(real)
+}
+
+/// Whether the program at `command` runs the executable `exe` (resolved): the same file through
+/// links, npm's `rust-anything.js` launcher for a binary installed from npm, or a Scoop shim whose
+/// `.shim` file names it.
+pub(crate) fn runs_this(command: &Path, exe: &Path) -> bool {
+    use crate::walk::Canonical as _;
+    let Ok(target) = command.canonical() else {
+        return false;
+    };
+    if target == exe {
+        return true;
+    }
+    let npm_launcher = target.file_name() == Some(OsStr::new("rust-anything.js"))
+        && exe.components().any(|c| c.as_os_str() == "node_modules");
+    let scoop_shim = std::fs::read_to_string(command.with_extension("shim"))
+        .ok()
+        .and_then(|shim| {
+            shim.lines().find_map(|line| {
+                let (key, value) = line.split_once('=')?;
+                (key.trim() == "path").then(|| value.trim().trim_matches('"').to_string())
+            })
+        })
+        .is_some_and(|path| Path::new(&path).canonical().is_ok_and(|p| p == exe));
+    npm_launcher || scoop_shim
+}
+
 /// The home directory: `HOME`, or `USERPROFILE` on Windows.
 pub fn home() -> Result<PathBuf> {
     std::env::var_os("HOME")
@@ -262,15 +318,26 @@ pub fn setup(opts: &Options) -> Result<Report> {
     }
     let run = launcher(&opts.command);
     let mut changes = Vec::new();
+    let mut failed = Vec::new();
     for &agent in &agents {
         let config = agent.config(opts.home);
-        changes.push(match agent {
-            Agent::Codex => codex_server(agent, &config, &run, opts)?,
-            Agent::OpenCode => opencode_server(agent, &config, &run, opts)?,
-            _ => json_server(agent, &config, &run, opts, agent == Agent::Claude)?,
-        });
-        if let Some(dir) = agent.skill_dir(opts.home) {
-            changes.push(skill(agent, &dir, opts)?);
+        let server = match agent {
+            Agent::Codex => codex_server(agent, &config, &run, opts),
+            Agent::OpenCode => opencode_server(agent, &config, &run, opts),
+            _ => json_server(agent, &config, &run, opts, agent == Agent::Claude),
+        };
+        let skill = agent
+            .skill_dir(opts.home)
+            .map(|dir| (skill(agent, &dir, opts), dir));
+        for (done, file) in std::iter::once((server, config)).chain(skill) {
+            match done {
+                Ok(change) => changes.push(change),
+                Err(e) => failed.push(Failure {
+                    agent,
+                    file,
+                    error: format!("{e:#}"),
+                }),
+            }
         }
     }
     Ok(Report {
@@ -278,6 +345,7 @@ pub fn setup(opts: &Options) -> Result<Report> {
         args: run.args,
         agents,
         changes,
+        failed,
         remove: opts.remove,
         dry_run: opts.dry_run,
     })
@@ -352,6 +420,84 @@ pub(crate) fn replace_bytes(path: &Path, text: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// A settings file read as JSON with comments and trailing commas (JSONC), as Gemini CLI and
+/// OpenCode accept it. The error is the parser's, with its line and column.
+pub(crate) fn parse_jsonc(text: &str) -> Result<Value, String> {
+    serde_json::from_str(text).or_else(|strict| {
+        json5::from_str::<Value>(text).map_err(|loose| {
+            if has_comments(text) {
+                loose.to_string()
+            } else {
+                strict.to_string()
+            }
+        })
+    })
+}
+
+/// Whether JSONC text holds a `//` or `/* */` comment outside its strings: writing the file back
+/// as JSON would drop it.
+pub(crate) fn has_comments(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    let mut quote = None;
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' {
+                    chars.next();
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '/' && matches!(chars.peek(), Some('/' | '*')) => return true,
+            None => {}
+        }
+    }
+    false
+}
+
+/// A settings file as `setup` reads it: its document, and whether it holds comments.
+fn read_settings(path: &Path) -> Result<(Value, bool)> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((json!({}), false)),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    if text.trim().is_empty() {
+        return Ok((json!({}), false));
+    }
+    let doc = parse_jsonc(&text).map_err(|e| {
+        anyhow::anyhow!(
+            "can't read {}: {e}; fix it, or add the server by hand",
+            path.display()
+        )
+    })?;
+    Ok((doc, has_comments(&text)))
+}
+
+/// The refusal for a settings file with comments that `setup` would have to rewrite: rewriting
+/// it as JSON drops them, so it is left alone and the entry is given to paste by hand.
+fn by_hand(path: &Path, servers: &str, entry: Option<&Value>) -> anyhow::Error {
+    let head = format!(
+        "{} has comments, which rewriting it would drop, so it was left as it is",
+        path.display()
+    );
+    match entry {
+        Some(entry) => {
+            let pretty = serde_json::to_string_pretty(entry)
+                .unwrap_or_default()
+                .replace('\n', "\n  ");
+            anyhow::anyhow!(
+                "{head}. Add this to its `{servers}` object (create it if it is missing) by \
+                 hand:\n  \"{NAME}\": {pretty}"
+            )
+        }
+        None => anyhow::anyhow!(
+            "{head}. Remove the `{NAME}` entry from its `{servers}` object by hand."
+        ),
+    }
+}
+
 /// The `mcpServers` entry of a JSON settings file (Claude Code, Cursor, Gemini CLI).
 fn json_server(
     agent: Agent,
@@ -360,20 +506,7 @@ fn json_server(
     opts: &Options,
     stdio_type: bool,
 ) -> Result<Change> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => Some(t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    let mut doc: Value = match text.as_deref().map(str::trim) {
-        None | Some("") => json!({}),
-        Some(t) => serde_json::from_str(t).with_context(|| {
-            format!(
-                "{} is not valid JSON; fix it or add the server by hand",
-                path.display()
-            )
-        })?,
-    };
+    let (mut doc, commented) = read_settings(path)?;
     let Some(root) = doc.as_object_mut() else {
         bail!(
             "{} is not a JSON object; add the server by hand",
@@ -421,6 +554,9 @@ fn json_server(
             action
         }
     };
+    if commented && matches!(action, "added" | "updated" | "removed") {
+        return Err(by_hand(path, "mcpServers", doc["mcpServers"].get(NAME)));
+    }
     let mut saved = None;
     if !opts.dry_run && matches!(action, "added" | "updated" | "removed") {
         if opts.backup {
@@ -458,20 +594,7 @@ fn opencode_servers<'a>(
 /// `mcp.servers.rust-anything` in OpenCode's `opencode.json`: a local server whose `command`
 /// is the whole argv, so the executable and `mcp` go in one array.
 fn opencode_server(agent: Agent, path: &Path, run: &Launcher, opts: &Options) -> Result<Change> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => Some(t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    let mut doc: Value = match text.as_deref().map(str::trim) {
-        None | Some("") => json!({}),
-        Some(t) => serde_json::from_str(t).with_context(|| {
-            format!(
-                "{} is not valid JSON; fix it or add the server by hand",
-                path.display()
-            )
-        })?,
-    };
+    let (mut doc, commented) = read_settings(path)?;
     let Some(root) = doc.as_object_mut() else {
         bail!(
             "{} is not a JSON object; add the server by hand",
@@ -520,6 +643,13 @@ fn opencode_server(agent: Agent, path: &Path, run: &Launcher, opts: &Options) ->
             action
         }
     };
+    if commented && matches!(action, "added" | "updated" | "removed") {
+        let (label, servers) = match doc["mcp"].get("servers") {
+            Some(servers) => ("mcp.servers", servers),
+            None => ("mcp", &doc["mcp"]),
+        };
+        return Err(by_hand(path, label, servers.get(NAME)));
+    }
     let mut saved = None;
     if !opts.dry_run && matches!(action, "added" | "updated" | "removed") {
         if opts.backup {
@@ -673,28 +803,27 @@ pub fn text(r: &Report) -> String {
         (false, true) => ("Would set up", "for"),
         (false, false) => ("Set up", "for"),
     };
-    let names: Vec<&str> = r.agents.iter().map(|a| a.name()).collect();
+    let failed = |a: &Agent| r.failed.iter().any(|f| f.agent == *a);
+    let names: Vec<&str> = r
+        .agents
+        .iter()
+        .filter(|a| !failed(a))
+        .map(|a| a.name())
+        .collect();
+    let done: Vec<&Change> = r.changes.iter().filter(|c| !failed(&c.agent)).collect();
     // Nothing to change: it was already set up, or there was nothing to remove, and the
     // usual header would say it had just been done.
-    let already =
-        !r.remove && !r.changes.is_empty() && r.changes.iter().all(|c| c.action == "unchanged");
-    let not_setup =
-        r.remove && !r.changes.is_empty() && r.changes.iter().all(|c| c.action == "absent");
-    if already {
-        out.push_str(&format!(
-            "rust-anything is already set up for {}\n",
-            names.join(", ")
-        ));
+    let already = !r.remove && !done.is_empty() && done.iter().all(|c| c.action == "unchanged");
+    let not_setup = r.remove && !done.is_empty() && done.iter().all(|c| c.action == "absent");
+    let header = if already {
+        format!("rust-anything is already set up for {}\n", names.join(", "))
     } else if not_setup {
-        out.push_str(&format!(
-            "rust-anything is not set up for {}\n",
-            names.join(", ")
-        ));
+        format!("rust-anything is not set up for {}\n", names.join(", "))
     } else {
-        out.push_str(&format!(
-            "{verb} rust-anything {prep} {}\n",
-            names.join(", ")
-        ));
+        format!("{verb} rust-anything {prep} {}\n", names.join(", "))
+    };
+    if !names.is_empty() {
+        out.push_str(&header);
     }
     let width = r
         .agents
@@ -731,6 +860,29 @@ pub fn text(r: &Report) -> String {
             ));
         }
     }
+    if !r.failed.is_empty() {
+        let verb = match (r.remove, r.dry_run) {
+            (true, true) => "Would not remove",
+            (true, false) => "Could not remove",
+            (false, true) => "Would not set up",
+            (false, false) => "Could not set up",
+        };
+        let mut agents: Vec<&str> = r.failed.iter().map(|f| f.agent.name()).collect();
+        agents.dedup();
+        out.push_str(&format!(
+            "{}{verb} rust-anything {prep} {}:\n",
+            if names.is_empty() { "" } else { "\n" },
+            agents.join(", ")
+        ));
+        for f in &r.failed {
+            out.push_str(&format!(
+                "  {:<width$} {}\n    {}\n",
+                f.agent.name(),
+                f.file.display(),
+                f.error.replace('\n', "\n    ")
+            ));
+        }
+    }
     // Only a file that was written needs the agents restarted to pick it up.
     if !r.dry_run
         && r.changes
@@ -750,6 +902,39 @@ pub fn text(r: &Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_command_is_the_link_on_path_not_the_versioned_install() {
+        let dir = std::env::temp_dir().join(format!("rust-anything-cellar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let versioned = dir.join("Cellar/rust-anything/5.3.2/bin");
+        let bin = dir.join("bin");
+        let other = dir.join("other");
+        for d in [&versioned, &bin, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let exe = versioned.join(NAME);
+        std::fs::write(&exe, "").unwrap();
+        std::os::unix::fs::symlink(&exe, bin.join(NAME)).unwrap();
+        std::fs::write(other.join(NAME), "").unwrap();
+        let real = exe.canonicalize().unwrap();
+
+        let path = std::env::join_paths([&bin]).unwrap();
+        assert_eq!(command_path_in(&exe, Some(&path)), bin.join(NAME));
+        // The link resolved by the shell (macOS reports the path as run) gives the same answer.
+        assert_eq!(
+            command_path_in(&bin.join(NAME), Some(&path)),
+            bin.join(NAME)
+        );
+        // Another rust-anything first on PATH is not this one: the resolved path is kept.
+        let path = std::env::join_paths([&other, &bin]).unwrap();
+        assert_eq!(command_path_in(&exe, Some(&path)), real);
+        assert_eq!(command_path_in(&exe, None), real);
+        assert!(runs_this(&bin.join(NAME), &real));
+        assert!(!runs_this(&other.join(NAME), &real));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn every_file_of_the_skill_folder_is_installed() {
@@ -1149,9 +1334,85 @@ mod tests {
 
         // A file that does not parse is left alone with an error.
         std::fs::write(&config, "{ not json").unwrap();
-        let err = setup(&opts(&home, vec![Agent::OpenCode])).unwrap_err();
-        assert!(format!("{err:#}").contains("not valid JSON"), "{err:#}");
+        let r = setup(&opts(&home, vec![Agent::OpenCode])).unwrap();
+        let err = &r.failed[0].error;
+        assert!(
+            err.starts_with(&format!("can't read {}: ", config.display())),
+            "{err}"
+        );
         assert_eq!(std::fs::read_to_string(&config).unwrap(), "{ not json");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_settings_file_with_comments_is_read_and_left_for_a_paste_by_hand() {
+        assert!(has_comments("{\n  // my theme\n  \"theme\": \"x\",\n}"));
+        assert!(has_comments("{\"a\": 1 /* why */}"));
+        assert!(!has_comments(
+            r#"{"url": "https://example.com/a//b", "re": "a/*b"}"#
+        ));
+        assert!(!has_comments(r#"{"q": "say \"//\" here"}"#));
+
+        let home = temp_home("jsonc");
+        let gemini = home.join(".gemini/settings.json");
+        let opencode = home.join(".config/opencode/opencode.json");
+        std::fs::create_dir_all(gemini.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+        let commented = "{\n  // my theme\n  \"theme\": \"Dracula\",\n}\n";
+        std::fs::write(&gemini, commented).unwrap();
+        std::fs::write(&opencode, "{\"theme\": \"x\",}\n").unwrap();
+        let r = setup(&opts(
+            &home,
+            vec![Agent::Gemini, Agent::OpenCode, Agent::Cursor],
+        ))
+        .unwrap();
+
+        // Gemini's file has a comment: it is left as it is, with the entry to paste.
+        assert_eq!(std::fs::read_to_string(&gemini).unwrap(), commented);
+        assert_eq!(r.failed.len(), 1, "{:?}", r.failed);
+        let failure = &r.failed[0];
+        assert_eq!((failure.agent, &failure.file), (Agent::Gemini, &gemini));
+        assert!(
+            failure
+                .error
+                .contains("has comments, which rewriting it would drop")
+                && failure
+                    .error
+                    .contains("Add this to its `mcpServers` object")
+                && failure.error.contains("\"rust-anything\": {")
+                && failure.error.contains("\"/opt/bin/rust-anything\""),
+            "{}",
+            failure.error
+        );
+        // A trailing comma alone is read and written back as JSON; the agents after the one that
+        // failed are still set up.
+        let doc: Value =
+            serde_json::from_str(&std::fs::read_to_string(&opencode).unwrap()).unwrap();
+        assert_eq!(doc["theme"], "x");
+        assert_eq!(
+            doc["mcp"]["servers"][NAME]["command"],
+            json!(["/opt/bin/rust-anything", "mcp"])
+        );
+        assert!(home.join(".cursor/mcp.json").is_file());
+        let printed = text(&r);
+        assert!(
+            printed.starts_with("Set up rust-anything for OpenCode, Cursor\n"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("Could not set up rust-anything for Gemini CLI:\n"),
+            "{printed}"
+        );
+
+        // An entry already in a commented file needs no write, so nothing fails.
+        std::fs::write(
+            &gemini,
+            "{\n  // mine\n  \"mcpServers\": {\"rust-anything\": {\"command\": \"/opt/bin/rust-anything\", \"args\": [\"mcp\"]}}\n}\n",
+        )
+        .unwrap();
+        let r = setup(&opts(&home, vec![Agent::Gemini])).unwrap();
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        assert_eq!(r.changes[0].action, "unchanged");
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -1188,8 +1449,13 @@ mod tests {
             .filter(|a| a.present(&home))
             .collect();
         assert!(found.contains(&Agent::Cursor));
-        let err = setup(&opts(&home, vec![Agent::Cursor])).unwrap_err();
-        assert!(format!("{err:#}").contains("not valid JSON"), "{err:#}");
+        let r = setup(&opts(&home, vec![Agent::Cursor])).unwrap();
+        assert_eq!(r.failed.len(), 1, "{:?}", r.failed);
+        assert!(
+            r.failed[0].error.starts_with("can't read "),
+            "{:?}",
+            r.failed
+        );
         assert_eq!(
             std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap(),
             "{ not json"
@@ -1313,6 +1579,7 @@ mod tests {
                     backup: None,
                 })
                 .collect(),
+            failed: Vec::new(),
             remove,
             dry_run,
         };
@@ -1375,6 +1642,7 @@ mod tests {
                     backup: None,
                 },
             ],
+            failed: Vec::new(),
             remove,
             dry_run,
         };
@@ -1451,6 +1719,7 @@ mod tests {
                     backup: None,
                 },
             ],
+            failed: Vec::new(),
             remove: false,
             dry_run: true,
         };

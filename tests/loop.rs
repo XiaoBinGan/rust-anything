@@ -3006,6 +3006,44 @@ fn c_units_bridge_record_and_diff() {
 }
 
 #[test]
+fn c_record_runs_the_configured_python() {
+    if !common::have("cc") {
+        return;
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/c");
+    let dir = std::env::temp_dir().join(format!("rust-anything-c-python-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/text.c",
+        kind: None,
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let missing = dir.join("missing-python");
+    let out = common::cli()
+        .args(["record"])
+        .arg(&dir)
+        .args(["--count", "1"])
+        .env("RUST_ANYTHING_PYTHON", &missing)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && err.contains("RUST_ANYTHING_PYTHON"),
+        "{err}"
+    );
+}
+
+#[test]
 fn go_packages_bridge_record_and_diff() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/go");
     let dir = std::env::temp_dir().join(format!("rust-anything-go-{}", std::process::id()));
@@ -6947,4 +6985,69 @@ fn refresh_no_batch_does_not_remove_a_file_outside_the_java_folder() {
 
     bridge::drop_batches(&dir, &[]).unwrap();
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+}
+
+/// A crate bridged under a repository whose own `Cargo.toml` is a workspace builds on its own:
+/// it gets an empty `[workspace]` table, unless that workspace already lists it as a member.
+#[test]
+fn a_crate_under_a_cargo_workspace_is_a_workspace_of_its_own() {
+    for (members, own_table) in [("[]", true), (r#"["rust/*"]"#, false)] {
+        let root = std::env::temp_dir().join(format!(
+            "rust-anything-workspace-{own_table}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            format!("[workspace]\nmembers = {members}\nresolver = \"2\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/util.ts"),
+            "export function upper(text: string): string {\n  return text.toUpperCase()\n}\n",
+        )
+        .unwrap();
+        let out = bridge::bridge(&bridge::Options {
+            root: &root,
+            unit: "src/util.ts",
+            kind: Some(Kind::Napi),
+            out: None,
+            name: Some("util-rs".into()),
+            force: false,
+            keep: Vec::new(),
+            lang: Some(rust_anything::lang::Lang::Ts),
+            batch: Vec::new(),
+            as_json: Vec::new(),
+            allocator: Default::default(),
+        })
+        .unwrap();
+        let cargo = std::fs::read_to_string(out.crate_dir.join("Cargo.toml")).unwrap();
+        assert_eq!(cargo.ends_with("\n\n[workspace]\n"), own_table, "{cargo}");
+        bridge::refresh(&out.crate_dir).unwrap();
+        let refreshed = std::fs::read_to_string(out.crate_dir.join("Cargo.toml")).unwrap();
+        assert_eq!(
+            refreshed.matches("[workspace]").count(),
+            usize::from(own_table)
+        );
+        if own_table {
+            let metadata = Command::new("cargo")
+                .args([
+                    "metadata",
+                    "--no-deps",
+                    "--format-version",
+                    "1",
+                    "--manifest-path",
+                ])
+                .arg(out.crate_dir.join("Cargo.toml"))
+                .output()
+                .unwrap();
+            assert!(
+                metadata.status.success(),
+                "{}",
+                String::from_utf8_lossy(&metadata.stderr)
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

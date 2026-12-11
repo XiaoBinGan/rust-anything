@@ -627,25 +627,25 @@ const PARSE: &str = "let text = String::from_utf8_lossy(&out.stdout).into_owned(
     match text.split_once('\\n') {\n        Some((\"ok\", value)) => Ok(value.to_string()),\n        \
     Some((\"err\", message)) => Err(message.to_string()),\n        _ => Err(text),\n    }";
 
-fn python() -> &'static str {
-    if std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
-        "python3"
-    } else {
-        "python"
-    }
+fn python() -> String {
+    crate::harness_py::python().map_or_else(
+        |_| {
+            std::env::var_os(crate::harness_py::PYTHON_ENV).map_or_else(
+                || "python3".to_string(),
+                |v| v.to_string_lossy().into_owned(),
+            )
+        },
+        |program| program.to_string_lossy().into_owned(),
+    )
 }
 
 // --- toolchains --------------------------------------------------------------------------
 
 /// The program that runs a language's code, for the `not run` lines.
-fn tool(lang: Lang) -> &'static str {
+fn tool(lang: Lang) -> String {
     match lang {
+        Lang::Python => return python(),
         Lang::Ts => "node",
-        Lang::Python => python(),
         Lang::C => "cc",
         Lang::Go => "go",
         Lang::Ruby => "ruby",
@@ -656,6 +656,7 @@ fn tool(lang: Lang) -> &'static str {
         Lang::Powershell => "pwsh",
         Lang::Swift => "swiftc",
     }
+    .to_string()
 }
 
 /// Whether `program` starts at all, which is whether it is on `PATH`.
@@ -1091,7 +1092,7 @@ pub fn selftest(opts: &Options) -> Result<Report> {
             continue;
         } else if !SUPPORTED.contains(&lang) {
             let program = tool(lang);
-            if on_path(program) {
+            if on_path(&program) {
                 format!(
                     "no built-in original for {} yet ({program} is on PATH)",
                     lang.name()
@@ -1104,7 +1105,7 @@ pub fn selftest(opts: &Options) -> Result<Report> {
             }
         } else if !have_cargo {
             format!("cargo missing ({})", lang.name())
-        } else if !on_path(tool(lang)) {
+        } else if !on_path(&tool(lang)) {
             format!("{} missing ({})", tool(lang), lang.name())
         } else {
             to_run.push(lang);

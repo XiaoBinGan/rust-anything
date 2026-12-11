@@ -3298,9 +3298,100 @@ fn write_files(crate_dir: &Path, files: &[(String, String)]) -> Result<()> {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        write_atomic(&target, text).with_context(|| format!("writing {}", target.display()))?;
+        let text = if path == "Cargo.toml" {
+            own_workspace(crate_dir, text)
+        } else {
+            text.clone()
+        };
+        write_atomic(&target, &text).with_context(|| format!("writing {}", target.display()))?;
     }
     Ok(())
+}
+
+/// A generated crate's `Cargo.toml` with an empty `[workspace]` table, so the crate is a
+/// workspace of its own: cargo refuses to build a package that sits under another workspace (the
+/// repository's own `Cargo.toml` with `[workspace]`) without being one of its members. Left as it
+/// is when it has a `[workspace]` table already, or when the workspace above lists or globs it as
+/// a member.
+pub(crate) fn own_workspace(crate_dir: &Path, cargo: &str) -> String {
+    let has_table = cargo
+        .parse::<toml_edit::DocumentMut>()
+        .map_or(true, |doc| doc.contains_key("workspace"));
+    if has_table || member_of_workspace(crate_dir) {
+        return cargo.to_string();
+    }
+    format!("{}\n\n[workspace]\n", cargo.trim_end())
+}
+
+/// Whether the nearest `Cargo.toml` with a `[workspace]` table above `crate_dir` lists it in
+/// `members` (a path or a glob such as `rust/*`) and not in `exclude`.
+fn member_of_workspace(crate_dir: &Path) -> bool {
+    let dir = std::path::absolute(crate_dir).unwrap_or_else(|_| crate_dir.to_path_buf());
+    for above in dir.ancestors().skip(1) {
+        let Ok(text) = std::fs::read_to_string(above.join("Cargo.toml")) else {
+            continue;
+        };
+        let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+            continue;
+        };
+        let Some(workspace) = doc.get("workspace").and_then(|w| w.as_table_like()) else {
+            continue;
+        };
+        let Ok(relative) = dir.strip_prefix(above) else {
+            return false;
+        };
+        let relative: Vec<String> = relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let listed = |key: &str| -> Vec<String> {
+            workspace
+                .get(key)
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let matches = |pattern: &String| {
+            let parts: Vec<&str> = pattern
+                .trim_start_matches("./")
+                .trim_end_matches('/')
+                .split(['/', '\\'])
+                .filter(|p| !p.is_empty() && *p != ".")
+                .collect();
+            path_glob(&parts, &relative)
+        };
+        let excluded = listed("exclude").iter().any(|e| {
+            let parts: Vec<&str> = e.trim_start_matches("./").split('/').collect();
+            relative.starts_with(&parts.iter().map(|p| p.to_string()).collect::<Vec<_>>())
+        });
+        return !excluded && listed("members").iter().any(matches);
+    }
+    false
+}
+
+/// A workspace member pattern against a path, folder by folder: `*` and `?` within a name, `**`
+/// for any number of folders.
+fn path_glob(pattern: &[&str], path: &[String]) -> bool {
+    match pattern.split_first() {
+        None => path.is_empty(),
+        Some((&"**", rest)) => (0..=path.len()).any(|skip| path_glob(rest, &path[skip..])),
+        Some((first, rest)) => path.split_first().is_some_and(|(name, tail)| {
+            name_glob(first.as_bytes(), name.as_bytes()) && path_glob(rest, tail)
+        }),
+    }
+}
+
+fn name_glob(pattern: &[u8], name: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => name.is_empty(),
+        Some((b'*', rest)) => (0..=name.len()).any(|skip| name_glob(rest, &name[skip..])),
+        Some((b'?', rest)) => !name.is_empty() && name_glob(rest, &name[1..]),
+        Some((c, rest)) => name.first() == Some(c) && name_glob(rest, &name[1..]),
+    }
 }
 
 /// Writes `text` to `path` through a temporary file and a rename, so a reader (cargo, the shared
@@ -3873,6 +3964,45 @@ mod tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crate_is_its_own_workspace_unless_the_one_above_lists_it() {
+        let path = |p: &str| p.split('/').map(str::to_string).collect::<Vec<_>>();
+        assert!(path_glob(&["rust", "*"], &path("rust/slug-rs")));
+        assert!(path_glob(&["rust", "slug-?s"], &path("rust/slug-rs")));
+        assert!(path_glob(&["**", "*-rs"], &path("a/b/slug-rs")));
+        assert!(!path_glob(&["rust", "*"], &path("rust/a/slug-rs")));
+        assert!(!path_glob(&["crates", "*"], &path("rust/slug-rs")));
+
+        let root =
+            std::env::temp_dir().join(format!("rust-anything-own-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let krate = root.join("rust/slug-rs");
+        let cargo = "[package]\nname = \"slug-rs\"\n";
+        let own = "[package]\nname = \"slug-rs\"\n\n[workspace]\n";
+        assert_eq!(own_workspace(&krate, cargo), own, "no workspace above");
+        for (workspace, member) in [
+            ("[workspace]\nmembers = []\n", false),
+            ("[workspace]\nmembers = [\"rust/*\"]\n", true),
+            ("[workspace]\nmembers = [\"./rust/slug-rs/\"]\n", true),
+            (
+                "[workspace]\nmembers = [\"rust/*\"]\nexclude = [\"rust/slug-rs\"]\n",
+                false,
+            ),
+            ("[package]\nname = \"app\"\n", false),
+        ] {
+            std::fs::write(root.join("Cargo.toml"), workspace).unwrap();
+            let want = if member { cargo } else { own };
+            assert_eq!(own_workspace(&krate, cargo), want, "{workspace}");
+        }
+        assert_eq!(
+            own_workspace(&krate, own),
+            own,
+            "a table already there stays one"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_folder_with_a_crate_under_rust_names_it_instead_of_advising_bridge() {

@@ -218,3 +218,22 @@ fn a_missing_toolchain_is_a_visible_line() {
         "{err}"
     );
 }
+
+#[test]
+fn python_is_the_one_rust_anything_python_names() {
+    let missing = std::env::temp_dir().join(format!(
+        "ra-selftest-no-python-{}/python3",
+        std::process::id()
+    ));
+    let out = common::cli()
+        .args(["selftest", "--lang", "python"])
+        .env("RUST_ANYTHING_PYTHON", &missing)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(&format!("{} missing (Python)", missing.display())),
+        "{err}"
+    );
+}

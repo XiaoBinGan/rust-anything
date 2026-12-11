@@ -2640,3 +2640,37 @@ fn a_line_spanning_normalizer_skips_only_the_cases_it_folded_across_lines() {
         "{note}"
     );
 }
+
+/// A command that does not exist is named as the thing to check, and `app record` takes back the
+/// lock folder it made for it.
+#[test]
+fn a_missing_command_is_named_and_leaves_no_lock_folder() {
+    let repo = std::env::temp_dir().join(format!(
+        "rust-anything-app-missing-command-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    let out = common::cli()
+        .args(["app", "record"])
+        .arg(&repo)
+        .args(["--", "rust-anything-no-such-command-852"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let left = std::fs::read_dir(&repo)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    std::fs::remove_dir_all(&repo).unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr.contains(
+            "check the workload command (`rust-anything-no-such-command-852` not found on PATH)"
+        ),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("os error"), "{stderr}");
+    assert!(left.is_empty(), "{left:?}");
+}

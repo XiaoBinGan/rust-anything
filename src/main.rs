@@ -2742,9 +2742,11 @@ fn run() -> Result<ExitCode> {
             use rust_anything::go::Stage;
             return Ok(match outcome.stage {
                 Stage::On | Stage::Passed | Stage::WaitingForPort => ExitCode::SUCCESS,
-                Stage::Mismatch | Stage::GateFailed | Stage::Slower | Stage::Thin => {
-                    ExitCode::FAILURE
-                }
+                Stage::Mismatch
+                | Stage::GateFailed
+                | Stage::Slower
+                | Stage::Thin
+                | Stage::Setup => ExitCode::FAILURE,
             });
         }
         Cmd::Enable {
@@ -3119,9 +3121,9 @@ fn run() -> Result<ExitCode> {
             json,
         } => {
             let home = rust_anything::setup::home()?;
-            let command = std::env::current_exe()
-                .and_then(|p| p.canonical())
-                .context("finding the rust-anything executable")?;
+            let command = rust_anything::setup::command_path(
+                &std::env::current_exe().context("finding the rust-anything executable")?,
+            );
             let report = rust_anything::setup::setup(&rust_anything::setup::Options {
                 home: &home,
                 agents,
@@ -3134,6 +3136,9 @@ fn run() -> Result<ExitCode> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 print!("{}", rust_anything::setup::text(&report));
+            }
+            if !report.failed.is_empty() {
+                return Ok(ExitCode::FAILURE);
             }
         }
         Cmd::Map {
@@ -3535,6 +3540,9 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                     (outcome.traps_dropped > 0).then_some(outcome.traps_dropped)
                 )
             );
+            if let Some(hint) = app::only_no_args_hint(&outcome, &repo) {
+                say!("{hint}");
+            }
             if !outcome.duplicate_inputs.is_empty() {
                 say!(
                     "Duplicate inputs (the same arguments, stdin, environment and files as the case in parentheses; not recorded again): {}",

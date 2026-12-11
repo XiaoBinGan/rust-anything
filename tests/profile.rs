@@ -564,3 +564,62 @@ fn profile_lang_c_names_macos_and_linux_profilers() {
     assert!(stderr.contains("Instruments"), "{stderr}");
     assert!(stderr.contains("perf record -g"), "{stderr}");
 }
+
+/// A Python app with a `package.json` (a formatter's dev dependency) is profiled as Python when
+/// the workload runs `python3`, without `--lang`.
+#[test]
+fn a_python_workload_beside_a_package_json_is_profiled_as_python() {
+    let py = python_bin().expect("Python 3 is required for profiling integration tests");
+    let tmp = TempDir::new("profile-py-beside-package-json");
+    std::fs::write(
+        tmp.path().join("package.json"),
+        r#"{"name":"x","private":true,"devDependencies":{"prettier":"^3"}}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(tmp.path().join("scripts")).unwrap();
+    std::fs::write(tmp.path().join("scripts/lint.js"), "module.exports = 1\n").unwrap();
+    std::fs::write(
+        tmp.path().join("textutil.py"),
+        "def slugify(s: str) -> str:\n    return '-'.join(s.lower().split())\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("app.py"),
+        "from textutil import slugify\nn = 0\nfor i in range(20000):\n    n += len(slugify('Hello World %d' % i))\nprint(n)\n",
+    )
+    .unwrap();
+
+    let _guard = PROFILE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let cmd = vec![py.to_string(), "app.py".to_string()];
+    let report = profile::profile(tmp.path(), &cmd, None).unwrap();
+    assert_eq!(report.language, Lang::Python);
+    assert!(
+        report
+            .hot
+            .iter()
+            .any(|h| h.name == "slugify" && h.file == "textutil.py"),
+        "{:?}",
+        report.hot
+    );
+}
+
+/// A workload that writes no CPU profile under `--lang ts` names the flag that picks another
+/// language.
+#[cfg(unix)]
+#[test]
+fn a_workload_that_is_not_node_names_the_lang_flag() {
+    let tmp = TempDir::new("profile-not-node");
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-anything"))
+        .arg("profile")
+        .arg(tmp.path())
+        .args(["--lang", "ts", "--", "sh", "-c", "true"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("is the workload a node process?")
+            && stderr.contains("pass `--lang <x>` (python, go, java or ruby)"),
+        "{stderr}"
+    );
+}

@@ -149,10 +149,10 @@ fn driver(crate_dir: &Path, manifest: &Manifest) -> Result<(PathBuf, PathBuf)> {
     Ok((path, sigs))
 }
 
-fn python() -> Command {
-    let mut cmd = Command::new("python3");
+fn python() -> Result<Command> {
+    let mut cmd = Command::new(crate::harness_py::python()?);
     cmd.env("PYTHONDONTWRITEBYTECODE", "1");
-    cmd
+    Ok(cmd)
 }
 
 /// The driver runs each case in a forked child, so a case that crashes the original does not end
@@ -185,7 +185,7 @@ pub fn record(
         "python (ctypes)",
         sandbox,
         |inputs, part| {
-            let mut cmd = python();
+            let mut cmd = python()?;
             cmd.arg(&driver)
                 .arg("record")
                 .arg(&original)
@@ -262,7 +262,7 @@ pub fn diff(crate_dir: &Path, manifest: &Manifest) -> Result<DiffOutcome> {
     let (driver, sigs) = driver(crate_dir, manifest)?;
     let out = crate::harness::fresh_result(crate_dir, "diff")?;
     run(
-        python()
+        python()?
             .arg(&driver)
             .arg("diff")
             .arg(&rust)

@@ -456,6 +456,47 @@ impl Lang {
         Self::detect_optional(root).unwrap_or(Self::Ts)
     }
 
+    /// The language a workload command runs, from its program (`python3.12 app.py`, `npx tsx`,
+    /// `./gradlew run`); `None` for a program that names no language (`sh`, `make`).
+    pub fn of_workload(command: &[String]) -> Option<Self> {
+        let program = command.first()?;
+        let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        let lower = name.to_ascii_lowercase();
+        let name = [".exe", ".cmd", ".bat"]
+            .iter()
+            .find_map(|ext| lower.strip_suffix(ext))
+            .unwrap_or(&lower);
+        let versioned_python = name
+            .strip_prefix("python")
+            .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'));
+        Some(match name {
+            _ if versioned_python => Self::Python,
+            "uv" | "pytest" | "poetry" => Self::Python,
+            "node" | "npx" | "npm" | "pnpm" | "yarn" | "tsx" | "ts-node" | "bun" | "deno" => {
+                Self::Ts
+            }
+            "go" => Self::Go,
+            "java" | "mvn" | "gradle" | "gradlew" => Self::Java,
+            "ruby" | "bundle" | "rake" => Self::Ruby,
+            "php" => Self::Php,
+            "dotnet" => Self::Csharp,
+            "pwsh" => Self::Powershell,
+            "swift" => Self::Swift,
+            "kotlin" => Self::Kotlin,
+            _ => return None,
+        })
+    }
+
+    /// The language of a workload in `root`: from the program it runs, else the repository's. A
+    /// JVM build tool runs Kotlin as well as Java, so a Kotlin module stays Kotlin.
+    pub fn for_workload(root: &Path, command: &[String]) -> Self {
+        match Self::of_workload(command) {
+            Some(Self::Java) if Self::detect_optional(root) == Some(Self::Kotlin) => Self::Kotlin,
+            Some(lang) => lang,
+            None => Self::detect(root),
+        }
+    }
+
     /// Like `detect`, but returns `None` when there are no manifest files and no source files
     /// of any supported language.
     pub fn detect_optional(root: &Path) -> Option<Self> {
@@ -939,6 +980,79 @@ mod tests {
             ],
         );
         assert_eq!(Lang::detect(&dir), Lang::Java);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_workload_is_the_language_of_the_program_it_runs() {
+        let of = |command: &[&str]| {
+            Lang::of_workload(&command.iter().map(|w| w.to_string()).collect::<Vec<_>>())
+        };
+        for (command, lang) in [
+            (&["python3", "app.py"][..], Lang::Python),
+            (&["python3.12", "app.py"], Lang::Python),
+            (&["/usr/bin/python", "app.py"], Lang::Python),
+            (&["uv", "run", "app.py"], Lang::Python),
+            (&["pytest", "-q"], Lang::Python),
+            (&["poetry", "run", "bench"], Lang::Python),
+            (&["node", "bench.mjs"], Lang::Ts),
+            (&["npx", "tsx", "bench.ts"], Lang::Ts),
+            (&["pnpm", "bench"], Lang::Ts),
+            (&["bun", "bench.ts"], Lang::Ts),
+            (&["go", "run", "."], Lang::Go),
+            (&["./gradlew", "run"], Lang::Java),
+            (&["mvn", "exec:java"], Lang::Java),
+            (&["bundle", "exec", "rake"], Lang::Ruby),
+            (&["php", "bench.php"], Lang::Php),
+            (&["dotnet", "run"], Lang::Csharp),
+            (&["pwsh", "bench.ps1"], Lang::Powershell),
+            (&["swift", "run"], Lang::Swift),
+            (&["kotlin", "Bench.jar"], Lang::Kotlin),
+            (&["C:\\Python312\\python.exe", "app.py"], Lang::Python),
+        ] {
+            assert_eq!(of(command), Some(lang), "{command:?}");
+        }
+        for command in [
+            &["sh", "bench.sh"][..],
+            &["make", "bench"],
+            &["pythonista"],
+            &[],
+        ] {
+            assert_eq!(of(command), None, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_python_workload_in_a_folder_with_a_package_json_is_python() {
+        let dir = project(
+            "mixed-workload",
+            &[
+                (
+                    "package.json",
+                    "{\"devDependencies\": {\"prettier\": \"^3\"}}\n",
+                ),
+                ("scripts/lint.js", "module.exports = 1\n"),
+                ("app.py", "print(1)\n"),
+            ],
+        );
+        assert_eq!(Lang::detect(&dir), Lang::Ts);
+        let command = ["python3".to_string(), "app.py".to_string()];
+        assert_eq!(Lang::for_workload(&dir, &command), Lang::Python);
+        assert_eq!(Lang::for_workload(&dir, &["make".to_string()]), Lang::Ts);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_jvm_build_tool_in_a_kotlin_module_runs_kotlin() {
+        let dir = project(
+            "kotlin-workload",
+            &[
+                ("build.gradle.kts", "plugins { kotlin(\"jvm\") }\n"),
+                ("src/main/kotlin/A.kt", "package a\n"),
+            ],
+        );
+        let gradle = ["./gradlew".to_string(), "run".to_string()];
+        assert_eq!(Lang::for_workload(&dir, &gradle), Lang::Kotlin);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

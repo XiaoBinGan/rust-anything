@@ -2,6 +2,84 @@
 
 ## Unreleased
 
+- `doctor` checks for the rustfmt and clippy components and fails without them, with
+  `rustup component add rustfmt clippy` as the fix. Before, a minimal rustup install passed
+  `doctor`, then `gate` and `selftest` failed on `cargo fmt` and `cargo clippy`.
+- `doctor` fails when the C linker `cc` is missing on macOS and Linux, and says when `/usr/bin/cc`
+  is Xcode's shim without the Command Line Tools (`xcrun: error: invalid active developer path`),
+  with `xcode-select --install` or `sudo apt install build-essential` as the fix. A `build` that
+  fails on ``linker `cc` not found`` or on that xcrun error says the same. Before, `cc` was
+  optional, so `doctor` passed and the first build failed with cargo's own error.
+- Without rustup (a Homebrew or distro Rust), `doctor`'s rustfmt and clippy fix is
+  `brew reinstall rust` on macOS and `sudo apt install rustfmt rust-clippy` on Linux, and the wasm
+  fix installs rustup first. Before, both fixes were `rustup` commands that could not run.
+- Ruby on Linux: `doctor` checks for Ruby's headers (`ruby.h`) and libclang, which magnus and
+  rb-sys build with, and gives `sudo apt install ruby-dev libclang-dev`. Before, the `ruby` row
+  passed and the extension's build failed.
+- `doctor` run in a folder whose `Cargo.lock` pins wasm-bindgen compares the `wasm-bindgen` CLI
+  with it, and gives `cargo install wasm-bindgen-cli --version <pinned> --locked`. Before, any
+  version passed, and `build` then refused the mismatch.
+- Java `profile` on macOS runs the `jfr` of the JDK `/usr/libexec/java_home` names when `jfr` is
+  not on PATH, and `doctor` has an optional `jfr` row. Before, `profile` failed when only
+  `/usr/bin/java` was on PATH, as macOS's JDKs leave `jfr` off it.
+- `doctor` has optional `claude CLI` and `codex CLI` rows, with their `npm install -g` commands.
+  Before, an agent's settings folder was enough for `doctor`, and `go --agent claude` then failed
+  to start the CLI.
+- `doctor`'s sandbox fix on macOS says to run outside a sandboxed shell (sandbox-exec cannot start
+  inside another sandbox, such as an agent's) or to record without `--sandbox`. Before, a macOS
+  `sandbox_apply: Operation not permitted` got the Linux fix about bubblewrap and AppArmor.
+- C units record and diff with the Python `RUST_ANYTHING_PYTHON` names, as Python units and
+  `doctor` do, and `selftest` uses it too. Before, C ran `python3` from PATH and `selftest` ignored
+  the variable, so `doctor` could check one Python while the commands ran another.
+- Linux: `doctor` has an optional `ps, kill` row (`sudo apt install procps`). Before, a container
+  without procps passed `doctor`, and `record --http` could not stop the server's child processes.
+- `doctor` checks the `ruby` and `swiftc` that `RUBY` and `SWIFTC` name when they are set. Before,
+  it checked the ones on PATH while the build used the configured ones.
+- Go on Linux: `doctor` warns when `gcc` is missing and `cc` is there, with `export CC=cc` as the
+  fix. Before, `go` passed and the Go driver over the Rust library failed to build, as cgo looks
+  for `gcc`.
+- `go` and `profile` without `--lang` take the language from the workload's program (`python3`,
+  `uv`, `pytest`, `node`, `npx`, `go`, `./gradlew`, `ruby`, `dotnet` and the like) before the
+  repository's files, and a `--lang ts` run that writes no CPU profile names `--lang`. Before, a
+  Python app with a `package.json` was profiled as TypeScript and failed with "no CPU profile was
+  written".
+- `go` stops with "install or fix" and the command when the build needs a tool the machine lacks
+  or has in another version (the `wasm-bindgen` CLI, the `wasm32-unknown-unknown` target, the C
+  linker), at the new `setup` stage, and checks the wasm tools before it hands out the first
+  TASK.md. Before, it said "Fix the port", sent the error to the agent as "Your last port does
+  not pass yet" and spent its turns on it, and a missing `wasm-bindgen` showed only after the port
+  was written.
+- `go` on a Python function defined in the script the workload runs (`python3 app.py`) says so and
+  suggests moving the function into a module the script imports. Before, it stopped at "none of
+  the hot functions is exported by a portable unit" when a `__main__` block called the function,
+  and otherwise captured no calls and recorded inputs that threw.
+- `setup` reads Gemini CLI and OpenCode settings with comments and trailing commas, leaves a file
+  with comments as it is and prints the entry to paste, goes on with the other agents when one
+  fails, and exits non-zero at the end. `doctor` says "can't read <file>: <error>" for a settings
+  file that does not parse. Before, `setup` stopped at the first such file after writing the
+  agents before it, and `doctor` called the entry `foreign`.
+- `setup` writes the `rust-anything` on PATH when it runs the same executable (Homebrew's link,
+  npm's launcher, a Scoop shim) and `doctor` accepts that path. Before, it wrote the versioned
+  install path (`Cellar/rust-anything/5.3.2/bin`), so the agents' MCP server broke at the next
+  upgrade.
+- `go` prints the fix of each failed gate check with the check. Before, it printed only the
+  check's name and detail.
+- A workload or `app record` command that is not on PATH, or a script path that does not exist,
+  says "check the workload command (`<program>` not found)". Before, it said to run
+  `rust-anything doctor`, which does not check that program. The MCP server returns these as
+  `program_not_found`.
+- `app record -- <missing command>` names the command as above and removes the
+  `rust/.app-record` folder it made. Before, it failed with `No such file or directory (os error
+  2)` and left `app-record.lock` and `.gitignore` behind.
+- `app record` that records only the run with no arguments (a command-line script without
+  examples) points to `--inputs` with its JSONL format and the command to run, and a Python script
+  that parses its command line at the module's level lists no module-level variables as
+  obligations. Before, it listed `export:cli.py#a` and the like as uncovered and never mentioned
+  `--inputs`.
+- Crates that `bridge` and `new` write get an empty `[workspace]` table unless a Cargo workspace
+  above them lists them as members. Before, a repository whose own `Cargo.toml` has `[workspace]`
+  made `build` fail with "current package believes it's in a workspace when it's not".
+
 - TS/JS: a whole JS number of `2^53` or more reaches an `unknown` (`serde_json::Value`) parameter
   through the native bridge's wire as the integer the JSON bridge gives, read from the digits
   `JSON.stringify` writes: an `i64` up to `2^63`, a `u64` above that, and a float past

@@ -93,8 +93,11 @@ pub fn new_app(dir: &Path, name: Option<&str>) -> Result<NewOutcome> {
     let files: Vec<(String, String)> = vec![
         (
             "Cargo.toml".into(),
-            format!(
-                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n"
+            crate::bridge::own_workspace(
+                dir,
+                &format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n"
+                ),
             ),
         ),
         (

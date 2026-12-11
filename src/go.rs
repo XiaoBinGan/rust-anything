@@ -70,6 +70,10 @@ pub enum Stage {
     /// Everything matches, but `bench` times the port slower than the original as its
     /// callers call it, so it stays off.
     Slower,
+    /// The build needs a tool this machine lacks or has in the wrong version (the wasm-bindgen
+    /// CLI, the wasm target, a C linker): install it and run `go` again. The port is not at
+    /// fault, so no agent turn is spent on it.
+    Setup,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -387,12 +391,20 @@ pub fn go(opts: &Options) -> Result<Outcome> {
     }
 
     let root = crate::walk::resolve_workload_root(opts.root, "go")?;
-    let lang = opts.lang.unwrap_or_else(|| Lang::detect(&root));
+    let lang = opts
+        .lang
+        .unwrap_or_else(|| Lang::for_workload(&root, opts.command));
     let mut steps = Vec::new();
 
     // The root as given, so the hints `profile_for` prints name it as the person typed it.
     let report = crate::profile::profile_for("go", opts.root, opts.command, Some(lang))?;
-    let pick = pick(&report, opts.function)?;
+    let picked = pick(&report, opts.function);
+    if let Some(script) = entry_script(&root, opts.command)
+        && let Some(stop) = in_entry_script(&report, &script, opts.function, picked.as_ref().ok())
+    {
+        bail!("{stop}");
+    }
+    let pick = picked?;
     say(
         &mut steps,
         format!(
@@ -551,6 +563,26 @@ pub fn go(opts: &Options) -> Result<Outcome> {
                 crate::app::cli_path(&crate_dir),
                 pick.function
             ),
+        });
+    }
+
+    if manifest.kind == crate::bridge::Kind::Wasm
+        && let Some(e) = wasm_preflight(&crate_dir)
+        && let Some(setup) = e.downcast_ref::<crate::harness::SetupError>()
+    {
+        say(&mut steps, format!("the build needs {}", setup.tool));
+        return Ok(Outcome {
+            stage: Stage::Setup,
+            pick: pick.clone(),
+            crate_dir: crate_dir.clone(),
+            task: crate_dir.join(TASK),
+            cases: Some(facts.cases),
+            matched: None,
+            recording: Some(facts.clone()),
+            speedup: None,
+            failed_checks: vec![format!("{e:#}")],
+            steps,
+            next: setup_next(setup, false),
         });
     }
 
@@ -830,6 +862,17 @@ fn check(crate_dir: &Path, steps: &mut Vec<String>) -> Result<CheckResult> {
         });
     }
     if let Err(e) = crate::harness::build(crate_dir) {
+        if let Some(setup) = e.downcast_ref::<crate::harness::SetupError>() {
+            say(steps, format!("the build needs {}", setup.tool));
+            return Ok(CheckResult {
+                cases: 0,
+                matched: 0,
+                problems: vec![format!("{e:#}")],
+                failed_stage: Some(Stage::Setup),
+                next: Some(setup_next(setup, true)),
+                stop: true,
+            });
+        }
         say(steps, "the build failed".into());
         return Ok(CheckResult {
             cases: 0,
@@ -880,7 +923,7 @@ fn check(crate_dir: &Path, steps: &mut Vec<String>) -> Result<CheckResult> {
         .checks
         .iter()
         .filter(|c| !c.passed)
-        .map(|c| format!("gate check `{}` fails: {}", c.name, c.detail))
+        .map(failed_check)
         .collect();
     say(steps, gate_line(failed.len()));
     let failed_stage = (!failed.is_empty()).then_some(Stage::GateFailed);
@@ -892,6 +935,156 @@ fn check(crate_dir: &Path, steps: &mut Vec<String>) -> Result<CheckResult> {
         next: None,
         stop: false,
     })
+}
+
+/// What to do about a build that failed on the machine's set-up: install the tool and run `go`
+/// again. The port is not what failed.
+fn setup_next(setup: &crate::harness::SetupError, ported: bool) -> String {
+    let fix = setup
+        .fix
+        .as_deref()
+        .map_or_else(String::new, |fix| format!(" (`{fix}`)"));
+    let why = if ported {
+        "The port is not the problem: the build cannot run on this machine without it. The unit \
+         stays off."
+    } else {
+        "The port is handed out once the build can run on this machine; the crate and the \
+         recording are kept."
+    };
+    format!(
+        "Install or fix {}{fix}, then run the same `rust-anything go` again. {why}",
+        setup.tool
+    )
+}
+
+/// A wasm crate's build needs the wasm target and a `wasm-bindgen` CLI of the version its
+/// `Cargo.lock` pins: checked before the port is handed out, so a missing tool shows before any
+/// porting rather than after it. `None` when both are in place or cannot be told yet.
+fn wasm_preflight(crate_dir: &Path) -> Option<anyhow::Error> {
+    if let Some(fix) = crate::doctor::wasm_target_not_added() {
+        return Some(anyhow::Error::new(crate::harness::SetupError::new(
+            "the wasm32-unknown-unknown target",
+            Some(fix.clone()),
+            format!(
+                "the wasm32-unknown-unknown target is not installed, and the wasm build needs it.\nfix: {fix}"
+            ),
+        )));
+    }
+    let lock = crate_dir.join("Cargo.lock");
+    if !lock.is_file() {
+        let _ = crate::process::output(
+            Command::new("cargo")
+                .args(["generate-lockfile", "--quiet", "--manifest-path"])
+                .arg(crate_dir.join("Cargo.toml")),
+            crate::process::TESTS,
+        );
+    }
+    let wanted =
+        crate::harness::locked_version(&std::fs::read_to_string(lock).ok()?, "wasm-bindgen")?;
+    crate::harness::wasm_bindgen_mismatch(
+        &wanted,
+        crate::harness::wasm_bindgen_version().as_deref(),
+    )
+}
+
+/// A failed gate check as `go` reports it: the check, what failed, and the fix gate gives.
+fn failed_check(c: &crate::gate::Check) -> String {
+    let line = format!("gate check `{}` fails: {}", c.name, c.detail);
+    match &c.fix {
+        Some(fix) => format!("{line}\nfix: {fix}"),
+        None => line,
+    }
+}
+
+/// The Python script the workload runs, from the repository root (`app.py` for `python3 app.py`).
+/// `None` for `-m module` and for pytest, which import the files they run instead of running one
+/// as `__main__`.
+fn entry_script(root: &Path, command: &[String]) -> Option<String> {
+    for word in command {
+        let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        if word == "-m" || base == "pytest" || base == "py.test" {
+            return None;
+        }
+        if word.starts_with('-') || !word.ends_with(".py") {
+            continue;
+        }
+        let path = Path::new(word);
+        let relative = if path.is_absolute() {
+            let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            real(path)
+                .strip_prefix(real(root))
+                .ok()?
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            word.clone()
+        };
+        return Some(
+            relative
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// Why `go` stops when the function to port is defined in the script the workload runs: Python
+/// runs that file as `__main__`, so its calls cannot be captured, a script without a
+/// `__main__` guard runs again whenever it is imported to record, and the functions a guard calls
+/// stay in Python as the command-line entry point. `picked` is what `pick` chose, if anything.
+fn in_entry_script(
+    report: &Report,
+    script: &str,
+    function: Option<&str>,
+    picked: Option<&Pick>,
+) -> Option<String> {
+    if report.language != Lang::Python {
+        return None;
+    }
+    let hot = match picked {
+        Some(p) => report
+            .hot
+            .iter()
+            .find(|h| h.name == p.function && h.file == p.file)?,
+        None => report.hot.iter().find(|h| {
+            function.is_none_or(|f| h.name == f)
+                && h.unit.is_some()
+                && h.exported
+                && !h.params.is_empty()
+                && !h.mostly_waits()
+                && h.js_only
+                    .as_deref()
+                    .is_none_or(|r| r.starts_with("a command-line entry point"))
+        })?,
+    };
+    if hot.file != script {
+        return None;
+    }
+    let why = if hot.js_only.is_some() {
+        format!(
+            "its `if __name__ == \"__main__\":` block calls `{}`, so `bridge` keeps it in Python as \
+             the command-line entry point, and calls made from that block run in `__main__`, where \
+             they cannot be captured",
+            hot.name
+        )
+    } else {
+        format!(
+            "Python runs that file as `__main__`, where calls cannot be captured, and importing it \
+             to record `{}` runs the whole script again",
+            hot.name
+        )
+    };
+    Some(format!(
+        "`{name}` (`{file}:{line}`, {pct:.0}% of the run) is defined in `{file}`, the script the \
+         workload runs: {why}. Move `{name}` into a module that `{file}` imports (for example \
+         `helpers.py`, then `from helpers import {name}` in `{file}`), and run the same \
+         `rust-anything go` again.",
+        name = hot.name,
+        file = hot.file,
+        line = hot.line,
+        pct = hot.total_pct,
+    ))
 }
 
 /// Why no call was captured when the workload runs a script compiled from the picked file: the
@@ -1850,5 +2043,98 @@ mod tests {
         assert_eq!(gate_line(0), "gate passed");
         assert_eq!(gate_line(1), "gate: 1 check fails");
         assert_eq!(gate_line(2), "gate: 2 checks fail");
+    }
+
+    #[test]
+    fn a_function_in_the_script_the_workload_runs_is_moved_to_a_module_first() {
+        let root = Path::new("/repo");
+        let script = |words: &[&str]| {
+            entry_script(
+                root,
+                &words.iter().map(|w| w.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(script(&["python3", "app.py"]).as_deref(), Some("app.py"));
+        assert_eq!(
+            script(&["uv", "run", "python", "-X", "dev", "./bin/run.py"]).as_deref(),
+            Some("bin/run.py")
+        );
+        assert_eq!(script(&["python3", "-m", "app"]), None);
+        assert_eq!(script(&["pytest", "test_app.py"]), None);
+
+        let r = report(vec![hot("slugify", 69.0, true, &["s"], None)]);
+        let picked = pick(&r, None).unwrap();
+        let stop = in_entry_script(&r, "app.py", None, Some(&picked)).unwrap();
+        assert!(
+            stop.starts_with(
+                "`slugify` (`app.py:1`, 69% of the run) is defined in `app.py`, the script the \
+                 workload runs: Python runs that file as `__main__`"
+            ),
+            "{stop}"
+        );
+        assert!(
+            stop.contains("Move `slugify` into a module that `app.py` imports"),
+            "{stop}"
+        );
+        assert_eq!(in_entry_script(&r, "bench.py", None, Some(&picked)), None);
+
+        let mut guarded = hot("slugify", 69.0, true, &["s"], None);
+        guarded.js_only = Some(
+            "a command-line entry point: it stays in Python, and `app front-door` takes the \
+             command line over when the whole app moves"
+                .into(),
+        );
+        let r = report(vec![hot("<module>", 74.0, true, &[], None), guarded]);
+        assert!(pick(&r, None).is_err());
+        let stop = in_entry_script(&r, "app.py", None, None).unwrap();
+        assert!(
+            stop.contains("its `if __name__ == \"__main__\":` block calls `slugify`"),
+            "{stop}"
+        );
+
+        let mut ts = report(vec![hot("slugify", 69.0, true, &["s"], None)]);
+        ts.language = Lang::Ts;
+        assert_eq!(in_entry_script(&ts, "app.py", None, None), None);
+    }
+
+    #[test]
+    fn a_build_that_needs_a_tool_says_to_install_it_not_to_fix_the_port() {
+        let setup = crate::harness::SetupError::new(
+            "wasm-bindgen 0.2.130",
+            Some("cargo install wasm-bindgen-cli --version 0.2.130 --locked".into()),
+            "the crate uses wasm-bindgen 0.2.130".into(),
+        );
+        let after = setup_next(&setup, true);
+        assert!(
+            after.starts_with(
+                "Install or fix wasm-bindgen 0.2.130 (`cargo install wasm-bindgen-cli --version \
+                 0.2.130 --locked`), then run the same `rust-anything go` again. The port is not \
+                 the problem"
+            ),
+            "{after}"
+        );
+        assert!(!after.contains("Fix the port"), "{after}");
+        let before = setup_next(&setup, false);
+        assert!(before.contains("The port is handed out once"), "{before}");
+    }
+
+    #[test]
+    fn a_failed_gate_check_keeps_its_fix() {
+        let mut check = crate::gate::Check {
+            name: "fmt",
+            passed: false,
+            detail: "src/port.rs is not formatted".into(),
+            fix: Some("cargo fmt --manifest-path rust/slug-rs/Cargo.toml".into()),
+        };
+        assert_eq!(
+            failed_check(&check),
+            "gate check `fmt` fails: src/port.rs is not formatted\nfix: cargo fmt \
+             --manifest-path rust/slug-rs/Cargo.toml"
+        );
+        check.fix = None;
+        assert_eq!(
+            failed_check(&check),
+            "gate check `fmt` fails: src/port.rs is not formatted"
+        );
     }
 }

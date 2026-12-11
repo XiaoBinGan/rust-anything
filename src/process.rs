@@ -347,7 +347,12 @@ pub(crate) fn spawn_error(cmd: &Command, what: &str, err: std::io::Error) -> any
     {
         if !program_exists(cmd) {
             let message = if program.contains('/') || program.contains('\\') {
-                format!("`{program}` not found; run `rust-anything doctor`")
+                let place = cmd
+                    .get_current_dir()
+                    .filter(|_| Path::new(&program).is_relative())
+                    .map(|dir| format!(" in {}", dir.display()))
+                    .unwrap_or_default();
+                format!("check the workload command (`{program}` not found{place})")
             } else {
                 match crate::doctor::missing_command(&program) {
                     Some(install) if install.contains('\n') => format!(
@@ -356,7 +361,9 @@ pub(crate) fn spawn_error(cmd: &Command, what: &str, err: std::io::Error) -> any
                     Some(install) => format!(
                         "`{program}` not found on PATH; install it with `{install}`, or run `rust-anything doctor`"
                     ),
-                    None => format!("`{program}` not found on PATH; run `rust-anything doctor`"),
+                    None => {
+                        format!("check the workload command (`{program}` not found on PATH)")
+                    }
                 }
             };
             return anyhow::Error::new(SpawnError {
@@ -1246,18 +1253,31 @@ mod tests {
     }
 
     #[test]
-    fn missing_program_names_it_and_points_to_doctor() {
+    fn a_program_doctor_does_not_check_points_to_the_workload_command() {
         let program = "rust-anything-nonexistent-program-498";
         let err = output(&mut Command::new(program), Duration::from_secs(5))
             .err()
             .expect("nonexistent program must fail");
         let msg = format!("{err:#}");
-        assert!(
-            msg.contains(&format!("`{program}` not found on PATH")),
-            "{msg}"
+        assert_eq!(
+            msg,
+            format!("check the workload command (`{program}` not found on PATH)")
         );
-        assert!(msg.contains("rust-anything doctor"), "{msg}");
-        assert!(!msg.contains("os error"), "{msg}");
+        let dir = std::env::temp_dir();
+        let mut script = Command::new("./bench-498.sh");
+        script.current_dir(&dir);
+        let err = spawn_error(
+            &script,
+            "./bench-498.sh",
+            std::io::Error::new(std::io::ErrorKind::NotFound, "not found"),
+        );
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "check the workload command (`./bench-498.sh` not found in {})",
+                dir.display()
+            )
+        );
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! `doctor`: check the toolchains, the agent setup and the MCP server on this machine, and say
 //! the command that fixes each problem.
 //!
-//! Language runtimes are optional: each matters only for the languages being ported. Cargo, the
-//! MCP server and the setup of every agent found on the machine are required.
+//! Language runtimes are optional: each matters only for the languages being ported. Cargo with
+//! rustfmt and clippy, the C linker (`cc`, on macOS and Linux), the MCP server and the setup of
+//! every agent found on the machine are required.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -201,7 +202,13 @@ pub fn entry_state(entry: Option<&Entry>, exe: &Path) -> Install {
         return Install::Outdated;
     }
     let path = Path::new(command);
-    if path == exe || path.canonical().is_ok_and(|p| p == exe) {
+    let on_path = (path.components().count() == 1)
+        .then(|| {
+            std::env::var_os("PATH")
+                .and_then(|paths| crate::process::find_on_path(path.as_os_str(), &paths, None))
+        })
+        .flatten();
+    if path == exe || setup::runs_this(on_path.as_deref().unwrap_or(path), exe) {
         Install::Current
     } else {
         Install::Outdated
@@ -241,10 +248,12 @@ pub fn run() -> Report {
     let mut checks: Vec<Check> = std::thread::scope(|s| {
         let probes: Vec<_> = RUNTIMES.iter().map(|r| s.spawn(|| runtime(r))).collect();
         let wasm = s.spawn(wasm_target);
+        let components = s.spawn(rust_components);
         let ndk = s.spawn(android_ndk);
         let android_targets = s.spawn(android_targets);
         let adb = s.spawn(android_adb);
         let build_tools = s.spawn(android_build_tools);
+        let java_jfr = s.spawn(jfr);
         let mcp = s.spawn(|| mcp_self_test(&exe));
         let sandbox = s.spawn(sandbox);
         let project = s.spawn(|| {
@@ -256,6 +265,11 @@ pub fn run() -> Report {
             .into_iter()
             .map(|p| p.join().expect("a runtime probe panicked"))
             .collect();
+        checks.push(
+            components
+                .join()
+                .expect("the rustfmt and clippy probe panicked"),
+        );
         checks.push(wasm.join().expect("the wasm probe panicked"));
         checks.push(ndk.join().expect("the NDK probe panicked"));
         checks.push(
@@ -265,9 +279,19 @@ pub fn run() -> Report {
         );
         checks.push(adb.join().expect("the adb probe panicked"));
         checks.push(build_tools.join().expect("the build-tools probe panicked"));
+        checks.push(java_jfr.join().expect("the jfr probe panicked"));
         checks.push(mcp.join().expect("the MCP self-test panicked"));
         checks.push(path_check(&exe, std::env::var_os("PATH"), Platform::HERE));
         checks.extend(sandbox.join().expect("the sandbox probe panicked"));
+        if cfg!(target_os = "linux") {
+            checks.push(procps_check(
+                on_path("ps").is_some(),
+                on_path("kill").is_some(),
+            ));
+        }
+        checks.extend(AGENT_CLIS.iter().map(|(program, install)| {
+            agent_cli_check(program, on_path(program).as_deref(), install)
+        }));
         checks.extend(project.join().expect("the project's Node check panicked"));
         checks.push(environment.join().expect("the environment check panicked"));
         checks
@@ -373,7 +397,7 @@ const RUNTIMES: &[Runtime] = &[
         program: "cc",
         args: &["--version"],
         minimum: None,
-        required: false,
+        required: !cfg!(windows),
         java: false,
         fix: [
             "xcode-select --install",
@@ -547,9 +571,7 @@ fn runtime_fix(r: &Runtime, status: Status, platform: Platform) -> Option<String
         (Status::Missing, "cargo") if platform == Platform::Windows => {
             format!("{BUILD_TOOLS}\nwinget install Rustlang.Rustup")
         }
-        (Status::Missing, "cargo") => {
-            "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh".to_string()
-        }
+        (Status::Missing, "cargo") => RUSTUP_SH.to_string(),
         _ => platform.pick(&r.fix).to_string(),
     };
     Some(if fix.starts_with(BUILD_TOOLS) {
@@ -824,10 +846,16 @@ fn php_ffi_fix(platform: Platform) -> &'static str {
 }
 
 fn runtime(r: &Runtime) -> Check {
-    if r.name == "python3" {
-        return python_runtime(r);
+    match r.name {
+        "python3" => return python_runtime(r),
+        "cc" => return cc_runtime(r),
+        _ => {}
     }
-    let banner = probe(r.program, r.args);
+    let configured = override_var(r.name).and_then(|var| Some((var, std::env::var_os(var)?)));
+    let program: std::ffi::OsString = configured
+        .as_ref()
+        .map_or_else(|| r.program.into(), |(_, value)| value.clone());
+    let banner = probe(&program, r.args);
     let version = banner.as_deref().and_then(if r.java {
         parse_java_version
     } else {
@@ -836,15 +864,214 @@ fn runtime(r: &Runtime) -> Check {
     let modules = (r.name == "php" && grade(banner.is_some(), version, r.minimum) == Status::Ok)
         .then(|| php_modules(r.program))
         .flatten();
-    runtime_check(r, banner.as_deref(), modules.as_deref(), Platform::HERE)
+    let mut check = runtime_check(r, banner.as_deref(), modules.as_deref(), Platform::HERE);
+    if let Some((var, value)) = &configured {
+        check = override_check(check, var, &value.to_string_lossy());
+    }
+    match r.name {
+        "ruby" if cfg!(target_os = "linux") && check.status == Status::Ok => {
+            ruby_native_check(check, ruby_header(&program), libclang())
+        }
+        "go" if cfg!(target_os = "linux") => go_cgo_check(
+            check,
+            which("gcc").is_some(),
+            which("cc").is_some(),
+            std::env::var_os("CC").is_some_and(|v| !v.is_empty()),
+        ),
+        "wasm-bindgen" => {
+            let lock = std::env::current_dir()
+                .ok()
+                .and_then(|dir| std::fs::read_to_string(dir.join("Cargo.lock")).ok());
+            let locked = lock
+                .as_deref()
+                .and_then(|lock| crate::harness::locked_version(lock, "wasm-bindgen"));
+            wasm_bindgen_check(check, banner.as_deref(), locked.as_deref())
+        }
+        _ => check,
+    }
+}
+
+fn override_var(name: &str) -> Option<&'static str> {
+    match name {
+        "ruby" => Some("RUBY"),
+        "swiftc" => Some("SWIFTC"),
+        _ => None,
+    }
+}
+
+fn override_check(mut check: Check, var: &str, value: &str) -> Check {
+    check.detail = format!("{} ({var}={value})", check.detail);
+    check.fix = match check.status {
+        Status::Ok => None,
+        Status::Missing => Some(format!(
+            "point {var} at a working `{}`, or unset it",
+            check.name
+        )),
+        _ => Some(format!(
+            "point {var} at a newer `{}`, or unset it",
+            check.name
+        )),
+    };
+    check
+}
+
+pub(crate) const NO_DEVELOPER_PATH: &str = "xcrun: error: invalid active developer path";
+
+fn cc_runtime(r: &Runtime) -> Check {
+    let banner = probe(r.program, r.args);
+    let failure = banner
+        .is_none()
+        .then(|| {
+            crate::process::output(Command::new(r.program).args(r.args), crate::process::QUICK)
+                .ok()
+                .map(|out| out.stderr_text())
+        })
+        .flatten();
+    cc_check(r, banner.as_deref(), failure.as_deref(), Platform::HERE)
+}
+
+fn cc_check(r: &Runtime, banner: Option<&str>, failure: Option<&str>, platform: Platform) -> Check {
+    let mut check = runtime_check(r, banner, None, platform);
+    if check.status == Status::Ok || platform == Platform::Windows {
+        return check;
+    }
+    if platform == Platform::MacOs && failure.is_some_and(|f| f.contains(NO_DEVELOPER_PATH)) {
+        check.detail = format!(
+            "`cc` is Xcode's shim, and the Command Line Tools it runs are not installed \
+             ({NO_DEVELOPER_PATH})"
+        );
+    }
+    check.detail.push_str("; cargo links every build with it");
+    check
+}
+
+fn ruby_header(ruby: &std::ffi::OsStr) -> Option<bool> {
+    let out = crate::process::output(
+        Command::new(ruby).args([
+            "-rrbconfig",
+            "-e",
+            r#"print File.exist?(File.join(RbConfig::CONFIG["rubyhdrdir"],"ruby.h"))"#,
+        ]),
+        crate::process::QUICK,
+    )
+    .ok()?;
+    out.success().then(|| out.stdout_text().trim() == "true")
+}
+
+fn libclang() -> Option<bool> {
+    if std::env::var_os("LIBCLANG_PATH").is_some_and(|v| !v.is_empty()) {
+        return Some(true);
+    }
+    ["ldconfig", "/sbin/ldconfig", "/usr/sbin/ldconfig"]
+        .into_iter()
+        .find_map(|ldconfig| {
+            crate::process::output(Command::new(ldconfig).arg("-p"), crate::process::QUICK)
+                .ok()
+                .filter(|out| out.success())
+        })
+        .map(|out| lists_libclang(&out.stdout_text()))
+}
+
+fn lists_libclang(ldconfig: &str) -> bool {
+    ldconfig.lines().any(|line| {
+        let name = line.split_whitespace().next().unwrap_or_default();
+        name.starts_with("libclang.so")
+            || name
+                .strip_prefix("libclang-")
+                .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+fn ruby_native_check(mut check: Check, header: Option<bool>, libclang: Option<bool>) -> Check {
+    if check.status != Status::Ok {
+        return check;
+    }
+    let mut missing = Vec::new();
+    let mut packages = Vec::new();
+    let mut unread = Vec::new();
+    for (found, what, package) in [
+        (header, "Ruby's headers (ruby.h)", "ruby-dev"),
+        (libclang, "libclang", "libclang-dev"),
+    ] {
+        match found {
+            Some(true) => {}
+            Some(false) => {
+                missing.push(what);
+                packages.push(package);
+            }
+            None => {
+                unread.push(what);
+                packages.push(package);
+            }
+        }
+    }
+    if packages.is_empty() {
+        return check;
+    }
+    check.status = if missing.is_empty() {
+        Status::Unknown
+    } else {
+        Status::Missing
+    };
+    if !missing.is_empty() {
+        check.detail.push_str(&format!(
+            "; {} not found: magnus/rb-sys extensions do not build without them",
+            missing.join(" and ")
+        ));
+    }
+    if !unread.is_empty() {
+        check
+            .detail
+            .push_str(&format!("; could not check for {}", unread.join(" and ")));
+    }
+    check.fix = Some(format!("sudo apt install {}", packages.join(" ")));
+    check
+}
+
+fn go_cgo_check(mut check: Check, gcc: bool, cc: bool, cc_env: bool) -> Check {
+    if check.status != Status::Ok || gcc || !cc || cc_env {
+        return check;
+    }
+    check.status = Status::Warn;
+    check.detail.push_str(
+        "; cgo runs `gcc`, which is not on PATH (`cc` is), so the Go driver over the Rust \
+         library does not build",
+    );
+    check.fix = Some("export CC=cc  (or sudo apt install gcc)".to_string());
+    check
+}
+
+fn wasm_bindgen_check(mut check: Check, banner: Option<&str>, locked: Option<&str>) -> Check {
+    let Some(locked) = locked else {
+        return check;
+    };
+    let fix = format!("cargo install wasm-bindgen-cli --version {locked} --locked");
+    if check.status != Status::Ok {
+        check.fix = Some(fix);
+        return check;
+    }
+    let installed = banner
+        .and_then(|b| b.split_whitespace().last())
+        .unwrap_or_default();
+    if installed == locked {
+        check.detail.push_str("; matches Cargo.lock here");
+    } else {
+        check.status = Status::Outdated;
+        check.detail.push_str(&format!(
+            "; Cargo.lock here pins wasm-bindgen {locked}, and `build` needs the CLI to match"
+        ));
+        check.fix = Some(fix);
+    }
+    check
 }
 
 fn python_runtime(r: &Runtime) -> Check {
+    const USERS: &str = "; Python and C units need it (the C driver is Python)";
     let program = match crate::harness_py::python() {
         Ok(program) => program,
         Err(err) => {
             let mut check = runtime_check(r, None, None, Platform::HERE);
-            check.detail = format!("{err:#}");
+            check.detail = format!("{err:#}{USERS}");
             check.fix = Some(format!(
                 "unset {} or set it to a working Python executable",
                 crate::harness_py::PYTHON_ENV
@@ -869,6 +1096,9 @@ fn python_runtime(r: &Runtime) -> Check {
         check.detail = chosen;
     } else {
         check.detail = format!("{} ({chosen})", check.detail);
+    }
+    if check.status != Status::Ok {
+        check.detail.push_str(USERS);
     }
     check
 }
@@ -939,28 +1169,124 @@ fn runtime_check(
     }
 }
 
-fn wasm_target() -> Check {
-    const TARGET: &str = "wasm32-unknown-unknown";
-    let installed = crate::process::output(
+fn rust_components() -> Check {
+    let missing: Vec<&str> = [("rustfmt", "fmt"), ("clippy", "clippy")]
+        .into_iter()
+        .filter(|(_, sub)| probe("cargo", &[sub, "--version"]).is_none())
+        .map(|(component, _)| component)
+        .collect();
+    let rustup = missing.is_empty() || probe("rustup", &["--version"]).is_some();
+    components_check(&missing, rustup, Platform::HERE)
+}
+
+fn components_check(missing: &[&str], rustup: bool, platform: Platform) -> Check {
+    let (status, detail, fix) = if missing.is_empty() {
+        (Status::Ok, "rustfmt and clippy installed".to_string(), None)
+    } else {
+        let fix = if rustup {
+            format!("rustup component add {}", missing.join(" "))
+        } else {
+            match platform {
+                Platform::MacOs => "brew reinstall rust  (Homebrew's rust includes rustfmt and \
+                                    clippy; or move to rustup: brew install rustup && rustup-init)"
+                    .to_string(),
+                Platform::Windows => {
+                    "install Rust with rustup (https://rustup.rs), which includes rustfmt and clippy"
+                        .to_string()
+                }
+                Platform::Other => format!(
+                    "sudo apt install {}",
+                    missing
+                        .iter()
+                        .map(|c| if *c == "clippy" { "rust-clippy" } else { c })
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ),
+            }
+        };
+        (
+            Status::Missing,
+            format!(
+                "{} not installed: gate and selftest run cargo fmt and cargo clippy{}",
+                missing.join(" and "),
+                if rustup {
+                    ""
+                } else {
+                    " (no rustup: this Rust came from a package manager)"
+                }
+            ),
+            Some(fix),
+        )
+    };
+    Check {
+        name: "rustfmt, clippy".into(),
+        status,
+        required: true,
+        detail,
+        fix,
+    }
+}
+
+const RUSTUP_SH: &str = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh";
+const WASM_TARGET: &str = "wasm32-unknown-unknown";
+
+/// `rustup target list --installed`; `None` when rustup does not run.
+fn installed_targets() -> Option<String> {
+    crate::process::output(
         Command::new("rustup").args(["target", "list", "--installed"]),
         crate::process::QUICK,
     )
     .ok()
     .filter(|o| o.success())
-    .map(|o| o.stdout_text());
-    let (status, detail) = match installed {
-        None => (Status::Missing, "`rustup` not found or did not run".into()),
-        Some(list) if list.lines().any(|l| l.trim() == TARGET) => {
-            (Status::Ok, format!("{TARGET} installed"))
+    .map(|o| o.stdout_text())
+}
+
+fn wasm_target() -> Check {
+    wasm_check(installed_targets().as_deref(), Platform::HERE)
+}
+
+/// The command that adds the wasm target here: `rustup target add`, after installing rustup
+/// when there is none.
+pub(crate) fn wasm_target_fix() -> String {
+    wasm_target()
+        .fix
+        .unwrap_or_else(|| format!("rustup target add {WASM_TARGET}"))
+}
+
+/// The fix when rustup runs and says the wasm target is not installed; `None` when it is, or
+/// when there is no rustup to ask.
+pub(crate) fn wasm_target_not_added() -> Option<String> {
+    wasm_check(Some(&installed_targets()?), Platform::HERE).fix
+}
+
+fn wasm_check(installed: Option<&str>, platform: Platform) -> Check {
+    let add = format!("rustup target add {WASM_TARGET}");
+    let (status, detail, fix) = match installed {
+        None => (
+            Status::Missing,
+            "`rustup` not found or did not run; the target is added with rustup, which a \
+             Homebrew or distro Rust does not have"
+                .to_string(),
+            Some(match platform {
+                Platform::Windows => format!("winget install Rustlang.Rustup\n{add}"),
+                _ => format!("{RUSTUP_SH}\n{add}"),
+            }),
+        ),
+        Some(list) if list.lines().any(|l| l.trim() == WASM_TARGET) => {
+            (Status::Ok, format!("{WASM_TARGET} installed"), None)
         }
-        Some(_) => (Status::Missing, format!("{TARGET} not installed")),
+        Some(_) => (
+            Status::Missing,
+            format!("{WASM_TARGET} not installed"),
+            Some(add),
+        ),
     };
     Check {
-        name: TARGET.into(),
+        name: WASM_TARGET.into(),
         status,
         required: false,
         detail,
-        fix: (status != Status::Ok).then(|| format!("rustup target add {TARGET}")),
+        fix,
     }
 }
 
@@ -1017,7 +1343,15 @@ fn sandbox() -> Option<Check> {
         return None;
     }
     let installed = crate::process::sandbox_tool().is_ok();
-    let (status, detail, fix) = match crate::process::sandbox_ready() {
+    Some(sandbox_check(
+        crate::process::sandbox_ready(),
+        installed,
+        Platform::HERE,
+    ))
+}
+
+fn sandbox_check(ready: Result<String, String>, installed: bool, platform: Platform) -> Check {
+    let (status, detail, fix) = match ready {
         Ok(tool) => (
             Status::Ok,
             format!("{tool}; `record --sandbox` can run"),
@@ -1026,11 +1360,15 @@ fn sandbox() -> Option<Check> {
         Err(why) if installed => (
             Status::Missing,
             why,
-            Some(
+            Some(if platform == Platform::MacOs {
+                "run `doctor` and `record` outside a sandboxed shell (sandbox-exec cannot start \
+                 inside another sandbox, such as an agent's), or record without `--sandbox`"
+                    .to_string()
+            } else {
                 "let bubblewrap create user namespaces (on Ubuntu 24.04 and later, through an \
                  AppArmor profile for bwrap), or record without `--sandbox`"
-                    .to_string(),
-            ),
+                    .to_string()
+            }),
         ),
         Err(why) => (
             Status::Missing,
@@ -1038,13 +1376,119 @@ fn sandbox() -> Option<Check> {
             Some(crate::process::SANDBOX_INSTALL.to_string()),
         ),
     };
-    Some(Check {
+    Check {
         name: "sandbox".into(),
         status,
         required: false,
         detail,
         fix,
-    })
+    }
+}
+
+fn on_path(program: &str) -> Option<PathBuf> {
+    which(&format!("{program}{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn jfr() -> Check {
+    jfr_check(
+        on_path("jfr"),
+        crate::profile::java_home_jfr(),
+        Platform::HERE,
+    )
+}
+
+fn jfr_check(found: Option<PathBuf>, java_home: Option<PathBuf>, platform: Platform) -> Check {
+    let (status, detail, fix) = match (found, java_home) {
+        (Some(path), _) => (
+            Status::Ok,
+            format!(
+                "{}; `profile` reads Java recordings with it",
+                path.display()
+            ),
+            None,
+        ),
+        (None, Some(path)) => (
+            Status::Ok,
+            format!(
+                "not on PATH; `profile` uses {}, in the JDK `/usr/libexec/java_home` names",
+                path.display()
+            ),
+            None,
+        ),
+        (None, None) => (
+            Status::Missing,
+            "`jfr` not found (it comes with the JDK); `profile` on Java needs it".to_string(),
+            RUNTIMES
+                .iter()
+                .find(|r| r.name == "javac")
+                .and_then(|javac| runtime_fix(javac, Status::Missing, platform)),
+        ),
+    };
+    Check {
+        name: "jfr".into(),
+        status,
+        required: false,
+        detail,
+        fix,
+    }
+}
+
+const AGENT_CLIS: [(&str, &str); 2] = [
+    ("claude", "npm install -g @anthropic-ai/claude-code"),
+    ("codex", "npm install -g @openai/codex"),
+];
+
+fn agent_cli_check(program: &str, found: Option<&Path>, install: &str) -> Check {
+    let (status, detail, fix) = match found {
+        Some(path) => (
+            Status::Ok,
+            format!("{}; `go --agent {program}` runs it", path.display()),
+            None,
+        ),
+        None => (
+            Status::Missing,
+            format!("`{program}` not on PATH; `go --agent {program}` needs it"),
+            Some(install.to_string()),
+        ),
+    };
+    Check {
+        name: format!("{program} CLI"),
+        status,
+        required: false,
+        detail,
+        fix,
+    }
+}
+
+fn procps_check(ps: bool, kill: bool) -> Check {
+    let missing: Vec<&str> = [("`ps`", ps), ("`kill`", kill)]
+        .into_iter()
+        .filter(|(_, found)| !found)
+        .map(|(program, _)| program)
+        .collect();
+    let (status, detail, fix) = if missing.is_empty() {
+        (
+            Status::Ok,
+            "`record --http` stops the server and its child processes with them".to_string(),
+            None,
+        )
+    } else {
+        (
+            Status::Missing,
+            format!(
+                "{} not on PATH: `record --http` cannot find and stop the server's child processes",
+                missing.join(" and ")
+            ),
+            Some("sudo apt install procps".to_string()),
+        )
+    };
+    Check {
+        name: "ps, kill".into(),
+        status,
+        required: false,
+        detail,
+        fix,
+    }
 }
 
 /// The SDK's `d8` and `android.jar`, which on-device `record` dexes and compiles against.
@@ -1264,32 +1708,46 @@ fn agents(exe: &Path) -> Vec<Check> {
     let mut checks = Vec::new();
     for agent in found {
         let config = agent.config(&home);
-        let (state, detail) = match read_entry(agent, &config) {
-            Err(e) => (Install::Foreign, e),
-            Ok(entry) => {
-                let state = entry_state(entry.as_ref(), exe);
-                let detail = match (state, &entry) {
-                    (Install::Missing, _) => format!("no `{NAME}` server in {}", config.display()),
-                    (_, Some(Entry { disabled: true, .. })) => {
-                        format!("`{NAME}` in {} is disabled", config.display())
-                    }
-                    (
-                        _,
-                        Some(Entry {
-                            command: Some(c), ..
-                        }),
-                    ) => {
-                        format!("{} runs `{c}`", config.display())
-                    }
-                    _ => format!(
-                        "`{NAME}` in {} is not `{} mcp`",
+        let entry = match read_entry(agent, &config) {
+            Ok(entry) => entry,
+            Err(e) => {
+                checks.push(Check {
+                    name: format!("{} mcp", agent.name()),
+                    status: Status::Unknown,
+                    required: true,
+                    detail: e,
+                    fix: Some(format!(
+                        "fix the syntax error in {}, then run `{}`",
                         config.display(),
-                        exe.display()
-                    ),
-                };
-                (state, detail)
+                        setup_fix(agent)
+                    )),
+                });
+                checks.extend(skill_check(agent, &home, &setup_fix));
+                continue;
             }
         };
+        let state = entry_state(entry.as_ref(), exe);
+        let detail = match (state, &entry) {
+            (Install::Missing, _) => format!("no `{NAME}` server in {}", config.display()),
+            (_, Some(Entry { disabled: true, .. })) => {
+                format!("`{NAME}` in {} is disabled", config.display())
+            }
+            (
+                _,
+                Some(Entry {
+                    command: Some(c), ..
+                }),
+            ) => {
+                format!("{} runs `{c}`", config.display())
+            }
+            _ => format!(
+                "`{NAME}` in {} is not `{} mcp`",
+                config.display(),
+                exe.display()
+            ),
+        };
+        let commented = agent != Agent::Codex
+            && std::fs::read_to_string(&config).is_ok_and(|text| setup::has_comments(&text));
         checks.push(Check {
             name: format!("{} mcp", agent.name()),
             status: state.into(),
@@ -1297,6 +1755,12 @@ fn agents(exe: &Path) -> Vec<Check> {
             detail,
             fix: match state {
                 Install::Current => None,
+                Install::Missing | Install::Outdated if commented => Some(format!(
+                    "add the `{NAME}` entry to {} by hand: it has comments, which `setup` does not \
+                     rewrite; `{}` prints the entry",
+                    config.display(),
+                    setup_fix(agent)
+                )),
                 Install::Missing | Install::Outdated => Some(setup_fix(agent)),
                 Install::Foreign => Some(format!(
                     "fix or remove the `{NAME}` entry in {}, then run `{}`",
@@ -1305,40 +1769,40 @@ fn agents(exe: &Path) -> Vec<Check> {
                 )),
             },
         });
-        if let Some(dir) = agent.skill_dir(&home) {
-            let installed: Vec<Option<String>> = SKILL_FILES
-                .iter()
-                .map(|(name, _)| std::fs::read_to_string(dir.join(name)).ok())
-                .collect();
-            let state = skill_state(&installed);
-            let skill_md = dir.join("SKILL.md");
-            checks.push(Check {
-                name: format!("{} skill", agent.name()),
-                status: state.into(),
-                required: true,
-                detail: match state {
-                    Install::Missing => format!("{} not installed", skill_md.display()),
-                    Install::Current => format!("{} matches this version", skill_md.display()),
-                    Install::Outdated => {
-                        format!("{} is from another version", skill_md.display())
-                    }
-                    Install::Foreign => {
-                        format!("{} is not rust-anything's skill", skill_md.display())
-                    }
-                },
-                fix: match state {
-                    Install::Current => None,
-                    Install::Missing | Install::Outdated => Some(setup_fix(agent)),
-                    Install::Foreign => Some(format!(
-                        "move {} aside, then run `{}`",
-                        dir.display(),
-                        setup_fix(agent)
-                    )),
-                },
-            });
-        }
+        checks.extend(skill_check(agent, &home, &setup_fix));
     }
     checks
+}
+
+/// The agent's skill against the embedded copy; `None` for an agent that reads no skills.
+fn skill_check(agent: Agent, home: &Path, setup_fix: &dyn Fn(Agent) -> String) -> Option<Check> {
+    let dir = agent.skill_dir(home)?;
+    let installed: Vec<Option<String>> = SKILL_FILES
+        .iter()
+        .map(|(name, _)| std::fs::read_to_string(dir.join(name)).ok())
+        .collect();
+    let state = skill_state(&installed);
+    let skill_md = dir.join("SKILL.md");
+    Some(Check {
+        name: format!("{} skill", agent.name()),
+        status: state.into(),
+        required: true,
+        detail: match state {
+            Install::Missing => format!("{} not installed", skill_md.display()),
+            Install::Current => format!("{} matches this version", skill_md.display()),
+            Install::Outdated => format!("{} is from another version", skill_md.display()),
+            Install::Foreign => format!("{} is not rust-anything's skill", skill_md.display()),
+        },
+        fix: match state {
+            Install::Current => None,
+            Install::Missing | Install::Outdated => Some(setup_fix(agent)),
+            Install::Foreign => Some(format!(
+                "move {} aside, then run `{}`",
+                dir.display(),
+                setup_fix(agent)
+            )),
+        },
+    })
 }
 
 /// The agent's `rust-anything` entry; `Err` when the settings file cannot be read as settings.
@@ -1352,9 +1816,9 @@ fn read_entry(agent: Agent, path: &Path) -> Result<Option<Entry>, String> {
         return Ok(None);
     }
     if agent == Agent::Codex {
-        let doc: toml_edit::DocumentMut = text
-            .parse()
-            .map_err(|_| format!("{} is not valid TOML", path.display()))?;
+        let doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
+            format!("can't read {}: {}", path.display(), e.to_string().trim())
+        })?;
         let Some(server) = doc
             .get("mcp_servers")
             .and_then(|s| s.get(NAME))
@@ -1381,8 +1845,8 @@ fn read_entry(agent: Agent, path: &Path) -> Result<Option<Entry>, String> {
         }));
     }
     if agent == Agent::OpenCode {
-        let doc: Value = serde_json::from_str(&text)
-            .map_err(|_| format!("{} is not valid JSON", path.display()))?;
+        let doc =
+            setup::parse_jsonc(&text).map_err(|e| format!("can't read {}: {e}", path.display()))?;
         // Current OpenCode keeps servers under `mcp.servers`; older files list them in `mcp`.
         let mcp = &doc["mcp"];
         let servers = if mcp.get("servers").is_some() {
@@ -1404,8 +1868,8 @@ fn read_entry(agent: Agent, path: &Path) -> Result<Option<Entry>, String> {
             disabled: server["disabled"].as_bool() == Some(true),
         }));
     }
-    let doc: Value =
-        serde_json::from_str(&text).map_err(|_| format!("{} is not valid JSON", path.display()))?;
+    let doc =
+        setup::parse_jsonc(&text).map_err(|e| format!("can't read {}: {e}", path.display()))?;
     let Some(server) = doc["mcpServers"].get(NAME) else {
         return Ok(None);
     };
@@ -1470,6 +1934,360 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.canonical().unwrap()
+    }
+
+    #[test]
+    fn doctor_fails_without_rustfmt_or_clippy() {
+        let both = components_check(&["rustfmt", "clippy"], true, Platform::Other);
+        assert_eq!(both.status, Status::Missing);
+        assert!(both.required);
+        assert_eq!(
+            both.fix.as_deref(),
+            Some("rustup component add rustfmt clippy")
+        );
+        let one = components_check(&["clippy"], true, Platform::MacOs);
+        assert_eq!(one.fix.as_deref(), Some("rustup component add clippy"));
+        assert!(one.detail.starts_with("clippy not installed"));
+        let none = components_check(&[], true, Platform::Other);
+        assert_eq!(none.status, Status::Ok);
+        assert!(none.fix.is_none());
+    }
+
+    #[test]
+    fn without_rustup_the_fixes_do_not_run_rustup() {
+        let linux = components_check(&["rustfmt", "clippy"], false, Platform::Other);
+        assert_eq!(linux.status, Status::Missing);
+        assert!(linux.required);
+        assert_eq!(
+            linux.fix.as_deref(),
+            Some("sudo apt install rustfmt rust-clippy")
+        );
+        assert!(linux.detail.contains("no rustup"), "{}", linux.detail);
+        let clippy = components_check(&["clippy"], false, Platform::Other);
+        assert_eq!(clippy.fix.as_deref(), Some("sudo apt install rust-clippy"));
+        let mac = components_check(&["clippy"], false, Platform::MacOs)
+            .fix
+            .unwrap();
+        assert!(mac.starts_with("brew reinstall rust "), "{mac}");
+        assert!(mac.contains("brew install rustup && rustup-init"), "{mac}");
+        for platform in [Platform::MacOs, Platform::Windows, Platform::Other] {
+            let fix = components_check(&["rustfmt"], false, platform).fix.unwrap();
+            assert!(!fix.starts_with("rustup "), "{platform:?}: {fix}");
+        }
+
+        let wasm = wasm_check(None, Platform::MacOs);
+        assert_eq!(wasm.status, Status::Missing);
+        assert!(
+            wasm.detail.contains("Homebrew or distro Rust"),
+            "{}",
+            wasm.detail
+        );
+        assert_eq!(
+            wasm.fix.as_deref().unwrap().lines().collect::<Vec<_>>(),
+            [RUSTUP_SH, "rustup target add wasm32-unknown-unknown"]
+        );
+        let windows = wasm_check(None, Platform::Windows).fix.unwrap();
+        assert!(!windows.contains("| sh"), "{windows}");
+        let without = wasm_check(Some("x86_64-apple-darwin\n"), Platform::MacOs);
+        assert_eq!(
+            without.fix.as_deref(),
+            Some("rustup target add wasm32-unknown-unknown")
+        );
+        let with = wasm_check(
+            Some("x86_64-apple-darwin\nwasm32-unknown-unknown\n"),
+            Platform::MacOs,
+        );
+        assert_eq!(with.status, Status::Ok);
+        assert!(with.fix.is_none());
+    }
+
+    #[test]
+    fn cc_is_required_where_cargo_links_with_it() {
+        let cc = runtime_named("cc");
+        assert_eq!(cc.required, !cfg!(windows));
+        let missing = cc_check(cc, None, None, Platform::Other);
+        assert_eq!(missing.status, Status::Missing);
+        assert_eq!(
+            missing.fix.as_deref(),
+            Some("sudo apt install build-essential")
+        );
+        assert!(
+            missing
+                .detail
+                .ends_with("; cargo links every build with it"),
+            "{}",
+            missing.detail
+        );
+        if !cfg!(windows) {
+            assert!(
+                !Report {
+                    checks: vec![missing]
+                }
+                .ok()
+            );
+        }
+        let shim = cc_check(
+            cc,
+            None,
+            Some(
+                "xcrun: error: invalid active developer path (/Library/Developer/CommandLineTools), \
+                 missing xcrun at: /Library/Developer/CommandLineTools/usr/bin/xcrun\n",
+            ),
+            Platform::MacOs,
+        );
+        assert_eq!(shim.status, Status::Missing);
+        assert!(
+            shim.detail.starts_with("`cc` is Xcode's shim"),
+            "{}",
+            shim.detail
+        );
+        assert_eq!(shim.fix.as_deref(), Some("xcode-select --install"));
+        let ok = cc_check(
+            cc,
+            Some("Apple clang version 21.0.0"),
+            None,
+            Platform::MacOs,
+        );
+        assert_eq!(ok.status, Status::Ok);
+        assert!(ok.fix.is_none());
+    }
+
+    #[test]
+    fn ruby_on_linux_needs_its_headers_and_libclang() {
+        let ruby = runtime_named("ruby");
+        let ok = || runtime_check(ruby, Some("ruby 3.3.6"), None, Platform::Other);
+        let both = ruby_native_check(ok(), Some(false), Some(false));
+        assert_eq!(both.status, Status::Missing);
+        assert!(!both.required);
+        assert!(
+            both.detail
+                .contains("Ruby's headers (ruby.h) and libclang not found"),
+            "{}",
+            both.detail
+        );
+        assert_eq!(
+            both.fix.as_deref(),
+            Some("sudo apt install ruby-dev libclang-dev")
+        );
+        let headers = ruby_native_check(ok(), Some(false), Some(true));
+        assert_eq!(headers.fix.as_deref(), Some("sudo apt install ruby-dev"));
+        let unread = ruby_native_check(ok(), Some(true), None);
+        assert_eq!(unread.status, Status::Unknown);
+        assert!(unread.detail.contains("could not check for libclang"));
+        let fine = ruby_native_check(ok(), Some(true), Some(true));
+        assert_eq!(fine.status, Status::Ok);
+        assert!(fine.fix.is_none());
+        let old = runtime_check(ruby, Some("ruby 2.6.10"), None, Platform::Other);
+        assert_eq!(
+            ruby_native_check(old, Some(false), Some(false)).status,
+            Status::Outdated
+        );
+
+        assert!(lists_libclang(
+            "\tlibclang-14.so.1 (libc6,x86-64) => /lib/x86_64-linux-gnu/libclang-14.so.1\n"
+        ));
+        assert!(lists_libclang(
+            "\tlibclang.so.1 (libc6,x86-64) => /usr/lib/libclang.so.1\n"
+        ));
+        assert!(!lists_libclang(
+            "\tlibclang-cpp.so.14 (libc6,x86-64) => /lib/libclang-cpp.so.14\n\tlibc.so.6\n"
+        ));
+    }
+
+    #[test]
+    fn wasm_bindgen_must_match_the_version_cargo_lock_pins() {
+        let r = runtime_named("wasm-bindgen");
+        let banner = Some("wasm-bindgen 0.2.99");
+        let found = || runtime_check(r, banner, None, Platform::Other);
+        let unlocked = wasm_bindgen_check(found(), banner, None);
+        assert_eq!(unlocked.status, Status::Ok);
+        let old = wasm_bindgen_check(found(), banner, Some("0.2.100"));
+        assert_eq!(old.status, Status::Outdated);
+        assert!(!old.required);
+        assert!(
+            old.detail.contains("pins wasm-bindgen 0.2.100"),
+            "{}",
+            old.detail
+        );
+        assert_eq!(
+            old.fix.as_deref(),
+            Some("cargo install wasm-bindgen-cli --version 0.2.100 --locked")
+        );
+        let same = wasm_bindgen_check(found(), banner, Some("0.2.99"));
+        assert_eq!(same.status, Status::Ok);
+        assert!(same.fix.is_none());
+        let missing = wasm_bindgen_check(
+            runtime_check(r, None, None, Platform::Other),
+            None,
+            Some("0.2.100"),
+        );
+        assert_eq!(missing.status, Status::Missing);
+        assert_eq!(
+            missing.fix.as_deref(),
+            Some("cargo install wasm-bindgen-cli --version 0.2.100 --locked")
+        );
+    }
+
+    #[test]
+    fn jfr_is_found_on_path_or_in_the_macos_jdk() {
+        let jdk = PathBuf::from("/Library/Java/JavaVirtualMachines/jdk-21/Contents/Home/bin/jfr");
+        let on_path = jfr_check(Some(PathBuf::from("/usr/bin/jfr")), None, Platform::Other);
+        assert_eq!(on_path.status, Status::Ok);
+        assert_eq!(on_path.name, "jfr");
+        assert!(!on_path.required);
+        let home = jfr_check(None, Some(jdk.clone()), Platform::MacOs);
+        assert_eq!(home.status, Status::Ok);
+        assert!(
+            home.detail.starts_with("not on PATH; `profile` uses ")
+                && home.detail.contains(&jdk.display().to_string()),
+            "{}",
+            home.detail
+        );
+        let none = jfr_check(None, None, Platform::Other);
+        assert_eq!(none.status, Status::Missing);
+        assert_eq!(none.fix.as_deref(), Some("sudo apt install openjdk-21-jdk"));
+    }
+
+    #[test]
+    fn agent_clis_for_go_are_optional_rows() {
+        let found = agent_cli_check(
+            "claude",
+            Some(Path::new("/usr/local/bin/claude")),
+            AGENT_CLIS[0].1,
+        );
+        assert_eq!(found.name, "claude CLI");
+        assert_eq!(found.status, Status::Ok);
+        assert!(found.detail.contains("`go --agent claude`"));
+        for (program, install) in AGENT_CLIS {
+            let missing = agent_cli_check(program, None, install);
+            assert_eq!(missing.status, Status::Missing);
+            assert!(!missing.required);
+            assert!(
+                missing
+                    .detail
+                    .contains(&format!("`go --agent {program}` needs it")),
+                "{}",
+                missing.detail
+            );
+            assert_eq!(missing.fix.as_deref(), Some(install));
+        }
+        assert_eq!(AGENT_CLIS[1].1, "npm install -g @openai/codex");
+    }
+
+    #[test]
+    fn a_failed_sandbox_on_macos_gets_a_macos_fix() {
+        let nested = || {
+            Err(
+                "/usr/bin/sandbox-exec is installed but could not start a sandbox: \
+                             sandbox-exec: sandbox_apply: Operation not permitted"
+                    .to_string(),
+            )
+        };
+        let mac = sandbox_check(nested(), true, Platform::MacOs);
+        assert_eq!(mac.status, Status::Missing);
+        let fix = mac.fix.unwrap();
+        assert!(fix.contains("outside a sandboxed shell"), "{fix}");
+        assert!(fix.contains("without `--sandbox`"), "{fix}");
+        assert!(!fix.contains("bubblewrap"), "{fix}");
+        let linux = sandbox_check(nested(), true, Platform::Other).fix.unwrap();
+        assert!(linux.contains("bubblewrap"), "{linux}");
+        let absent = sandbox_check(Err("missing".into()), false, Platform::Other);
+        assert_eq!(absent.fix.as_deref(), Some(crate::process::SANDBOX_INSTALL));
+        let ok = sandbox_check(Ok("/usr/bin/bwrap".into()), true, Platform::Other);
+        assert_eq!(ok.status, Status::Ok);
+        assert!(ok.fix.is_none());
+    }
+
+    #[test]
+    fn ps_and_kill_are_named_when_missing() {
+        let ok = procps_check(true, true);
+        assert_eq!(ok.status, Status::Ok);
+        assert_eq!(ok.name, "ps, kill");
+        let missing = procps_check(false, true);
+        assert_eq!(missing.status, Status::Missing);
+        assert!(!missing.required);
+        assert!(
+            missing.detail.starts_with("`ps` not on PATH"),
+            "{}",
+            missing.detail
+        );
+        assert_eq!(missing.fix.as_deref(), Some("sudo apt install procps"));
+    }
+
+    #[test]
+    fn an_override_is_what_the_row_reports() {
+        let swiftc = runtime_named("swiftc");
+        let ok = override_check(
+            runtime_check(
+                swiftc,
+                Some("Apple Swift version 6.4.2"),
+                None,
+                Platform::MacOs,
+            ),
+            "SWIFTC",
+            "/opt/swift/bin/swiftc",
+        );
+        assert_eq!(ok.status, Status::Ok);
+        assert!(
+            ok.detail.ends_with(" (SWIFTC=/opt/swift/bin/swiftc)"),
+            "{}",
+            ok.detail
+        );
+        assert!(ok.fix.is_none());
+        let missing = override_check(
+            runtime_check(swiftc, None, None, Platform::MacOs),
+            "SWIFTC",
+            "/nowhere/swiftc",
+        );
+        assert_eq!(missing.status, Status::Missing);
+        assert_eq!(
+            missing.fix.as_deref(),
+            Some("point SWIFTC at a working `swiftc`, or unset it")
+        );
+        let old = override_check(
+            runtime_check(
+                runtime_named("ruby"),
+                Some("ruby 2.6.10"),
+                None,
+                Platform::MacOs,
+            ),
+            "RUBY",
+            "/usr/bin/ruby",
+        );
+        assert_eq!(old.status, Status::Outdated);
+        assert_eq!(
+            old.fix.as_deref(),
+            Some("point RUBY at a newer `ruby`, or unset it")
+        );
+        assert_eq!(override_var("ruby"), Some("RUBY"));
+        assert_eq!(override_var("swiftc"), Some("SWIFTC"));
+        assert_eq!(override_var("go"), None);
+    }
+
+    #[test]
+    fn go_with_only_cc_warns_that_cgo_wants_gcc() {
+        let go = || {
+            runtime_check(
+                runtime_named("go"),
+                Some("go version go1.22.3 linux/amd64"),
+                None,
+                Platform::Other,
+            )
+        };
+        let clang_only = go_cgo_check(go(), false, true, false);
+        assert_eq!(clang_only.status, Status::Warn);
+        assert!(
+            clang_only.detail.contains("cgo runs `gcc`"),
+            "{}",
+            clang_only.detail
+        );
+        assert_eq!(
+            clang_only.fix.as_deref(),
+            Some("export CC=cc  (or sudo apt install gcc)")
+        );
+        assert_eq!(go_cgo_check(go(), true, true, false).status, Status::Ok);
+        assert_eq!(go_cgo_check(go(), false, true, true).status, Status::Ok);
+        assert_eq!(go_cgo_check(go(), false, false, false).status, Status::Ok);
     }
 
     #[test]
@@ -1765,6 +2583,32 @@ mod tests {
             entry_state(Some(&entry(&["-y", "other-package", "mcp"])), exe),
             Install::Foreign
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_that_runs_the_link_on_path_is_current() {
+        let dir =
+            std::env::temp_dir().join(format!("rust-anything-doctor-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let versioned = dir.join("Cellar/rust-anything/5.3.2/bin");
+        std::fs::create_dir_all(&versioned).unwrap();
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let exe = versioned.join(NAME);
+        std::fs::write(&exe, "").unwrap();
+        let link = dir.join("bin").join(NAME);
+        std::os::unix::fs::symlink(&exe, &link).unwrap();
+        let exe = exe.canonical().unwrap();
+        let entry = Entry {
+            command: Some(link.to_string_lossy().into_owned()),
+            args: vec!["mcp".into()],
+            url: false,
+            disabled: false,
+        };
+        assert_eq!(entry_state(Some(&entry), &exe), Install::Current);
+        let moved = Path::new("/elsewhere/rust-anything");
+        assert_eq!(entry_state(Some(&entry), moved), Install::Outdated);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

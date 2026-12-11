@@ -73,9 +73,11 @@ fn doctor_reports_whether_php_has_the_ffi_extension() {
     let home = dir.join("home");
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(&home).unwrap();
-    let cargo = bin.join("cargo");
-    std::fs::write(&cargo, "#!/bin/sh\necho 'cargo 1.97.0'\n").unwrap();
-    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for (tool, banner) in [("cargo", "cargo 1.97.0"), ("cc", "cc 1.0")] {
+        let path = bin.join(tool);
+        std::fs::write(&path, format!("#!/bin/sh\necho '{banner}'\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let php = bin.join("php");
     let write_php = |modules: &str| {
         let _ = std::fs::remove_file(&php);
@@ -148,6 +150,40 @@ fn doctor_reports_whether_php_has_the_ffi_extension() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn doctor_fails_without_the_linker_cargo_links_with() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("rust-anything-doctor-cc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin = dir.join("bin");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let cargo = bin.join("cargo");
+    std::fs::write(&cargo, "#!/bin/sh\necho 'cargo 1.97.0'\n").unwrap();
+    std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = common::cli()
+        .args(["doctor", "--json"])
+        .env("PATH", &bin)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cc = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "cc")
+        .unwrap();
+    assert_eq!(cc["status"], "missing", "{cc}");
+    assert_eq!(cc["required"], true, "{cc}");
+    assert_eq!(out.status.code(), Some(1), "{report:#}");
+    assert_eq!(report["ok"], false);
+}
+
 #[test]
 fn the_doctor_page_names_every_runtime_the_install_guide_does() {
     let install = include_str!("../docs/install.md");
@@ -202,5 +238,58 @@ fn the_faq_covers_swift_in_its_runtime_and_error_tables() {
     assert!(
         !faq.contains("Swift is not\nsupported yet"),
         "the FAQ calls Swift unsupported"
+    );
+}
+
+/// A settings file with comments is read as JSONC, and one that does not parse says so with the
+/// parser's error instead of calling the entry foreign.
+#[test]
+fn agent_settings_with_comments_are_read_and_a_broken_file_is_named() {
+    let home =
+        std::env::temp_dir().join(format!("rust-anything-doctor-jsonc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join(".gemini")).unwrap();
+    std::fs::create_dir_all(home.join(".config/opencode")).unwrap();
+    std::fs::write(
+        home.join(".gemini/settings.json"),
+        "{\n  // my theme\n  \"theme\": \"Dracula\",\n  \"mcpServers\": {\"rust-anything\": {\"command\": \"/old/rust-anything\", \"args\": [\"mcp\"]}},\n}\n",
+    )
+    .unwrap();
+    std::fs::write(home.join(".config/opencode/opencode.json"), "{ \"theme\": ").unwrap();
+    let out = common::cli()
+        .args(["doctor", "--json"])
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = |name: &str| {
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} row: {report:#}"))
+            .clone()
+    };
+    let gemini = row("Gemini CLI mcp");
+    assert_eq!(gemini["status"], "outdated", "{gemini}");
+    let fix = gemini["fix"].as_str().unwrap();
+    assert!(
+        fix.starts_with("add the `rust-anything` entry to ") && fix.contains("by hand"),
+        "{gemini}"
+    );
+    let opencode = row("OpenCode mcp");
+    assert_eq!(opencode["status"], "unknown", "{opencode}");
+    let detail = opencode["detail"].as_str().unwrap();
+    assert!(
+        detail.starts_with("can't read ") && detail.contains("opencode.json: EOF while parsing"),
+        "{opencode}"
+    );
+    let fix = opencode["fix"].as_str().unwrap();
+    assert!(
+        fix.starts_with("fix the syntax error in ") && fix.contains("setup --agent opencode"),
+        "{opencode}"
     );
 }

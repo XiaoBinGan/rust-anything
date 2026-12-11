@@ -605,11 +605,13 @@ fn module_level(
             }
         }
         None => {
+            let script = parses_its_command_line(root, source);
             for (name, (at, kind)) in &m.bound {
                 if name.starts_with('_') || covered.contains(name) {
                     continue;
                 }
                 match kind {
+                    Bound::Value if script => {}
                     Bound::Value => listed.push(Named::new(name.clone(), *at, Some("value"))),
                     // Only an `__init__.py` re-exports through its imports, and only those of the
                     // package itself; the fallback import of a `try` counts everywhere.
@@ -645,6 +647,31 @@ fn module_level(
     facts.named.extend(m.conditional);
     facts.unresolved.extend(m.unresolved);
     facts.unreadable.extend(m.unreadable);
+}
+
+/// A file that parses its command line at the module's level (`parser.parse_args()` outside any
+/// function and outside the `__main__` guard) is a script: importing it runs the program, so its
+/// module-level names are the script's working variables (`parser`, `args`), not values anything
+/// imports.
+fn parses_its_command_line(root: Node, source: &str) -> bool {
+    named_children(root).into_iter().any(|statement| {
+        if matches!(
+            definition_of(statement).kind(),
+            "function_definition" | "class_definition"
+        ) || is_main_guard(statement, source)
+        {
+            return false;
+        }
+        let mut found = false;
+        syntax::walk(statement, |n| {
+            found |= n.kind() == "call"
+                && n.child_by_field_name("function")
+                    .filter(|f| f.kind() == "attribute")
+                    .and_then(|f| f.child_by_field_name("attribute"))
+                    .is_some_and(|a| matches!(text(a, source), "parse_args" | "parse_known_args"));
+        });
+        found
+    })
 }
 
 fn text_of_name<'s>(definition: Node, source: &'s str) -> Option<&'s str> {
@@ -943,6 +970,22 @@ mod tests {
                 "quit(1)",
                 "os._exit(3)",
                 "parser.error('bad')"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_script_that_parses_its_command_line_exports_no_values() {
+        let script = "import argparse\np = argparse.ArgumentParser(prog='cli')\np.add_argument('name')\na = p.parse_args()\ns = 'hello ' + a.name\nprint(s)\n\ndef greet(n):\n    return n\n";
+        assert_eq!(names(&read("cli.py", script)), [("greet", None)]);
+        // The same names in a module that parses only inside a function or the guard are values.
+        let module = "import argparse\np = argparse.ArgumentParser()\nLIMIT = 3\ndef main():\n    return p.parse_args()\nif __name__ == '__main__':\n    a = p.parse_args()\n";
+        assert_eq!(
+            names(&read("m.py", module)),
+            [
+                ("main", None),
+                ("p", Some("value")),
+                ("LIMIT", Some("value"))
             ]
         );
     }

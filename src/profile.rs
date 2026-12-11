@@ -434,7 +434,7 @@ pub fn profile_for(
         bail!("give the workload to run after `--`, e.g. `{rerun} -- node bench.mjs`");
     }
     let root = crate::walk::resolve_workload_root(root, caller)?;
-    let lang = lang.unwrap_or_else(|| Lang::detect(&root));
+    let lang = lang.unwrap_or_else(|| Lang::for_workload(&root, command));
     let work = work_dir()?;
     let no_waits = |(functions, total_ms)| (functions, 0.0, total_ms);
     let mut source_maps = Vec::new();
@@ -689,7 +689,10 @@ fn node(
         total += merge_cpuprofile_mapped(root, &profile, &mut functions, &mut unowned, &mut maps);
     }
     if total == 0.0 {
-        bail!("no CPU profile was written: is the workload a node process?");
+        bail!(
+            "no CPU profile was written: is the workload a node process? For a workload in \
+             another language, pass `--lang <x>` (python, go, java or ruby)"
+        );
     }
     Ok(((functions, unowned, total), maps.summary()))
 }
@@ -1663,6 +1666,29 @@ fn java_declaration(text: &str, name: &str, near: u32) -> Option<u32> {
     best
 }
 
+pub(crate) fn java_home_jfr() -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let out = crate::process::output(
+        &mut Command::new("/usr/libexec/java_home"),
+        crate::process::QUICK,
+    )
+    .ok()
+    .filter(|out| out.success())?;
+    let jfr = PathBuf::from(out.stdout_text().trim())
+        .join("bin")
+        .join("jfr");
+    jfr.is_file().then_some(jfr)
+}
+
+fn jfr_program(on_path: bool, java_home: impl FnOnce() -> Option<PathBuf>) -> std::ffi::OsString {
+    if on_path {
+        return "jfr".into();
+    }
+    java_home().map_or_else(|| "jfr".into(), PathBuf::into_os_string)
+}
+
 /// Java: Flight Recorder's execution samples, read with `jfr print --json`.
 fn java(root: &Path, command: &[String], work: &Path) -> Result<(HashMap<Key, Acc>, f64)> {
     let recordings = work.join("jfr");
@@ -1695,11 +1721,12 @@ fn java(root: &Path, command: &[String], work: &Path) -> Result<(HashMap<Key, Ac
         .collect();
     files.sort();
     let mut events: Vec<Value> = Vec::new();
+    let jfr = jfr_program(crate::setup::on_path("jfr"), java_home_jfr);
     for (i, recording) in files.iter().enumerate() {
         let printed = work.join(format!("profile-{i}.json"));
         let errors = work.join(format!("jfr-print-{i}.err"));
         let status = crate::process::status(
-            Command::new("jfr")
+            Command::new(&jfr)
                 .args([
                     "print",
                     "--json",
@@ -2731,6 +2758,17 @@ pub fn markdown(r: &Report) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn jfr_falls_back_to_the_jdk_java_home_names() {
+        let jdk = PathBuf::from("/Library/Java/JavaVirtualMachines/jdk-21/Contents/Home/bin/jfr");
+        assert_eq!(
+            jfr_program(true, || panic!("jfr on PATH needs no lookup")),
+            "jfr"
+        );
+        assert_eq!(jfr_program(false, || Some(jdk.clone())), jdk.as_os_str());
+        assert_eq!(jfr_program(false, || None), "jfr");
+    }
 
     #[test]
     fn a_file_as_the_root_is_refused_before_the_workload_runs() {
