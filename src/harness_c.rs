@@ -313,7 +313,7 @@ pub fn bench(crate_dir: &Path, manifest: &Manifest, min_ms: u64) -> Result<Vec<B
     run(&mut cmd, "cc (bench)")?;
     let out = work.join("bench.json");
     // A run that ends early must not leave the previous timings to be read as its own.
-    let _ = std::fs::remove_file(&out);
+    clear_timings(&out)?;
     run(Command::new(&bin).arg(&out), "bench")?;
     let timings: serde_json::Map<String, Value> =
         serde_json::from_str(&std::fs::read_to_string(&out)?)?;
@@ -355,11 +355,28 @@ pub(crate) fn timings(
     out: &Path,
     run: impl FnOnce() -> Result<()>,
 ) -> Result<serde_json::Map<String, Value>> {
-    let _ = std::fs::remove_file(out);
+    clear_timings(out)?;
     run()?;
     let text = std::fs::read_to_string(out)
         .with_context(|| format!("the bench driver wrote no timings to {}", out.display()))?;
     serde_json::from_str(&text).with_context(|| format!("reading {}", out.display()))
+}
+
+/// Removes the timings a previous run left at `out`, or stops the bench: a file that is still
+/// there after the driver exits (locked, owned by another user on a sticky folder, on a
+/// read-only mount) is a run that wrote nothing, and its numbers are not this run's. The drivers
+/// that ignore a failed write — Go's `os.WriteFile`, PHP's `file_put_contents`, PowerShell's
+/// `WriteAllText` — exit 0 and leave the file as they found it, so the deletion is the only
+/// place this is caught.
+fn clear_timings(out: &Path) -> Result<()> {
+    match std::fs::remove_file(out) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => bail!(
+            "cannot remove the timings of an earlier run at {}: {e}",
+            out.display()
+        ),
+    }
 }
 
 /// The project's C sources without `main`, and the folders with headers.
@@ -1036,5 +1053,37 @@ mod tests {
         .unwrap();
         assert!(fresh.contains_key("g"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A timings file the bench cannot delete is a run whose numbers may be the previous run's:
+    /// the drivers that ignore a failed write (Go's `os.WriteFile`, PHP's `file_put_contents`,
+    /// PowerShell's `WriteAllText`) exit 0 leaving it as they found it. Deleting it has to be
+    /// checked, not hoped for.
+    #[cfg(unix)]
+    #[test]
+    fn a_timing_that_cannot_be_deleted_is_not_read_as_this_runs() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::app::temp_dir("bench-locked").unwrap();
+        let dir = root.join("work");
+        std::fs::create_dir(&dir).unwrap();
+        let out = dir.join("bench-rust.json");
+        std::fs::write(&out, r#"{"f": {"cases": 1, "ns": 5.0}}"#).unwrap();
+        // The folder refuses the deletion, the file stays readable, and the run that leaves it
+        // there writes nothing: exactly what an earlier run's timings surviving this one means.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let deletable = std::fs::remove_file(&out).is_ok();
+        if deletable {
+            // A privileged user ignores the mode, so this setup proves nothing here.
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let read = timings(&out, || Ok(()));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            read.is_err(),
+            "the timings of an earlier run were read as this one's: {read:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
