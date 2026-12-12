@@ -142,7 +142,21 @@ fn check_with(
 
 fn run(crate_dir: &Path, program: &OsStr) -> Outcome {
     let receipt = crate_dir.join(RECEIPT);
-    let _ = std::fs::remove_file(&receipt);
+    // A receipt left by an earlier run must not stand in for this one: a program that exits 0
+    // without writing (a locked file, a read-only mount, another user's file in the folder)
+    // would otherwise be read as verified from the receipt it found. `bench` stops the same way
+    // when it cannot delete the timings of an earlier run (#2141).
+    match std::fs::remove_file(&receipt) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Outcome::NotRun(format!(
+                "the receipt of an earlier run at {} cannot be removed, so its status is not \
+                 this run's: {e}",
+                receipt.display()
+            ));
+        }
+    }
     if let Some(parent) = receipt.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -607,6 +621,45 @@ mod tests {
         assert_eq!(
             c.detail,
             "failed: compiler_failed in phase `capture`: error[E0308]: mismatched types"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_receipt_of_an_earlier_run_is_not_this_run_s_verification() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate_dir("stale-receipt", true);
+        let receipt = dir.join(RECEIPT);
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        std::fs::write(&receipt, r#"{"status":"selected_unit_verified"}"#).unwrap();
+        let program = fake(&dir, 0, None);
+        let folder = receipt.parent().unwrap().to_path_buf();
+        // A folder that cannot be written keeps the receipt: root removes it anyway, and then
+        // the run has no receipt of an earlier run to be read as its own.
+        let probe = folder.join("probe");
+        std::fs::write(&probe, "").unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let cleared = std::fs::remove_file(&probe).is_ok();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if cleared {
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let outcome = run(&dir, &program.path);
+        let mut notes = Vec::new();
+        let required = check_with(&dir, 1, Mode::Require, Some(program), true, &mut notes);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(outcome, Outcome::NotRun(_)), "{outcome:?}");
+        let required = required.unwrap();
+        assert!(!required.passed, "{}", required.detail);
+        assert!(
+            required.detail.contains("cannot be removed")
+                && required.detail.contains(RECEIPT)
+                && !required.detail.contains("verified"),
+            "{}",
+            required.detail
         );
         let _ = std::fs::remove_dir_all(dir);
     }
