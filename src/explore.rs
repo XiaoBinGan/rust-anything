@@ -1727,6 +1727,24 @@ fn to_explore<'a>(
         .collect()
 }
 
+/// The source of the file a class is explored from, whose own interfaces and type aliases give
+/// its arguments: `type Mode = "fast" | "slow"` is called with `"fast"` and `"slow"`, not with
+/// the values a name that resolves to nothing gets.
+///
+/// An empty text is a file that declares no type and imports none, so it is only what a file that
+/// is not there reads as. A file that is there and cannot be read (a `chmod`, a mount that
+/// refuses it, a folder in its place) would otherwise explore that class from no type at all,
+/// recording calls whose arguments no state of the original can be reached from, and nothing
+/// would say the states it walked past were never tried.
+fn class_source(root: &Path, file: &str) -> Result<String> {
+    let path = root.join(file);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
 fn explore_classes(
     opts: &RecordOptions,
     manifest: &Manifest,
@@ -1741,7 +1759,7 @@ fn explore_classes(
     let mut graphs = Vec::new();
     for class in classes {
         let s = settings.get(&class.name);
-        let text = std::fs::read_to_string(manifest.root.join(&class.file)).unwrap_or_default();
+        let text = class_source(&manifest.root, &class.file)?;
         let types = crate::bridge::types_in_scope(&manifest.root, &class.file, &text);
         let domain = domain(class, &types, s, &given, values);
         let bounds = Bounds {
@@ -2829,6 +2847,94 @@ mod tests {
         assert!(e.contains("`Cache` is not a class"), "{e}");
         std::fs::write(dir.join(SETTINGS), r#"{"Lru": {"depht": 3}}"#).unwrap();
         assert!(load_settings(&dir, &classes).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_class_file_that_cannot_be_read_is_not_a_class_with_no_types() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "rust-anything-explore-unreadable-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.ts");
+        std::fs::write(
+            &file,
+            "export class Stack { push(mode: Mode): void {} }\n\
+             export type Mode = \"fast\" | \"slow\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(crate::bridge::MANIFEST),
+            json!({
+                "schema": "rust-anything/bridge@1",
+                "root": "",
+                "unit": "s.ts",
+                "kind": "wasm",
+                "crate_name": "demo",
+                "exports": [],
+                "classes": [{
+                    "name": "Stack",
+                    "file": "s.ts",
+                    "line": 1,
+                    "constructor": [],
+                    "methods": [{
+                        "name": "push",
+                        "file": "s.ts",
+                        "line": 1,
+                        "params": [
+                            { "name": "mode", "ts_type": "Mode", "optional": false, "rest": false },
+                        ],
+                        "returns": "void",
+                        "is_async": false,
+                    }],
+                    "blocker": null,
+                }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_to_string(&file).is_ok() {
+            // Root reads through the permission: there is no unreadable file to test here.
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skipped: a file set to 0o000 is still readable (the tests run as root)");
+            return;
+        }
+        let manifest = Manifest::load(&dir).unwrap();
+        let classes: Vec<&ExportedClass> = manifest.classes.iter().collect();
+        let no_args: Vec<String> = Vec::new();
+        let opts = RecordOptions {
+            crate_dir: &dir,
+            count: 0,
+            inputs: None,
+            module: None,
+            resolve_from: None,
+            node_args: &no_args,
+            sandbox: false,
+        };
+        let err = explore_classes(
+            &opts,
+            &manifest,
+            Bounds::default(),
+            &classes,
+            &Values::default(),
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        let named = manifest.root.join("s.ts");
+        assert!(
+            text.contains(&format!("reading {}", named.display())),
+            "the states of Stack were explored from no type at all: {text}"
+        );
+        // A class file that is gone is what it was: no types, and the run goes on.
+        let gone = class_source(&dir, "moved.ts").unwrap();
+        assert!(gone.is_empty(), "{gone:?}");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
