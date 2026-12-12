@@ -588,11 +588,20 @@ fn select_in(dir: &Path, sel: &Select, budget: &Budget) -> Result<Value> {
         );
     }
     let path = dir.join(format!("{id}.json"));
-    let regular = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
-    let bytes = if regular {
-        std::fs::read(&path).ok()
-    } else {
-        None
+    // Absent is a folder that holds no such name; a kept result that is there and cannot be read
+    // is a different answer, and the user is told which one it is.
+    let bytes = match std::fs::symlink_metadata(&path) {
+        // A link or a folder in its place is not read, so it is no result either.
+        Ok(meta) if !meta.is_file() => None,
+        // It is a file: a read that fails says why instead of passing for a result never kept.
+        Ok(_) => Some(
+            std::fs::read(&path)
+                .with_context(|| format!("reading the kept result {}", path.display()))?,
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(e).with_context(|| format!("reading the kept result {}", path.display()));
+        }
     };
     let Some(bytes) = bytes else {
         anyhow::bail!(
@@ -1160,6 +1169,36 @@ mod tests {
             ..Default::default()
         });
         assert!(edited.contains("was changed"), "{edited}");
+    }
+
+    /// The result is there and cannot be read: saying it was never kept sends the user to run the
+    /// tool again, which cannot help. The file, and its reason, are named instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_result_that_cannot_be_read_is_not_reported_as_never_kept() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("unreadable");
+        let id = kept(&dir, &ledger(3));
+        let path = dir.join(format!("{id}.json"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A run that reads the file whatever its mode (root) has no case to show here.
+        if std::fs::read(&path).is_ok() {
+            return;
+        }
+        let err = select_in(
+            &dir,
+            &Select {
+                id,
+                ..Default::default()
+            },
+            &budget(DEFAULT_BUDGET_BYTES),
+        )
+        .unwrap_err();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err = format!("{err:#}");
+        assert!(!err.starts_with("no kept result"), "{err}");
+        let shown = path.display().to_string();
+        assert!(err.contains(&shown), "{err}");
     }
 
     #[test]
