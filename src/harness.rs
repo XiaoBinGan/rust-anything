@@ -836,8 +836,7 @@ pub fn record_exploring(
         cases.extend(graph.scenarios());
     }
 
-    let timed_out_path = opts.crate_dir.join(WORK_DIR).join(TIMED_OUT);
-    let _ = std::fs::remove_file(&timed_out_path);
+    clear_timed_out(&opts.crate_dir.join(WORK_DIR))?;
     let coverage_dir = opts.crate_dir.join(WORK_DIR).join(COVERAGE_DIR);
     let _ = std::fs::remove_dir_all(&coverage_dir);
     let dropped_path = opts.crate_dir.join(WORK_DIR).join(DROPPED);
@@ -1084,7 +1083,7 @@ pub fn record_android(opts: &RecordOptions, device: Option<&str>) -> Result<Reco
         nested,
         decoded,
     } = generate_cases(opts, &manifest)?;
-    let _ = std::fs::remove_file(opts.crate_dir.join(WORK_DIR).join(TIMED_OUT));
+    clear_timed_out(&opts.crate_dir.join(WORK_DIR))?;
     let out = crate::android_device::record(opts.crate_dir, &manifest, &cases, device)?;
     crate::recording::stamp_recording(&out, &cases, manifest.language)?;
     if let Some(fingerprint) = &fingerprint {
@@ -2211,7 +2210,7 @@ fn run_bench_js(
     std::fs::write(&script, format!("{CODEC_JS}\n{BENCH_JS}"))?;
     let out = work.join("bench.json");
     // A run that ends early must not leave the previous timings to be read as its own.
-    let _ = std::fs::remove_file(&out);
+    clear_bench_timings(&out)?;
     let register = work.canonical()?.join("register.mjs");
     let mut cmd = Command::new("node");
     crate::enable::original_only(&mut cmd, manifest);
@@ -2236,7 +2235,24 @@ fn run_bench_js(
         cmd.env("RUST_ANYTHING_RESOLVE_FROM", dir);
     }
     run(&mut cmd, "node")?;
-    Ok(std::fs::read_to_string(&out)?)
+    std::fs::read_to_string(&out)
+        .with_context(|| format!("the bench driver wrote no timings to {}", out.display()))
+}
+
+/// Removes the timings a previous run left at `out`, or stops the bench: `bench.mjs` writes its
+/// rows in one `writeFileSync` at the end, so a timing that ends the process (`process.exit` in a
+/// measured function) exits 0 having written nothing, and the file an earlier run left would be
+/// read as this run's. A write that fails is loud instead (the driver throws, node exits non-zero);
+/// a file that stays after the driver runs is the case this has to catch.
+fn clear_bench_timings(out: &Path) -> Result<()> {
+    match std::fs::remove_file(out) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => bail!(
+            "cannot remove the timings of an earlier run at {}: {e}",
+            out.display()
+        ),
+    }
 }
 
 pub struct DiffOptions<'a> {
@@ -4363,6 +4379,26 @@ fn read_dropped(work: &Path) -> Option<(usize, Vec<DroppedCase>)> {
 /// Inputs the last `record` left out because the original ran past the time limit on them.
 pub(crate) const TIMED_OUT: &str = "timed-out.json";
 
+/// Clears the timeout list an earlier `record` left, before this one writes its own: [`drops`] and
+/// [`summarize`] both read that file as this run's, so a list that stays stands in for this run's
+/// timeouts. The inputs this run lost would then go unreported (the recording is kept as complete),
+/// and cases this run did record would be reported as ones that did not answer.
+fn clear_timed_out(work: &Path) -> Result<()> {
+    let path = work.join(TIMED_OUT);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "the timeouts of the last record ({}) could not be cleared, so this recording \
+                 could not tell its own timeouts from them: delete that file by hand and record \
+                 again",
+                path.display()
+            )
+        }),
+    }
+}
+
 /// Where one driver run writes its result: a path no earlier run used (it carries a nonce), with
 /// every older result of that kind removed. A port or an original that ends the process with
 /// exit status 0 before the driver writes its verdict then leaves no file, instead of leaving the
@@ -6010,6 +6046,42 @@ name = \"x\"
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// `bench.mjs` writes its rows in one `writeFileSync` at the end, so a timing that ends the
+    /// process (`process.exit` in a measured function) exits 0 having written nothing: the timings
+    /// an earlier run left would be read as this run's. Deleting them has to be checked, not hoped
+    /// for. A write that fails is loud instead: the driver throws and node exits non-zero.
+    #[cfg(unix)]
+    #[test]
+    fn a_bench_that_cannot_clear_the_earlier_timings_stops() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("rust-anything-bench-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("bench.json");
+        let stale = r#"[{"fn":"f","cases":1,"original_ns":5.0}]"#;
+        // No timings from an earlier run is not a failure, and a timing that goes is gone.
+        assert!(super::clear_bench_timings(&out).is_ok());
+        std::fs::write(&out, stale).unwrap();
+        assert!(super::clear_bench_timings(&out).is_ok());
+        assert!(
+            !out.exists(),
+            "the timing of the earlier run is still there"
+        );
+        // A folder that does not allow removing files, with a file that can be written.
+        std::fs::write(&out, stale).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let kept = super::clear_bench_timings(&out);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Running as root removes it anyway; either way the bench goes on only when it is gone.
+        assert!(
+            kept.is_err() || !out.exists(),
+            "a timing an earlier run wrote would be read as this run's: {kept:?}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn a_class_bench_row_is_failing_when_its_cases_do_not_match() {
         let outcome = DiffOutcome {
@@ -6629,6 +6701,119 @@ assert(enc(o).count === 1 && reads === 4, 'answers still read getters')
         let mut no_args = serde_json::json!({"name": "f"});
         super::split_keyword_only(&params, &mut no_args);
         assert_eq!(no_args, serde_json::json!({"name": "f"}));
+    }
+
+    /// The inputs `record` reports it could not record out of the 10 asked for: everything that
+    /// is neither a line of `cases.jsonl` nor a timeout.
+    fn missing_of_ten(dir: &std::path::Path, recorded: &std::path::Path) -> usize {
+        super::drops(dir, recorded, 10).unwrap().1.len()
+    }
+
+    #[test]
+    fn the_summary_of_a_recording_does_not_take_an_earlier_records_timeouts() {
+        let dir = crate::app::temp_dir("stale-summary").unwrap();
+        let work = dir.join(super::WORK_DIR);
+        std::fs::create_dir_all(&work).unwrap();
+        let out = dir.join(super::CASES);
+        std::fs::write(&out, "{\"fn\":\"slugify\",\"args\":[\"a\"]}\n").unwrap();
+        let stale = serde_json::json!([{ "fn": "mean", "args": [[1, 2]] }]);
+        std::fs::write(
+            work.join(super::TIMED_OUT),
+            serde_json::to_string(&stale).unwrap(),
+        )
+        .unwrap();
+        let opts = super::RecordOptions {
+            crate_dir: &dir,
+            count: 1,
+            inputs: None,
+            module: None,
+            resolve_from: None,
+            node_args: &[],
+            sandbox: false,
+        };
+        let timed_out = |opts: &super::RecordOptions| {
+            super::summarize(opts, &out, 0, Vec::new(), None)
+                .unwrap()
+                .timed_out
+        };
+        assert_eq!(
+            timed_out(&opts),
+            vec![serde_json::json!({ "fn": "mean", "args": [[1, 2]] })],
+            "the list an earlier record left is read as this recording's timeouts, so a case that \
+             is in {} is reported as one that did not answer",
+            super::CASES
+        );
+        super::clear_timed_out(&work).unwrap();
+        assert!(
+            timed_out(&opts).is_empty(),
+            "with the list cleared, a recording that timed nothing out reports no timeouts"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_timeout_list_from_an_earlier_record_is_not_read_as_this_runs() {
+        let dir = crate::app::temp_dir("stale-timeouts").unwrap();
+        let work = dir.join(super::WORK_DIR);
+        std::fs::create_dir_all(&work).unwrap();
+        let recorded = dir.join(super::CASES);
+        std::fs::write(&recorded, "{}\n".repeat(8)).unwrap();
+        let stale = serde_json::json!([{ "fn": "f", "args": [1] }, { "fn": "f", "args": [2] }]);
+        std::fs::write(
+            work.join(super::TIMED_OUT),
+            serde_json::to_string(&stale).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            missing_of_ten(&dir, &recorded),
+            0,
+            "8 recorded plus 2 timeouts of an earlier record add up to the 10 asked for, so the 2 \
+             inputs this run lost are not seen at all"
+        );
+        super::clear_timed_out(&work).unwrap();
+        assert!(
+            !work.join(super::TIMED_OUT).exists(),
+            "the list of the earlier record is gone, not left to be read again"
+        );
+        assert_eq!(
+            missing_of_ten(&dir, &recorded),
+            2,
+            "with the list cleared, the 2 inputs this run lost are the ones it reports"
+        );
+        assert!(
+            super::clear_timed_out(&work).is_ok(),
+            "a folder that never held a list is not an error"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timeout_list_that_cannot_be_cleared_stops_the_record() {
+        use std::os::unix::fs::PermissionsExt;
+        if !crate::app::read_only_folders_refuse_writes() {
+            return;
+        }
+        let dir = crate::app::temp_dir("locked-timeouts").unwrap();
+        let work = dir.join(super::WORK_DIR);
+        std::fs::create_dir_all(&work).unwrap();
+        let stale = work.join(super::TIMED_OUT);
+        std::fs::write(&stale, "[{\"fn\":\"f\",\"args\":[1]}]").unwrap();
+        // A folder that does not let the list be removed: it stays, and reading it says the
+        // timeouts are this run's.
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let cleared = super::clear_timed_out(&work);
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            cleared.is_err(),
+            "a list that could not be cleared was accepted, so the next read would take the \
+             timeouts of an earlier record for this run's"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&stale).unwrap(),
+            "[{\"fn\":\"f\",\"args\":[1]}]"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

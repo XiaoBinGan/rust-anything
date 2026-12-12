@@ -3,8 +3,9 @@
 //! `.gitignore` would otherwise hide every file).
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ignore::gitignore::Gitignore;
 use ignore::{DirEntry, WalkBuilder};
@@ -14,6 +15,9 @@ struct Outer {
     root: PathBuf,
     base: PathBuf,
     matchers: Vec<Gitignore>,
+    /// The `.gitignore` of each folder at or below `root`, each read once: one of them can
+    /// re-include what a `.gitignore` above the root ignores.
+    inner: Mutex<HashMap<PathBuf, Option<Gitignore>>>,
 }
 
 impl Outer {
@@ -37,9 +41,12 @@ impl Outer {
             root: root.to_path_buf(),
             base,
             matchers,
+            inner: Mutex::new(HashMap::new()),
         })
     }
 
+    /// Whether the walk drops `entry`: a `.gitignore` above the root ignores it, and no
+    /// `.gitignore` at or below the root re-includes it.
     fn ignores(&self, entry: &DirEntry) -> bool {
         if entry.depth() == 0 {
             return false;
@@ -50,8 +57,14 @@ impl Outer {
             .unwrap_or(entry.path());
         let path = self.base.join(rel);
         let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+        self.outside_ignores(&path, is_dir) && !self.reincludes(rel, &path, is_dir)
+    }
+
+    /// Whether a `.gitignore` in a folder above the root ignores `path`: the nearest of them with
+    /// a rule for it decides.
+    fn outside_ignores(&self, path: &Path, is_dir: bool) -> bool {
         for m in self.matchers.iter().rev() {
-            let found = m.matched(&path, is_dir);
+            let found = m.matched(path, is_dir);
             if found.is_ignore() {
                 return true;
             }
@@ -60,6 +73,41 @@ impl Outer {
             }
         }
         false
+    }
+
+    /// Whether a `.gitignore` at or below the root re-includes `path`, which `rel` names under the
+    /// root: the nearest of them with a rule for it decides, as git reads the files of the folders
+    /// between the root and the file. A folder the walk itself prunes cannot re-include one, which
+    /// is git's rule too: nothing below a folder git ignores is re-included.
+    fn reincludes(&self, rel: &Path, path: &Path, is_dir: bool) -> bool {
+        for folder in rel.ancestors().skip(1) {
+            let Some(gitignore) = self.gitignore(&self.base.join(folder)) else {
+                continue;
+            };
+            let found = gitignore.matched(path, is_dir);
+            if found.is_ignore() {
+                return false;
+            }
+            if found.is_whitelist() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The `.gitignore` in `folder`, read once per walk.
+    fn gitignore(&self, folder: &Path) -> Option<Gitignore> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(read) = inner.get(folder) {
+            return read.clone();
+        }
+        let file = folder.join(".gitignore");
+        let read = file.is_file().then(|| Gitignore::new(&file).0);
+        inner.insert(folder.to_path_buf(), read.clone());
+        read
     }
 }
 
@@ -427,6 +475,34 @@ mod tests {
                 root.display()
             );
         }
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn a_gitignore_below_the_root_reincludes_what_one_above_it_ignores() {
+        let tmp = std::env::temp_dir().join(format!("ra-walk-include-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let src = repo.join("src");
+        std::fs::create_dir_all(src.join("out")).unwrap();
+        // The repository ignores every `.log` and its own `out` folder; the scanned folder
+        // re-includes one log and one file of that folder.
+        std::fs::write(repo.join(".gitignore"), "*.log\nout/\n").unwrap();
+        std::fs::write(src.join(".gitignore"), "!keep.log\n!out/keep.ts\n").unwrap();
+        for file in [
+            "src/keep.log",
+            "src/drop.log",
+            "src/a.ts",
+            "src/out/keep.ts",
+        ] {
+            std::fs::write(repo.join(file), "").unwrap();
+        }
+        // git reads both files, and the deeper one re-includes the log.
+        assert_eq!(files(&src), ["a.ts", "keep.log"]);
+        // `out` is a folder git ignores, and a file in one stays ignored however a `.gitignore`
+        // below it reads: the walk prunes the folder at the root, so `keep.ts` is never reached.
+        assert_eq!(files(&repo), ["src/a.ts", "src/keep.log"]);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }
