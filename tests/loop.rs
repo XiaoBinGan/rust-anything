@@ -4515,6 +4515,60 @@ fn custom_batch_index_is_checked_by_diff_and_gate_while_default_index_is_not_che
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// `gate` reports on the crate it is given with `cargo clippy --all-targets -- -D warnings`, so a
+/// helper the generated `lib.rs` carries but no batch calls fails `dead_code` there. This tree's
+/// own `cargo clippy --lib --tests` cannot see that: a batch's helpers live in a `const` string
+/// that only reaches a compiler once a crate is generated. A Go batch over numbers reads its
+/// items with `batch_in` and no batch calls `batch_strings`, so the template is emitted for the
+/// batch shapes that call each helper rather than whole (#2168).
+#[test]
+fn a_go_batch_over_numbers_passes_the_clippy_step_gate_runs_on_the_crate() {
+    let root = common::Scratch::new(std::env::temp_dir().join(format!(
+        "rust-anything-go-batch-clippy-{}",
+        std::process::id()
+    )));
+    std::fs::write(root.join("go.mod"), "module example.com/sums\n\ngo 1.21\n").unwrap();
+    std::fs::write(
+        root.join("sums.go"),
+        "package sums\n\nfunc Twice(n int64) int64 {\n\treturn n * 2\n}\n",
+    )
+    .unwrap();
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "sums.go",
+        kind: None,
+        out: Some(dir.clone()),
+        name: Some("sums-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: vec!["Twice:n".into()],
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+
+    // The shape the template has to serve: the items cross as their own values.
+    let lib = std::fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+    assert!(
+        lib.contains("pub unsafe extern \"C\" fn rust_anything_b_Twice_run("),
+        "{lib}"
+    );
+    assert!(lib.contains("batch_in(items, count).to_vec()"), "{lib}");
+
+    let checks = rust_anything::gate::rust_checks(&dir, &dir.join("target"));
+    let clippy = checks
+        .iter()
+        .find(|check| check.name == "clippy")
+        .expect("gate has a `clippy` step");
+    assert!(
+        clippy.passed,
+        "gate's clippy step fails on the generated crate: {}",
+        clippy.detail
+    );
+}
+
 #[test]
 fn custom_batch_check_preserves_handwritten_tests_and_enforces_tolerance_and_rank_edges() {
     if !common::have("node") {
