@@ -904,6 +904,8 @@ fn clock_and_random(lang: Lang) -> &'static [&'static str] {
             "rand(",
             "clock(",
             "clock_gettime(",
+            // Darwin's nanosecond clock beside `clock_gettime`, as in the Swift list.
+            "clock_gettime_nsec_np(",
             "gettimeofday(",
             "timespec_get(",
             "random(",
@@ -4839,6 +4841,7 @@ mod tests {
             "long now_ns(void) {\n    struct timespec ts;\n    clock_gettime(CLOCK_MONOTONIC, &ts);\n    return ts.tv_sec;\n}\n",
             "long now_us(void) {\n    struct timeval tv;\n    gettimeofday(&tv, 0);\n    return tv.tv_sec;\n}\n",
             "long now_c11(void) {\n    struct timespec ts;\n    timespec_get(&ts, TIME_UTC);\n    return ts.tv_sec;\n}\n",
+            "uint64_t now_raw(void) {\n    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);\n}\n",
         ] {
             assert!(reason(Lang::C, &[], code).is_some(), "{code}");
             let facts = crate::lang::scan(Lang::C, "clock.c", code);
