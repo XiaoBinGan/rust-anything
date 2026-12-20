@@ -2146,7 +2146,7 @@ fn read_inputs(path: &Path, repo: &Path) -> Result<Vec<InputRequest>> {
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let inputs_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut out = Vec::new();
-    for (n, line) in text.lines().enumerate() {
+    for (n, line) in crate::lang::without_bom(&text).lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
@@ -5400,5 +5400,20 @@ binary = true
             let (body, _) = read_chunked(&mut empty, padded.to_vec(), None).unwrap();
             assert_eq!(body, b"hello");
         }
+    }
+
+    #[test]
+    fn an_inputs_file_with_a_utf8_bom_reads() {
+        let root = app::temp_dir("http-inputs-bom").unwrap();
+        let path = root.join("inputs.jsonl");
+        std::fs::write(
+            &path,
+            "\u{feff}{\"name\":\"health\",\"method\":\"GET\",\"path\":\"/health\"}\n",
+        )
+        .unwrap();
+        let result = read_inputs(&path, &root);
+        let _ = std::fs::remove_dir_all(&root);
+        let inputs = result.unwrap();
+        assert_eq!(inputs.len(), 1);
     }
 }
