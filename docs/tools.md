@@ -596,6 +596,9 @@ Read-only.
 | --- | --- | --- | --- |
 | `repo` | string | yes | Repository root. |
 | `lang` | string |  | Source language; detected from the repository when omitted. |
+| `package` | string[] |  | List only what these packages offer (name or folder). Without `package` or `include`, the ledger covers what `analyze` plans: the published code, leaving out packages marked private, files no published entry imports, demo, docs and example folders and tool configs. rust/obligations-source.toml holds the same scope (`package`, `include`, `exclude`) for obligations_check and app_lift; these replace it for this call. |
+| `include` | string[] |  | List only what files matching these gitignore-style patterns offer. `**` lists everything. |
+| `exclude` | string[] |  | Leave out files matching these gitignore-style patterns. |
 | `evidence` | boolean |  | Return the evidence (rust-anything/evidence@1) instead of the ledger. |
 | `detail` | string |  | How much to give. `auto` (the default): the complete result when its JSON fits the delivery budget (32,768 bytes, about 11,000 tokens; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it), otherwise its summary view with `delivery` facts, the complete result being kept for the `result` tool. `summary`: the summary view whatever the size. `complete`: everything in one answer whatever the size. |
 

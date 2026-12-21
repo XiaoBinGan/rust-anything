@@ -1019,6 +1019,22 @@ enum Cmd {
         /// or extensionless) and the commands and flags no detector can see.
         #[arg(long, value_enum)]
         lang: Option<rust_anything::lang::Lang>,
+        /// List only what this package offers (its name or folder); repeat for more. Without
+        /// `--package` or `--include`, the ledger covers what `analyze` plans: the published
+        /// code, leaving out packages marked `"private": true`, files no published entry imports,
+        /// demo, docs and example folders and tool configs. rust/obligations-source.toml holds the
+        /// same scope (`package`, `include`, `exclude`) for `--check`, `waive`, `attest`, `app
+        /// record` and `app lift`; these options replace it here, and with `--check` they must
+        /// match it.
+        #[arg(long, value_name = "NAME")]
+        package: Vec<String>,
+        /// List only what files matching this gitignore-style pattern offer; repeat for more.
+        /// `--include '**'` lists everything.
+        #[arg(long, value_name = "GLOB")]
+        include: Vec<String>,
+        /// Leave out files matching this gitignore-style pattern; repeat for more.
+        #[arg(long, value_name = "GLOB")]
+        exclude: Vec<String>,
         /// Write the ledger to rust/OBLIGATIONS.json in the repository instead of printing it.
         #[arg(long, conflicts_with = "json")]
         write: bool,
@@ -3845,8 +3861,42 @@ fn run() -> Result<ExitCode> {
             json,
             lang,
             detail,
+            package,
+            include,
+            exclude,
             ..
         } => {
+            if !(package.is_empty() && include.is_empty() && exclude.is_empty()) {
+                let root = rust_anything::walk::resolve_root(&repo)?;
+                let declared = rust_anything::obligations::source::read(&root)?;
+                let same = |given: &[String], held: &[String]| {
+                    let given: std::collections::BTreeSet<&str> =
+                        given.iter().map(|s| s.trim()).collect();
+                    given == held.iter().map(String::as_str).collect()
+                };
+                if !(same(&package, &declared.packages)
+                    && same(&include, &declared.include)
+                    && same(&exclude, &declared.exclude))
+                {
+                    let lines: Vec<String> = [
+                        ("package", &package),
+                        ("include", &include),
+                        ("exclude", &exclude),
+                    ]
+                    .iter()
+                    .filter(|(_, values)| !values.is_empty())
+                    .map(|(key, values)| format!("`{key} = {}`", toml_strings(values)))
+                    .collect();
+                    anyhow::bail!(
+                        "`--check` reads the scope from {file}, as `app lift` does: write {lines} \
+                         there, with no other `package`, `include` or `exclude`, then run \
+                         `rust-anything obligations {repo} --check` again",
+                        repo = rust_anything::app::cli_path(&repo),
+                        file = rust_anything::obligations::source::SOURCE_FILE,
+                        lines = lines.join(" and "),
+                    );
+                }
+            }
             if let Some(lang) = lang {
                 let root = rust_anything::walk::resolve_root(&repo)?;
                 let declared = rust_anything::obligations::source::read(&root)?;
@@ -3892,6 +3942,9 @@ fn run() -> Result<ExitCode> {
             evidence,
             check: false,
             detail,
+            package,
+            include,
+            exclude,
         } => {
             let deliver = |value: serde_json::Value| {
                 rust_anything::delivery::deliver(
@@ -3901,7 +3954,12 @@ fn run() -> Result<ExitCode> {
                     &rust_anything::delivery::Budget::from_env(),
                 )
             };
-            let ledger = rust_anything::obligations::ledger(&repo, lang)?;
+            let ledger = if package.is_empty() && include.is_empty() && exclude.is_empty() {
+                rust_anything::obligations::ledger(&repo, lang)?
+            } else {
+                let scope = analyze::Scope::for_plan(package, include, exclude, false);
+                rust_anything::obligations::ledger_in(&repo, lang, &scope)?
+            };
             if evidence {
                 let found = rust_anything::obligations::evidence::evidence(&repo, &ledger)?;
                 if write {
@@ -4799,6 +4857,14 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
 
 /// A path argument made absolute: the tools run compilers and cargo from scratch folders, where
 /// a relative crate path points nowhere.
+fn toml_strings(values: &[String]) -> String {
+    let quoted: Vec<String> = values
+        .iter()
+        .map(|v| serde_json::Value::String(v.trim().to_string()).to_string())
+        .collect();
+    format!("[{}]", quoted.join(", "))
+}
+
 fn parse_match(arg: &str) -> Result<(String, serde_json::Value), String> {
     rust_anything::delivery::parse_match(arg).map_err(|e| e.to_string())
 }

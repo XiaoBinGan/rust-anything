@@ -404,7 +404,7 @@ fn listed(items: &[String], max: usize) -> String {
     text
 }
 
-fn scope_line(r: &Report) -> Option<String> {
+pub(crate) fn scope_line(r: &Report) -> Option<String> {
     use crate::analyze::Reason;
     let scope = r.scope.as_ref()?;
     let planned = match scope.mode {

@@ -251,6 +251,8 @@ container. While you work, and when a port you are making needs a fix in rust-an
   - `tests/obligations_reach.rs`: the files and directories the ledger reads.
   - `tests/obligations_source.rs`: `rust/obligations-source.toml`, for an original the repository
     keeps out of sight, and the commands and flags no detector can see.
+  - `tests/obligations_scope.rs`: the ledger covers the code `analyze` plans, and `--package`,
+    `--include` and `--exclude` (or the same keys in `rust/obligations-source.toml`) scope it.
   - `tests/obligations_surface.rs`: surface detection across modules and routing styles.
   - `tests/obligations_ts.rs`: TypeScript and JavaScript commands, flags, routes and environment
     variables.

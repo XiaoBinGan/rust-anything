@@ -4,6 +4,7 @@ import Navbar from '../../../components/site/Navbar' with { island: 'load' }
 import Toc from '../../../components/docs/Toc' with { island: 'load' }
 import Sidebar from '../../../components/docs/Sidebar'
 import Breadcrumb from '../../../components/docs/Breadcrumb'
+import ProNote from '../../../components/docs/ProNote'
 import Pager from '../../../components/docs/Pager'
 import Footer from '../../../components/site/Footer'
 import { EDIT_BASE } from '../../../lib/site'
@@ -35,6 +36,7 @@ export default function DocsLayout({ children }: { children: React.ReactNode }) 
             <main id="main-content" className="void-md" tabIndex={-1}>
               {children}
             </main>
+            <ProNote currentPath={currentPath} />
             <div role="region" aria-label={m.ui.editPage} className="xl:hidden">
               <a href={editUrl} className="mt-12 inline-block text-sm text-muted hover:text-fg">
                 {m.ui.editPage} <span className="rtl-flip">→</span>

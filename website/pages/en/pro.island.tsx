@@ -5,6 +5,7 @@ import WaitlistForm from '../../components/pro/WaitlistForm' with { island: 'vis
 import Pricing from '../../components/pro/Pricing' with { island: 'load' }
 import { PORTAL_URL } from '../../lib/pro'
 import LookupDemo from '../../components/pro/LookupDemo'
+import SampleVerdict from '../../components/pro/SampleVerdict'
 import CheckoutExample from '../../components/pro/CheckoutExample'
 import SecurityChecks from '../../components/pro/SecurityChecks' with { island: 'load' }
 import SkillCatalog from '../../components/pro/SkillCatalog'
@@ -29,8 +30,9 @@ export default function Pro() {
             Catch behavior changes in a Rust rewrite
           </h1>
           <p className="mt-3 mb-6 max-w-3xl text-base leading-relaxed text-muted sm:mb-8 sm:text-lg">
-            Rust Anything Pro includes <a href="#security" className={link}>{securityChecks.length} local security checks</a> with suggested fixes and{' '}
-            <a href="#skills" className={link}>{proSkills.length} migration skills</a>.
+            Know the <a href="#worth-it" className={link}>likely speedup and token cost</a> before you start. Then work with{' '}
+            <a href="#skills" className={link}>{proSkills.length} migration skills</a> and{' '}
+            <a href="#security" className={link}>{securityChecks.length} local security checks</a>.
           </p>
           <Pricing />
           <section id="worth-it" aria-labelledby="worth-it-title" className="mt-12 grid items-start gap-7 border-t border-line pt-10 lg:grid-cols-[1fr_1.15fr] lg:gap-14">
@@ -66,6 +68,7 @@ export default function Pro() {
               />
               <figcaption className="mt-2 text-sm text-muted">Rustify's Assess page, rendered with sample data.</figcaption>
             </figure>
+            <SampleVerdict />
           </section>
           <SecurityChecks />
           <div className="mt-12 grid items-start gap-7 border-t border-line pt-10 lg:grid-cols-[1fr_1.1fr] lg:gap-14">

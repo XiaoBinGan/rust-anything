@@ -1669,6 +1669,9 @@ fn tool_schemas() -> Value {
             "inputSchema": { "type": "object", "properties": {
                 "repo": { "type": "string", "description": "Repository root." },
                 "lang": { "type": "string", "enum": ["ts", "python", "c", "go", "ruby", "java", "kotlin", "php", "csharp", "powershell", "swift"], "description": "Source language; detected from the repository when omitted." },
+                "package": { "type": "array", "items": { "type": "string" }, "description": "List only what these packages offer (name or folder). Without `package` or `include`, the ledger covers what `analyze` plans: the published code, leaving out packages marked private, files no published entry imports, demo, docs and example folders and tool configs. rust/obligations-source.toml holds the same scope (`package`, `include`, `exclude`) for obligations_check and app_lift; these replace it for this call." },
+                "include": { "type": "array", "items": { "type": "string" }, "description": "List only what files matching these gitignore-style patterns offer. `**` lists everything." },
+                "exclude": { "type": "array", "items": { "type": "string" }, "description": "Leave out files matching these gitignore-style patterns." },
                 "evidence": { "type": "boolean", "description": "Return the evidence (rust-anything/evidence@1) instead of the ledger." },
                 "detail": { "type": "string", "enum": ["auto", "summary", "complete"], "description": "How much to give. `auto` (the default): the complete result when its JSON fits the delivery budget (32,768 bytes, about 11,000 tokens; RUST_ANYTHING_RESULT_BUDGET_BYTES sets it), otherwise its summary view with `delivery` facts, the complete result being kept for the `result` tool. `summary`: the summary view whatever the size. `complete`: everything in one answer whatever the size." },
             }, "required": ["repo"] },
@@ -2882,7 +2885,17 @@ fn call(name: &str, args: &Value) -> Result<Value> {
             let lang = lang_arg(args)?;
             let with_evidence = opt_bool(args, "evidence")?.unwrap_or(false);
             let detail = detail_arg(args)?;
-            let ledger = obligations::ledger(&repo, lang)?;
+            let (package, include, exclude) = (
+                strings("package")?,
+                strings("include")?,
+                strings("exclude")?,
+            );
+            let ledger = if package.is_empty() && include.is_empty() && exclude.is_empty() {
+                obligations::ledger(&repo, lang)?
+            } else {
+                let scope = analyze::Scope::for_plan(package, include, exclude, false);
+                obligations::ledger_in(&repo, lang, &scope)?
+            };
             let complete = if with_evidence {
                 serde_json::to_value(obligations::evidence::evidence(&repo, &ledger)?)?
             } else {
