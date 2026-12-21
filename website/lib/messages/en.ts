@@ -2,7 +2,7 @@ export const en = {
   meta: {
     title: 'Rewrite your whole app in Rust, piece by piece',
     description:
-      'Migrate your app to Rust piece by piece, checked against the original at every step. CLIs, servers and libraries in TypeScript/JavaScript, Python, C, Go, Ruby, Java, Kotlin, PHP, PowerShell, C# and Swift.',
+      'Migrate Python, TypeScript, Go and more to Rust piece by piece. Rust Anything records the original and verifies the rewrite for CLIs, servers and libraries.',
   },
   ui: {
     docs: 'Docs',
