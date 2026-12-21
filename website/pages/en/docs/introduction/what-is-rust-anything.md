@@ -9,6 +9,8 @@ description: rust-anything records what your app does today and checks every pie
 
 It works on CLIs, HTTP servers and libraries. Your coding agent (Claude Code, Codex, Cursor, Gemini CLI, OpenCode) or you write the Rust. How far each language has been checked is on the [languages overview](/docs/languages/overview).
 
+In testing terms this is differential testing against a golden master: the legacy program's recorded behavior is the expected output, and a behavior-preserving rewrite is one that matches it.
+
 ## Desktop app
 
 [![Rustify for Apple Silicon](/brand/rustify-mac.svg){width=197 height=28}](/docs/guides/rustify)

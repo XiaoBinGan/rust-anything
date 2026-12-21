@@ -26,7 +26,7 @@ The target is how much faster the whole run has to get to be worth the work. It 
 
 ## The ceiling
 
-Every number `worth-it` gives is a ceiling: the most the whole run could speed up if a piece of it took no time at all (Amdahl's law). A function that is 44% of the run has a ceiling of 1.79x. A real port lands below its ceiling, so a ceiling below the target is a reliable "no", and a ceiling above it is only a "maybe".
+Every number `worth-it` gives is a ceiling: the most the whole run could speed up if a piece of it took no time at all ([Amdahl's law](https://en.wikipedia.org/wiki/Amdahl%27s_law)). A function that is 44% of the run has a ceiling of 1.79x. A real port lands below its ceiling, so a ceiling below the target is a reliable "no", and a ceiling above it is only a "maybe".
 
 The workload script itself is never suggested, and neither is time spent waiting on child processes: the same work in Rust still waits.
 
@@ -87,3 +87,5 @@ The free answer tells you when to stop. [Rust Anything Pro](/pro#worth-it) tells
 Pro only receives refs (u1, d1...), sizes, shares and public package names. Function and file names stay on your machine, and the `worth-it` skill shows you the exact request before it is sent. When a language has fewer than five recorded ports, Pro answers "not enough evidence" rather than guess.
 
 In [Rustify](/docs/guides/rustify#assess-a-project), the **Assess** page runs the same measurement and scores it with your Pro key.
+
+Planning a port? See [Rust migration cost and speedup](/docs/migrate/cost-and-speedup).
