@@ -684,6 +684,7 @@ fn plain_type(t: &str) -> bool {
                     | "string"
                     | "bool"
                     | "array"
+                    | "iterable"
                     | "mixed"
                     | "null"
                     | "true"
@@ -2954,5 +2955,48 @@ $dyn = preg_match(pattern: "/$re/", subject: $s);
             }
         });
         assert_eq!(found.as_deref(), Some("./\"weird\".php"));
+    }
+
+    #[test]
+    fn iterable_parameters_and_returns_are_plain_types() {
+        // `iterable` is a built-in PHP type that `php_to_ts` already maps, but the object check
+        // listed only `array` and kept every iterable function in PHP as if it took a class.
+        let root = crate::app::temp_dir("php-iterable").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("composer.json"),
+            r#"{"name":"acme/iter","autoload":{"files":["src/iter.php"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/iter.php"),
+            "<?php\n\
+             function total(iterable $xs): int { $n = 0; foreach ($xs as $x) { $n += $x; } return $n; }\n\
+             function passthrough(iterable $xs): iterable { return $xs; }\n",
+        )
+        .unwrap();
+        let report = crate::analyze::analyze_lang(&root, crate::lang::Lang::Php).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(report.units.len(), 1);
+        let unit = &report.units[0];
+        assert_eq!(unit.exports, 2);
+        assert_eq!(unit.bridgeable, 2, "{:?}", unit.reasons);
+        assert!(
+            matches!(unit.status, crate::analyze::Status::Ready),
+            "{unit:?}"
+        );
+        let fns = exports(
+            "src/iter.php",
+            "<?php\nfunction total(iterable $xs): int { return 0; }\nfunction passthrough(iterable $xs): iterable { return $xs; }\n",
+        );
+        assert_eq!(fns.len(), 2);
+        assert_eq!(
+            fns[0].params[0].ts_type,
+            "unknown[] | Record<string, unknown>"
+        );
+        assert_eq!(fns[1].returns, "unknown[] | Record<string, unknown>");
+        for f in &fns {
+            assert!(f.blocker.is_none(), "{}: {:?}", f.name, f.blocker);
+        }
     }
 }
