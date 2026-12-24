@@ -1012,7 +1012,7 @@ fn pragma_pack_ranges(source: &str) -> Vec<(usize, usize)> {
         .split_inclusive('\n')
         .zip(ends.into_iter().chain([source.len()]))
     {
-        let Some(directive) = line.trim_start().strip_prefix('#') else {
+        let Some(directive) = super::without_bom(line).trim_start().strip_prefix('#') else {
             offset = end;
             continue;
         };
@@ -3350,5 +3350,21 @@ __attribute__((noinline)) int quoted(int x) { return x + ("visibility(\"hidden\"
             .map(|f| f.name)
             .collect();
         assert_eq!(kept, ["one", "two", "three", "four", "five", "six"]);
+    }
+
+    #[test]
+    fn pragma_pack_ranges_handles_utf8_bom_on_first_line() {
+        let source = "\u{feff}#pragma pack(push, 1)\nstruct S { char a; int b; };\n#pragma pack(pop)\nstruct T { int x; };\n";
+        let ranges = pragma_pack_ranges(source);
+        let s_pos = source.find("struct S").unwrap();
+        let t_pos = source.find("struct T").unwrap();
+        assert!(
+            ranges.iter().any(|&(a, b)| a <= s_pos && s_pos < b),
+            "expected struct S at {s_pos} to be inside packed range, got {ranges:?}"
+        );
+        assert!(
+            !ranges.iter().any(|&(a, b)| a <= t_pos && t_pos < b),
+            "expected struct T at {t_pos} to be outside packed range, got {ranges:?}"
+        );
     }
 }
