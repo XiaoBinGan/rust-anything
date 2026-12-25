@@ -333,6 +333,9 @@ fn segments(s: &[u16]) -> Vec<Result<String, u16>> {
 }
 
 /// `s.toLowerCase()`: full Unicode mapping (final sigma included); lone surrogates stay.
+/// The properties and the mapping are V8 13.6's (Unicode 17): the compiler's
+/// `char::to_lowercase` may know a newer Unicode, where a code point V8 leaves
+/// unchanged (U+1DF7C) lowercases and counts as cased next to a final sigma.
 pub fn to_lower(s: &[u16]) -> S {
     if s.iter().all(|&c| c < 0x80) {
         return s
@@ -343,11 +346,41 @@ pub fn to_lower(s: &[u16]) -> S {
     let mut out = Vec::with_capacity(s.len());
     for seg in segments(s) {
         match seg {
-            Ok(text) => out.extend(text.to_lowercase().encode_utf16()),
+            Ok(text) => lower_segment(&text, &mut out),
             Err(unit) => out.push(unit),
         }
     }
     out
+}
+
+/// A well-formed run of `s`, lowercased by V8's Unicode 17 properties.
+fn lower_segment(text: &str, out: &mut S) {
+    let chars: Vec<char> = text.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == 'Σ' && final_sigma(&chars, i) {
+            push_char(out, 'ς');
+        } else if crate::jsre::has_unicode_property("Changes_When_Lowercased", c) {
+            for lower in c.to_lowercase() {
+                push_char(out, lower);
+            }
+        } else {
+            push_char(out, c);
+        }
+    }
+}
+
+/// Is the `Σ` at `at` a Final_Sigma in V8's Cased / Case_Ignorable properties?
+fn final_sigma(chars: &[char], at: usize) -> bool {
+    let cased = |c: &char| crate::jsre::has_unicode_property("Cased", *c);
+    let ignorable = |c: &char| crate::jsre::has_unicode_property("Case_Ignorable", *c);
+    let before = chars[..at].iter().rev().find(|c| !ignorable(c));
+    let after = chars[at + 1..].iter().find(|c| !ignorable(c));
+    before.is_some_and(cased) && !after.is_some_and(cased)
+}
+
+fn push_char(out: &mut S, c: char) {
+    let mut buf = [0u16; 2];
+    out.extend_from_slice(c.encode_utf16(&mut buf));
 }
 
 /// Whether `c` is JS `WhiteSpace` or `LineTerminator` (what `trim` and `\s` take).
@@ -472,5 +505,18 @@ mod tests {
         assert_eq!(pad_start(w!("7"), 3.0, w!("0")).ok(), Some(u("007")));
         assert!(pad_end(w!("a"), f64::INFINITY, w!("0")).is_err());
         assert!(repeat(w!("a"), -1.0).is_err());
+    }
+
+    #[test]
+    fn lowercases_by_v8s_unicode_version() {
+        // Unassigned in Unicode 17 (V8 13.6, Node 24), so `toLowerCase` leaves
+        // them unchanged; a newer Unicode in the compiler maps them.
+        for c in ['\u{A7DD}', '\u{A7E2}', '\u{AB6C}', '\u{1DF40}', '\u{1DF7C}'] {
+            let s = u(&c.to_string());
+            assert_eq!(to_lower(&s), s, "{:x}", c as u32);
+        }
+        // Such a code point is not cased in V8: the sigma before it is final.
+        assert_eq!(to_lower(&u("ΑΣ\u{1DF4A}")), u("ας\u{1DF4A}"));
+        assert_eq!(to_lower(&u("ΑΣ")), u("ας"));
     }
 }
