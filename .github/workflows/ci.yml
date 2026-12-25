@@ -127,8 +127,9 @@ jobs:
           ruby-version: "3.4"
       - uses: actions/setup-java@v6
         with:
-          distribution: temurin
+          distribution: microsoft
           java-version: "21"
+          verify-signature: true
       - name: Install PowerShell 7 when the image lacks it
         run: command -v pwsh || brew install powershell
       - name: Install PHP, the .NET SDK and Kotlin when the image lacks them
@@ -173,8 +174,9 @@ jobs:
           ruby-version: "3.4"
       - uses: actions/setup-java@v6
         with:
-          distribution: temurin
+          distribution: microsoft
           java-version: "21"
+          verify-signature: true
       - uses: Swatinem/rust-cache@v2
       - name: Test Windows command parsing
         run: cargo test --locked --lib app::tests::shell_words
@@ -199,7 +201,11 @@ jobs:
           components: rustfmt, clippy
       - name: Install PowerShell 7 when the image lacks it
         if: runner.os == 'Linux'
-        run: command -v pwsh || sudo snap install powershell --classic
+        run: |
+          if ! command -v pwsh >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install --yes powershell
+          fi
       - name: PowerShell version
         run: pwsh -NoProfile -NonInteractive -Version
       - uses: Swatinem/rust-cache@v2

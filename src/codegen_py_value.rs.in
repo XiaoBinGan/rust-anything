@@ -123,13 +123,11 @@ fn entry(py: Python<'_>, key: &str, inner: &Value, hashable: bool) -> PyResult<P
         .unbind(),
         // These are the standard_value markers in the Python recorder. A
         // literal dictionary with one of these names arrives under $object.
-        "$datetime" | "$date" | "$time" if inner.is_string() => py
-            .import("datetime")?
+        "$datetime" | "$date" | "$time" if inner.is_string() => standard_datetime(py)?
             .getattr(&key[1..])?
             .call_method1("fromisoformat", (inner.as_str().expect("string"),))?
             .unbind(),
-        "$timedelta" if items().len() == 3 => py
-            .import("datetime")?
+        "$timedelta" if items().len() == 3 => standard_datetime(py)?
             .getattr("timedelta")?
             .call1(PyTuple::new(py, items().iter().map(|x| Item(x, false)))?)?
             .unbind(),
@@ -215,4 +213,9 @@ fn entry(py: Python<'_>, key: &str, inner: &Value, hashable: bool) -> PyResult<P
             dict.into_any().unbind()
         }
     })
+}
+
+/// CPython's own module with the classes of `datetime`: one of the project can have that name.
+fn standard_datetime(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyModule>> {
+    py.import("_datetime").or_else(|_| py.import("datetime"))
 }

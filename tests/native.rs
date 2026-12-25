@@ -1261,6 +1261,147 @@ fn pyo3_dataclass_argument_crosses_as_its_fields() {
 }
 
 #[test]
+fn pyo3_dates_durations_and_ranges_cross_as_arguments() {
+    let Some(python) = common::python() else {
+        return;
+    };
+    let root = project(
+        "pyo3-dates",
+        &[(
+            "clock.py",
+            "import datetime as dt\n\n\n\
+             def kind(value: object) -> str:\n\
+             \x20   for cls in (dt.datetime, dt.date, dt.time, dt.timedelta, range):\n\
+             \x20       if isinstance(value, cls):\n            return cls.__name__\n\
+             \x20   return 'other'\n\n\n\
+             def same(value: object) -> object:\n    return value\n",
+        )],
+    );
+    let dir = root.join("port");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "clock.py",
+        kind: Some(Kind::Pyo3),
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let mut inputs = String::new();
+    let markers = [
+        serde_json::json!({"$datetime": "2026-01-01T00:00:00+02:00"}),
+        serde_json::json!({"$date": "2026-01-01"}),
+        serde_json::json!({"$time": "11:25:00.000001"}),
+        serde_json::json!({"$timedelta": [-1, 2, 3]}),
+        serde_json::json!({"$range": ["1", "18446744073709551616", "2"]}),
+    ];
+    for marker in &markers {
+        for args in [
+            serde_json::json!([marker]),
+            serde_json::json!([{"$object": marker}]),
+            serde_json::json!([[marker, {"$tuple": [marker]}]]),
+        ] {
+            for name in ["kind", "same"] {
+                inputs += &format!("{}\n", serde_json::json!({"fn": name, "args": args}));
+            }
+        }
+    }
+    let inputs_path = root.join("inputs.jsonl");
+    std::fs::write(&inputs_path, inputs).unwrap();
+    harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 30,
+        inputs: Some(&inputs_path),
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .unwrap();
+    let cases = std::fs::read_to_string(dir.join("cases.jsonl")).unwrap();
+    for marker in &markers {
+        let name = &marker.as_object().unwrap().keys().next().unwrap()[1..];
+        assert!(
+            cases.lines().any(|line| {
+                let case: serde_json::Value = serde_json::from_str(line).unwrap();
+                case["args"] == serde_json::json!([marker]) && case["ok"] == name
+            }),
+            "the original did not get a {name}:\n{cases}"
+        );
+    }
+
+    let port_path = dir.join("src/port.rs");
+    let mut port = std::fs::read_to_string(&port_path).unwrap();
+    for (name, body) in [
+        (
+            "kind",
+            "let clock = [\"$datetime\", \"$date\", \"$time\", \"$timedelta\", \"$range\"];\n    \
+             Ok(match value.as_object() {\n        \
+             Some(o) if o.len() == 1 => o.keys().find(|k| clock.contains(&k.as_str())).map_or(\"other\", |k| &k[1..]).into(),\n        \
+             _ => \"other\".into(),\n    })",
+        ),
+        ("same", "Ok(value)"),
+    ] {
+        let start = port.find(&format!("pub fn {name}(")).unwrap();
+        let open = start + port[start..].find('{').unwrap();
+        let close = open + port[open..].find("\n}").unwrap();
+        port.replace_range(open..close, &format!("{{\n    {body}"));
+    }
+    std::fs::write(&port_path, port).unwrap();
+    harness::build(&dir).unwrap();
+    let outcome = harness::diff(&DiffOptions {
+        crate_dir: &dir,
+        module: None,
+        ignore_key_order: false,
+        node_args: &[],
+        float_tolerance: None,
+    })
+    .unwrap();
+    assert_eq!(
+        (outcome.failed, outcome.passed),
+        (0, outcome.total),
+        "{:#?}",
+        outcome.mismatches
+    );
+
+    // A caller passes the values themselves, also as set items and dict keys.
+    let check = Command::new(python)
+        .env("PYTHONPATH", dir.join("python"))
+        .args([
+            "-c",
+            "import datetime as dt, clock_rs as m\n\
+             for v in (dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc), dt.date(2026, 1, 1), dt.time(1, 2),\n\
+             \x20         dt.timedelta.min, range(3, -10**30, -1)):\n\
+             \x20   assert m.kind(v) == type(v).__name__, m.kind(v)\n\
+             \x20   for shape in (v, [v], {v}, {v: 1}, {'at': v}):\n\
+             \x20       out = m.same(shape)\n\
+             \x20       assert out == shape and type(out) is type(shape), out\n\
+             # A module of the project can be named datetime.\n\
+             import dataclasses, sys, types\n\
+             Point = dataclasses.make_dataclass('Point', ['x'])\n\
+             sys.modules['datetime'] = types.ModuleType('datetime')\n\
+             sys.modules['datetime'].date = Point\n\
+             assert m.kind(Point(1)) == 'other'\n\
+             for v in (dt.datetime(2026, 1, 1), dt.date(2026, 1, 1), dt.time(1, 2), dt.timedelta(1), range(3)):\n\
+             \x20   assert m.kind(v) == type(v).__name__ and m.same(v) == v, v\n",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn pyo3_float_param_with_integer_default_builds_and_matches() {
     if common::python().is_none() {
         return;

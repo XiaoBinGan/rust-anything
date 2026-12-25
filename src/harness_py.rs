@@ -611,10 +611,24 @@ def well_formed_text(v):
     return v.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
+PINNED_DATETIME = None
+
+
+def standard_datetime():
+    """The standard library's `datetime`, also when a module of the project has that name."""
+    if PINNED_DATETIME is not None:
+        return PINNED_DATETIME
+    try:
+        import _datetime as datetime  # CPython's own module with the same classes
+    except ImportError:
+        import datetime
+    return datetime
+
+
 def standard_value(v, stack):
     """Values of the standard library and NumPy that have no `__dict__`, recorded by value: two
     different `Decimal`s, dates or arrays must not record as the same thing."""
-    import datetime
+    datetime = standard_datetime()
     import decimal
     import fractions
     import uuid
@@ -716,6 +730,22 @@ def dec(v, hashable=False, initialized=False, instances=None, snapshot_field=Fal
             return float(inner)
         if key == "$int":
             return int(inner)
+        # The PyO3 binding converts these too, and writes them as standard_value
+        # does. Any other text stays a dict: a hint of the project's own `Date`
+        # generates JavaScript dates.
+        if key in ("$date", "$datetime", "$time", "$timedelta", "$range"):
+            datetime = standard_datetime()
+            try:
+                if key == "$timedelta":
+                    value = datetime.timedelta(*inner)
+                elif key == "$range":
+                    value = range(*map(int, inner))
+                else:
+                    value = getattr(datetime, key[1:]).fromisoformat(inner)
+                if repr(standard_value(value, ())) == repr(v):
+                    return value
+            except (TypeError, ValueError, OverflowError):
+                pass
         # These are output markers written by enc, not additional input
         # syntax. Only recover them inside an initialized instance. A live
         # PyO3 call must see the same value, even when conversion fails.
@@ -723,11 +753,6 @@ def dec(v, hashable=False, initialized=False, instances=None, snapshot_field=Fal
             if key == "$decimal":
                 import decimal
                 return decimal.Decimal(inner)
-            if key in ("$date", "$datetime", "$time", "$timedelta"):
-                import datetime
-                if key == "$timedelta":
-                    return datetime.timedelta(*inner)
-                return getattr(datetime, key[1:]).fromisoformat(inner)
             if key == "$fraction":
                 import fractions
                 return fractions.Fraction(*map(int, inner))
@@ -736,8 +761,6 @@ def dec(v, hashable=False, initialized=False, instances=None, snapshot_field=Fal
                 return uuid.UUID(inner)
             if key == "$complex":
                 return complex(*map(child, inner))
-            if key == "$range":
-                return range(*map(int, inner))
         if key == "$tuple":
             return tuple(child(x, hashable) for x in inner)
         if key in ("$set", "$dict"):
@@ -853,7 +876,7 @@ PIN_CASE = None
 def pin_clock():
     """With RUST_ANYTHING_NOW_MS set: a fixed clock and mulberry32 behind `random`, restarted
     from RUST_ANYTHING_SEED by PIN_CASE before each case (see rust-anything's `pinned.rs`)."""
-    global PIN_CASE
+    global PIN_CASE, PINNED_DATETIME
     now = os.environ.get("RUST_ANYTHING_NOW_MS")
     if now is None:
         return
@@ -884,6 +907,7 @@ def pin_clock():
         "today": lambda cls: base_datetime.fromtimestamp(seconds),
     })
     dt.date = pinned_type(base_date, {"today": lambda cls: base_date.fromtimestamp(seconds)})
+    PINNED_DATETIME = dt
     state = [seed]
 
     def next_u32():
@@ -1759,6 +1783,20 @@ for value in [a for a, _ in pairs.values()] + [datetime.time(11, 25), datetime.t
     replayed = m.dec(marker, initialized=True).reading["pair"]
     assert type(replayed[0]) is type(value) and replayed == [value, m.enc(value)], replayed
 assert m.dec({"$decimal": "9"}, initialized=True) == {"$decimal": "9"}
+aware = datetime.datetime(2020, 1, 1, tzinfo=datetime.timezone(datetime.timedelta(hours=-5)))
+for value in [aware, datetime.date(2020, 1, 1), datetime.time(11, 25), datetime.timedelta(-1, 2, 3), range(1, 9, 2)]:
+    # An argument is the value itself, and the dict that reads like it stays a dict.
+    replayed = m.dec(m.enc([value, m.enc(value)]))
+    assert type(replayed[0]) is type(value) and replayed == [value, m.enc(value)], replayed
+for other in [{"$date": "2024-02-29T12:00:00.000Z"}, {"$date": "Invalid"}, {"$datetime": 5}, {"$datetime": "2026-01-01"}, {"$time": "11:25"},
+              {"$timedelta": ["1", 2, 3]}, {"$timedelta": [0, 86400, 0]}, {"$range": 3}, {"$range": "123"}, {"$range": [0, 3, 1]}, {"$range": ["0", "3", "0"]}]:
+    assert m.dec(other) == other
+# A module of the project can be named datetime.
+sys.modules["datetime"] = types.ModuleType("datetime")
+sys.modules["datetime"].timedelta = datetime.timedelta
+for value in [aware, datetime.date(2020, 1, 1), range(1, 9, 2)]:
+    assert m.dec(m.enc([value, m.enc(value)])) == [value, m.enc(value)]
+sys.modules["datetime"] = datetime
 @dataclass
 class WithDict(Meter):
     label: str

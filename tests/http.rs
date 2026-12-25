@@ -538,6 +538,89 @@ fn http_replay_compares_the_headers_the_original_sent_and_those_it_did_not() {
     );
 }
 
+const COOKIE_SERVER: &str = r#"import os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+THEME = sys.argv[1] if len(sys.argv) > 1 else "dark"
+
+
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Set-Cookie", "sid=abc; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/")
+        self.send_header("Set-Cookie", "theme=" + THEME + "; Path=/")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def log_message(self, *args):
+        pass
+
+
+HTTPServer(("127.0.0.1", int(os.environ["PORT"])), H).serve_forever()
+"#;
+
+#[test]
+fn a_recording_with_repeated_cookies_joined_in_one_string_still_replays() {
+    let Some(python) = common::python() else {
+        return;
+    };
+    let repo =
+        std::env::temp_dir().join(format!("rust-anything-http-cookies-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("server.py"), COOKIE_SERVER).unwrap();
+    std::fs::write(
+        repo.join("inputs.jsonl"),
+        "{\"name\":\"a\",\"path\":\"/a\"}\n",
+    )
+    .unwrap();
+    let out = app::record(&RecordOptions {
+        repo: &repo,
+        run: &[python.to_string(), "server.py".to_string()],
+        inputs: Some(&repo.join("inputs.jsonl")),
+        normalize: &[],
+        name: None,
+        traps: false,
+        timeout_secs: None,
+        http: Some(true),
+        server_args: None,
+        fresh: None,
+        pace_ms: None,
+        port: None,
+        float_tolerance: None,
+        float_files: &[],
+        effects: None,
+        ready_secs: None,
+        ready_request: None,
+        sandbox: false,
+    })
+    .unwrap();
+    let case = out.dir.join("a.toml");
+    let recorded = std::fs::read_to_string(&case).unwrap();
+    let light = format!("{python} server.py light");
+    let same = replay(&repo, None);
+    let changed = replay(&repo, Some(&light));
+    let mut doc: toml_edit::DocumentMut = recorded.parse().unwrap();
+    let cookies: Vec<String> = doc["response"]["headers"]["set-cookie"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{recorded}"))
+        .iter()
+        .map(|cookie| cookie.as_str().unwrap().to_string())
+        .collect();
+    doc["response"]["headers"]["set-cookie"] = toml_edit::value(cookies.join(", "));
+    std::fs::write(&case, doc.to_string()).unwrap();
+    let older = replay(&repo, None);
+    let older_changed = replay(&repo, Some(&light));
+    let _ = std::fs::remove_dir_all(&repo);
+    assert_eq!(cookies.len(), 2, "{recorded}");
+    assert_eq!(same.passed, 1, "{:?}", same.failures);
+    assert_eq!(changed.passed, 0, "{:?}", changed.failures);
+    assert_eq!(older.passed, 1, "{:?}", older.failures);
+    assert_eq!(older_changed.passed, 0, "{:?}", older_changed.failures);
+}
+
 #[test]
 fn curl_examples_the_recorder_cannot_read_are_listed() {
     let Some(python) = common::python() else {

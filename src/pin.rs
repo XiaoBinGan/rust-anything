@@ -308,9 +308,7 @@ pub fn getrandbits(k: u32) -> u64 {
 /// CPython's `Random._randbelow(n)`: an integer in `[0, n)`, as `randint`, `randrange`,
 /// `choice` and `shuffle` draw them.
 pub fn randbelow(n: u64) -> u64 {
-    if n == 0 {
-        return 0;
-    }
+    assert!(n > 0, "randbelow requires a positive upper bound");
     let k = 64 - n.leading_zeros();
     loop {
         let r = getrandbits(k);
@@ -335,6 +333,57 @@ mod tests {
                 t ^ (t >> 14)
             })
             .collect()
+    }
+
+    #[test]
+    fn generated_randbelow_rejects_a_zero_upper_bound() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-anything-pin-randbelow-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let helper = dir.join("helper.rs");
+        std::fs::write(
+            &helper,
+            format!(
+                "{HELPER_RS}\n#[test]\n#[should_panic(expected = \"randbelow requires a positive upper bound\")]\nfn randbelow_rejects_a_zero_upper_bound() {{\n    randbelow(0);\n}}\n"
+            ),
+        )
+        .unwrap();
+
+        let executable = dir.join(if cfg!(windows) {
+            "helper.exe"
+        } else {
+            "helper"
+        });
+        let output = std::process::Command::new("rustc")
+            .arg("--edition=2021")
+            .arg("--test")
+            .arg(&helper)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap_or_else(|error| panic!("could not start rustc: {error}"));
+        assert!(
+            output.status.success(),
+            "generated helper did not compile:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let output = std::process::Command::new(&executable)
+            .arg("randbelow_rejects_a_zero_upper_bound")
+            .arg("--exact")
+            .output()
+            .unwrap_or_else(|error| panic!("could not run generated helper: {error}"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "generated helper's zero-bound regression test failed:\n{stdout}"
+        );
     }
 
     #[test]

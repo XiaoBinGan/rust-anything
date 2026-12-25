@@ -4658,6 +4658,43 @@ pub(crate) fn dunder_all(root: Node, source: &str) -> Option<Vec<String>> {
     names
 }
 
+/// The top-level functions and classes whose names have no leading underscore and that `__all__`
+/// does not list, with their lines. Empty when the module has no `__all__` that can be read, since
+/// every such name is public then.
+pub(crate) fn outside_dunder_all(source: &str) -> Vec<(String, u32)> {
+    let Some(tree) = parse(source) else {
+        return Vec::new();
+    };
+    let root = tree.root_node();
+    let Some(all) = dunder_all(root, source) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, u32)> = Vec::new();
+    for item in named_children(root) {
+        if item.kind() == "delete_statement" {
+            out.retain(|(name, _)| !binding_target_contains(item, name, source));
+        }
+        let (_, definition) = unwrap_decorated(item, source);
+        if !matches!(
+            definition.kind(),
+            "function_definition" | "class_definition"
+        ) {
+            continue;
+        }
+        let Some(name) = definition.child_by_field_name("name") else {
+            continue;
+        };
+        let name = text(name, source);
+        if name.starts_with('_') || all.iter().any(|n| n == name) {
+            continue;
+        }
+        // The last definition of a name is the one the module keeps.
+        out.retain(|(earlier, _)| earlier != name);
+        out.push((name.to_string(), syntax::line(definition)));
+    }
+    out
+}
+
 fn plain_string_literal(item: Node, source: &str) -> Option<String> {
     if item.kind() == "concatenated_string" {
         return named_children(item)

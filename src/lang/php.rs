@@ -362,7 +362,14 @@ pub fn scan(source: &str) -> FileFacts {
                         .into_iter()
                         .find(|n| n.kind() == "namespace_name")
                 })
-                .map(|p| format!("{}\\", text(p, source)))
+                .map(|p| {
+                    let prefix = text(p, source).trim_start_matches('\\');
+                    if prefix.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{prefix}\\")
+                    }
+                })
                 .unwrap_or_default();
             facts.imports.push(Import {
                 specifier: format!("{prefix}{}", name.trim_start_matches('\\')),
@@ -502,6 +509,7 @@ const NAMESPACE_PACKAGES: &[(&str, &str)] = &[
 /// The Composer package a namespace belongs to: `Symfony\Component\Yaml\Yaml` is
 /// `symfony/yaml`; otherwise from [`NAMESPACE_PACKAGES`], else the namespace root.
 fn package_of(spec: &str) -> String {
+    let spec = spec.trim_start_matches('\\');
     if let Some(rest) = spec.strip_prefix("Symfony\\Component\\") {
         let component = rest.split('\\').next().unwrap_or(rest);
         let mut kebab = String::new();
@@ -2954,5 +2962,34 @@ $dyn = preg_match(pattern: "/$re/", subject: $s);
             }
         });
         assert_eq!(found.as_deref(), Some("./\"weird\".php"));
+    }
+
+    #[test]
+    fn resolve_and_scan_strip_leading_backslash_in_fqcn() {
+        let ws = Workspace {
+            files: vec![],
+            packages: vec![],
+        };
+        assert!(matches!(
+            resolve(
+                "src/App.php",
+                r"\Symfony\Component\Yaml\Yaml",
+                &HashMap::new(),
+                &ws
+            ),
+            crate::lang::Resolution::External(ref p) if p == "symfony/yaml"
+        ));
+        assert!(matches!(
+            resolve(
+                "src/App.php",
+                r"\Psr\Log\LoggerInterface",
+                &HashMap::new(),
+                &ws
+            ),
+            crate::lang::Resolution::External(ref p) if p == "psr/log"
+        ));
+        let facts = scan(r"<?php use \Symfony\Component\{Yaml\Yaml};");
+        assert_eq!(facts.imports.len(), 1);
+        assert_eq!(facts.imports[0].specifier, r"Symfony\Component\Yaml\Yaml");
     }
 }

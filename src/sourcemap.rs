@@ -207,17 +207,50 @@ fn strip_scheme<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
         .map(|_| &url[scheme.len()..])
 }
 
-/// The URL in the script's last `//# sourceMappingURL=` comment (or the older `//@`), when a
-/// line starts with one.
+/// The last `sourceMappingURL` comment, provided no executable code follows it.
 fn mapping_url(text: &str) -> Option<&str> {
-    text.lines().rev().find_map(|line| {
-        let line = line.trim_start();
-        let rest = line
-            .strip_prefix("//#")
-            .or_else(|| line.strip_prefix("//@"))?;
-        let url = rest.trim_start().strip_prefix("sourceMappingURL=")?.trim();
-        (!url.is_empty()).then_some(url)
-    })
+    let mut found = None;
+    let mut in_block_comment = false;
+    for line in text.lines() {
+        let mut rest = line.trim_start();
+        loop {
+            if rest.is_empty() {
+                break;
+            }
+            if in_block_comment {
+                let Some(end) = rest.find("*/") else {
+                    break;
+                };
+                rest = &rest[end + 2..];
+                in_block_comment = false;
+                continue;
+            }
+            if let Some(comment) = rest.strip_prefix("//") {
+                if let Some(url) = comment
+                    .strip_prefix('#')
+                    .or_else(|| comment.strip_prefix('@'))
+                    .and_then(|rest| rest.trim_start().strip_prefix("sourceMappingURL="))
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                {
+                    found = Some(url);
+                }
+                break;
+            }
+            if let Some(comment) = rest.strip_prefix("/*") {
+                if let Some(end) = comment.find("*/") {
+                    rest = &comment[end + 2..];
+                    continue;
+                }
+                in_block_comment = true;
+                break;
+            }
+            // Any code after an annotation makes that annotation stale.
+            found = None;
+            break;
+        }
+    }
+    found
 }
 
 /// The JSON of a `data:` URL, after `data:`.
@@ -570,6 +603,31 @@ mod tests {
                 "//# sourceMappingURL=first.map\ny();\n  //# sourceMappingURL=last.map  \n"
             ),
             Some("last.map")
+        );
+        assert_eq!(
+            mapping_url("//# sourceMappingURL=stale.map\nconst x = 1;"),
+            None,
+            "executable code after the annotation makes it stale"
+        );
+        assert_eq!(
+            mapping_url("//# sourceMappingURL=a.map\n// trailing comment\n"),
+            Some("a.map"),
+            "line comments after the annotation do not invalidate it"
+        );
+        assert_eq!(
+            mapping_url("x();\n//# sourceMappingURL=a.map\n//# sourceURL=a.js\n//#endregion\n"),
+            Some("a.map"),
+            "another `//#` comment after the annotation does not invalidate it"
+        );
+        assert_eq!(
+            mapping_url("//# sourceMappingURL=a.map\n/* trailing\n comment */\n"),
+            Some("a.map"),
+            "block comments after the annotation do not invalidate it"
+        );
+        assert_eq!(
+            mapping_url("/*\n//# sourceMappingURL=fake.map\n*/\nconst x = 1;"),
+            None,
+            "directive-looking text inside a block comment is not an annotation"
         );
         assert_eq!(mapping_url("const s = '//# sourceMappingURL=x';"), None);
         assert_eq!(mapping_url("x();"), None);

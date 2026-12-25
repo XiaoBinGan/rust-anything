@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Python: `record`, `fuzz` and `held-out` build instances of a dataclass imported from another package of the project (`from ..core.models import Manifest`, `from app.core.models import Manifest`), or through a package that re-exports it. Only the file's own folder was searched, so the function was given plain dicts and every case ended in `AttributeError` (#2936).
+- Python: `bridge` and `gate` name the functions and classes a module's `__all__` leaves out, with their lines. Such a function was in neither the exports nor the list of what stays in Python, and nothing said so (#2937).
+- Python: a `datetime`, `date`, `time`, `timedelta` or `range` argument reaches the port as the marker a result already uses, such as `{"$datetime": "2026-01-01T00:00:00"}`. It raised `TypeError: unsupported argument type`. `record --inputs` reads the same markers as those values instead of plain dicts; write a dict with such a key under `$object` (#2926).
 - `gate`'s `literals` check no longer counts a recording's provenance (`"from": {"source": ..., "line": N}`) as recorded values. With `record --inputs`, its line numbers used to count as recorded values whenever the port or a path dependency held the same number, for example a generated Unicode table, and enough of them failed the check (#2931).
 - `gate` no longer fails its `clippy` check on a unit whose exports all take no arguments, in the languages whose crate has the JSON dispatcher (Go, Java, Kotlin, PHP, C#, PowerShell and Swift). The generated `src/lib.rs` had an unused `args` (#2921).
 - Windows: `app record`, `app replay`, `record --from-tests`, `fuzz --generator` and `profile` (also inside `go`) start a `.cmd` or `.bat` tool named without its extension, such as `npm`, `npx`, `tsc` or `gradle`. `record <crate> --from-tests -- npx jest` used to stop with "program not found".

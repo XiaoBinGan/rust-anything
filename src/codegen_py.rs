@@ -1888,6 +1888,9 @@ pub fn from_py(obj: &Bound<'_, PyAny>) -> Result<Value, String> {
             Err(not_utf8) => json!({"$path": {"$bytes": not_utf8.into_bytes()}}),
         });
     }
+    if let Some(value) = clock_or_range(obj).map_err(|e| e.to_string())? {
+        return Ok(value);
+    }
     if let Some(fields) = instance_fields(obj).map_err(|e| e.to_string())? {
         // An instance reached again through its own fields is written as the recorder writes
         // it; without this the conversion would never end.
@@ -1902,6 +1905,31 @@ pub fn from_py(obj: &Bound<'_, PyAny>) -> Result<Value, String> {
         ])));
     }
     Err(type_error(obj))
+}
+
+/// A `datetime`, `date`, `time`, `timedelta` or `range`, as the recorder writes it.
+fn clock_or_range(obj: &Bound<'_, PyAny>) -> PyResult<Option<Value>> {
+    let py = obj.py();
+    let datetime = standard_datetime(py)?;
+    // A `datetime` is a `date` too.
+    for class in ["datetime", "date", "time"] {
+        if obj.is_instance(&datetime.getattr(class)?)? {
+            let text: String = obj.call_method0("isoformat")?.extract()?;
+            return Ok(Some(marked(&format!("${class}"), Value::String(text))));
+        }
+    }
+    if obj.is_instance(&datetime.getattr("timedelta")?)? {
+        let part = |name: &str| obj.getattr(name)?.extract::<i64>();
+        let parts = json!([part("days")?, part("seconds")?, part("microseconds")?]);
+        return Ok(Some(marked("$timedelta", parts)));
+    }
+    if obj.is_instance(&py.import("builtins")?.getattr("range")?)? {
+        // The bounds may exceed i64.
+        let part = |name: &str| Ok::<_, PyErr>(obj.getattr(name)?.str()?.to_string());
+        let parts = json!([part("start")?, part("stop")?, part("step")?]);
+        return Ok(Some(marked("$range", parts)));
+    }
+    Ok(None)
 }
 
 /// The file-system bytes of an `os.PathLike` object (`pathlib.Path` and friends), from

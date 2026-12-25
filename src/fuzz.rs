@@ -742,6 +742,9 @@ impl<'a> Sides<'a> {
         let mut left = DOMAIN_TIME;
         for domain in added.large_domains() {
             let calls = added.calls_of(&domain.function);
+            if calls.is_empty() {
+                continue;
+            }
             let asked = &calls[..crate::boundaries::MAX_CASES.min(calls.len())];
             let share =
                 |time: Duration| time.mul_f64(asked.len() as f64 / (2 * calls.len()) as f64);
@@ -2406,7 +2409,13 @@ pub(crate) fn held_out_reviewed(
     outcome.domains = added
         .domains
         .into_iter()
-        .filter(|(domain, ids)| !d.missing.contains(&domain.function) && ids.is_subset(&tried))
+        .filter(|(domain, ids)| {
+            !d.missing.contains(&domain.function)
+                && !ids
+                    .iter()
+                    .any(|id| added.incomplete_domain_ids.contains(id))
+                && ids.is_subset(&tried)
+        })
         .map(|(domain, _)| domain)
         .collect();
     outcome.missing = d.missing;

@@ -291,6 +291,12 @@ memory limit on macOS, and the Linux path has not been run yet (see [STATUS](doc
 
 rust-anything runs on your machine. The CLI, its local MCP server and the bundled skill send none of your code, recordings or results anywhere, collect no telemetry, and need no account. What reaches the network is what you or your agent run: Cargo, the package managers your original needs, and the RustSec database when `gate` runs `cargo deny` or `cargo audit`. Details: [Privacy](docs/privacy.md).
 
+## Prior art
+
+[Matt Pocock’s agent skills](https://github.com/mattpocock/skills) shaped the [whole-app workflow](docs/whole-apps.md). Before a rewrite, the agent asks you to settle design decisions, records the answers and researches how each dependency behaves. The next session can pick up those decisions without asking you to make them again.
+
+Thanks to the [contributors](https://github.com/erkamyaman/rust-anything/graphs/contributors) who have extended the language adapters, verification tools and documentation. The [changelog](CHANGELOG.md) links individual fixes to their pull requests.
+
 ## Consulting
 
 Moving a codebase to Rust? I offer consulting for Rust migrations: [hello@rustanything.ai](mailto:hello@rustanything.ai)

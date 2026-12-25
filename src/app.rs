@@ -824,7 +824,12 @@ fn run_in(
         .map(|_| crate::dumped::hold(&work, dumped));
     let log = sandbox.join("fallback.log");
     let (program, rest) = command.split_first().context("empty command")?;
-    let mut cmd = crate::process::command(resolve_word(repo, program));
+    let case_path = case
+        .env
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .map(|(_, path)| std::ffi::OsStr::new(path));
+    let mut cmd = crate::process::command_with_path(resolve_word(repo, program), case_path);
     cmd.args(rest.iter().map(|w| resolve_word(repo, w)))
         .args(&case.args)
         .current_dir(&work);

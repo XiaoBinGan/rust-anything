@@ -163,7 +163,11 @@ pub fn build(crate_dir: &Path, manifest: &Manifest, opts: &Options) -> Result<Re
     let lib = manifest.lib_name();
     let target_dir = crate::cache::target_for(crate_dir)?.dir;
     let mut libraries = Vec::new();
+    let mut staged_libraries = Vec::new();
     let place = crate::built_from::Place::android(crate_dir, &target_dir);
+    // Keep Place's cached artifact paths stable and outside jniLibs. Publishing into the
+    // consumer-facing directory happens only after every requested ABI has built and validated.
+    let staging = target_dir.join("rust-anything-android-staging");
     for abi in abis {
         let (linker, target_arg) = ndk_linker(&bin, abi, opts.api, cfg!(windows))?;
         let entry_points = std::cell::Cell::new(0);
@@ -227,27 +231,144 @@ pub fn build(crate_dir: &Path, manifest: &Manifest, opts: &Options) -> Result<Re
                 &features,
             )?);
             check_page_size(abi, &ndk_tool(&bin, "llvm-readelf"), &built)?;
-            let dest = out.join(abi.name()).join(format!("lib{lib}.so"));
-            if let Some(dir) = dest.parent() {
+            let staged = staging.join(abi.name()).join(format!("lib{lib}.so"));
+            if let Some(dir) = staged.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            crate::harness::install_dated(&built, &dest, crate_dir, started)?;
+            crate::harness::install_dated(&built, &staged, crate_dir, started)?;
             Ok(crate::built_from::Built {
                 linked: built,
-                installed: dest,
+                installed: staged,
             })
         })?;
+        let dest = out.join(abi.name()).join(format!("lib{lib}.so"));
+        staged_libraries.push((path, dest.clone()));
         libraries.push(Library {
             abi: abi.name(),
-            path,
+            path: dest,
             entry_points: entry_points.get(),
         });
     }
+    publish_libraries(&staged_libraries)?;
     Ok(Report {
         ndk,
         api: opts.api,
         libraries,
     })
+}
+
+/// Publish a complete ABI set without exposing a half-updated set to Gradle.
+///
+/// Every staged library is copied beside its destination first. Existing destinations are then
+/// moved to backups before any new file is installed. If a rename fails, already-installed files
+/// are removed and the backups are restored.
+fn publish_libraries(libraries: &[(PathBuf, PathBuf)]) -> Result<()> {
+    struct Pending {
+        destination: PathBuf,
+        temporary: PathBuf,
+        backup: PathBuf,
+        had_previous: bool,
+        installed: bool,
+    }
+
+    let mut pending: Vec<Pending> = Vec::with_capacity(libraries.len());
+    for (index, (staged, destination)) in libraries.iter().enumerate() {
+        let parent = destination
+            .parent()
+            .context("Android library destination has no parent directory")?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+        let name = destination
+            .file_name()
+            .context("Android library destination has no file name")?
+            .to_string_lossy();
+        let suffix = format!("{}-{index}", std::process::id());
+        let temporary = parent.join(format!(".{name}.{suffix}.tmp"));
+        let backup = parent.join(format!(".{name}.{suffix}.bak"));
+        if temporary.exists() || backup.exists() {
+            bail!(
+                "Android library publication has leftover transaction files beside {}",
+                destination.display()
+            );
+        }
+        if let Err(error) = std::fs::copy(staged, &temporary)
+            .with_context(|| format!("staging {} for publication", staged.display()))
+        {
+            let _ = std::fs::remove_file(&temporary);
+            for item in &pending {
+                let _ = std::fs::remove_file(&item.temporary);
+            }
+            return Err(error);
+        }
+        pending.push(Pending {
+            destination: destination.clone(),
+            temporary,
+            backup,
+            had_previous: false,
+            installed: false,
+        });
+    }
+
+    for index in 0..pending.len() {
+        if pending[index].destination.exists() {
+            if let Err(error) = std::fs::rename(&pending[index].destination, &pending[index].backup)
+                .with_context(|| {
+                    format!(
+                        "backing up existing Android library {}",
+                        pending[index].destination.display()
+                    )
+                })
+            {
+                for item in pending.iter().take(index) {
+                    if item.had_previous {
+                        let _ = std::fs::rename(&item.backup, &item.destination);
+                    }
+                }
+                for item in &pending {
+                    let _ = std::fs::remove_file(&item.temporary);
+                }
+                return Err(error);
+            }
+            pending[index].had_previous = true;
+        }
+    }
+
+    for index in 0..pending.len() {
+        if let Err(error) = std::fs::rename(&pending[index].temporary, &pending[index].destination)
+            .with_context(|| {
+                format!(
+                    "publishing Android library {}",
+                    pending[index].destination.display()
+                )
+            })
+        {
+            for item in pending.iter().take(index) {
+                if item.installed {
+                    let _ = std::fs::remove_file(&item.destination);
+                }
+            }
+            for item in &pending {
+                if item.had_previous {
+                    let _ = std::fs::rename(&item.backup, &item.destination);
+                }
+                let _ = std::fs::remove_file(&item.temporary);
+            }
+            return Err(error);
+        }
+        pending[index].installed = true;
+    }
+
+    for item in &pending {
+        if item.had_previous {
+            std::fs::remove_file(&item.backup).with_context(|| {
+                format!(
+                    "removing previous Android library backup {}",
+                    item.backup.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// The generated Java runtime needs API 26+ even though the NDK itself can link for API 21.
@@ -798,6 +919,49 @@ fn check_alignment(readelf: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_android_publication_preserves_every_existing_abi() {
+        let scratch =
+            crate::harness::Scratch(crate::app::temp_dir("android-publish-failure").unwrap());
+        let root = scratch.path();
+        let out = root.join("jniLibs");
+        let arm = out.join("arm64-v8a/libbridge.so");
+        let x86 = out.join("x86_64/libbridge.so");
+        std::fs::create_dir_all(arm.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(x86.parent().unwrap()).unwrap();
+        std::fs::write(&arm, b"old-arm").unwrap();
+        std::fs::write(&x86, b"old-x86").unwrap();
+        let staged = root.join("staged-arm.so");
+        std::fs::write(&staged, b"new-arm").unwrap();
+
+        let result = publish_libraries(&[
+            (staged, arm.clone()),
+            (root.join("missing-x86.so"), x86.clone()),
+        ]);
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(arm).unwrap(), b"old-arm");
+        assert_eq!(std::fs::read(x86).unwrap(), b"old-x86");
+    }
+
+    #[test]
+    fn android_publication_replaces_the_requested_abi_set() {
+        let scratch =
+            crate::harness::Scratch(crate::app::temp_dir("android-publish-success").unwrap());
+        let root = scratch.path();
+        let arm = root.join("jniLibs/arm64-v8a/libbridge.so");
+        let x86 = root.join("jniLibs/x86_64/libbridge.so");
+        let staged_arm = root.join("staged-arm.so");
+        let staged_x86 = root.join("staged-x86.so");
+        std::fs::write(&staged_arm, b"new-arm").unwrap();
+        std::fs::write(&staged_x86, b"new-x86").unwrap();
+
+        publish_libraries(&[(staged_arm, arm.clone()), (staged_x86, x86.clone())]).unwrap();
+
+        assert_eq!(std::fs::read(arm).unwrap(), b"new-arm");
+        assert_eq!(std::fs::read(x86).unwrap(), b"new-x86");
+    }
 
     #[test]
     fn parses_gradle_abi_names() {

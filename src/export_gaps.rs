@@ -29,6 +29,9 @@ pub struct LeftOut {
 pub struct Account {
     pub left_out: Vec<LeftOut>,
     pub unlisted: Vec<String>,
+    /// Python functions and classes that look public but that the module's `__all__` leaves out,
+    /// each with its place.
+    pub outside_all: Vec<String>,
 }
 
 impl Account {
@@ -46,6 +49,15 @@ impl Account {
         (!names.is_empty()).then(|| names.join(", "))
     }
 
+    fn outside_all(&self) -> Option<String> {
+        (!self.outside_all.is_empty()).then(|| {
+            format!(
+                "Not ported, because `__all__` leaves them out: {}",
+                self.outside_all.join(", ")
+            )
+        })
+    }
+
     pub fn notes(&self, lang: Lang) -> Vec<String> {
         let mut notes = Vec::new();
         let functions = listed(self.functions());
@@ -56,6 +68,9 @@ impl Account {
             notes.push(format!(
                 "Constants are not ported: {constants}. Read them from the original."
             ));
+        }
+        if let Some(outside) = self.outside_all() {
+            notes.push(format!("{outside}. To bridge one, add it to `__all__`."));
         }
         if !self.unlisted.is_empty() {
             notes.push(format!(
@@ -112,6 +127,14 @@ pub fn account(root: &Path, lang: Lang, named: &[(&str, &str)], files: &[String]
             continue;
         };
         let text = crate::recording::strip_enable_blocks(text);
+        if lang == Lang::Python {
+            out.outside_all.extend(
+                crate::lang::python::outside_dunder_all(&text)
+                    .into_iter()
+                    .filter(|(name, _)| !named.contains(&(slashed(file), name.as_str())))
+                    .map(|(name, line)| format!("`{name}` ({file}:{line})")),
+            );
+        }
         let mut read = crate::obligations::file_exports(root, lang, file, &text);
         let shapes = match lang {
             Lang::Python => python_shapes(&text),
@@ -256,7 +279,8 @@ pub fn of_crate(manifest: &Manifest) -> Account {
 pub fn gate_note(manifest: &Manifest) -> Option<String> {
     let account = of_crate(manifest);
     let missing = listed(account.functions());
-    if missing.is_empty() && account.unlisted.is_empty() {
+    let outside = account.outside_all();
+    if missing.is_empty() && account.unlisted.is_empty() && outside.is_none() {
         return None;
     }
     let mut note = format!(
@@ -283,6 +307,9 @@ pub fn gate_note(manifest: &Manifest) -> Option<String> {
             "; there may be more, unknown: {}",
             account.unlisted.join("; ")
         ));
+    }
+    if let Some(outside) = outside {
+        note.push_str(&format!(". {outside}"));
     }
     Some(note)
 }

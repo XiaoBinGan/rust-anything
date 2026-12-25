@@ -1327,7 +1327,8 @@ fn function_export(
 /// The top-level functions of a Swift file that the rest of its module can call (not `private`
 /// or `fileprivate`).
 pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
-    if !path.ends_with(".swift") || path.ends_with("Package.swift") {
+    let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if !path.ends_with(".swift") || file_name == "Package.swift" {
         return Vec::new();
     }
     let Some(tree) = syntax::parse(&language(), source) else {
@@ -2275,5 +2276,15 @@ let package = Package(
             package_dependencies(manifest),
             ["swift-utils", "swift-log", "team:tools", "tools"]
         );
+    }
+
+    #[test]
+    fn exports_only_skips_exact_package_swift_manifest_basename() {
+        let src = "public func add(_ a: Int, _ b: Int) -> Int { a + b }";
+        let fns = exports("Sources/App/MyPackage.swift", src);
+        assert_eq!(fns.len(), 1);
+        assert_eq!(fns[0].name, "add");
+        assert!(exports("Package.swift", src).is_empty());
+        assert!(exports("sub/Package.swift", src).is_empty());
     }
 }

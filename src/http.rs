@@ -549,11 +549,14 @@ fn chunk_line_end(
 
 fn add_response_header(headers: &mut BTreeMap<String, String>, line: &str) {
     if let Some((name, value)) = line.split_once(':') {
+        let name = name.trim().to_ascii_lowercase();
         let value = value.trim().to_string();
         headers
-            .entry(name.trim().to_ascii_lowercase())
+            .entry(name.clone())
             .and_modify(|existing| {
-                existing.push_str(", ");
+                // RFC 6265 forbids folding Set-Cookie fields: commas are meaningful inside
+                // Expires attributes and cannot safely delimit separate cookies.
+                existing.push_str(if name == "set-cookie" { "\n" } else { ", " });
                 existing.push_str(&value);
             })
             .or_insert(value);
@@ -2403,7 +2406,17 @@ fn settle_headers(
 fn table(entries: &BTreeMap<String, String>) -> Table {
     let mut t = Table::new();
     for (k, v) in entries {
-        t[k.as_str()] = value(v.as_str());
+        if k.eq_ignore_ascii_case("set-cookie") && v.contains('\n') {
+            // Keep repeated Set-Cookie fields as a TOML array so the cookie boundaries survive
+            // recording and replay. A scalar remains valid for older/single-cookie cases.
+            let mut values = toml_edit::Array::new();
+            for cookie in v.split('\n') {
+                values.push(cookie);
+            }
+            t[k.as_str()] = value(values);
+        } else {
+            t[k.as_str()] = value(v.as_str());
+        }
     }
     t
 }
@@ -2842,7 +2855,22 @@ fn strings(item: Option<&Item>) -> BTreeMap<String, String> {
     item.and_then(Item::as_table_like)
         .map(|t| {
             t.iter()
-                .map(|(k, v)| (k.to_string(), v.as_str().unwrap_or_default().to_string()))
+                .map(|(k, v)| {
+                    let value = if k.eq_ignore_ascii_case("set-cookie") {
+                        v.as_array()
+                            .map(|values| {
+                                values
+                                    .iter()
+                                    .filter_map(toml_edit::Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .unwrap_or_else(|| v.as_str().unwrap_or_default().to_string())
+                    } else {
+                        v.as_str().unwrap_or_default().to_string()
+                    };
+                    (k.to_string(), value)
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -3358,6 +3386,9 @@ pub(crate) fn replay(
                         ),
                         Some(actual) => {
                             let expected = app::redact_repo(expected, &repo_forms);
+                            let joined = (key == "set-cookie" && !expected.contains('\n'))
+                                .then(|| actual.replace('\n', ", "));
+                            let actual = joined.as_deref().unwrap_or(actual);
                             let (e, a) = (norm.apply(&expected), norm.apply(actual));
                             let wild = e.contains("[..]")
                                 && !spec.literals.contains(&format!("header {key}"));
@@ -4220,6 +4251,23 @@ binary = true
             response.headers["x-trace"],
             "initial, trailer-one, trailer-two"
         );
+    }
+
+    #[test]
+    fn repeated_set_cookie_headers_keep_cookie_boundaries() {
+        let raw = b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=abc; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/\r\nSet-Cookie: theme=dark; Path=/\r\nContent-Length: 0\r\n\r\n";
+        let response = read_response(&mut &raw[..], false, None).unwrap();
+        let expected = "sid=abc; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/\ntheme=dark; Path=/";
+        assert_eq!(response.headers["set-cookie"], expected);
+
+        let encoded = Item::Table(table(&response.headers));
+        assert_eq!(strings(Some(&encoded))["set-cookie"], expected);
+        let cookies = encoded
+            .as_table_like()
+            .and_then(|headers| headers.get("set-cookie"))
+            .and_then(Item::as_array)
+            .unwrap();
+        assert_eq!(cookies.len(), 2);
     }
 
     #[test]

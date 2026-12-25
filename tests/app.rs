@@ -2709,6 +2709,52 @@ fn a_cmd_launcher_on_path_records_under_its_bare_name() {
     );
 }
 
+/// A `.cmd` stands in only for a name `Command` finds no `.exe` for, on the `PATH` the case gives
+/// its child too.
+#[cfg(windows)]
+#[test]
+fn a_cmd_launcher_does_not_displace_an_executable() {
+    let repo = common::Scratch::new(
+        std::env::temp_dir().join(format!("rust-anything-app-cmd-exe-{}", std::process::id())),
+    );
+    let (scripts, exes) = (repo.join("scripts"), repo.join("exes"));
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::create_dir_all(&exes).unwrap();
+    for name in ["whoami", "greet-tool"] {
+        std::fs::write(
+            scripts.join(format!("{name}.cmd")),
+            "@echo from the script\r\n",
+        )
+        .unwrap();
+    }
+    // `whoami.exe` is in System32, `greet-tool.exe` only on the PATH a case sets.
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    std::fs::copy(system.join("whoami.exe"), exes.join("greet-tool.exe")).unwrap();
+    let record = |program: &str, env: serde_json::Value| {
+        let _ = std::fs::remove_dir_all(app::cases_dir(&repo));
+        let case = serde_json::json!({ "name": "it", "args": [], "env": env });
+        std::fs::write(repo.join("inputs.jsonl"), format!("{case}\n")).unwrap();
+        let out = common::cli()
+            .args(["app", "record"])
+            .arg(&*repo)
+            .args(["--no-traps", "--inputs", "inputs.jsonl", "--", program])
+            .current_dir(&*repo)
+            .env("PATH", &scripts)
+            .output()
+            .unwrap();
+        std::fs::read_to_string(app::cases_dir(&repo).join("it.stdout"))
+            .map_err(|_| String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let none = serde_json::json!({});
+    let from_script = |said: &str| said.contains("from the script");
+    assert!(from_script(&record("greet-tool", none.clone()).unwrap()));
+    assert!(!from_script(&record("whoami", none.clone()).unwrap()));
+    let own_path = serde_json::json!({ "Path": exes });
+    assert!(!from_script(&record("greet-tool", own_path).unwrap()));
+    // With a trailing separator it is a path, not a name to look up.
+    assert!(record("greet-tool\\", none).is_err());
+}
+
 #[test]
 fn filtered_success_and_incomplete_fallback_measure_different_things() {
     let Some(python) = common::python() else {

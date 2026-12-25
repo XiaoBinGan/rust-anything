@@ -413,7 +413,13 @@ fn gem_names(text: &str) -> (Vec<String>, Vec<String>) {
         // ordinary frames that open and close on the same line. A block that closes on the
         // same line leaves no frame open.
         let do_block = opens_a_block(code) && block_balance(code) > 0;
-        if t == "end" || t.starts_with("end ") {
+        if code == "end"
+            || code.strip_prefix("end").is_some_and(|rest| {
+                rest.chars()
+                    .next()
+                    .is_some_and(|c| !(c.is_alphanumeric() || matches!(c, '_' | '?' | '!')))
+            })
+        {
             do_frames.pop();
         }
         if do_block {
@@ -2469,5 +2475,23 @@ end
         assert!(!ws.packages.iter().any(|p| p.dir == "lib"));
         assert!(!ws.files.iter().any(|f| f.path == "svc/gems.rb"));
         assert!(ws.files.iter().any(|f| f.path == "lib/gems.rb"));
+    }
+
+    #[test]
+    fn gem_names_closes_group_block_on_end_with_comment_or_semicolon() {
+        let gemfile = r#"
+group :test do
+  gem "rspec"
+  endpoint = 1
+  gem "factory_bot"
+end# close test group
+gem "rack"
+group :development do
+  gem "minitest"
+end; gem "puma"
+"#;
+        let (deps, dev) = gem_names(gemfile);
+        assert_eq!(deps, vec!["rack", "puma"]);
+        assert_eq!(dev, vec!["rspec", "factory_bot", "minitest"]);
     }
 }
