@@ -252,7 +252,7 @@ pub(crate) fn read_stored(text: &str, label: &str, app: AppKind) -> Read {
 
 fn read_as(text: &str, label: &str, app: AppKind, stored: bool) -> Read {
     let mut out = Read::default();
-    for (n, line) in text.lines().enumerate() {
+    for (n, line) in crate::lang::without_bom(text).lines().enumerate() {
         let n = n + 1;
         if line.trim().is_empty() {
             continue;
