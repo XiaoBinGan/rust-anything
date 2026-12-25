@@ -345,6 +345,7 @@ fn environment(lang: Lang) -> &'static [&'static str] {
             "os.getegid(",
             "os.getgroups(",
             "os.cpu_count(",
+            "os.process_cpu_count(",
             "multiprocessing.cpu_count(",
             "platform.node(",
             "os.uname(",
