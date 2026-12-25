@@ -300,7 +300,8 @@ impl Collect<'_> {
         let Some(source) = self.source(&manifest) else {
             return;
         };
-        for entry in ini_entries(&source) {
+        let source = crate::lang::without_bom(&source);
+        for entry in ini_entries(source) {
             let site = format!("{manifest}:{}", entry.line);
             let script_list = entry.section == "options" && entry.key == "scripts";
             let entry_list = entry.section == "options.entry_points"
@@ -760,5 +761,36 @@ mod tests {
             &[],
         );
         assert_eq!(found.files, vec!["pkg/gui.py"]);
+    }
+
+    #[test]
+    fn setup_cfg_strips_utf8_bom() {
+        let scratch = crate::harness::Scratch(crate::app::temp_dir("py-manifest-cfg-bom").unwrap());
+        std::fs::write(
+            scratch.path().join("setup.cfg"),
+            "\u{feff}[options]\nscripts = gui.pyw\n",
+        )
+        .unwrap();
+        std::fs::write(scratch.path().join("gui.pyw"), "def main():\n    pass\n").unwrap();
+        let ws = Workspace {
+            packages: vec![Package {
+                name: "pkg".into(),
+                dir: "".into(),
+                src_root: "".into(),
+                deps: Vec::new(),
+                dev_deps: Vec::new(),
+                namespaces: Vec::new(),
+            }],
+            files: Vec::new(),
+        };
+        let found = entries(
+            scratch.path(),
+            &ws,
+            &["setup.cfg".into(), "gui.pyw".into()],
+            &[],
+        );
+        assert_eq!(found.files, vec!["gui.pyw"]);
+        assert!(found.gaps.is_empty());
+        assert!(found.cli);
     }
 }
