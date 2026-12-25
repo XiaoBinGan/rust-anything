@@ -2368,6 +2368,18 @@ fn the_port_variable_is_linked_when_every_start_takes_it_from_the_environment() 
 }
 
 #[test]
+fn a_recording_config_saved_with_a_utf8_bom_still_links_the_port() {
+    let root = repo("ts-server", "http-port-bom");
+    http_case(&root, "health", "GET", "/health", 200);
+    app_config(&root, Some(json!({})));
+    let path = "rust/app-cases/rust-anything.json";
+    let text = std::fs::read_to_string(root.join(path)).unwrap();
+    put(&root, path, &format!("\u{feff}{text}"));
+    let (_, ev) = read(&root);
+    assert_matched(&ev, "env:PORT", "http-port", &["http:health"]);
+}
+
+#[test]
 fn the_port_variable_is_not_linked_when_the_recording_fixes_the_port() {
     let root = repo("ts-server", "http-port-fixed");
     http_case(&root, "health", "GET", "/health", 200);
