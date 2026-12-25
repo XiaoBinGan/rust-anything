@@ -3122,6 +3122,29 @@ mod tests {
     }
 
     #[test]
+    fn a_utf16_csharp_record_parameter_counts_as_bridgeable_as_bridge_sees_it() {
+        let root = crate::app::temp_dir("analyze-csharp-utf16").unwrap();
+        std::fs::create_dir_all(root.join("Geo")).unwrap();
+        std::fs::write(
+            root.join("Geo/Geo.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>\n</Project>\n",
+        )
+        .unwrap();
+        let source = "namespace Geo;\n\npublic record Point(double X, double Y);\n\npublic static class Shapes\n{\n    public static double Norm(Point p) => System.Math.Sqrt(p.X * p.X + p.Y * p.Y);\n}\n";
+        let mut bytes: Vec<u8> = vec![0xff, 0xfe];
+        bytes.extend(source.encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(root.join("Geo/Shapes.cs"), bytes).unwrap();
+        let report = analyze(&root).unwrap();
+        let geo = report
+            .units
+            .iter()
+            .find(|u| u.files.iter().any(|f| f.ends_with("Shapes.cs")))
+            .unwrap();
+        assert_eq!((geo.exports, geo.bridgeable), (1, 1), "{geo:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_crate_folder_plans_the_repository_its_manifest_names() {
         // `map`, `rules` and `log` take a crate folder made by `bridge` for its repository
         // (#1743); `analyze` planned the crate, so its plan's only unit was the generated

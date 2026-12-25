@@ -822,7 +822,7 @@ pub(crate) fn project_global_aliases(root: &Path, workspace: &Workspace) -> Proj
         .iter()
         .filter(|file| file.kind == FileKind::Source)
     {
-        let Ok(source) = std::fs::read_to_string(root.join(&file.path)) else {
+        let Some((source, _)) = crate::analyze::read_source(&root.join(&file.path)) else {
             continue;
         };
         // Only a `global using` counts here, and it is spelled with the word `global`.
@@ -926,7 +926,7 @@ pub(crate) fn unit_alias_collisions(
     let mut collisions = UnitAliasCollisions::default();
     let mut sources = Vec::new();
     for file in files {
-        let Ok(source) = std::fs::read_to_string(root.join(file)) else {
+        let Some((source, _)) = crate::analyze::read_source(&root.join(file)) else {
             continue;
         };
         // One parse serves the aliases, the directives and the exports of this file.
@@ -1326,7 +1326,7 @@ pub fn use_shapes(root: &Path) {
     let mut type_names = std::collections::HashSet::new();
     if let Ok(ws) = discover(root) {
         for file in ws.files.iter().filter(|f| f.kind == FileKind::Source) {
-            let Ok(source) = std::fs::read_to_string(root.join(&file.path)) else {
+            let Some((source, _)) = crate::analyze::read_source(&root.join(&file.path)) else {
                 continue;
             };
             if let Some(tree) = syntax::parse(&language(), &source) {
