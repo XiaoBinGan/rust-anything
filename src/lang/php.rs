@@ -773,6 +773,51 @@ fn literal_type(value: &str) -> Option<&'static str> {
     }
 }
 
+/// A function's text with calls of imported global functions rewritten to the global name.
+/// `use function getenv as env;` makes `env('HOST')` read the environment, and PHP function
+/// names are case-insensitive. An import of another namespace names that namespace's function,
+/// not the global one the effects pass knows, so its calls stay as written.
+fn imported_calls_rewritten(node: Node, source: &str, imports: &HashMap<String, String>) -> String {
+    if imports.is_empty() {
+        return text(node, source).to_string();
+    }
+    let mut calls = Vec::new();
+    syntax::walk(node, |n| {
+        if n.kind() != "function_call_expression" {
+            return;
+        }
+        let Some(callee) = n.child_by_field_name("function") else {
+            return;
+        };
+        if callee.kind() != "name" {
+            return;
+        }
+        let Some(target) = imports.get(&text(callee, source).to_ascii_lowercase()) else {
+            return;
+        };
+        if target.trim_start_matches('\\').contains('\\') {
+            return;
+        }
+        calls.push((callee.start_byte(), callee.end_byte(), target.as_str()));
+    });
+    if calls.is_empty() {
+        return text(node, source).to_string();
+    }
+    calls.sort_by_key(|(start, _, _)| *start);
+    let mut out = String::with_capacity(node.byte_range().len());
+    let mut at = node.start_byte();
+    for (start, end, target) in calls {
+        if start < at {
+            continue;
+        }
+        out.push_str(&source[at..start]);
+        out.push_str(target);
+        at = end;
+    }
+    out.push_str(&source[at..node.end_byte()]);
+    out
+}
+
 fn function_fn(
     path: &str,
     receiver: &str,
@@ -943,12 +988,12 @@ fn function_fn(
     } else {
         format!("{receiver}{sep}")
     };
+    let code = imported_calls_rewritten(node, source, imports);
     if blocker.is_none() {
         let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
-        blocker = super::effects::function_reason(super::Lang::Php, &names, text(node, source));
+        blocker = super::effects::function_reason(super::Lang::Php, &names, &code);
     }
-    let (_, prints) =
-        crate::ts::exports::observed_effects(super::Lang::Php, &params, text(node, source));
+    let (_, prints) = crate::ts::exports::observed_effects(super::Lang::Php, &params, &code);
     Some(ExportedFn {
         mutates: by_reference,
         prints,
@@ -1747,6 +1792,34 @@ pub fn qualify_clashing_methods(exports: &mut [ExportedFn]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn imported_global_function_effects_are_read_through_their_local_name() {
+        for call in ["env('HOST')", "ENV('HOST')"] {
+            let source = format!(
+                "<?php\nnamespace App;\nuse function getenv as env;\nfunction host(): string {{ return {call}; }}\n"
+            );
+            let out = exports("x.php", &source);
+            assert_eq!(out.len(), 1, "{call}");
+            assert!(
+                out[0]
+                    .blocker
+                    .as_deref()
+                    .is_some_and(|why| why.contains("reads the environment")),
+                "{call}: {:?}",
+                out[0].blocker
+            );
+        }
+        // An aliased print call is still output the recording keeps.
+        let source =
+            "<?php\nuse function var_dump as dump;\nfunction show($a): void { dump($a); }\n";
+        let out = exports("x.php", source);
+        assert!(out[0].prints, "{:?}", out[0]);
+        // Another namespace's `getenv` is not the global function the effects pass knows.
+        let source = "<?php\nnamespace App;\nuse function Tools\\getenv as env;\nfunction host(): string { return env('HOST'); }\n";
+        let out = exports("x.php", source);
+        assert_eq!(out[0].blocker, None, "{:?}", out[0]);
+    }
+
     #[test]
     fn foreign_namespace_does_not_resolve_by_basename() {
         let ws = Workspace {
