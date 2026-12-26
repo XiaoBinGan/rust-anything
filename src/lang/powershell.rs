@@ -1133,11 +1133,32 @@ fn parameter_blocker(name: &str, t: &str) -> String {
     }
 }
 
+/// The command name a function declaration defines. PowerShell's scope qualifiers choose where
+/// the function lives; they are not part of its name, which manifests and `Get-Command` use. An
+/// unknown prefix is part of the function's name (`function foo:bar` defines `foo:bar`).
+fn function_command_name(declared: &str) -> &str {
+    let Some((scope, name)) = declared.split_once(':') else {
+        return declared;
+    };
+    if !name.is_empty()
+        && ["global", "local", "script", "private"]
+            .iter()
+            .any(|known| scope.eq_ignore_ascii_case(known))
+    {
+        name
+    } else {
+        declared
+    }
+}
+
 fn function_fn(path: &str, node: Node, source: &str) -> Option<ExportedFn> {
-    let name = named_children(node)
-        .into_iter()
-        .find(|c| c.kind() == "function_name")
-        .map(|n| text(n, source).trim().to_string())?;
+    let name = function_command_name(
+        named_children(node)
+            .into_iter()
+            .find(|c| c.kind() == "function_name")
+            .map(|n| text(n, source).trim())?,
+    )
+    .to_string();
     let keyword = text(node, source)
         .split_whitespace()
         .next()
@@ -2259,5 +2280,45 @@ A "quote" and # inside.
                 && wildcard("Get-[a--b]", "Get-b")
                 && wildcard("Get-[a-c]", "Get-b")
         );
+    }
+
+    #[test]
+    fn scope_qualifiers_are_not_part_of_the_exported_command_name() {
+        let source = "function ScRiPt:Get-Script { 1 }\n\
+                      function global:Get-Global { 2 }\n\
+                      function local:Get-Local { 3 }\n\
+                      function private:Get-Private { 4 }\n\
+                      function tool:Get-Thing { 5 }\n";
+        let names: Vec<String> = exports("Scoped.psm1", source)
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Get-Script",
+                "Get-Global",
+                "Get-Local",
+                "Get-Private",
+                "tool:Get-Thing"
+            ]
+        );
+
+        let root = crate::app::temp_dir("ps-scoped-function-name").unwrap();
+        std::fs::write(root.join("Scoped.psm1"), source).unwrap();
+        std::fs::write(
+            root.join("Scoped.psd1"),
+            "@{\n    ModuleVersion = '1.0.0'\n    RootModule = 'Scoped.psm1'\n    \
+             FunctionsToExport = @('Get-Script', 'Get-Global', 'Get-Local', 'Get-Private')\n}\n",
+        )
+        .unwrap();
+        let report = crate::analyze::analyze_lang(&root, crate::lang::Lang::Powershell).unwrap();
+        let unit = report
+            .units
+            .iter()
+            .find(|unit| unit.files.iter().any(|file| file == "Scoped.psm1"))
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!((unit.exports, unit.bridgeable), (4, 4), "{unit:?}");
     }
 }
