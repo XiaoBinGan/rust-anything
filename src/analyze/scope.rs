@@ -657,7 +657,9 @@ pub(super) fn plan(
     let candidates = (0..n).filter(|&i| candidate(i)).count();
     let kept = (0..n).filter(|&i| planned[i]).count();
     if kept == 0 && candidates > 0 {
-        if explicit || scope.everything {
+        let all_excluded =
+            (0..n).all(|i| !candidate(i) || matches!(why[i], Some((Reason::Excluded, _))));
+        if explicit || scope.everything || all_excluded {
             bail!(
                 "nothing to plan: no source file under {} matches {} ({} found)",
                 root.display(),
@@ -823,5 +825,41 @@ mod tests {
             Some("src")
         );
         assert_eq!(first_segment("", "index.ts"), None);
+    }
+
+    #[test]
+    fn excluding_every_file_is_refused_instead_of_planned_as_everything() {
+        use crate::ts::discover::{Package, SourceFile};
+        let root = crate::app::temp_dir("scope-excluded").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("package.json"), "{\"name\":\"app\"}\n").unwrap();
+        let ws = Workspace {
+            packages: vec![Package {
+                name: "app".into(),
+                dir: String::new(),
+                src_root: "src".into(),
+                deps: Vec::new(),
+                dev_deps: Vec::new(),
+                namespaces: Vec::new(),
+            }],
+            files: vec![SourceFile {
+                path: "src/index.ts".into(),
+                package: 0,
+                kind: FileKind::Source,
+            }],
+        };
+        let facts = vec![None];
+        let scope = Scope::for_plan(Vec::new(), Vec::new(), vec!["**".into()], false);
+        let classify = |_: &str, _: &str| Target::External("x".into());
+        let find = |_: &str| None;
+        let result = plan(&root, &ws, &facts, Lang::Ts, &scope, &classify, &find);
+        let _ = std::fs::remove_dir_all(&root);
+        let err = match result {
+            Ok(_) => panic!("a plan with every file excluded must be refused"),
+            Err(err) => err,
+        };
+        let message = format!("{err:#}");
+        assert!(message.contains("nothing to plan"), "{message}");
+        assert!(message.contains("what --exclude leaves"), "{message}");
     }
 }
