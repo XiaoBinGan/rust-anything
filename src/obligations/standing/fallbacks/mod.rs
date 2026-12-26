@@ -855,6 +855,19 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_or_journal_line_saved_with_a_utf8_bom_is_still_read() {
+        let line = "{\"v\":1,\"kind\":\"cli\",\"args\":[\"x\"],\"status\":3}\n";
+        let root = app_root("stored-bom-jsonl", "cli");
+        std::fs::write(root.join(STORED_FILE), format!("\u{feff}{line}")).unwrap();
+        let got = stored(&root).unwrap();
+        assert_eq!(got.len(), 1, "the stored file with a BOM is read");
+
+        let read = entry::read(&format!("\u{feff}{line}"), "j", AppKind::Cli);
+        assert!(read.faults.is_empty(), "{:?}", read.faults);
+        assert_eq!(read.entries.len(), 1, "the journal with a BOM is read");
+    }
+
+    #[test]
     fn a_stored_file_that_cannot_be_read_is_an_error_that_lists_its_faults() {
         let root = app_root("stored-bad", "cli");
         let text = "{\"v\":1,\"kind\":\"cli\",\"args\":[\"x\"],\"status\":3}\n\
