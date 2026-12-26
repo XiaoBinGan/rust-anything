@@ -3,7 +3,7 @@
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
     BindingPattern, Declaration, ExportDefaultDeclarationKind, Expression, FormalParameters,
-    Program, Statement, TSTypeAnnotation, UnaryOperator,
+    Program, Statement, TSType, TSTypeAnnotation, UnaryOperator,
 };
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType};
@@ -707,9 +707,34 @@ fn functions(path: &str, source: &str, declarations: bool) -> Vec<ExportedFn> {
                 Declaration::FunctionDeclaration(f) if f.body.is_some() != declarations => {
                     out.extend(function_entry(f, &doc, None));
                 }
-                Declaration::VariableDeclaration(vars) if !declarations => {
+                Declaration::VariableDeclaration(vars) => {
                     for declarator in &vars.declarations {
-                        out.extend(declarator_entry(declarator, &doc, None));
+                        if !declarations {
+                            out.extend(declarator_entry(declarator, &doc, None));
+                            continue;
+                        }
+                        let Some(name) = binding_name(&declarator.id) else {
+                            continue;
+                        };
+                        let Some(function) =
+                            declarator.type_annotation.as_ref().and_then(|annotation| {
+                                match &annotation.type_annotation {
+                                    TSType::TSFunctionType(function) => Some(function),
+                                    _ => None,
+                                }
+                            })
+                        else {
+                            continue;
+                        };
+                        out.push(ExportedFn {
+                            name,
+                            file: path.to_string(),
+                            line: line(declarator.span.start),
+                            params: params_of(source, &function.params, &JsDoc::default()),
+                            returns: annotation(source, Some(&function.return_type), None),
+                            type_params: type_params_of(function.type_parameters.as_deref(), &text),
+                            ..Default::default()
+                        });
                     }
                 }
                 _ => {}
@@ -1735,6 +1760,36 @@ mod tests {
             "export default function f(a: string): string;\nexport default function f(a: number): number;\nexport default function f(a: any): any { return a }\n",
         );
         assert_eq!(declared.len(), 2);
+    }
+
+    #[test]
+    fn a_declared_const_function_type_describes_its_parameters_and_return() {
+        let declared = declared_functions(
+            "a.d.ts",
+            "export declare const slugify: (s: string, limit?: number) => string;\n\
+             export declare const count: (...xs: number[]) => number;\n",
+        );
+        let by = |name: &str| {
+            declared
+                .iter()
+                .find(|f| f.name == name)
+                .unwrap_or_else(|| panic!("{name}: {declared:?}"))
+        };
+        let slugify = by("slugify");
+        assert_eq!(
+            slugify
+                .params
+                .iter()
+                .map(|p| (p.name.as_str(), p.ts_type.as_str(), p.optional))
+                .collect::<Vec<_>>(),
+            [("s", "string", false), ("limit", "number", true)]
+        );
+        assert_eq!(slugify.returns, "string");
+        let count = by("count");
+        assert_eq!(count.params.len(), 1);
+        assert!(count.params[0].rest);
+        assert_eq!(count.params[0].ts_type, "number[]");
+        assert_eq!(count.returns, "number");
     }
 
     #[test]
