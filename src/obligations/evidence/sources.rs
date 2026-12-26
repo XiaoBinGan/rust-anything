@@ -167,7 +167,7 @@ impl Sources {
         })?;
         let config_path = format!("{CASES_DIR}/{}", app::CONFIG_FILE);
         let config = match open(root, &config_path) {
-            Opened::Text(text) => serde_json::from_str(&text).ok(),
+            Opened::Text(text) => serde_json::from_str(crate::lang::without_bom(&text)).ok(),
             Opened::Refused(why) => {
                 refused.push(format!("{config_path}: {why}"));
                 None
