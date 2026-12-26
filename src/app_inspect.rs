@@ -127,7 +127,17 @@ pub fn inspect(root: &Path, filter: &Filter<'_>) -> Result<Report> {
         }
         let index = report.total + 1;
         ensure!(buf.len() <= 4096, "trace line {index} is too long");
-        let row: Row = serde_json::from_slice(&buf)
+        let line = std::str::from_utf8(&buf)
+            .map_err(|_| anyhow::anyhow!("invalid trace at line {index}"))?;
+        let line = if index == 1 {
+            crate::lang::without_bom(line)
+        } else {
+            line
+        };
+        if index == 1 && line.is_empty() {
+            break;
+        }
+        let row: Row = serde_json::from_str(line)
             .map_err(|_| anyhow::anyhow!("invalid trace at line {index}"))?;
         let saved = row.result == "saved";
         let failed = row.result == "upstream_error";
@@ -175,4 +185,77 @@ pub fn inspect(root: &Path, filter: &Filter<'_>) -> Result<Report> {
         "no matching saved exchange"
     );
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inspect_reads_a_trace_with_utf8_bom() {
+        let root = crate::app::temp_dir("inspect-bom").unwrap();
+        let row = serde_json::json!({
+            "index": 1,
+            "method": "GET",
+            "status": 200,
+            "elapsed_ms": 2,
+            "request_bytes": 0,
+            "response_bytes": 3,
+            "result": "metadata",
+        });
+        std::fs::write(root.join("trace.jsonl"), format!("\u{feff}{row}\n")).unwrap();
+        let report = inspect(
+            &root,
+            &Filter {
+                limit: 10,
+                ..Filter::default()
+            },
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(report.rows.len(), 1);
+    }
+
+    #[test]
+    fn inspect_rejects_a_bom_before_a_later_record() {
+        let root = crate::app::temp_dir("inspect-bom-later").unwrap();
+        let row = |index: u32| {
+            serde_json::json!({
+                "index": index, "method": "GET", "status": 200, "elapsed_ms": 2,
+                "request_bytes": 0, "response_bytes": 3, "result": "metadata",
+            })
+            .to_string()
+        };
+        std::fs::write(
+            root.join("trace.jsonl"),
+            format!("{}\n\u{feff}{}\n", row(1), row(2)),
+        )
+        .unwrap();
+        let failed = inspect(
+            &root,
+            &Filter {
+                limit: 10,
+                ..Filter::default()
+            },
+        )
+        .is_err();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(failed, "a BOM before a later record is not whitespace");
+    }
+
+    #[test]
+    fn inspect_reads_a_bom_only_trace_as_empty() {
+        let root = crate::app::temp_dir("inspect-bom-only").unwrap();
+        std::fs::write(root.join("trace.jsonl"), "\u{feff}").unwrap();
+        let report = inspect(
+            &root,
+            &Filter {
+                limit: 10,
+                ..Filter::default()
+            },
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(report.rows.is_empty());
+    }
 }
