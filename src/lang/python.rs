@@ -3226,6 +3226,7 @@ pub fn exports_in(
                     &type_aliases,
                     &aliases,
                     &definition_reads,
+                    &class_names,
                     &opaque_class_names,
                 ) else {
                     continue;
@@ -5586,6 +5587,7 @@ fn class(
     file_aliases: &[super::TypeAlias],
     module_aliases: &ImportedBindings,
     definition_reads: &HashMap<usize, String>,
+    all_classes: &[String],
     opaque_classes: &[String],
 ) -> Option<ExportedClass> {
     let visible_aliases = without_type_parameter_aliases(node, source, file_aliases);
@@ -5683,10 +5685,30 @@ fn class(
                     if f.is_async || f.is_generator {
                         blockers.push(format!("async or generator method `{}`", f.name));
                     }
-                    if f.returns
-                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                        .any(|w| w == name || w == "Self")
-                    {
+                    let mut type_params = class_type_params.clone();
+                    type_params.extend(type_parameter_names(definition, source));
+                    let return_hint = definition.child_by_field_name("return_type");
+                    let returns_self = return_hint.is_some_and(|hint| {
+                        named_class(
+                            text(hint, source),
+                            &["Self".to_string()],
+                            &visible_aliases,
+                            file_aliases,
+                            &BTreeSet::new(),
+                        )
+                        .is_some()
+                    });
+                    let returns_class = return_hint.is_some_and(|hint| {
+                        named_class(
+                            text(hint, source),
+                            all_classes,
+                            &visible_aliases,
+                            file_aliases,
+                            &type_params,
+                        )
+                        .is_some()
+                    });
+                    if returns_self || returns_class {
                         blockers.push(format!("method `{}` returns an instance", f.name));
                     }
                     if f.blocker.is_none() {
@@ -5698,10 +5720,8 @@ fn class(
                             definition_reads,
                         );
                     }
-                    if f.blocker.is_none() {
-                        let mut type_params = class_type_params.clone();
-                        type_params.extend(type_parameter_names(definition, source));
-                        if let Some(class) = named_parameter_class(
+                    if f.blocker.is_none()
+                        && let Some(class) = named_parameter_class(
                             definition,
                             source,
                             opaque_classes,
@@ -5709,12 +5729,12 @@ fn class(
                             file_aliases,
                             &type_params,
                             true,
-                        ) {
-                            f.blocker = Some(format!(
-                                "takes an instance of `{class}`, which would cross as plain data, \
-                                 not as the class"
-                            ));
-                        }
+                        )
+                    {
+                        f.blocker = Some(format!(
+                            "takes an instance of `{class}`, which would cross as plain data, \
+                             not as the class"
+                        ));
                     }
                     methods.push(f);
                 }
@@ -5881,6 +5901,7 @@ fn named_class(
     expanded
         .text
         .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .filter_map(|word| word.trim_matches('.').rsplit('.').next())
         .find(|word| classes.iter().any(|class| class == word))
         .map(str::to_string)
 }
@@ -6890,6 +6911,137 @@ def first[
         assert_eq!(fns[0].params[0].ts_type, "tuple");
         assert_eq!(fns[0].returns, "tuple");
         assert_eq!(fns[0].blocker, None);
+    }
+
+    #[test]
+    fn a_method_returning_another_class_instance_blocks_the_class() {
+        let src = "class Token:\n    pass\n\nclass Parser:\n    def take(self) -> Token:\n        return Token()\n";
+        let (_, classes) = exports("parser.py", src);
+        let parser = classes.iter().find(|c| c.name == "Parser").unwrap();
+        assert!(
+            parser
+                .blocker
+                .as_deref()
+                .is_some_and(|b| b.contains("method `take` returns an instance")),
+            "{:?}",
+            parser.blocker
+        );
+        let scratch = crate::app::temp_dir("python-method-return").unwrap();
+        std::fs::write(scratch.join("parser.py"), src).unwrap();
+        let report = crate::analyze::analyze_lang(&scratch, crate::lang::Lang::Python).unwrap();
+        std::fs::remove_dir_all(&scratch).unwrap();
+        assert_eq!(report.units.len(), 1);
+        assert_eq!(report.units[0].exports, 2);
+        assert_eq!(report.units[0].bridgeable, 1, "{:?}", report.units[0].notes);
+    }
+
+    #[test]
+    fn mapped_method_return_names_do_not_block_classes() {
+        let src = r#"from typing import Literal
+
+class Token:
+    pass
+
+class string:
+    pass
+
+class Parser:
+    def token(self) -> Literal["Token"]:
+        return "Token"
+
+    def text(self) -> str:
+        return ""
+"#;
+        let (_, classes) = exports("mapped_returns.py", src);
+        let parser = classes.iter().find(|c| c.name == "Parser").unwrap();
+        assert_eq!(parser.blocker, None, "{:?}", parser.blocker);
+    }
+
+    #[test]
+    fn qualified_method_returns_block_the_containing_class() {
+        for hint in [r#""parser.Parser""#, "parser.Parser"] {
+            let src =
+                format!("class Parser:\n    def clone(self) -> {hint}:\n        return self\n");
+            let (_, classes) = exports("qualified_returns.py", &src);
+            let parser = classes.iter().find(|c| c.name == "Parser").unwrap();
+            assert!(
+                parser
+                    .blocker
+                    .as_deref()
+                    .is_some_and(|b| b.contains("method `clone` returns an instance")),
+                "{hint}: {:?}",
+                parser.blocker
+            );
+        }
+    }
+
+    #[test]
+    fn tuple_method_returns_name_the_contained_class() {
+        let src = r#"class Token:
+    pass
+
+class Parser:
+    def take(self) -> tuple[Token, int]:
+        return Token(), 1
+"#;
+        let (_, classes) = exports("tuple_returns.py", src);
+        let parser = classes.iter().find(|c| c.name == "Parser").unwrap();
+        assert!(
+            parser
+                .blocker
+                .as_deref()
+                .is_some_and(|b| b.contains("method `take` returns an instance")),
+            "{:?}",
+            parser.blocker
+        );
+    }
+
+    #[test]
+    fn literal_self_does_not_block_but_self_annotations_do() {
+        let src = r#"import typing
+from typing import Literal, TypeAlias
+
+MySelf: TypeAlias = Self
+
+class LiteralOnly:
+    def label(self) -> Literal["Self"]:
+        return "Self"
+
+class Bare:
+    def clone(self) -> Self:
+        return self
+
+class Qualified:
+    def clone(self) -> typing.Self:
+        return self
+
+class Quoted:
+    def clone(self) -> "Self":
+        return self
+
+class Aliased:
+    def clone(self) -> MySelf:
+        return self
+"#;
+        let (_, classes) = exports("self_returns.py", src);
+        let blocker = |name: &str| {
+            classes
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap()
+                .blocker
+                .clone()
+        };
+        assert_eq!(blocker("LiteralOnly"), None, "{:?}", blocker("LiteralOnly"));
+        for name in ["Bare", "Qualified", "Quoted", "Aliased"] {
+            assert!(
+                blocker(name)
+                    .as_deref()
+                    .is_some_and(|b| b.contains("method `clone` returns an instance")),
+                "{name}: {:?}",
+                blocker(name)
+            );
+        }
     }
 
     #[test]
