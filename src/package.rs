@@ -347,7 +347,7 @@ fn write(
     let mut listed = Vec::new();
     if stamp_path.exists() {
         let text = std::fs::read_to_string(&stamp_path)?;
-        let old: Stamp = serde_json::from_str(&text)
+        let old: Stamp = serde_json::from_str(crate::lang::without_bom(&text))
             .with_context(|| format!("parsing {}", stamp_path.display()))?;
         for file in &old.files {
             let path = out.join(file);
@@ -1706,5 +1706,21 @@ mod tests {
             Some("1.2.3".into())
         );
         assert_eq!(cargo_version(scratch.path()), Some("4.5.6".into()));
+    }
+
+    #[test]
+    fn rerun_reads_a_stamp_saved_with_a_utf8_bom() {
+        let out = crate::app::temp_dir("pkg-stamp-bom").unwrap().join("pkg");
+        let files = |text: &str| vec![("README.md".to_string(), Content::Text(text.into()))];
+        write(&out, Layout::Napi, "x", "1.0.0", files("before\n")).unwrap();
+        let stamp = out.join(STAMP);
+        let text = std::fs::read_to_string(&stamp).unwrap();
+        std::fs::write(&stamp, format!("\u{feff}{text}")).unwrap();
+        write(&out, Layout::Napi, "x", "1.0.0", files("replaced\n")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(out.join("README.md")).unwrap(),
+            "replaced\n"
+        );
+        std::fs::remove_dir_all(out.parent().unwrap()).unwrap();
     }
 }
