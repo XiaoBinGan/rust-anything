@@ -129,6 +129,7 @@ fn sensitive(text: &str) -> bool {
         "csrf",
         "signature",
         "private_key",
+        "private-key",
     ]
     .iter()
     .any(|part| text.contains(part))
@@ -370,6 +371,31 @@ mod tests {
         assert!(sensitive("ProXY-Authorization"));
         assert!(sensitive(r#"{"password":"x"}"#));
         assert!(!sensitive("/items?page=1"));
+    }
+
+    #[test]
+    fn capture_skips_hyphenated_private_key_headers() {
+        let incoming = http::IncomingRequest {
+            req: Req {
+                method: "GET".into(),
+                path: "/items".into(),
+                headers: std::collections::BTreeMap::from([(
+                    "X-Private-Key".into(),
+                    "not-a-real-key".into(),
+                )]),
+                body: None,
+                body_base64: None,
+                body_file: None,
+            },
+            removed_headers: std::collections::BTreeMap::new(),
+        };
+        let response = Resp {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            body: b"ok".to_vec(),
+        };
+
+        assert_eq!(skip_reason(&incoming, b"", &response), Some("sensitive"));
     }
 
     #[test]
