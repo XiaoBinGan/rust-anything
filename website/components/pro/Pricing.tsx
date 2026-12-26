@@ -2,21 +2,26 @@ import { securityChecks } from '../../lib/proSecurity'
 import { proSkills } from '../../lib/proSkills'
 import { CHECKOUT_URL, LAUNCH, PRO, TEAM_SEAT } from '../../lib/pro'
 import { CheckIcon } from '../site/icons'
+import { Lights, Tree } from '../xmas/Xmas'
 
 const secondary = 'mt-auto rounded-md border border-line px-3 py-3 text-center text-sm font-semibold hover:bg-brand-soft'
-const plan = 'flex min-w-0 flex-col gap-4 bg-card p-5 sm:p-6 md:row-span-5 md:grid md:grid-rows-subgrid md:p-4 xl:p-6'
+const plan = 'flex min-w-0 flex-col gap-4 bg-card p-5 pt-7! sm:p-6 md:row-span-5 md:grid md:grid-rows-subgrid md:p-4 xl:p-6'
 const amount = 'font-display text-4xl font-semibold tracking-tight tabular-nums text-fg lg:text-5xl'
 const link = 'font-medium text-fg underline underline-offset-4 hover:text-rust'
 
 function Rate({ rate }: { rate: typeof PRO }) {
   return (
-    <div className="text-sm text-muted">
+    <div className="relative text-sm text-muted">
+      <Tree className="group-has-[#yearly:checked]:hidden" />
       <p className="group-has-[#yearly:checked]:hidden">
         <span className="sr-only">Regular price </span>
         <s className="me-2 text-xl">${rate.monthly}</s>
-        <span className="sr-only">Launch price </span>
+        <span className="sr-only">Christmas price </span>
         <span className={amount}>${LAUNCH.monthly}</span>
         <span className="ms-1 inline-block whitespace-nowrap md:max-lg:text-xs">/ month</span>
+      </p>
+      <p className="mt-1 group-has-[#yearly:checked]:hidden">
+        With code <strong className="text-fg">{LAUNCH.code}</strong>
       </p>
       <p className="hidden group-has-[#yearly:checked]:block">
         <span className={amount}>${rate.yearly}</span>
@@ -88,10 +93,11 @@ export default function Pricing() {
               'No account required',
             ]} />
           </section>
-          <section aria-labelledby="plan-pro" className={`${plan} shadow-[inset_0_3px_var(--rust)]`}>
+          <section aria-labelledby="plan-pro" className={`${plan} relative group-has-[#yearly:checked]:shadow-[inset_0_3px_var(--rust)]`}>
+            <Lights className="group-has-[#yearly:checked]:hidden" />
             <div className="flex flex-wrap items-center gap-3">
               <h3 id="plan-pro" className="text-xl font-semibold text-rust">Pro</h3>
-              <span className="rounded-full bg-brand-soft px-2.5 py-1 text-xs font-semibold group-has-[#yearly:checked]:hidden">Launch price</span>
+              <span className="rounded-full bg-brand-soft px-2.5 py-1 text-xs font-semibold group-has-[#yearly:checked]:hidden">Christmas price</span>
             </div>
             <Rate rate={PRO} />
             {(['monthly', 'yearly'] as const).map((period) => (
@@ -119,11 +125,11 @@ export default function Pricing() {
             ]} />
             <div id="checkout-terms" className="text-sm leading-relaxed text-muted">
               <p className="group-has-[#yearly:checked]:hidden">
-                Polar applies <strong>{LAUNCH.code}</strong> automatically for the first 100 monthly subscribers.
+                Polar applies the code automatically for the first 100 people who use it.
                 Keep ${LAUNCH.monthly}/month while subscribed. That’s ${12 * LAUNCH.monthly} over 12 months before tax. Confirm at checkout.
               </p>
               <p className="hidden group-has-[#yearly:checked]:block">
-                Billed ${PRO.yearly} annually. Twelve regular monthly payments total ${12 * PRO.monthly}. If eligible, staying on the monthly launch rate costs ${12 * LAUNCH.monthly} over 12 months. All totals before tax.
+                Billed ${PRO.yearly} annually. Twelve regular monthly payments total ${12 * PRO.monthly}. If eligible, staying on the monthly Christmas price costs ${12 * LAUNCH.monthly} over 12 months. All totals before tax.
               </p>
             </div>
           </section>

@@ -73,7 +73,7 @@ ${list(PRO_WHEN_NOT)}
 | Plan | Price | How to get it |
 | --- | --- | --- |
 | Free | $0, MIT license | [Install the CLI](${PLANS.free.url}) |
-| Pro monthly | $${PRO.monthly} per month. $${LAUNCH.monthly} per month with ${LAUNCH.code} for the first 100 monthly subscribers, kept while subscribed | [Checkout on Polar](${PLANS.pro.monthly.checkout}) |
+| Pro monthly | $${PRO.monthly} per month. $${LAUNCH.monthly} per month with ${LAUNCH.code} for the first 100 people who use it, kept while subscribed | [Checkout on Polar](${PLANS.pro.monthly.checkout}) |
 | Pro yearly | $${PRO.yearly} per year | [Checkout on Polar](${PLANS.pro.yearly.checkout}) |
 | Team | $${TEAM_SEAT.monthly} per seat per month, 2 to 25 seats | Quote from hello@rustanything.ai |
 | Enterprise | 26 seats or more | Quote from hello@rustanything.ai |

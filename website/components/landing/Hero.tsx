@@ -1,8 +1,10 @@
 import useCopy from '../useCopy'
 import { useRef, useState } from 'react'
 import { AgentCopyIcon, GitHubIcon } from '../site/icons'
+import { LAUNCH, PRO } from '../../lib/pro'
 import { REPO_URL } from '../../lib/site'
 import { fill, withLocale } from '../../lib/locales'
+import { Tree } from '../xmas/Xmas'
 import type { Messages } from '../../lib/messages/en'
 
 type Lang = {
@@ -103,19 +105,37 @@ export default function Hero({ t, locale = 'en' }: { t: Messages['hero']; locale
     tabs.current[row]?.focus()
   }
 
+  const christmas = (
+    <a className="xmas" href="/pro#pricing" lang="en">
+      <span className="xmas-tag">
+        <strong>
+          Pro for <s>${PRO.monthly}</s>{' '}
+          <span>
+            <b>${LAUNCH.monthly}</b> a month
+          </span>
+        </strong>
+        Christmas price, <span>code {LAUNCH.code}</span>
+      </span>
+      <Tree />
+    </a>
+  )
+
   return (
     <section className="hero" aria-labelledby="hero-title">
       <div className="wrap hero-grid">
         <div className="hero-copy">
-          <a className="announce" href={locale === 'en' ? '/pro#sample-answer' : '/pro'}>
-            <span className="announce-tag">Pro</span>
-            <span className="announce-text">{t.announce}</span>
-            <span className="announce-go" aria-hidden="true">
-              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
-                <path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
-            </span>
-          </a>
+          <div className="tree-stand">
+            {christmas}
+            <a className="announce" href={locale === 'en' ? '/pro#sample-answer' : '/pro'}>
+              <span className="announce-tag">Pro</span>
+              <span className="announce-text">{t.announce}</span>
+              <span className="announce-go" aria-hidden="true">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                  <path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                </svg>
+              </span>
+            </a>
+          </div>
           <h1 id="hero-title">
             {t.title1}{' '}
             <span className="line2">{t.title2}</span>
@@ -166,6 +186,7 @@ export default function Hero({ t, locale = 'en' }: { t: Messages['hero']; locale
         </div>
 
         <div className="flow">
+          {christmas}
           <div className="flow-card">
             <div className="flow-grid">
               <div className="flow-col">

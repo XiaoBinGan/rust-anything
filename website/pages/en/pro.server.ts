@@ -8,7 +8,7 @@ export const head = defineHead(() => ({
   meta: [
     {
       name: 'description',
-      content: `Subscribe to Rust Anything Pro for speedup and token estimates, ${proSkills.length} migration skills and ${securityChecks.length} security checks. Launch offer from $${LAUNCH.monthly}/month.`,
+      content: `Subscribe to Rust Anything Pro for speedup and token estimates, ${proSkills.length} migration skills and ${securityChecks.length} security checks. From $${LAUNCH.monthly}/month.`,
     },
   ],
 }))

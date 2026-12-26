@@ -8,6 +8,7 @@
 @import '@fontsource/ibm-plex-mono/400.css';
 @import '@fontsource/ibm-plex-mono/500.css';
 @import 'tailwindcss';
+@import './components/xmas/xmas.css';
 
 @font-face {
   font-family: 'Mona Sans Fallback';

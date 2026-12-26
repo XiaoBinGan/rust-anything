@@ -1,0 +1,186 @@
+.lights,
+.lights i {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 24px;
+  background: url('./lights.svg') 0 0 / 48px 96px round no-repeat;
+}
+.lights i:nth-child(1) {
+  background-position-y: -24px;
+}
+.lights i:nth-child(2) {
+  background-position-y: -48px;
+}
+.lights i:nth-child(3) {
+  background-position-y: -72px;
+}
+
+.tree {
+  position: absolute;
+  aspect-ratio: 2 / 3;
+  background: url('./tree.svg') 0 0 / 400% 100%;
+  pointer-events: none;
+}
+.tree i {
+  position: absolute;
+  inset: 0;
+  background: inherit;
+}
+.tree i:nth-child(1) {
+  background-position-x: 33.333%;
+}
+.tree i:nth-child(2) {
+  background-position-x: 66.667%;
+}
+.tree i:nth-child(3) {
+  background-position-x: 100%;
+}
+
+#pricing .tree {
+  inset-inline-end: 0;
+  bottom: -16px;
+  height: 104px;
+}
+.xmas {
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 26px;
+}
+.xmas .tree {
+  position: relative;
+  flex: none;
+  height: 108px;
+}
+.xmas-tag {
+  position: relative;
+  margin-bottom: 20px;
+  padding: 8px 24px 9px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+  rotate: -2deg;
+}
+.xmas-tag strong {
+  display: block;
+  color: var(--fg);
+  font-size: 15px;
+  font-weight: 600;
+}
+.xmas-tag span {
+  white-space: nowrap;
+}
+.xmas-tag s {
+  color: var(--muted);
+  font-weight: 400;
+}
+.xmas-tag b {
+  color: var(--rust);
+}
+.xmas-tag::before {
+  content: '';
+  position: absolute;
+  top: calc(50% - 4px);
+  inset-inline-end: 9px;
+  width: 7px;
+  height: 7px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  background: var(--bg);
+}
+.xmas-tag::after {
+  content: '';
+  position: absolute;
+  top: calc(50% - 9px);
+  inset-inline-start: calc(100% - 13px);
+  width: 54px;
+  height: 18px;
+  border-bottom: 1.5px solid #d3a23c;
+  border-radius: 0 0 50% 50%;
+}
+.xmas:hover strong {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.tree-stand {
+  display: inline-grid;
+  max-width: 100%;
+}
+.tree-stand .xmas {
+  padding-inline-end: 14px;
+}
+.flow > .xmas {
+  display: none;
+}
+@media (max-width: 999px) {
+  .hero:has(.xmas) {
+    padding-top: 16px;
+  }
+}
+@media (min-width: 1000px) {
+  .tree-stand {
+    display: contents;
+  }
+  .tree-stand .xmas {
+    display: none;
+  }
+  .flow:has(> .xmas) {
+    position: relative;
+    margin-top: 88px;
+  }
+  .flow > .xmas {
+    position: absolute;
+    inset-inline-end: 26px;
+    bottom: 100%;
+    display: flex;
+    gap: 34px;
+  }
+  .flow .tree {
+    height: clamp(148px, 11.5vw, 176px);
+  }
+  .flow .xmas-tag {
+    margin-bottom: 34px;
+    padding: 11px 28px 12px 18px;
+    font-size: 15px;
+  }
+  .flow .xmas-tag strong {
+    font-size: 19px;
+  }
+  .flow .xmas-tag::after {
+    width: 72px;
+  }
+}
+@media (min-width: 1024px) and (max-width: 1279px) {
+  #pricing .tree {
+    height: 88px;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .lights i,
+  .tree i {
+    animation: blink 2.7s linear infinite;
+  }
+  .lights i:nth-child(2),
+  .tree i:nth-child(2) {
+    animation-delay: -1.8s;
+  }
+  .lights i:nth-child(3),
+  .tree i:nth-child(3) {
+    animation-delay: -0.9s;
+  }
+}
+@keyframes blink {
+  0%,
+  38%,
+  100% {
+    opacity: 1;
+  }
+  50%,
+  88% {
+    opacity: 0;
+  }
+}

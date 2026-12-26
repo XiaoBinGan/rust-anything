@@ -1,12 +1,12 @@
 export const CHECKOUT_URL = {
-  monthly: 'https://buy.polar.sh/polar_cl_pZE8ueCiDUXqX3TitVB0OqyJtQuYNPROVZke0404owg',
+  monthly: 'https://buy.polar.sh/polar_cl_mVSJpB2Cn6TcwQte35GHY7KsHXYdKBtKAyBFv4KnXyD',
   yearly: 'https://buy.polar.sh/polar_cl_wAK0QH27KzIcMSJSnz9z0pCnMd28KQs9PMidj10tzHm',
 }
 export const MCP_URL = 'https://mcp.rustanything.ai/mcp'
 export const PORTAL_URL = 'https://polar.sh/rust-anything/portal'
 
 export const PRO = { monthly: 19, yearly: 190 }
-export const LAUNCH = { code: 'LAUNCH9', monthly: 9 }
+export const LAUNCH = { code: 'XMAS9', monthly: 9 }
 export const TEAM_SEAT = { monthly: 25 }
 
 // Public facts only. License verification and paid tools stay on the Pro service.
@@ -18,7 +18,7 @@ export const PLANS = {
     name: 'Rust Anything Pro',
     terms: 'Renews until canceled. Open Polar to review the total and complete payment yourself.',
     monthly: { price: PRO.monthly, checkout: CHECKOUT_URL.monthly, promotion: {
-      ...LAUNCH, terms: 'First 100 monthly subscribers only. Retained while subscribed. Verify eligibility at Polar.',
+      ...LAUNCH, terms: 'First 100 people who use the code. Monthly plan only. Retained while subscribed. Verify eligibility at Polar.',
     } },
     yearly: { price: PRO.yearly, checkout: CHECKOUT_URL.yearly },
   },
