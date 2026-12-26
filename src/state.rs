@@ -30,7 +30,7 @@ pub fn schema(command: &str) -> String {
 }
 
 /// The commands whose JSON carries a `schema`, for `--version --json`.
-pub const SCHEMAS: [&str; 29] = [
+pub const SCHEMAS: [&str; 30] = [
     "batch-sweep",
     "coverage",
     "mutate",
@@ -40,6 +40,7 @@ pub const SCHEMAS: [&str; 29] = [
     "contract",
     "map",
     "gate",
+    "gate-history",
     "diff",
     "report",
     "enable",
@@ -839,5 +840,18 @@ mod tests {
     #[test]
     fn report_schema_matches_the_json_report() {
         assert_eq!(schema("report"), crate::card::SCHEMA);
+    }
+
+    #[test]
+    fn version_json_advertises_the_gate_history_schema() {
+        let scratch = crate::harness::Scratch(crate::app::temp_dir("gate-history-schema").unwrap());
+        let history = crate::known_failures::history_report(scratch.path()).unwrap();
+        assert!(
+            SCHEMAS
+                .iter()
+                .any(|command| schema(command) == history.schema),
+            "`gate --history --json` prints {}, which --version --json does not advertise",
+            history.schema
+        );
     }
 }
