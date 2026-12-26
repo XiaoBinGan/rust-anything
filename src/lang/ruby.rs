@@ -1274,6 +1274,14 @@ fn infer_numbers(params: &mut [Param], node: Node, source: &str) {
     }
 }
 
+/// A candidate export and whether it directly defines a singleton method.
+/// `extend self` candidates are inherited, so a direct definition of the same
+/// receiver and name wins even when both definitions start on the same line.
+struct Candidate {
+    method: ExportedFn,
+    direct: bool,
+}
+
 /// Module functions: `def self.name` in a module or class, and methods after `module_function`,
 /// in a module that calls `extend self`, or inside `class << self`. The receiver goes into
 /// `prototype` as `Module::Path.name(...)`.
@@ -1285,14 +1293,133 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
         return Vec::new();
     };
     let lines: Vec<&str> = source.lines().collect();
-    let mut out = Vec::new();
+    let mut out: Vec<Candidate> = Vec::new();
+    // Visibility belongs to the receiver: reopening a class shares it with the last definition.
+    let mut hidden: HashMap<String, HashSet<String>> = HashMap::new();
     for child in named_children(tree.root_node()) {
-        if matches!(child.kind(), "module" | "class") {
-            namespace(path, child, source, &lines, &mut Vec::new(), &mut out);
+        match child.kind() {
+            "module" | "class" => {
+                namespace(
+                    path,
+                    child,
+                    source,
+                    &lines,
+                    &mut Vec::new(),
+                    &mut hidden,
+                    &mut out,
+                );
+            }
+            // `def Calculator.add(...)` at the top level is a public singleton method of that
+            // constant, as `def self.add` is inside its class.
+            "singleton_method" => {
+                if let Some(constant) = child
+                    .child_by_field_name("object")
+                    .and_then(|object| constant_receiver(object, source))
+                    && let Some(method) = method_fn(path, &constant, child, source, &lines)
+                {
+                    if let Some(names) = hidden.get_mut(&constant) {
+                        names.remove(&method.name);
+                    }
+                    out.push(Candidate {
+                        method,
+                        direct: true,
+                    });
+                }
+            }
+            // `class << Calculator` defines and names visibility for the constant's singleton
+            // methods, replacing any earlier definition of the same name.
+            "singleton_class" => {
+                let Some(receiver) = child
+                    .child_by_field_name("value")
+                    .and_then(|value| constant_receiver(value, source))
+                else {
+                    continue;
+                };
+                let names = hidden.entry(receiver.clone()).or_default();
+                let mut private_here = false;
+                let mut found = Vec::new();
+                for item in child
+                    .child_by_field_name("body")
+                    .map(named_children)
+                    .unwrap_or_default()
+                {
+                    match item.kind() {
+                        "identifier" => match text(item, source) {
+                            "private" | "protected" => private_here = true,
+                            "public" => private_here = false,
+                            _ => {}
+                        },
+                        "call" if changes_default_visibility(item, source) => {
+                            private_here = bare_method(item, source) != Some("public");
+                        }
+                        "call"
+                            if matches!(
+                                bare_method(item, source),
+                                Some("private" | "protected" | "public")
+                            ) =>
+                        {
+                            let hide = bare_method(item, source) != Some("public");
+                            let args = visibility_arguments(item);
+                            for &arg in &args {
+                                if arg.kind() == "method" {
+                                    define_singleton(
+                                        &mut found,
+                                        names,
+                                        method_fn(path, &receiver, arg, source, &lines),
+                                        hide,
+                                    );
+                                }
+                            }
+                            set_visibility(names, visibility_names(&args, source), hide);
+                        }
+                        "method" => define_singleton(
+                            &mut found,
+                            names,
+                            method_fn(path, &receiver, item, source, &lines),
+                            private_here,
+                        ),
+                        _ => {}
+                    }
+                }
+                out.extend(found.into_iter().map(|method| Candidate {
+                    method,
+                    direct: true,
+                }));
+            }
+            _ => {}
         }
     }
-    out.sort_by_key(|f| f.line);
-    out
+    out.sort_by_key(|f| f.method.line);
+    let has_direct: HashSet<(String, String)> = out
+        .iter()
+        .filter(|f| f.direct)
+        .map(|f| receiver(&f.method))
+        .collect();
+    // Ruby has one method per receiver and name: only the last definition is exported.
+    let mut seen = HashSet::new();
+    out.reverse();
+    out.retain(|f| {
+        let key = receiver(&f.method);
+        if has_direct.contains(&key) && !f.direct {
+            return false;
+        }
+        let latest = seen.insert(key.clone());
+        latest
+            && !hidden
+                .get(&key.0)
+                .is_some_and(|names| names.contains(&key.1))
+    });
+    out.reverse();
+    out.into_iter().map(|f| f.method).collect()
+}
+
+/// The name of a constant receiver, unwrapping parentheses: `Calculator` in `def Calculator.add`
+/// or `def (Calculator).add`. A local variable or `self` receiver names no exported module.
+fn constant_receiver(mut node: Node<'_>, source: &str) -> Option<String> {
+    while node.kind() == "parenthesized_statements" {
+        node = single_expression(node)?;
+    }
+    (node.kind() == "constant").then(|| text(node, source).to_string())
 }
 
 /// `def self.x` and `def x` inside `class << self` replace the same method.
@@ -1322,13 +1449,15 @@ fn namespace(
     source: &str,
     lines: &[&str],
     scope: &mut Vec<String>,
-    out: &mut Vec<ExportedFn>,
+    hidden_sets: &mut HashMap<String, HashSet<String>>,
+    out: &mut Vec<Candidate>,
 ) {
     let Some(name) = node.child_by_field_name("name") else {
         return;
     };
     scope.push(text(name, source).to_string());
     let receiver = scope.join("::");
+    let mut hidden = hidden_sets.remove(&receiver).unwrap_or_default();
     let is_module = node.kind() == "module";
     let body = node
         .child_by_field_name("body")
@@ -1341,7 +1470,6 @@ fn namespace(
             .any(|i| i.kind() == "call" && is_extend_self(*i, source));
     let mut module_function = false;
     let mut private = false;
-    let mut hidden = HashSet::new();
     let mut private_names: Vec<String> = Vec::new();
     let mut extended = Vec::new();
     let mut found = Vec::new();
@@ -1489,7 +1617,9 @@ fn namespace(
                     }
                 }
             }
-            "module" | "class" => namespace(path, item, source, lines, scope, out),
+            "module" | "class" => {
+                namespace(path, item, source, lines, scope, hidden_sets, out);
+            }
             _ => {}
         }
     }
@@ -1497,10 +1627,20 @@ fn namespace(
     // including when the overriding method is private.
     extended
         .retain(|f| !private_names.contains(&f.name) && !found.iter().any(|s| s.name == f.name));
-    found.extend(extended);
-    found.retain(|f| !hidden.contains(&f.name));
-    found.sort_by_key(|f| f.line);
-    out.extend(found);
+    let mut methods: Vec<Candidate> = found
+        .into_iter()
+        .map(|method| Candidate {
+            method,
+            direct: true,
+        })
+        .chain(extended.into_iter().map(|method| Candidate {
+            method,
+            direct: false,
+        }))
+        .collect();
+    hidden_sets.insert(receiver, hidden);
+    methods.sort_by_key(|f| f.method.line);
+    out.extend(methods);
     scope.pop();
 }
 
@@ -2493,5 +2633,148 @@ end; gem "puma"
         let (deps, dev) = gem_names(gemfile);
         assert_eq!(deps, vec!["rack", "puma"]);
         assert_eq!(dev, vec!["rspec", "factory_bot", "minitest"]);
+    }
+
+    #[test]
+    fn a_top_level_singleton_definition_on_a_constant_is_an_export() {
+        let root = crate::app::temp_dir("ruby-constant-receiver").unwrap();
+        std::fs::create_dir_all(root.join("lib")).unwrap();
+        let source = "class Calculator\n  def self.double(x)\n    x * 2\n  end\nend\n\ndef Calculator.triple(x)\n  x * 3\nend\n";
+        std::fs::write(root.join("lib/calculator.rb"), source).unwrap();
+
+        let fns = exports("lib/calculator.rb", source);
+        let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["double", "triple"], "{fns:?}");
+        assert_eq!(fns[1].prototype.as_deref(), Some("Calculator.triple(x)"));
+
+        let report = crate::analyze::analyze_lang(&root, crate::lang::Lang::Ruby).unwrap();
+        let unit = report
+            .units
+            .iter()
+            .find(|unit| unit.files.iter().any(|file| file == "lib/calculator.rb"))
+            .unwrap();
+        assert_eq!((unit.exports, unit.bridgeable), (2, 2), "{unit:?}");
+
+        let out = root.join("out");
+        let outcome = crate::bridge::bridge(&crate::bridge::Options {
+            root: &root,
+            unit: "lib/calculator.rb",
+            kind: None,
+            out: Some(out.clone()),
+            name: Some("calculator-rs".into()),
+            force: false,
+            lang: None,
+            keep: vec![],
+            batch: vec![],
+            allocator: crate::bridge::Allocator::default(),
+            as_json: vec![],
+        })
+        .unwrap();
+        assert_eq!(outcome.exports, ["double", "triple"]);
+        let wrapper = std::fs::read_dir(out.join("ruby"))
+            .unwrap()
+            .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path()).ok())
+            .find(|text| text.contains("class << Calculator"))
+            .expect("generated Ruby wrapper");
+        assert!(wrapper.contains("def triple"), "{wrapper}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_top_level_singleton_definition_replaces_the_class_definition() {
+        let src = "class Calculator\n  def self.scale(x)\n    x * 2\n  end\nend\n\ndef Calculator.scale(x, factor)\n  x * factor\nend\n";
+        let fns = exports("lib/calculator.rb", src);
+        assert_eq!(fns.len(), 1, "{fns:?}");
+        assert_eq!(fns[0].name, "scale");
+        assert_eq!(signature(&fns[0]), "x, factor");
+        assert_eq!(fns[0].line, 7);
+    }
+
+    #[test]
+    fn the_last_top_level_singleton_definition_is_exported_once() {
+        let src = "def Calculator.scale(x) = x * 2\ndef Calculator.scale(x, y) = x * y\n";
+        let fns = exports("lib/calculator.rb", src);
+        assert_eq!(fns.len(), 1, "{fns:?}");
+        assert_eq!(signature(&fns[0]), "x, y");
+    }
+
+    #[test]
+    fn private_class_method_in_a_reopening_hides_an_earlier_top_level_definition() {
+        let src = "def Calculator.triple(x) = x * 3\n\nclass Calculator\n  private_class_method :triple\nend\n";
+        let fns = exports("lib/calculator.rb", src);
+        assert!(fns.is_empty(), "{fns:?}");
+    }
+
+    #[test]
+    fn singleton_methods_with_the_same_name_on_different_receivers_are_kept() {
+        let src =
+            "class First\n  def self.run(x) = x\nend\n\nclass Second\n  def self.run(x) = x\nend\n";
+        let fns = exports("lib/calculator.rb", src);
+        let keys: Vec<(String, String)> = fns.iter().map(receiver).collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("First".to_string(), "run".to_string()),
+                ("Second".to_string(), "run".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn top_level_singleton_definitions_on_different_receivers_are_both_kept() {
+        let src = "def A.f(x) = x\n\ndef B.f(x) = x\n";
+        let fns = exports("lib/calculator.rb", src);
+        let keys: Vec<(String, String)> = fns.iter().map(receiver).collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("A".to_string(), "f".to_string()),
+                ("B".to_string(), "f".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_top_level_singleton_class_hides_a_named_singleton_method() {
+        let src = "class Calculator; end\ndef Calculator.triple(x) = x * 3\n\
+                   class << Calculator\n  private :triple\nend\n";
+        assert!(exports("lib/calculator.rb", src).is_empty());
+
+        let src = "class Calculator; end\ndef Calculator.triple(x) = x * 3\n\
+                   class << Calculator\n  private :triple\n  public :triple\nend\n";
+        let fns = exports("lib/calculator.rb", src);
+        assert_eq!(fns.len(), 1, "{fns:?}");
+        assert_eq!(fns[0].name, "triple");
+    }
+
+    #[test]
+    fn extend_self_does_not_replace_a_top_level_singleton_definition() {
+        let src = "module M\nend\n\ndef M.f(a) = a\n\n\
+                   module M\n  extend self\n  def f(a, b) = a + b\nend\n";
+        let fns = exports("lib/m.rb", src);
+        assert_eq!(fns.len(), 1, "{fns:?}");
+        assert_eq!(signature(&fns[0]), "a");
+        assert_eq!(fns[0].line, 4);
+    }
+
+    #[test]
+    fn a_top_level_singleton_definition_beats_a_same_line_extended_method() {
+        let src = "module M; end\n\
+                   def M.f(a); a; end; module M; extend self; def f(a, b); a + b; end; end\n";
+        let fns = exports("lib/m.rb", src);
+        assert_eq!(fns.len(), 1, "{fns:?}");
+        assert_eq!(signature(&fns[0]), "a");
+        assert_eq!(fns[0].line, 2);
+    }
+
+    #[test]
+    fn a_top_level_singleton_class_definition_replaces_a_previous_definition() {
+        let src = "class Calculator; end\n\
+                   def Calculator.triple(x); x * 3; end\n\
+                   class << Calculator\n  def triple(x, y); x * y; end\nend\n";
+        let fns = exports("lib/calculator.rb", src);
+        assert_eq!(fns.len(), 1, "{fns:?}");
+        assert_eq!(signature(&fns[0]), "x, y");
+        assert_eq!(fns[0].line, 4);
     }
 }
