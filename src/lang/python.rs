@@ -513,7 +513,6 @@ const READ_BY_NAME: &[(&str, &str)] = &[
     ("os", "getgroups"),
     ("os", "uname"),
     ("os", "cpu_count"),
-    ("os", "process_cpu_count"),
     ("os", "getcwdb"),
     ("os.path", "expanduser"),
     ("os.path", "expandvars"),
@@ -10612,7 +10611,6 @@ def nested_shadow() -> str:
             "from platform import *\ndef f():\n    return uname().node\n",
             "from os import *\ndef f():\n    return geteuid()\n",
             "from os import *\ndef f():\n    return getgroups()\n",
-            "from os import *\ndef f():\n    return process_cpu_count()\n",
             "from os.path import *\ndef f(p):\n    return realpath(p)\n",
             "from os.path import *\ndef f(p):\n    return expandvars(p)\n",
             "from os import *\ndef f():\n    return getcwdb()\n",
@@ -10626,6 +10624,7 @@ def nested_shadow() -> str:
         }
         // An attribute or a local that is only called `environ` is not the environment.
         for code in [
+            "from os import *\ndef f():\n    return process_cpu_count()\n",
             "def f(request):\n    return request.environ['PATH_INFO']\n",
             "def f(environ):\n    return environ['PATH_INFO']\n",
             "import sys\ndef f(request):\n    return request.argv[0]\n",
