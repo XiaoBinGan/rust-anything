@@ -195,7 +195,7 @@ impl Listed {
 }
 
 fn plant(text: &str, manifest: &Manifest, listed: &dyn Fn(&Value) -> bool) -> Planted {
-    let mut lines: Vec<String> = text
+    let mut lines: Vec<String> = crate::lang::without_bom(text)
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(str::to_string)
@@ -455,5 +455,14 @@ mod tests {
             p.changed.into_iter().collect::<Vec<_>>(),
             [0, 10, 20, 30, 40, 50, 60, 70]
         );
+    }
+
+    #[test]
+    fn a_leading_bom_does_not_hide_the_first_case() {
+        let first = format!("\u{feff}{}", r#"{"fn":"f","args":[1],"ok":1}"#);
+        let p = planted(&[first.as_str()], None);
+        assert_eq!(p.changed, BTreeSet::from([0]));
+        assert!(p.lines[0].contains(r#""ok":0"#), "{}", p.lines[0]);
+        assert_eq!((p.functions, p.uncovered), (1, 0));
     }
 }
