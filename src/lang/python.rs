@@ -3588,6 +3588,7 @@ pub(super) fn requires_import(name: &str) -> bool {
                 | "shutil.get_terminal_size"
                 | "os.get_terminal_size"
                 | "shutil.disk_usage"
+                | "os.process_cpu_count"
                 | "os.getloadavg"
                 | "os.times"
                 | "shutil.which"
@@ -8740,6 +8741,7 @@ def joined(name: str) -> str: return str(pathlib.Path(name).parent)
             ("time", "time.tzname"),
             ("os", "os.get_terminal_size()"),
             ("os", "os.getloadavg()"),
+            ("os", "os.process_cpu_count()"),
             ("os", "os.times()"),
             ("shutil", "shutil.disk_usage('root')"),
             ("shutil", "shutil.which('git')"),
@@ -9013,7 +9015,9 @@ def own(system: str) -> str: return system.lower()
         let source = r#"import os
 import shutil
 from shutil import which as find
+from os import process_cpu_count as available
 
+def workers() -> int: return available() or 1
 def width() -> int: return shutil.get_terminal_size().columns
 def rows() -> int: return os.get_terminal_size().lines
 def free(path: str) -> int: return shutil.disk_usage(path).free
@@ -9031,6 +9035,7 @@ def own(width: int) -> int: return width * 2
                 .as_deref()
         };
         for (name, call) in [
+            ("workers", "os.process_cpu_count"),
             ("width", "shutil.get_terminal_size"),
             ("rows", "os.get_terminal_size"),
             ("free", "shutil.disk_usage"),
@@ -10619,6 +10624,7 @@ def nested_shadow() -> str:
         }
         // An attribute or a local that is only called `environ` is not the environment.
         for code in [
+            "from os import *\ndef f():\n    return process_cpu_count()\n",
             "def f(request):\n    return request.environ['PATH_INFO']\n",
             "def f(environ):\n    return environ['PATH_INFO']\n",
             "import sys\ndef f(request):\n    return request.argv[0]\n",

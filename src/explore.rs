@@ -326,7 +326,8 @@ pub fn load_settings(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let settings: BTreeMap<String, ClassSettings> = serde_json::from_str(&text).with_context(|| {
+    let text = crate::lang::without_bom(&text);
+    let settings: BTreeMap<String, ClassSettings> = serde_json::from_str(text).with_context(|| {
         format!(
             "{}: expected {{\"<Class>\": {{\"ctor\": [[..]], \"calls\": {{\"<method>\": [[..]]}}, \
              \"ignore\": [\"<field>\"], \"states\": N, \"depth\": N}}}}",
@@ -3052,6 +3053,33 @@ mod tests {
         assert!(e.contains("`Cache` is not a class"), "{e}");
         std::fs::write(dir.join(SETTINGS), r#"{"Lru": {"depht": 3}}"#).unwrap();
         assert!(load_settings(&dir, &classes).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_with_a_utf8_bom_are_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-anything-explore-settings-bom-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let classes = vec![ExportedClass {
+            name: "Lru".into(),
+            file: "s.ts".into(),
+            line: 1,
+            constructor: Vec::new(),
+            methods: Vec::new(),
+            blocker: None,
+        }];
+        std::fs::write(
+            dir.join(SETTINGS),
+            "\u{feff}{\"Lru\": {\"states\": 5, \"depth\": 3}}",
+        )
+        .unwrap();
+        let s = load_settings(&dir, &classes).unwrap();
+        assert_eq!(s["Lru"].states, Some(5));
+        assert_eq!(s["Lru"].depth, Some(3));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

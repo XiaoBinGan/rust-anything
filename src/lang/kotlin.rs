@@ -197,6 +197,15 @@ const HASH_IMPORTS: [&str; 4] = [
 /// Calls that build a collection iterated in hash order.
 const HASH_BUILDERS: [&str; 4] = ["HashMap", "HashSet", "hashMapOf", "hashSetOf"];
 
+fn import_spec<'a>(node: Node<'_>, source: &'a str) -> &'a str {
+    let raw = text(node, source);
+    raw.strip_prefix("import")
+        .unwrap_or(raw)
+        .trim()
+        .trim_end_matches(';')
+        .trim_end()
+}
+
 pub fn scan(source: &str) -> FileFacts {
     let mut facts = FileFacts {
         loc: syntax::loc(source, crate::lang::Lang::Kotlin),
@@ -216,10 +225,7 @@ pub fn scan(source: &str) -> FileFacts {
     };
     syntax::walk(root, |node| match node.kind() {
         "import" if node.is_named() => {
-            let spec = text(node, source)
-                .trim_start_matches("import")
-                .trim()
-                .to_string();
+            let spec = import_spec(node, source).to_string();
             match spec.as_str() {
                 s if s.starts_with("kotlinx.coroutines") => {
                     add(&mut facts, Risk::Concurrency, node)
@@ -228,13 +234,7 @@ pub fn scan(source: &str) -> FileFacts {
                 s if s.starts_with("java.util.regex") || s.starts_with("kotlin.text.Regex") => {
                     add(&mut facts, Risk::RegexSyntax, node)
                 }
-                s if HASH_IMPORTS.contains(
-                    &s.split_whitespace()
-                        .next()
-                        .unwrap_or("")
-                        .trim_end_matches(';'),
-                ) =>
-                {
+                s if HASH_IMPORTS.contains(&s.split_whitespace().next().unwrap_or("")) => {
                     add(&mut facts, Risk::UnorderedIteration, node)
                 }
                 _ => {}
@@ -332,6 +332,7 @@ pub fn resolve(
     dirs: &super::java::DirIndex,
 ) -> super::Resolution {
     // `import a.b.C as Alias` keeps the dotted path, not the local alias.
+    let spec = spec.trim().trim_end_matches(';').trim_end();
     let spec = spec.split(" as ").next().unwrap_or(spec).trim();
     let wildcard = spec.ends_with(".*");
     let first = spec.split('.').next().unwrap_or("");
@@ -1293,7 +1294,7 @@ impl JvmOverloadsResolver {
             if node.kind() != "import" || !node.is_named() {
                 return;
             }
-            let spec = text(node, source).trim_start_matches("import").trim();
+            let spec = import_spec(node, source);
             let (path, alias) = match spec.split_once(" as ") {
                 Some((p, a)) => (p.trim(), Some(a.trim())),
                 None => (spec, None),
@@ -1396,10 +1397,7 @@ impl PlatformImports {
         let mut helpers = super::effects::JdkHelpers::default();
         for node in named_children(root) {
             if node.kind() == "import" {
-                let spec = text(node, source)
-                    .trim_start_matches("import")
-                    .trim()
-                    .trim_end_matches(';');
+                let spec = import_spec(node, source);
                 if !spec.contains(" as ") {
                     helpers.import(&spec.split_whitespace().collect::<String>());
                 }
@@ -2131,10 +2129,7 @@ pub fn exports(path: &str, source: &str) -> Vec<ExportedFn> {
     let mut classifiers = Vec::new();
     syntax::walk(root, |node| {
         if node.kind() == "import" && node.is_named() {
-            let spec = text(node, source)
-                .trim_start_matches("import")
-                .trim()
-                .trim_end_matches(';');
+            let spec = import_spec(node, source);
             let (path, alias) = spec.split_once(" as ").unwrap_or((spec, ""));
             let name = if alias.is_empty() {
                 path.rsplit('.').next().unwrap_or(path)
@@ -4106,6 +4101,111 @@ fun global(key: String): String = Env.getenv(key)
                 .is_some_and(|b| b.starts_with("reads app state")),
             "{:?}",
             read.blocker
+        );
+    }
+
+    #[test]
+    fn semicolon_terminated_imports_scan_and_resolve() {
+        let src = "\
+import Root;
+import a.b.Z ;
+import a.b.*;
+import a.b.Z as Alias;
+import okhttp3.OkHttpClient;
+";
+        let facts = scan(src);
+        let specs: Vec<&str> = facts.imports.iter().map(|i| i.specifier.as_str()).collect();
+        assert_eq!(
+            specs,
+            vec![
+                "Root",
+                "a.b.Z",
+                "a.b.*",
+                "a.b.Z as Alias",
+                "okhttp3.OkHttpClient",
+            ]
+        );
+
+        let ws = Workspace {
+            packages: vec![Package {
+                name: "app".into(),
+                dir: String::new(),
+                src_root: "src/main/kotlin".into(),
+                deps: Vec::new(),
+                dev_deps: Vec::new(),
+                namespaces: Vec::new(),
+            }],
+            files: Vec::new(),
+        };
+        let index = HashMap::from([
+            ("src/main/kotlin/a/b/Z.kt", 0usize),
+            ("src/main/kotlin/a/b/M.kt", 1usize),
+            ("src/main/kotlin/Root.kt", 2usize),
+        ]);
+        let dirs = crate::lang::java::DirIndex::new(&index);
+
+        let file = |spec: &str| match resolve(spec, &index, &ws, &dirs) {
+            crate::lang::Resolution::File(i) => Some(i),
+            _ => None,
+        };
+        assert_eq!(file("Root;"), Some(2));
+        assert_eq!(file("a.b.Z ;"), Some(0));
+        assert_eq!(file("a.b.*;"), Some(1));
+        assert_eq!(file("a.b.Z as Alias;"), Some(0));
+        assert!(matches!(
+            resolve("okhttp3.OkHttpClient;", &index, &ws, &dirs),
+            crate::lang::Resolution::External(ref pkg) if !pkg.ends_with(';')
+        ));
+    }
+
+    #[test]
+    fn jvm_overloads_respects_semicolon_terminated_imports() {
+        let aliased_src = "\
+package com.example;
+
+import kotlin.jvm.JvmOverloads as JO;
+
+@JO fun aliased(s: String, width: Int = 10): String = s
+";
+        let aliased = exports("src/main/kotlin/com/example/Aliased.kt", aliased_src);
+        assert_eq!(aliased.len(), 1);
+        assert!(
+            aliased[0]
+                .blocker
+                .as_deref()
+                .unwrap_or("")
+                .contains("JvmOverloads"),
+            "{aliased:?}"
+        );
+
+        let shadowed_src = "\
+package com.example;
+
+import com.acme.JvmOverloads;
+
+@JvmOverloads fun shadowed(s: String): String = s
+";
+        let shadowed = exports("src/main/kotlin/com/example/Shadowed.kt", shadowed_src);
+        assert_eq!(shadowed.len(), 1);
+        assert_eq!(shadowed[0].blocker, None);
+
+        let reenabled_src = "\
+package com.example;
+
+import com.acme.JvmOverloads;
+import kotlin.jvm.JvmOverloads;
+
+@JvmOverloads fun reenabled(s: String, width: Int = 10): String = s
+";
+        let reenabled = exports("src/main/kotlin/com/example/Reenabled.kt", reenabled_src);
+        assert_eq!(reenabled.len(), 1);
+        assert!(
+            reenabled[0]
+                .blocker
+                .as_deref()
+                .unwrap_or("")
+                .contains("JvmOverloads"),
+            "{reenabled:?}"
         );
     }
 }
