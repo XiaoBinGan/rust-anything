@@ -199,28 +199,29 @@ fn is_test(rel: &str, name: &str) -> bool {
 }
 
 fn imports_ui(path: &Path) -> bool {
-    std::fs::read_to_string(path).is_ok_and(|raw| {
-        let source = super::without_bom(&raw);
-        let Some(tree) = syntax::parse(&language(), source) else {
-            return false;
-        };
-        let mut found = false;
-        syntax::walk(tree.root_node(), |node| {
-            if found || node.kind() != "import_declaration" {
-                return;
+    let Some((raw, _)) = crate::analyze::read_source(path) else {
+        return false;
+    };
+    let source = super::without_bom(&raw);
+    let Some(tree) = syntax::parse(&language(), source) else {
+        return false;
+    };
+    let mut found = false;
+    syntax::walk(tree.root_node(), |node| {
+        if found || node.kind() != "import_declaration" {
+            return;
+        }
+        if let Some(module) = named_children(node)
+            .into_iter()
+            .find(|n| n.kind() == "identifier")
+        {
+            let root_module = text(module, source).split('.').next().unwrap_or("");
+            if UI_MODULES.contains(&root_module) {
+                found = true;
             }
-            if let Some(module) = named_children(node)
-                .into_iter()
-                .find(|n| n.kind() == "identifier")
-            {
-                let root_module = text(module, source).split('.').next().unwrap_or("");
-                if UI_MODULES.contains(&root_module) {
-                    found = true;
-                }
-            }
-        });
-        found
-    })
+        }
+    });
+    found
 }
 
 pub fn discover(root: &Path) -> Result<Workspace> {
@@ -2083,6 +2084,29 @@ let package = Package(
 
         assert_eq!(ws.packages[0].deps, ["Local"]);
         assert_eq!(ws.files[0].kind, FileKind::Ui);
+    }
+
+    #[test]
+    fn a_swiftui_source_saved_as_utf16_is_discovered_as_ui() {
+        let dir = crate::app::temp_dir("swift-utf16-ui").unwrap();
+        let source = "import SwiftUI\npublic func view() -> Int { 1 }\n";
+        let mut bytes = vec![0xffu8, 0xfe];
+        bytes.extend(source.encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(dir.join("Screen.swift"), &bytes).unwrap();
+
+        let ws = discover(&dir).unwrap();
+        let report = crate::analyze::analyze(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(ws.files[0].kind, FileKind::Ui);
+        assert_eq!(report.summary.ui_files, 1, "{report:?}");
+        assert_eq!(report.units[0].status, crate::analyze::Status::Keep);
+        assert!(
+            report.units[0]
+                .notes
+                .iter()
+                .any(|note| note.contains("UI code"))
+        );
     }
 
     #[test]
