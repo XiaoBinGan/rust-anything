@@ -513,7 +513,7 @@ fn original(app: &Path, spec: Option<&str>) -> Result<Original> {
     let installed: Option<serde_json::Value> =
         std::fs::read_to_string(repo.join("node_modules").join(&name).join("package.json"))
             .ok()
-            .and_then(|t| serde_json::from_str(&t).ok());
+            .and_then(|t| serde_json::from_str(crate::lang::without_bom(&t)).ok());
     let version = match spec {
         Some(spec) => {
             let (spec_name, version) = spec
@@ -642,7 +642,8 @@ function original() {{
   for (const dir of require.resolve.paths(ORIGINAL) || []) {{
     const pkg = path.join(dir, ORIGINAL, 'package.json')
     try {{
-      if (JSON.parse(fs.readFileSync(pkg, 'utf8')).version !== ORIGINAL_VERSION) continue
+      const text = fs.readFileSync(pkg, 'utf8')
+      if (JSON.parse(text.replace(/^\uFEFF/, '')).version !== ORIGINAL_VERSION) continue
     }} catch {{
       continue
     }}
@@ -964,6 +965,31 @@ mod tests {
         })
         .unwrap();
         assert_eq!(outcome.kind, crate::package::Layout::Cli);
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn reads_an_installed_original_manifest_saved_with_a_utf8_bom() {
+        let repo = crate::app::temp_dir("pkg-cli-original-bom").unwrap();
+        let app = repo.join(crate::front_door::APP_DIR);
+        let pkg = repo.join("node_modules/@scope/tool");
+        std::fs::create_dir_all(app.join("src")).unwrap();
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            app.join("src/original.rs"),
+            "const RUN: &[&str] = &[\"node\", \"node_modules/@scope/tool/bin/tool.js\"];\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            "\u{feff}{\"name\":\"@scope/tool\",\"version\":\"1.2.3\",\"license\":\"MIT\"}",
+        )
+        .unwrap();
+
+        let o = original(&app, None).unwrap();
+        assert_eq!(o.name, "@scope/tool");
+        assert_eq!(o.version, "1.2.3");
+        assert_eq!(o.license.as_deref(), Some("MIT"));
         std::fs::remove_dir_all(&repo).unwrap();
     }
 }
