@@ -19,6 +19,13 @@ use crate::walk::Canonical;
 pub const RECORDED_FROM: &str = "recorded-from.json";
 pub const KNOWN_DIFFS: &str = "known-diffs.jsonl";
 
+/// The parsed `recorded-from.json` of a crate: `None` when it is missing or not JSON. A UTF-8
+/// byte-order mark (an editor's) is dropped first, as the other saved files are read.
+fn saved_from(crate_dir: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(crate_dir.join(RECORDED_FROM)).ok()?;
+    serde_json::from_str(crate::lang::without_bom(&text)).ok()
+}
+
 /// The line `diff` prints when a `known-diffs.jsonl` entry accepts some of the cases: they are
 /// not counted as exact matches.
 pub fn accepted_line(passed: usize, total: usize, accepted: usize) -> String {
@@ -144,8 +151,7 @@ fn ran_in(saved: &Value, m: &Manifest) -> Vec<std::path::PathBuf> {
 /// The original's files the recorded cases ran, as `record` saved them from V8 coverage; `None`
 /// for a recording that saved none (another language, or made before they were saved).
 pub fn ran_files(crate_dir: &Path, m: &Manifest) -> Option<Vec<std::path::PathBuf>> {
-    let saved: Value =
-        serde_json::from_str(&std::fs::read_to_string(crate_dir.join(RECORDED_FROM)).ok()?).ok()?;
+    let saved = saved_from(crate_dir)?;
     saved[RAN].as_array()?;
     Some(ran_in(&saved, m))
 }
@@ -922,8 +928,7 @@ fn data_note(was: &Value, now: &Value, crate_dir: &Path) -> Option<String> {
 }
 
 pub fn runtime_mismatch(crate_dir: &Path, m: &Manifest) -> Option<String> {
-    let saved: Value =
-        serde_json::from_str(&std::fs::read_to_string(crate_dir.join(RECORDED_FROM)).ok()?).ok()?;
+    let saved = saved_from(crate_dir)?;
     saved.get("runtime")?;
     runtime_note(&saved, runtime_identity(m.language).as_ref(), crate_dir)
 }
@@ -1128,9 +1133,7 @@ pub fn local_time_reads(m: &Manifest) -> Vec<String> {
 pub fn one_zone_note(crate_dir: &Path, m: &Manifest) -> Option<String> {
     let reads = local_time_reads(m);
     let first = reads.first()?;
-    let saved: Option<Value> = std::fs::read_to_string(crate_dir.join(RECORDED_FROM))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok());
+    let saved = saved_from(crate_dir);
     let zone = match saved.as_ref().and_then(|s| s.get("time_zone")) {
         Some(zone) if !zone.is_null() => describe_zone(zone),
         _ => "a zone the recording does not name".into(),
@@ -1161,8 +1164,7 @@ pub fn save_fingerprint(crate_dir: &Path, m: &Manifest, coverage: Option<&Value>
 /// A fingerprint refresh did not run a recording driver, so it may only carry forward producer
 /// evidence from a receipt that names these exact cases.
 fn saved_producer_for_cases(crate_dir: &Path) -> Option<Value> {
-    let saved: Value =
-        serde_json::from_str(&std::fs::read_to_string(crate_dir.join(RECORDED_FROM)).ok()?).ok()?;
+    let saved = saved_from(crate_dir)?;
     let text = std::fs::read_to_string(crate_dir.join(crate::harness::CASES)).ok()?;
     let n = text.lines().count();
     if saved.get("cases")?.as_u64()? != n as u64
@@ -1263,8 +1265,8 @@ pub fn save_invocation(crate_dir: &Path, args: &[String], cwd: &Path) -> Result<
     let path = crate_dir.join(RECORDED_FROM);
     let text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let mut saved: Value =
-        serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+    let mut saved: Value = serde_json::from_str(crate::lang::without_bom(&text))
+        .with_context(|| format!("reading {}", path.display()))?;
     saved["invocation"] = json!({
         "args": args,
         "cwd": folder_from(crate_dir, cwd),
@@ -1311,8 +1313,8 @@ pub fn forget_invocation(crate_dir: &Path) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(anyhow::Error::from(e).context(format!("reading {}", path.display()))),
     };
-    let mut saved: Value =
-        serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+    let mut saved: Value = serde_json::from_str(crate::lang::without_bom(&text))
+        .with_context(|| format!("reading {}", path.display()))?;
     let removed = saved
         .as_object_mut()
         .and_then(|object| object.remove("invocation"));
@@ -1325,9 +1327,7 @@ pub fn forget_invocation(crate_dir: &Path) -> Result<()> {
 pub fn saved_invocation(crate_dir: &Path) -> Result<Invocation> {
     let dir = crate::app::cli_path(crate_dir);
     let path = crate_dir.join(RECORDED_FROM);
-    let saved: Option<Value> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok());
+    let saved = saved_from(crate_dir);
     let Some(saved) = saved else {
         anyhow::bail!(
             "{} is missing or unreadable, so there is no `record` to run again: run \
@@ -1385,8 +1385,7 @@ fn holds_supplied(crate_dir: &Path) -> bool {
 
 fn holds_appended(crate_dir: &Path) -> bool {
     let lines = |file: &str| std::fs::read_to_string(crate_dir.join(file)).unwrap_or_default();
-    serde_json::from_str::<Value>(&lines(RECORDED_FROM))
-        .ok()
+    saved_from(crate_dir)
         .and_then(|saved| saved["cases"].as_u64())
         .is_some_and(|n| lines(crate::harness::CASES).lines().count() as u64 > n)
 }
@@ -1482,8 +1481,7 @@ pub(crate) fn record_again(crate_dir: &Path, flag: Option<&str>) -> Option<Vec<S
 /// The coverage `record` saved: `{"lines", "reached", "files": [{"file", "lines", "reached",
 /// "missed"}]}`.
 pub fn saved_coverage(crate_dir: &Path) -> Option<Value> {
-    let saved: Value =
-        serde_json::from_str(&std::fs::read_to_string(crate_dir.join(RECORDED_FROM)).ok()?).ok()?;
+    let saved = saved_from(crate_dir)?;
     saved.get("coverage").filter(|c| c.is_object()).cloned()
 }
 
@@ -1766,8 +1764,7 @@ fn spans(lines: impl Iterator<Item = usize>) -> String {
 /// when there is nothing to compare (a recording made before fingerprints, or the original not at
 /// hand).
 pub fn stale(crate_dir: &Path, m: &Manifest) -> Option<String> {
-    let saved: Value =
-        serde_json::from_str(&std::fs::read_to_string(crate_dir.join(RECORDED_FROM)).ok()?).ok()?;
+    let saved = saved_from(crate_dir)?;
     saved["fingerprint"].as_str()?;
     stale_against(&saved, &saved_snapshot(m, &saved)?, m, crate_dir)
 }
@@ -1776,8 +1773,7 @@ pub fn stale(crate_dir: &Path, m: &Manifest) -> Option<String> {
 /// edited or removed. Cases appended after them (`fuzz --keep`) are fine. `None` for a recording
 /// made before cases were hashed.
 pub fn cases_tampered(crate_dir: &Path) -> Option<String> {
-    let saved: Value =
-        serde_json::from_str(&std::fs::read_to_string(crate_dir.join(RECORDED_FROM)).ok()?).ok()?;
+    let saved = saved_from(crate_dir)?;
     let n = usize::try_from(saved["cases"].as_u64()?).ok()?;
     let hash = saved["cases_hash"].as_str()?;
     let text = std::fs::read_to_string(crate_dir.join(crate::harness::CASES)).unwrap_or_default();
@@ -2290,9 +2286,7 @@ pub fn verify(crate_dir: &Path, m: &Manifest, opts: VerifyOptions) -> Verificati
         return v;
     }
     let legacy = legacy_marked(crate_dir);
-    let saved: Option<Value> = std::fs::read_to_string(crate_dir.join(RECORDED_FROM))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok());
+    let saved = saved_from(crate_dir);
     let unverifiable = |what: &str| {
         format!(
             "{what}, so the recording cannot be verified: the original may have changed or \
@@ -2557,9 +2551,7 @@ impl Loosening {
             },
             known_diffs: known_diffs(crate_dir).map_or(0, |e| e.len()),
             known_failures: crate::known_failures::read(crate_dir).map_or(0, |e| e.len()),
-            dropped: std::fs::read_to_string(crate_dir.join(RECORDED_FROM))
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            dropped: saved_from(crate_dir)
                 .and_then(|v| v["dropped"].as_u64())
                 .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX)),
         }
@@ -3142,10 +3134,7 @@ pub(crate) fn stamp_recording(
 /// Whether the last `record` put a `from` on every case it did not generate, so a line without
 /// one is a generated case.
 pub fn sources_kept(crate_dir: &Path) -> bool {
-    std::fs::read_to_string(crate_dir.join(RECORDED_FROM))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .is_some_and(|v| v[SOURCES_KEPT] == json!(true))
+    saved_from(crate_dir).is_some_and(|v| v[SOURCES_KEPT] == json!(true))
 }
 
 /// The source of a case: `generated`, `inputs`, `tests`, `fuzz`, what a journal wrote, or
@@ -3235,8 +3224,8 @@ fn saved_recorded_from(crate_dir: &Path) -> Result<Option<Value>> {
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Ok(None);
     };
-    let saved: Value =
-        serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
+    let saved: Value = serde_json::from_str(crate::lang::without_bom(&text))
+        .with_context(|| format!("reading {}", path.display()))?;
     // Writing a key into any other JSON value panics, where reading one gives null.
     if !(saved.is_object() || saved.is_null()) {
         bail!("{} is not a JSON object", path.display());
@@ -3950,6 +3939,27 @@ mod tests {
 #[cfg(test)]
 mod verify_tests {
     use super::*;
+
+    #[test]
+    fn a_recording_saved_with_a_utf8_bom_is_still_verified() {
+        let (dir, m) = recorded("verify-recorded-from-bom");
+        save_invocation(&dir, &["record".to_string(), "rust/demo".to_string()], &dir).unwrap();
+        let path = dir.join(RECORDED_FROM);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("\u{feff}{text}")).unwrap();
+        // Saving an invocation must also read a receipt that starts with a BOM.
+        save_invocation(
+            &dir,
+            &["record".to_string(), "rust/demo-bom".to_string()],
+            &dir,
+        )
+        .unwrap();
+        let v = verify(&dir, &m, VerifyOptions::default());
+        assert!(v.problems.is_empty(), "{:?}", v.problems);
+        let invocation = saved_invocation(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(invocation.args, ["record", "rust/demo-bom"]);
+    }
 
     #[test]
     fn verify_names_the_line_with_an_unknown_field() {
