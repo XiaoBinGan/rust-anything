@@ -98,7 +98,7 @@ pub(super) fn config_files(
             let name = f.rsplit('/').next().unwrap_or(f);
             name.contains(".config.")
                 && CODE.contains(&extension(f))
-                && !f.ends_with(".d.ts")
+                && !declaration(f)
                 && !read.contains(*f)
                 && skipped_prefix(root, lang, f).is_none()
         })
@@ -353,6 +353,13 @@ fn extension(path: &str) -> &str {
         .map_or("", |(_, e)| e)
 }
 
+/// Whether `path` is a TypeScript declaration file: it holds only types, never code that runs.
+fn declaration(path: &str) -> bool {
+    [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|suffix| path.ends_with(suffix))
+}
+
 /// The first folder of the path that `lang`'s discovery skips by name (`lang::skips_dir`,
 /// discovery's own rule: for TypeScript a build-output name counts only at the root or beside a
 /// `package.json`).
@@ -406,7 +413,7 @@ fn skipped_dirs(
         let Some(dir) = skipped_prefix(root, lang, path) else {
             continue;
         };
-        if path.ends_with(".d.ts") || !extensions.contains(&extension(path)) {
+        if declaration(path) || !extensions.contains(&extension(path)) {
             continue;
         }
         per.entry(dir).or_default().push(path.clone());
@@ -578,7 +585,7 @@ fn manifest_targets(
             }
             let ext = extension(relative);
             let code = CODE.contains(&ext) || (field == "bin" && ext.is_empty());
-            if !code || relative.ends_with(".d.ts") {
+            if !code || declaration(relative) {
                 continue;
             }
             let path = crate::ts::discover::join(&package.dir, relative);
@@ -659,6 +666,8 @@ mod tests {
             "src/config.ts",
             "src/fixtures/z.config.js",
             "types/a.config.d.ts",
+            "types/a.config.d.mts",
+            "types/a.config.d.cts",
             "vite.config.json",
             "web/vite.config.mts",
         ]
@@ -676,6 +685,52 @@ mod tests {
             ]
         );
         assert!(config_files(root, Lang::Python, &files, &read).is_empty());
+    }
+
+    #[test]
+    fn declaration_files_are_not_code_gaps() {
+        let root = (0_u64..)
+            .find_map(|id| {
+                let candidate = std::env::temp_dir().join(format!(
+                    "rust-anything-gaps-declarations-{}-{id}",
+                    std::process::id()
+                ));
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => Some(candidate),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(e) => panic!("creating {}: {e}", candidate.display()),
+                }
+            })
+            .expect("a fresh temp directory");
+        std::fs::create_dir_all(root.join("src/fixtures")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            "{\"name\":\"demo\",\"main\":\"dist/index.d.mts\"}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/demo.ts"),
+            "export function run() { return 1 }\n",
+        )
+        .unwrap();
+        for file in ["types.d.mts", "types.d.cts"] {
+            std::fs::write(
+                root.join("src/fixtures").join(file),
+                "export type T = string;\n",
+            )
+            .unwrap();
+        }
+        let ledger = crate::obligations::ledger(&root, Some(Lang::Ts)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            !ledger.unresolved.iter().any(|u| {
+                u.reason.contains("index.d.mts")
+                    || u.site.ends_with("types.d.mts:1")
+                    || u.site.ends_with("types.d.cts:1")
+            }),
+            "{:?}",
+            ledger.unresolved
+        );
     }
 
     /// The rule is discovery's own (`ts::discover::skips`): a build-output name is skipped at the
