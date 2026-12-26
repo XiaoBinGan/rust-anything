@@ -278,7 +278,7 @@ pub(super) fn py_effect(call: &Call) -> Option<Effect> {
 }
 
 const PATH_WRITES: [&str; 2] = ["write_text", "write_bytes"];
-const PATH_ONLY: [&str; 9] = [
+const PATH_ONLY: [&str; 11] = [
     "open",
     "touch",
     "unlink",
@@ -287,7 +287,9 @@ const PATH_ONLY: [&str; 9] = [
     "rename",
     "replace",
     "chmod",
+    "lchmod",
     "symlink_to",
+    "hardlink_to",
 ];
 
 pub(super) fn python_calls(source: &str, tree: &tree_sitter::Tree) -> Vec<Call> {
@@ -876,6 +878,23 @@ mod tests {
             ),
         ] {
             assert_eq!(py(source), one("f", 2, effect, call), "{source}");
+        }
+    }
+
+    #[test]
+    fn pathlib_calls_that_change_a_file_are_reported() {
+        use Effect::File;
+        for (source, call) in [
+            (
+                "from pathlib import Path\ndef f(a): Path('x').hardlink_to(a)\n",
+                "pathlib.hardlink_to",
+            ),
+            (
+                "from pathlib import Path\ndef f(a): Path('x').lchmod(0o644)\n",
+                "pathlib.lchmod",
+            ),
+        ] {
+            assert_eq!(py(source), one("f", 2, File, call), "{source}");
         }
     }
 
