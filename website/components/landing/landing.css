@@ -352,6 +352,22 @@
   font-size: 13px;
   white-space: nowrap;
 }
+@media (min-width: 1000px) and (max-width: 1160px) {
+  .flow-core {
+    padding: 20px 12px;
+  }
+  .flow-core-title {
+    gap: 6px;
+    font-size: 17px;
+  }
+  .flow-step {
+    gap: 6px;
+    padding: 0 10px;
+  }
+  .flow-step span {
+    font-size: 12px;
+  }
+}
 .flow-step.done {
   color: #d8d8d4;
 }
