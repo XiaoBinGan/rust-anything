@@ -73,6 +73,7 @@ fn append(sections: &mut [Section], current: bool, line: &str) {
 
 impl Journal {
     pub(super) fn parse(text: &str) -> Self {
+        let text = crate::lang::without_bom(text);
         let mut sections: Vec<Section> = Vec::new();
         // The open fence: its character and its length.
         let mut open_fence: Option<(char, usize)> = None;
@@ -321,6 +322,19 @@ mod tests {
         // Four digits and a title without a colon count; a deeper title or a mention does not.
         let wide = "## ADR-0999: x\n## ADR-1000\n### ADR-5000: nested\ntext ## ADR-7000: inline\n";
         assert_eq!(next_id(Some(wide)), "ADR-1001");
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_title() {
+        let text = "\u{feff}## ADR-004: first\nStatus: accepted (2026-11-26)\n";
+        let journal = Journal::parse(text);
+        assert_eq!(journal.lines_of("ADR-004"), [1]);
+        assert!(
+            journal
+                .section("ADR-004")
+                .is_some_and(|section| section.contains("first"))
+        );
+        assert_eq!(next_id(Some(text)), "ADR-005");
     }
 
     #[test]
