@@ -250,6 +250,9 @@ pub fn apply_declarations(root: &Path, file: &str, fns: &mut [ExportedFn]) {
         let (Some(d), None) = (matching.next(), matching.next()) else {
             continue;
         };
+        if !d.type_params.is_empty() {
+            f.type_params.clone_from(&d.type_params);
+        }
         for (p, dp) in f.params.iter_mut().zip(&d.params) {
             if dp.rest != p.rest {
                 break;
@@ -267,6 +270,25 @@ pub fn apply_declarations(root: &Path, file: &str, fns: &mut [ExportedFn]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn declared_const_constraints_reach_the_bridge() {
+        let root = crate::app::temp_dir("declared-identity").unwrap();
+        std::fs::write(
+            root.join("identity.d.ts"),
+            "export declare const identity: <T extends string>(x: T) => T;",
+        )
+        .unwrap();
+        let fns = crate::bridge::ts_functions(
+            &root,
+            "identity.js",
+            "export function identity(x) { return x; }",
+            &[],
+        );
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(fns[0].params[0].ts_type, "(string)");
+        assert_eq!(fns[0].returns, "(string)");
+    }
+
     use super::*;
 
     #[test]
