@@ -41,9 +41,12 @@ pub(super) const NODE_BUILTINS: &[&str] = &[
     "querystring",
     "readline",
     "repl",
+    "sea",
+    "sqlite",
     "stream",
     "string_decoder",
     "sys",
+    "test",
     "timers",
     "tls",
     "trace_events",
@@ -546,5 +549,10 @@ const a = process.env.A;");
         let unique: HashSet<&&str> = KNOWN_INERT.iter().collect();
         assert_eq!(unique.len(), KNOWN_INERT.len());
         assert!((150..=250).contains(&KNOWN_INERT.len()));
+    }
+    #[test]
+    fn node_test_sqlite_and_sea_are_builtins() {
+        let source = "import 'sea';\nimport 'sqlite';\nimport 'test';\n";
+        assert!(names(source).is_empty(), "{:?}", names(source));
     }
 }
