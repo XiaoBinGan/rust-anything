@@ -51,7 +51,9 @@ fn files(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<Vec<PathBuf>> {
             // contributed nothing, `types` came out empty, and the port raised a class no one
             // had declared.
             .filter_map(|file| crate::analyze::read_source(file).map(|(source, _)| (file, source)))
-            .map(|(file, source)| type_definitions(&source, file.parent()))
+            .map(|(file, source)| {
+                type_definitions(crate::lang::without_bom(&source), file.parent())
+            })
             .unzip();
         let types = types.concat();
         if types.is_empty() {
@@ -543,6 +545,40 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&types).unwrap(),
             "class ValidationError : Exception {\n}\n"
+        );
+    }
+
+    #[test]
+    fn a_utf8_bom_source_keeps_its_type_definitions_for_the_port() {
+        // A script saved as UTF-8 with a byte-order mark (Notepad and Windows PowerShell save
+        // one) still declares the classes the original throws; without them the port raises a
+        // class no one declared under `diff`.
+        let tmp = TempDir::new("ps-utf8-bom-types");
+        let source = "using namespace System.Collections.Generic\n\
+                      class ValidationError : Exception {\n    [List[string]]$Names\n}\n\
+                      \n\
+                      function Test-Age {\n    param([int]$Age)\n    $Age\n}\n";
+        let mut bytes = vec![0xef, 0xbb, 0xbf];
+        bytes.extend(source.as_bytes());
+        std::fs::write(tmp.0.join("Tools.psm1"), bytes).unwrap();
+        let m = manifest(&tmp.0, vec![export("Test-Age", "Tools.psm1")], Vec::new());
+        let crate_dir = tmp.0.join("rust/tools");
+        let wrapper = crate_dir.join(crate::codegen_powershell::wrapper_path(&m));
+        std::fs::create_dir_all(wrapper.parent().unwrap()).unwrap();
+        std::fs::write(&wrapper, "# wrapper").unwrap();
+        let got = files(&crate_dir, &m, true).unwrap();
+        let types = crate_dir.join(WORK_DIR).join("types.ps1");
+        assert!(
+            types.is_file(),
+            "the port wrote no type definitions, so the wrapper raises a class no one declared"
+        );
+        assert_eq!(
+            got,
+            vec![types.canonical().unwrap(), wrapper.canonical().unwrap()]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&types).unwrap(),
+            "using namespace System.Collections.Generic\nclass ValidationError : Exception {\n    [List[string]]$Names\n}\n"
         );
     }
 
