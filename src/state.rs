@@ -278,7 +278,7 @@ fn source_id(dir: &Path, mut sources: Vec<PathBuf>) -> anyhow::Result<String> {
 /// Capture gate inputs before any check runs. A first build can create its
 /// lockfile, native library and wasm bindings. Those outputs are bound by the
 /// replay ID once the build has finished.
-pub(crate) fn gate_source_id(dir: &Path, had_lockfile: bool) -> anyhow::Result<String> {
+pub fn gate_source_id(dir: &Path, had_lockfile: bool) -> anyhow::Result<String> {
     let dir = dir.canonicalize()?;
     let mut files = crate::gate::evidence_sources(&dir)?;
     if !had_lockfile {

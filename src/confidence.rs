@@ -420,6 +420,38 @@ pub(crate) fn gate_receipt(
     .data
 }
 
+/// A lifted unit's gate receipt, current while its port matches: `app lift` removed the
+/// bindings its replay id covered.
+fn lifted_gate(dir: &Path, port: &str, cases: usize) -> Saved<Gate> {
+    let text = match std::fs::read_to_string(dir.join(state::LAST_GATE)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Saved::empty(Status::Absent),
+        Err(_) => return Saved::empty(Status::Invalid),
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(crate::lang::without_bom(&text)) else {
+        return Saved::empty(Status::Invalid);
+    };
+    if v["schema"] != state::schema("gate") || v["port"].as_str().is_none() {
+        return Saved::empty(Status::Invalid);
+    }
+    if v["port"] != port {
+        return Saved::empty(Status::Stale);
+    }
+    let Some(data) = gate_record_for(v.clone(), cases, true) else {
+        return Saved::empty(Status::Invalid);
+    };
+    if data.passed
+        && v["gate_input_id"].as_str() != state::gate_source_id(dir, true).ok().as_deref()
+    {
+        return Saved::empty(Status::Stale);
+    }
+    Saved {
+        status: Status::Current,
+        reason: None,
+        data: Some(data),
+    }
+}
+
 fn build(dir: &Path, m: &bridge::Manifest) -> &'static str {
     match harness::replay_artifact(dir, m) {
         Some(p) if p.is_file() => match harness::check_freshness(dir, &p) {
@@ -460,6 +492,10 @@ fn replay(v: serde_json::Value, cases: usize) -> Option<Replay> {
 }
 
 fn gate_record(v: serde_json::Value, cases: usize) -> Option<Gate> {
+    gate_record_for(v, cases, false)
+}
+
+fn gate_record_for(v: serde_json::Value, cases: usize, lifted: bool) -> Option<Gate> {
     let mut g = Gate::deserialize(&v).ok()?;
     let checks = v["checks"].as_array()?;
     let mut failures = Vec::new();
@@ -492,6 +528,7 @@ fn gate_record(v: serde_json::Value, cases: usize) -> Option<Gate> {
         g.known_failing = usize::try_from(known).ok()?;
     }
     if g.passed
+        && !lifted
         && (v["behavior"]["total"].as_u64()? != cases as u64
             || v["behavior"]["matched"].as_u64()? != cases.checked_sub(g.known_failing)? as u64
             || ["build", "recording", "behavior", "api"]
@@ -549,6 +586,7 @@ pub fn inspect(dir: &Path, intervals: &[coverage::Interval]) -> Result<Report> {
     let dir = &std::path::absolute(dir)?;
     let _lock = crate::fuzz::RecordingLock::take_recovered(dir)?;
     let m = bridge::Manifest::load(dir)?;
+    let lifted = gate::lifted_into(dir).is_some();
     let port = state::port_version(dir);
     let comparison = recording::Loosening::read(dir);
     ensure!(
@@ -625,7 +663,7 @@ pub fn inspect(dir: &Path, intervals: &[coverage::Interval]) -> Result<Report> {
         comparison,
         coverage,
         coverage_unavailable,
-        build,
+        build: if lifted { "lifted" } else { build },
         replay: saved(
             dir,
             state::LAST_DIFF,
@@ -635,15 +673,19 @@ pub fn inspect(dir: &Path, intervals: &[coverage::Interval]) -> Result<Report> {
             verifier.as_deref(),
             |value| replay(value, v.cases),
         ),
-        gate: saved(
-            dir,
-            state::LAST_GATE,
-            "gate",
-            &port,
-            id.as_deref(),
-            verifier.as_deref(),
-            |value| gate_record(value, v.cases),
-        ),
+        gate: if lifted {
+            lifted_gate(dir, &port, v.cases)
+        } else {
+            saved(
+                dir,
+                state::LAST_GATE,
+                "gate",
+                &port,
+                id.as_deref(),
+                verifier.as_deref(),
+                |value| gate_record(value, v.cases),
+            )
+        },
         logged_gate: crate::audit::last_gate_elsewhere(dir, &m.root, &port),
         mutation: saved(
             dir,
@@ -795,6 +837,25 @@ fn diagnose(
             &["brief"],
             true,
         ));
+    }
+    if gate::lifted_into(dir).is_some() {
+        const PASSED: &str = "The lifted unit's static checks passed. Its behavior is checked by \
+                             `app replay`; review real traffic, fallback rates and rollback \
+                             before switching a caller.";
+        const FAILED: &str =
+            "The lifted unit's static checks failed. Correct them and rerun the gate.";
+        return Ok(match &r.gate.data {
+            Some(g) if g.passed => suggest("checked", "review_rollout", PASSED, &[], true),
+            Some(_) => suggest("blocked", "fix_gate", FAILED, &["gate", "--json"], true),
+            None => suggest(
+                "incomplete",
+                "gate",
+                "The app holds this unit, so its gate runs static checks only: there is no \
+                 current static gate for it. Run the gate.",
+                &["gate", "--json"],
+                false,
+            ),
+        });
     }
     if matches!(r.build, "missing" | "stale") {
         return Ok(suggest(

@@ -303,3 +303,91 @@ fn a_replay_is_bound_to_the_inputs_build_and_local_dependency() {
     .unwrap();
     assert_eq!(next()["code"], "verify_recording");
 }
+
+/// `app lift` removes the unit's bindings, so its gate runs the static checks only and its
+/// receipt has no replay id. `map` and `next` read that receipt by its port and call the unit
+/// finished; `confidence` must not call it stale and send the user to build what lift removed.
+#[test]
+fn a_lifted_units_static_gate_is_current_not_a_missing_build() {
+    use rust_anything::recording;
+    let scratch = common::Scratch::new(
+        std::env::temp_dir().join(format!("confidence lifted {}", std::process::id())),
+    );
+    let root = scratch.canonicalize().unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{ "name": "lifted", "private": true, "type": "module" }"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("src/a.ts"),
+        "export function add(a: number, b: number): number { return a + b }\n",
+    )
+    .unwrap();
+    let dir = root.join("rust/a-rs");
+    bridge::bridge(&bridge::Options {
+        root: &root,
+        unit: "src/a.ts",
+        kind: Some(bridge::Kind::Napi),
+        out: Some(dir.clone()),
+        name: Some("a-rs".into()),
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    std::fs::write(
+        dir.join("src/port.rs"),
+        "pub fn add(a: f64, b: f64) -> Result<f64, String> { Ok(a + b) }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("cases.jsonl"),
+        "{\"fn\":\"add\",\"args\":[1,2],\"ok\":3}\n",
+    )
+    .unwrap();
+    recording::save_fingerprint(&dir, &bridge::Manifest::load(&dir).unwrap(), None).unwrap();
+    std::fs::create_dir_all(root.join("rust/app")).unwrap();
+    std::fs::write(
+        root.join("rust/app/rust-anything.json"),
+        json!({
+            "schema": "rust-anything/app@1", "name": "tool", "commands": ["go"], "lifted": true,
+            "units": [{
+                "name": "a", "crate": "a-rs", "path": "../a-rs", "commands": ["go"],
+                "switch": "RUST_ANYTHING_UNIT_A",
+            }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let receipt = json!({
+        "schema": state::schema("gate"), "port": state::port_version(&dir),
+        "at": "2026-12-30T10:00:00Z", "passed": true, "failed": [],
+        "gate_input_id": state::gate_source_id(&dir, true).unwrap(),
+        "checks": [{ "name": "fmt", "passed": true }],
+    });
+    state::save(&dir, state::LAST_GATE, &receipt);
+    let map = run(&root, "map", &[], 0);
+    assert_eq!(map["ports"][0]["last_gate_status"], "current", "{map}");
+    assert_eq!(run(&root, "next", &[], 0)["code"], "analyze");
+    let conf = run(&dir, "confidence", &[], 0);
+    assert_eq!(conf["gate"]["status"], "current", "{conf}");
+    assert_eq!(conf["assessment"], "checked", "{conf}");
+    assert_eq!(conf["next"]["code"], "review_rollout", "{conf}");
+    // A passing lifted receipt whose gate inputs differ is stale, and a receipt
+    // with no input id or malformed JSON is not "absent".
+    let mut other = receipt.clone();
+    other["gate_input_id"] = json!("other");
+    state::save(&dir, state::LAST_GATE, &other);
+    assert_eq!(run(&dir, "confidence", &[], 0)["gate"]["status"], "stale");
+    let mut missing = receipt.clone();
+    missing.as_object_mut().unwrap().remove("gate_input_id");
+    state::save(&dir, state::LAST_GATE, &missing);
+    assert_eq!(run(&dir, "confidence", &[], 0)["gate"]["status"], "stale");
+    std::fs::write(dir.join(state::LAST_GATE), "{").unwrap();
+    assert_eq!(run(&dir, "confidence", &[], 0)["gate"]["status"], "invalid");
+}
