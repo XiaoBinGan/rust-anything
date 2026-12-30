@@ -396,7 +396,10 @@ pub(crate) fn only_computes(m: &Manifest) -> bool {
                 let top = spec.split('.').next().unwrap_or(spec);
                 return PURE_PYTHON.contains(&top) || own.contains(top);
             }
-            PURE_JS.contains(&spec.strip_prefix("node:").unwrap_or(spec))
+            // A builtin can be imported through a subpath (`node:assert/strict`); the
+            // module before the first `/` decides whether it only computes.
+            let name = spec.strip_prefix("node:").unwrap_or(spec);
+            PURE_JS.contains(&name.split('/').next().unwrap_or(name))
         })
     })
 }
@@ -607,6 +610,28 @@ mod tests {
                 "{head}"
             );
         }
+    }
+
+    #[test]
+    fn a_pure_builtin_through_a_subpath_still_counts_as_only_computing() {
+        let params =
+            json!([{ "name": "s", "ts_type": "string", "optional": false, "rest": false }]);
+        let body = "export function f(s: string) { return s === 'secret-mode' ? 1 : 2 }\n";
+        let has_text = |name: &str, specifier: &str| {
+            let source = format!("import assert from '{specifier}'\n{body}");
+            let m = unit(
+                name,
+                "ts",
+                &[("a.ts", &source)],
+                json!([export("f", "a.ts", 2, params.clone())]),
+            );
+            let a = run(&m, &[], 50, 0, false);
+            std::fs::remove_dir_all(&m.root).unwrap();
+            a.cases.iter().any(|c| c["args"][0] == "secret-mode")
+        };
+        assert!(has_text("inputs-pure-assert", "node:assert"));
+        assert!(has_text("inputs-pure-assert-strict", "node:assert/strict"));
+        assert!(!has_text("inputs-pure-assert-fs", "node:fs/promises"));
     }
 
     #[test]
