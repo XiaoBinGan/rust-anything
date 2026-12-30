@@ -270,7 +270,14 @@ fn methods_with_effects(m: &Manifest, cases: &str) -> Option<String> {
             }
         }
     }
-    let ((_, class), _) = found.first_key_value()?;
+    if found.is_empty() {
+        return None;
+    }
+    let classes: std::collections::BTreeSet<&str> = found.keys().map(|(_, class)| *class).collect();
+    let keep: Vec<String> = classes
+        .iter()
+        .map(|class| format!("--keep {class}"))
+        .collect();
     let names: Vec<String> = found
         .iter()
         .map(|((name, _), calls)| {
@@ -282,9 +289,11 @@ fn methods_with_effects(m: &Manifest, cases: &str) -> Option<String> {
         .collect();
     Some(format!(
         "{} printed something or changed an argument. A ported constructor or method can only \
-         return a value, so `diff` will fail there. Return it in the original, or keep the type \
-         in Go with `rust-anything bridge ... --keep {class}`",
-        names.join(", ")
+         return a value, so `diff` will fail there. Return it in the original, or keep the {} \
+         in Go with `rust-anything bridge ... {}`",
+        names.join(", "),
+        if classes.len() == 1 { "type" } else { "types" },
+        keep.join(" ")
     ))
 }
 
@@ -394,6 +403,41 @@ mod tests {
             "{warning}"
         );
         assert!(warning.contains("--keep Log`"), "{warning}");
+    }
+
+    #[test]
+    fn a_warning_names_every_type_whose_recorded_calls_have_effects() {
+        let (_, classes) = crate::lang::go::file_exports(
+            "two.go",
+            "package two\ntype Builder struct { n int }\nfunc NewBuilder(n int) *Builder { return &Builder{n} }\nfunc (b *Builder) Add(x int) int { return b.n + x }\ntype Counter struct { n int }\nfunc NewCounter(n int) *Counter { return &Counter{n} }\nfunc (c *Counter) Inc() int { return c.n }\n",
+            &[],
+        );
+        let m: Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": ".",
+            "unit": "./",
+            "language": crate::lang::Lang::Go,
+            "kind": crate::bridge::Kind::Ffi,
+            "crate_name": "two-rs",
+            "exports": [],
+            "classes": classes,
+        }))
+        .unwrap();
+        let case = |class: &str, method: &str| {
+            serde_json::json!({
+                "class": class,
+                "ctor": [1],
+                "calls": [{ "method": method, "args": [] }],
+                "results": [{ "ok": true }, { "ok": 1, "stdout": "printed" }],
+            })
+            .to_string()
+        };
+        let cases = format!("{}\n{}", case("Builder", "Add"), case("Counter", "Inc"));
+        let warning = methods_with_effects(&m, &cases).unwrap();
+        assert!(
+            warning.contains("--keep Builder --keep Counter`"),
+            "the advice must keep every type whose calls print: {warning}"
+        );
     }
 
     #[test]
