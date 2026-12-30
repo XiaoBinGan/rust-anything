@@ -80,7 +80,7 @@ fn driver_command(
     std::fs::write(&script, crate::codegen_ruby::driver())?;
     let targets = work.join("targets.json");
     std::fs::write(&targets, crate::codegen_ruby::targets(m).to_string())?;
-    let mut cmd = Command::new("ruby");
+    let mut cmd = Command::new(ruby_program());
     // Source and data are UTF-8 whatever the machine's locale says.
     cmd.args(["-E", "UTF-8:UTF-8"]);
     // `require "name"` finds project files (such as error modules) through each package's lib folder.
@@ -260,18 +260,25 @@ fn explain_old_ruby(err: anyhow::Error) -> anyhow::Error {
     old_ruby_note(err, banner.as_deref(), std::env::var_os("RUBY").is_some())
 }
 
+/// The Ruby the harness checks and runs: `RUBY` (as `doctor` and rb-sys use), else `ruby` on
+/// PATH. A build against one Ruby and a driver on another load incompatible libraries.
+fn ruby_program() -> std::ffi::OsString {
+    std::env::var_os("RUBY").unwrap_or_else(|| "ruby".into())
+}
+
 /// `ruby --version` for the Ruby rb-sys asks: `RUBY`, else `ruby`, without `RUBYOPT` as rb-sys
 /// runs it (an option the old Ruby rejects would make it fail before printing its version).
 fn version_probe() -> Command {
-    let mut cmd = Command::new(std::env::var_os("RUBY").unwrap_or_else(|| "ruby".into()));
+    let mut cmd = Command::new(ruby_program());
     cmd.arg("--version").env_remove("RUBYOPT");
     cmd
 }
 
-/// Fails before running the Ruby driver when `ruby` on PATH is below `doctor::minimum("ruby")`.
-/// If `ruby` cannot be probed, lets the driver itself report the launch error.
+/// Fails before running the Ruby driver when the Ruby it runs (`RUBY`, else `ruby` on PATH) is
+/// below `doctor::minimum("ruby")`. If it cannot be probed, lets the driver itself report the
+/// launch error.
 fn check_ruby_version() -> Result<()> {
-    let mut cmd = Command::new("ruby");
+    let mut cmd = Command::new(ruby_program());
     cmd.arg("--version").env_remove("RUBYOPT");
     let Ok(_scratch) = crate::harness::scratch_cwd(&mut cmd) else {
         return Ok(());
@@ -462,6 +469,84 @@ mod tests {
         let unknown = crate::harness::ensure_built(&root, &m).unwrap_err();
         assert!(unknown.to_string().contains("no record of the sources"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `doctor` and the rb-sys build both read `RUBY`. The version check and the driver must run
+    /// the same Ruby: a `RUBY` that differs from `ruby` on PATH otherwise builds against one Ruby
+    /// and replays with another.
+    #[cfg(unix)]
+    #[test]
+    fn the_ruby_chosen_through_ruby_var_is_the_one_checked_and_run() {
+        use std::os::unix::fs::PermissionsExt;
+        if std::env::var_os("RA_RUBY_OVERRIDE_CHILD").is_some() {
+            assert!(
+                check_ruby_version().is_ok(),
+                "the version check did not run `RUBY`: {:?}",
+                check_ruby_version()
+            );
+            let root = crate::app::temp_dir("ruby-override-driver").unwrap();
+            std::fs::write(root.join("geo.rb"), "def area(a, b) = a * b\n").unwrap();
+            let m = manifest(&root);
+            let cmd = driver_command(
+                &root.join("rust/geo-rs"),
+                &m,
+                "record",
+                Path::new("cases.jsonl"),
+                Path::new("out.jsonl"),
+                0,
+                false,
+            )
+            .unwrap();
+            let program = cmd.get_program().to_os_string();
+            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(
+                program,
+                std::env::var_os("RUBY").unwrap(),
+                "the driver did not run `RUBY`"
+            );
+            return;
+        }
+        let dir = crate::app::temp_dir("ruby-override").unwrap();
+        let old = dir.join("old");
+        let chosen = dir.join("new/ruby");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(chosen.parent().unwrap()).unwrap();
+        for (path, banner) in [
+            (
+                old.join("ruby"),
+                "ruby 2.6.10p210 (2022-04-12 revision 67958) [universal.arm64e-darwin26]",
+            ),
+            (
+                chosen.clone(),
+                "ruby 4.0.0 (2025-12-25 revision 0123456789) +PRISM [arm64-darwin25]",
+            ),
+        ] {
+            std::fs::write(&path, format!("#!/bin/sh\necho '{banner}'\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!(
+            "{}:{}",
+            old.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "harness_ruby::tests::the_ruby_chosen_through_ruby_var_is_the_one_checked_and_run",
+                "--nocapture",
+            ])
+            .env("RA_RUBY_OVERRIDE_CHILD", "1")
+            .env("RUBY", &chosen)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            run.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
     }
 
     #[test]
