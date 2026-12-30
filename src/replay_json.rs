@@ -5,6 +5,9 @@ use serde_json::Value;
 use std::fmt;
 
 pub(crate) fn parse(bytes: &[u8]) -> serde_json::Result<Value> {
+    // A document may start with a UTF-8 BOM, as Windows editors save it; serde_json does
+    // not skip it. One BOM only, and only at the start: before a later value it is not space.
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     serde_json::from_slice::<Unique>(bytes).map(|v| v.0)
 }
 
@@ -83,5 +86,17 @@ mod tests {
         ] {
             assert!(parse(bad.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn a_document_that_starts_with_a_utf8_bom_is_read() {
+        let document = br#"{"id":"a","rows":[1,{"id":"b"}]}"#;
+        let mut with_bom = b"\xef\xbb\xbf".to_vec();
+        with_bom.extend_from_slice(document);
+        assert_eq!(parse(&with_bom).unwrap(), parse(document).unwrap());
+        // A BOM is read once and only at the start, and duplicate keys stay ambiguous.
+        assert!(parse(b"\xef\xbb\xbf\xef\xbb\xbf{}").is_err());
+        assert!(parse(b" \xef\xbb\xbf{}").is_err());
+        assert!(parse(b"\xef\xbb\xbf{\"a\":1,\"a\":2}").is_err());
     }
 }
