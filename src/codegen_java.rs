@@ -26,6 +26,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
 import java.util.Optional;
+import java.util.OptionalDouble;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
@@ -205,6 +208,15 @@ public final class RustAnythingJson {
             out.append(v.toString());
         } else if (v instanceof Optional) {
             write(out, ((Optional<?>) v).orElse(null));
+        } else if (v instanceof OptionalInt) {
+            OptionalInt o = (OptionalInt) v;
+            write(out, o.isPresent() ? (Object) o.getAsInt() : null);
+        } else if (v instanceof OptionalLong) {
+            OptionalLong o = (OptionalLong) v;
+            write(out, o.isPresent() ? (Object) o.getAsLong() : null);
+        } else if (v instanceof OptionalDouble) {
+            OptionalDouble o = (OptionalDouble) v;
+            write(out, o.isPresent() ? (Object) o.getAsDouble() : null);
         } else if (v instanceof Map) {
             out.append('{');
             boolean first = true;
@@ -423,6 +435,17 @@ public final class RustAnythingJson {
             return array(v, ((GenericArrayType) type).getGenericComponentType());
         }
         Class<?> c = (Class<?>) type;
+        if (c == OptionalInt.class) {
+            return v == null ? OptionalInt.empty()
+                : OptionalInt.of((int) integer(v, Integer.MIN_VALUE, Integer.MAX_VALUE));
+        }
+        if (c == OptionalLong.class) {
+            return v == null ? OptionalLong.empty()
+                : OptionalLong.of(integer(v, Long.MIN_VALUE, Long.MAX_VALUE));
+        }
+        if (c == OptionalDouble.class) {
+            return v == null ? OptionalDouble.empty() : OptionalDouble.of(number(v));
+        }
         if (c.isArray()) {
             return array(v, c.getComponentType());
         }
@@ -3462,5 +3485,128 @@ public class Parser {
             "package acme;\npublic class Foo {\n    public static List<My_Set> f() { return null; }\n}\n",
         );
         assert_eq!(imports_of(&list_of_custom), "import java.util.List;\n\n");
+    }
+    #[test]
+    fn driver_records_and_converts_primitive_optional_values() {
+        if !(crate::setup::on_path("javac") && crate::setup::on_path("java")) {
+            return;
+        }
+        let src = r#"package acme;
+import java.util.OptionalDouble;
+import java.util.OptionalInt;
+import java.util.OptionalLong;
+public class Opts {
+    public static OptionalInt first(int[] xs) { return xs.length == 0 ? OptionalInt.empty() : OptionalInt.of(xs[0]); }
+    public static int pick(OptionalInt v) { return v.isPresent() ? v.getAsInt() : -1; }
+    public static OptionalLong wide(boolean present) { return present ? OptionalLong.of(9007199254740993L) : OptionalLong.empty(); }
+    public static double ratio(OptionalDouble v) { return v.isPresent() ? v.getAsDouble() : -1.5; }
+    public static OptionalDouble scale(double x) { return x > 0 ? OptionalDouble.of(x * 2) : OptionalDouble.empty(); }
+}
+"#;
+        let exports = crate::lang::java::exports("acme/Opts.java", src);
+        assert!(exports.iter().all(|f| f.blocker.is_none()), "{exports:?}");
+        let manifest = Manifest {
+            schema: String::new(),
+            root: std::path::PathBuf::new(),
+            root_written: None,
+            unit: "acme/Opts.java".into(),
+            language: crate::lang::Lang::Java,
+            kind: crate::bridge::Kind::Ffi,
+            crate_name: "opts-rs".into(),
+            exports,
+            classes: vec![],
+            js_only: vec![],
+            batches: vec![],
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            no_messages: false,
+            end_state: None,
+            domain: Default::default(),
+            proved_dependencies: Vec::new(),
+        };
+        let mut api = crate::codegen::parse_port(&crate::codegen::port_rs(&manifest));
+        crate::bridge::match_export_names(&manifest, &mut api);
+        assert_eq!(api.functions.len(), 5);
+
+        let dir = crate::app::temp_dir("java-primitive-optionals").unwrap();
+        std::fs::create_dir_all(dir.join("rustanything")).unwrap();
+        std::fs::create_dir_all(dir.join("acme")).unwrap();
+        std::fs::write(dir.join("rustanything/RustAnythingJson.java"), JSON_JAVA).unwrap();
+        std::fs::write(
+            dir.join("rustanything/RustAnythingDriver.java"),
+            DRIVER_JAVA,
+        )
+        .unwrap();
+        std::fs::write(dir.join("acme/Opts.java"), src).unwrap();
+        std::fs::write(
+            dir.join("targets.json"),
+            r#"{"first":["acme.Opts","first"],"pick":["acme.Opts","pick"],"wide":["acme.Opts","wide"],"ratio":["acme.Opts","ratio"],"scale":["acme.Opts","scale"]}"#,
+        )
+        .unwrap();
+        let cases = r#"[{"fn":"first","args":[[7]]},{"fn":"first","args":[[]]},{"fn":"pick","args":[7]},{"fn":"pick","args":[null]},{"fn":"wide","args":[true]},{"fn":"wide","args":[false]},{"fn":"ratio","args":[3.5]},{"fn":"ratio","args":[null]},{"fn":"scale","args":[1.5]},{"fn":"scale","args":[-1.0]}]"#;
+        std::fs::write(dir.join("cases.json"), cases).unwrap();
+        let out = std::process::Command::new("javac")
+            .current_dir(&dir)
+            .args([
+                "-d",
+                "out",
+                "rustanything/RustAnythingJson.java",
+                "rustanything/RustAnythingDriver.java",
+                "acme/Opts.java",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let ran = std::process::Command::new("java")
+            .current_dir(&dir)
+            .args([
+                "-cp",
+                "out",
+                "rustanything.RustAnythingDriver",
+                "record",
+                "targets.json",
+                "cases.json",
+                "out.jsonl",
+                "0",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(dir.join("out.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        let want: [Option<f64>; 10] = [
+            Some(7.0),
+            None,
+            Some(7.0),
+            Some(-1.0),
+            Some(9007199254740993.0),
+            None,
+            Some(3.5),
+            Some(-1.5),
+            Some(3.0),
+            None,
+        ];
+        assert_eq!(lines.len(), want.len(), "{lines:?}");
+        for (case, value) in lines.iter().zip(want) {
+            match value {
+                None => assert_eq!(case.get("ok"), Some(&serde_json::Value::Null), "{case}"),
+                Some(n) => assert_eq!(case["ok"].as_f64(), Some(n), "{case}"),
+            }
+        }
+        assert_eq!(lines[4]["ok"].as_i64(), Some(9_007_199_254_740_993));
     }
 }
