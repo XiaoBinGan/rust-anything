@@ -1531,7 +1531,10 @@ fn recorded_line(facts: &RecordingFacts) -> String {
 fn recording_facts(crate_dir: &Path) -> RecordingFacts {
     let text = std::fs::read_to_string(crate_dir.join(crate::harness::CASES)).unwrap_or_default();
     let (mut cases, mut threw) = (0, 0);
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+    for line in crate::lang::without_bom(&text)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+    {
         cases += 1;
         if crate::harness::parse_deep(line)
             .is_ok_and(|c| c.get("error").is_some() || c.get("panic").is_some())
@@ -2505,6 +2508,23 @@ mod tests {
         let facts = recording_facts(&dir);
         assert_eq!((facts.cases, facts.threw), (3, 1));
         assert_eq!((facts.generated, facts.captured), (None, None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_kept_recording_saved_with_a_bom_counts_its_first_throw() {
+        let dir = crate::app::temp_dir("go-facts-bom").unwrap();
+        std::fs::write(
+            dir.join(crate::harness::CASES),
+            "\u{feff}{\"fn\":\"f\",\"args\":[null],\"error\":\"TypeError: x\"}\n{\"fn\":\"f\",\"args\":[1],\"ok\":1}\n",
+        )
+        .unwrap();
+        let facts = recording_facts(&dir);
+        assert_eq!(
+            (facts.cases, facts.threw),
+            (2, 1),
+            "the first recorded case starts with a UTF-8 BOM and threw"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
