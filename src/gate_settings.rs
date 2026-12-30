@@ -255,6 +255,7 @@ fn evaluate_budgets(
     let mut over = Vec::new();
     let mut within = 0;
     let mut untimed = Vec::new();
+    let mut measured_cases = 0;
     for target in targets {
         let Some(budget) = settings
             .budgets
@@ -279,6 +280,7 @@ fn evaluate_budgets(
             continue;
         }
         let broken = broken_limits(row, budget);
+        measured_cases += row.cases;
         if broken.is_empty() {
             within += 1;
         } else {
@@ -327,7 +329,7 @@ fn evaluate_budgets(
                 over.is_empty(),
                 budget_scope(timed, kind),
             )
-            .inputs(saved.rows.iter().map(|r| r.cases).sum(), "recorded", None),
+            .inputs(measured_cases, "recorded", None),
         );
     }
     if !untimed.is_empty() {
@@ -629,6 +631,26 @@ mod tests {
         let err = Settings::load(&dir).unwrap_err().to_string();
         assert!(err.contains("not UTF-8"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_budget_claim_counts_only_the_cases_of_the_targets_it_measured() {
+        let (crate_dir, manifest) = crate_with(
+            "claim-cases",
+            Some(r#"{"budgets":{"fast":{"max_times_original":2.0}}}"#),
+        );
+        let mut slow = row("slow", 10.0, 5.0, false);
+        slow.cases = 7;
+        save_bench(
+            &crate_dir,
+            Stamp::new(&crate_dir, "bench"),
+            &[row("fast", 10.0, 5.0, false), slow],
+        );
+        let check = budgets_check(&crate_dir, &manifest).unwrap();
+        let measured = check.claims.iter().find(|c| c.id() == "budgets").unwrap();
+        assert_eq!(measured.scope(), "bench budgets for 1 function");
+        assert_eq!(measured.input_count(), Some(3));
+        let _ = std::fs::remove_dir_all(crate_dir.parent().unwrap().parent().unwrap());
     }
 
     #[test]
