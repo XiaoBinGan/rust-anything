@@ -613,7 +613,7 @@ fn python_version(root: &Path, unit: &Path) -> Option<String> {
         unit.parent()?.join("__init__.py")
     };
     let text = std::fs::read_to_string(init).ok()?;
-    text.lines().find_map(|l| {
+    crate::lang::without_bom(&text).lines().find_map(|l| {
         let rest = l.trim().strip_prefix("__version__")?.trim_start();
         let rest = rest.strip_prefix('=')?.trim();
         let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
@@ -1686,6 +1686,20 @@ mod tests {
         assert!(safe_relative("npm/darwin-arm64/package.json"));
         assert!(!safe_relative("../x"));
         assert!(!safe_relative("/etc/passwd"));
+    }
+
+    #[test]
+    fn the_original_python_version_is_read_from_an_init_saved_with_a_utf8_bom() {
+        let scratch = crate::harness::Scratch(crate::app::temp_dir("pkg-init-bom").unwrap());
+        std::fs::write(
+            scratch.path().join("__init__.py"),
+            "\u{feff}__version__ = \"9.8.7\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            python_version(scratch.path(), &scratch.path().join("demo.py")),
+            Some("9.8.7".into())
+        );
     }
 
     #[test]
