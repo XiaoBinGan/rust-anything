@@ -19,12 +19,13 @@ pub(crate) const NOT_REACHED: &str = "no recorded case reaches these error paths
 
 /// The marker that allows a panic in `port.rs`: the original treats that state as impossible too.
 pub const INFALLIBLE: &str = "INFALLIBLE:";
-const PANICS: [&str; 5] = [
+const PANICS: [&str; 6] = [
     ".unwrap()",
     ".expect(",
     "panic!(",
     "unreachable!(",
     "todo!(",
+    "unimplemented!(",
 ];
 /// How many functions the `error cases` detail names before "and N more".
 const ERROR_CASES_LISTED: usize = 3;
@@ -1740,5 +1741,66 @@ pub fn real_after_tests(v: Option<i64>) -> i64 {
         assert!(raise_sites(Lang::Go, &dir, &[("Empty".into(), "empty.go".into(), 1)]).is_empty());
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_port_stub_with_unimplemented_is_reported_where_the_original_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "rust-anything-error-unimplemented-{}",
+            std::process::id()
+        ));
+        let root = dir.join("root");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("test.ts"),
+            "export function parse(s: string) {\n  if (!s) throw new Error('err');\n  return s;\n}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(
+            dir.join("src/port.rs"),
+            "pub fn parse(s: String) -> Result<String, String> {\n    unimplemented!(\"port `parse`\")\n}\n",
+        )
+        .unwrap();
+        let manifest = Manifest {
+            schema: String::new(),
+            root,
+            root_written: None,
+            unit: "test.ts".into(),
+            language: Lang::Ts,
+            kind: crate::bridge::Kind::Napi,
+            crate_name: "test-rs".into(),
+            exports: vec![crate::ts::exports::ExportedFn {
+                name: "parse".into(),
+                file: "test.ts".into(),
+                line: 1,
+                ..Default::default()
+            }],
+            classes: Vec::new(),
+            js_only: Vec::new(),
+            batches: Vec::new(),
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            no_messages: false,
+            end_state: None,
+            domain: Default::default(),
+            proved_dependencies: Vec::new(),
+        };
+        std::fs::write(
+            dir.join("cases.jsonl"),
+            "{\"fn\":\"parse\",\"args\":[\"\"],\"error\":\"err\"}\n",
+        )
+        .unwrap();
+
+        let got = checks(&dir, &manifest);
+        let panics_check = got.iter().find(|c| c.name == "panics").unwrap();
+        let detail = panics_check.detail.clone();
+        let passed = panics_check.passed;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!passed, "{detail}");
+        assert!(detail.contains("unimplemented!"), "{detail}");
     }
 }
