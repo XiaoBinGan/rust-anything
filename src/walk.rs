@@ -14,7 +14,10 @@ use ignore::{DirEntry, WalkBuilder, WalkState};
 struct Outer {
     root: PathBuf,
     base: PathBuf,
-    matchers: Vec<Gitignore>,
+    matchers: Vec<(PathBuf, Gitignore)>,
+    /// Whether a `.gitignore` in a folder above `root` ignores `root` or one of its parent
+    /// folders: git ignores everything below an excluded folder, so none of it is walked.
+    ignored: bool,
     /// The `.gitignore` of each folder at or below `root`, each read once: one of them can
     /// re-include what a `.gitignore` above the root ignores.
     inner: Mutex<HashMap<PathBuf, Option<Gitignore>>>,
@@ -27,20 +30,26 @@ impl Outer {
             return None;
         }
         let repo = base.ancestors().skip(1).find(|d| d.join(".git").exists())?;
-        let mut matchers: Vec<Gitignore> = base
+        let mut matchers: Vec<(PathBuf, Gitignore)> = base
             .ancestors()
             .skip(1)
             .take_while(|d| d.starts_with(repo))
             .filter_map(|d| {
                 let file = d.join(".gitignore");
-                file.is_file().then(|| Gitignore::new(file).0)
+                file.is_file()
+                    .then(|| (d.to_path_buf(), Gitignore::new(file).0))
             })
             .collect();
         matchers.reverse();
+        let ignored = base
+            .ancestors()
+            .take_while(|d| d.starts_with(repo))
+            .any(|d| outer_ignores(&matchers, d, true));
         (!matchers.is_empty()).then(|| Self {
             root: root.to_path_buf(),
             base,
             matchers,
+            ignored,
             inner: Mutex::new(HashMap::new()),
         })
     }
@@ -50,6 +59,9 @@ impl Outer {
     fn ignores(&self, entry: &DirEntry) -> bool {
         if entry.depth() == 0 {
             return false;
+        }
+        if self.ignored {
+            return true;
         }
         let rel = entry
             .path()
@@ -63,16 +75,7 @@ impl Outer {
     /// Whether a `.gitignore` in a folder above the root ignores `path`: the nearest of them with
     /// a rule for it decides.
     fn outside_ignores(&self, path: &Path, is_dir: bool) -> bool {
-        for m in self.matchers.iter().rev() {
-            let found = m.matched(path, is_dir);
-            if found.is_ignore() {
-                return true;
-            }
-            if found.is_whitelist() {
-                return false;
-            }
-        }
-        false
+        outer_ignores(&self.matchers, path, is_dir)
     }
 
     /// Whether a `.gitignore` at or below the root re-includes `path`, which `rel` names under the
@@ -109,6 +112,24 @@ impl Outer {
         inner.insert(folder.to_path_buf(), read.clone());
         read
     }
+}
+
+/// Whether one of the `.gitignore` files above the root ignores `path`, a file or a folder: the
+/// nearest file with a rule for it decides, and a file says nothing about its own folder.
+fn outer_ignores(matchers: &[(PathBuf, Gitignore)], path: &Path, is_dir: bool) -> bool {
+    for (folder, matcher) in matchers.iter().rev() {
+        if path == folder || !path.starts_with(folder) {
+            continue;
+        }
+        let found = matcher.matched(path, is_dir);
+        if found.is_ignore() {
+            return true;
+        }
+        if found.is_whitelist() {
+            return false;
+        }
+    }
+    false
 }
 
 /// `canonicalize` without Windows' `\\?\` verbatim prefix, which `java -cp`, `-D` library
@@ -581,6 +602,26 @@ mod tests {
             "folder inside the repository"
         );
 
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn a_scanned_folder_inside_a_folder_git_ignores_keeps_nothing() {
+        let tmp = std::env::temp_dir().join(format!("ra-walk-ignored-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("gen/deep")).unwrap();
+        std::fs::write(repo.join(".gitignore"), "gen/\n").unwrap();
+        std::fs::write(repo.join("gen/a.ts"), "").unwrap();
+        std::fs::write(repo.join("gen/deep/b.ts"), "").unwrap();
+        assert_eq!(files(&repo), Vec::<String>::new());
+        assert_eq!(
+            files(&repo.join("gen")),
+            Vec::<String>::new(),
+            "git ignores the folder and everything below it"
+        );
+        assert_eq!(files(&repo.join("gen/deep")), Vec::<String>::new());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 
