@@ -3582,6 +3582,86 @@ fn java_diff_stops_a_port_that_loops_on_one_case_and_names_it() {
 }
 
 #[test]
+fn kotlin_diff_stops_a_port_that_loops_on_one_case_and_names_it() {
+    if !common::have("kotlinc") || !common::have("javac") {
+        return;
+    }
+    let root = common::Scratch::new(std::env::temp_dir().join(format!(
+        "rust-anything-kotlin-diff-timeout-{}",
+        std::process::id()
+    )));
+    let src = root.join("repo/src/main/kotlin/com/example/text");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("Strings.kt"),
+        "package com.example.text\n\nfun echo(text: String): String = text\n",
+    )
+    .unwrap();
+    let dir = root.join("echo-rs");
+    bridge::bridge(&bridge::Options {
+        root: &root.join("repo"),
+        unit: "src/main/kotlin/com/example/text/",
+        kind: None,
+        out: Some(dir.clone()),
+        name: None,
+        force: false,
+        keep: Vec::new(),
+        lang: None,
+        batch: Vec::new(),
+        as_json: Vec::new(),
+        allocator: Default::default(),
+    })
+    .unwrap();
+    let inputs = root.join("inputs.jsonl");
+    std::fs::write(
+        &inputs,
+        "{\"fn\":\"echo\",\"args\":[\"x\"]}\n{\"fn\":\"echo\",\"args\":[\"hang\"]}\n",
+    )
+    .unwrap();
+    let recorded = harness::record(&RecordOptions {
+        crate_dir: &dir,
+        count: 0,
+        inputs: Some(&inputs),
+        module: None,
+        resolve_from: None,
+        node_args: &[],
+        sandbox: false,
+    })
+    .unwrap();
+    assert_eq!(recorded.cases, 2, "{recorded:?}");
+    let port = dir.join("src/port.rs");
+    let stub = std::fs::read_to_string(&port).unwrap();
+    let call = "unimplemented!(\"port `echo` from src/main/kotlin/com/example/text/Strings.kt\")";
+    assert!(stub.contains(call), "{stub}");
+    std::fs::write(
+        &port,
+        stub.replace(
+            call,
+            "if text == \"hang\" { loop { std::hint::spin_loop() } } Ok(text)",
+        ),
+    )
+    .unwrap();
+    harness::build(&dir).unwrap();
+    // Its own deadline, so a broken watchdog fails this test instead of hanging it.
+    let output = process::output(
+        common::cli()
+            .arg("diff")
+            .arg(&dir)
+            .env("RUST_ANYTHING_CASE_TIMEOUT", "2"),
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap();
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{message}");
+    assert!(message.contains("case 2 of cases"), "{message}");
+    assert!(
+        message.contains("`echo`") && message.contains("hang"),
+        "{message}"
+    );
+    assert!(message.contains("RUST_ANYTHING_CASE_TIMEOUT"), "{message}");
+}
+
+#[test]
 fn c_diff_stops_a_port_that_loops_on_one_case_and_names_it() {
     // The C driver needs fork, so C diff does not run on Windows.
     if cfg!(windows) || !(common::have("cc") && common::have("python3")) {
