@@ -719,7 +719,15 @@ fn loosens(key: &str) -> bool {
     key == "force"
         || key == "dumped"
         || key == "allow_large_tolerance"
+        || key == "stderr"
+        || key == "error_bodies"
         || key.starts_with("accept_")
+}
+
+/// `stderr` and `error_bodies` take a mode rather than being flags: only `status-only` loosens
+/// the verdict, while `exact` is what they compare without being set.
+fn loosens_error_text(key: &str) -> bool {
+    key == "stderr" || key == "error_bodies"
 }
 
 fn changes_the_dump(args: &Value) -> Option<String> {
@@ -751,6 +759,8 @@ fn refuse_loosening(tool: &str, args: &Value) -> Result<()> {
         .flatten()
         .filter(|(key, value)| {
             loosens(key)
+                // Only `status-only` loosens the comparison; `exact` is the default.
+                && !(loosens_error_text(key) && value.as_str() != Some("status-only"))
                 && !matches!(value, Value::Null | Value::Bool(false))
                 && value.as_u64() != Some(0)
                 && value.as_array().is_none_or(|items| !items.is_empty())
@@ -916,7 +926,7 @@ const FAILURES: &[FailureKind] = &[
                 || t.contains("would not test the current port")
         },
         next: Some("rust-anything build {path}"),
-        next_for_repo: None,
+        next_for_repo: Some("build the port again, then make the same call"),
     },
     FailureKind {
         code: "not_built",
@@ -1742,7 +1752,7 @@ fn tool_schemas() -> Value {
                 "held_out_seed": { "type": "integer", "minimum": 0, "description": "Draw the held-out inputs from this seed to replay a failing run (the failure prints it); the clock otherwise, on every run." },
                 "accept_known_failures": { "type": "integer", "minimum": 0, "description": "Number of entries added to known-failures.txt since the last passing gate. Without it, those fail the gate: a case that starts failing is a regression." },
                 "accept_missing_baseline": { "type": "string", "description": "The tests baseline (.rust-anything/tests.json) is gone although the last gate here passed, for this reason, which goes into the verdict and the audit log." },
-                "build": { "type": "string", "description": "A port translated by hand (no rust-anything.json, recorded cases in rust/app-cases): the command line that runs its build, replayed against the cases as `app replay --build` does. Defaults to the build of the last full `app replay --build` that passed." },
+                "build": { "type": "string", "description": "A port translated by hand (no rust-anything.json, recorded cases in rust/app-cases): the command line that runs its build, replayed against the cases as `app replay --build` does. By default gate builds the crate's own program from the code as it is." },
                 "history": { "type": "boolean", "description": "Return the passing, known-failing and failing counts of the last gate runs (.rust-anything/progress.jsonl) instead of running the gate." },
             }, "required": ["crate"] },
         },
@@ -3036,12 +3046,13 @@ fn call(name: &str, args: &Value) -> Result<Value> {
                 port: opt_u16(args, "port")?,
                 case: case.as_deref(),
             };
+            let tested = app::tested(&opts);
             let outcome = if redact {
                 app::replay_redacted(&opts)?
             } else {
                 app::replay(&opts)?
             };
-            app::save_passing_build(&opts, &outcome);
+            app::save_passing_build(&opts, &outcome, tested, false);
             serde_json::to_value(outcome)?
         }
         "app_front_door" => {
@@ -5304,6 +5315,8 @@ mod tests {
             [
                 "app_record.allow_large_tolerance",
                 "app_record.dumped",
+                "app_record.error_bodies",
+                "app_record.stderr",
                 "bridge.force",
                 "diff.allow_large_tolerance",
                 "enable.force",
@@ -6330,5 +6343,49 @@ mod tests {
                 "{tool} {args}: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn status_only_error_text_is_the_users_decision() {
+        let dir = scratch_repo("loosening-error-text");
+        for (key, value) in [("stderr", "status-only"), ("error_bodies", "status-only")] {
+            let request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "app_record",
+                    "arguments": { "repo": &dir, "run": ["true"], key: value } },
+            });
+            let refused = &handle(&request).unwrap()["result"];
+            assert_eq!(refused["isError"], true, "{key}: {refused}");
+            let body = &refused["structuredContent"];
+            assert_eq!(body["code"], "owner_decision_required", "{key}: {body}");
+            let message = body["message"].as_str().unwrap();
+            assert!(
+                message.contains(&format!("`--{}`", key.replace('_', "-"))),
+                "{key}: {message}"
+            );
+            assert!(
+                message.contains("mcp --allow-loosening"),
+                "{key}: {message}"
+            );
+            let allowed = &handle_as(&request, true).unwrap()["result"];
+            assert_ne!(
+                allowed["structuredContent"]["code"], "owner_decision_required",
+                "{key}: {allowed}"
+            );
+        }
+        // `exact` is the default and compares the same as no setting at all.
+        for key in ["stderr", "error_bodies"] {
+            let request = json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "app_record",
+                    "arguments": { "repo": &dir, "run": ["true"], key: "exact" } },
+            });
+            let out = &handle(&request).unwrap()["result"];
+            assert_ne!(
+                out["structuredContent"]["code"], "owner_decision_required",
+                "{key}: {out}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
