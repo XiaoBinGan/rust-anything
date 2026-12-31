@@ -39,13 +39,15 @@ module RustAnythingCodec
     case v
     when Array then v.map { |x| dec(x) }
     when Hash
-      if v.size == 1 && v.key?("$num")
-        { "NaN" => Float::NAN, "Infinity" => Float::INFINITY, "-Infinity" => -Float::INFINITY, "-0" => -0.0 }.fetch(v["$num"])
-      elsif v.size == 1 && v.key?("$undefined")
+      special = { "NaN" => Float::NAN, "Infinity" => Float::INFINITY, "-Infinity" => -Float::INFINITY, "-0" => -0.0 }
+      if v.size == 1 && v.key?("$num") && v["$num"].is_a?(String) && special.key?(v["$num"])
+        special[v["$num"]]
+      elsif v.size == 1 && v.key?("$undefined") && v["$undefined"] == true
         nil
-      elsif v.size == 1 && v.key?("$sym")
+      elsif v.size == 1 && v.key?("$sym") && v["$sym"].is_a?(String)
         v["$sym"].to_sym
-      elsif v.size == 1 && v.key?("$hash")
+      elsif v.size == 1 && v.key?("$hash") && v["$hash"].is_a?(Array) &&
+            v["$hash"].all? { |pair| pair.is_a?(Array) && pair.size == 2 }
         v["$hash"].to_h { |k, x| [dec(k), dec(x)] }
       else
         v.transform_values { |x| dec(x) }
@@ -2062,6 +2064,93 @@ end)";
             assert!(!rs.contains(&format!("{name}: String, ")), "{rs}");
         }
     }
+    #[test]
+    fn marker_shaped_arguments_reach_the_original_as_plain_hashes() {
+        if !have_ruby() {
+            return;
+        }
+        let dir = crate::app::temp_dir("ruby-marker-shaped").unwrap();
+        std::fs::write(
+            dir.join("unit.rb"),
+            "module Marker\n  def self.echo(h)\n    h\n  end\nend\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("targets.json"),
+            "{\"echo\": [\"Marker\", \"echo\"]}",
+        )
+        .unwrap();
+        // Each looks like a codec marker but is a plain Ruby hash the original should receive.
+        let shaped = [
+            r#"{"$num":"banana"}"#,
+            r#"{"$undefined":false}"#,
+            r#"{"$sym":1}"#,
+            r#"{"$hash":"x"}"#,
+        ];
+        let inputs: Vec<String> = shaped
+            .iter()
+            .map(|a| format!("{{\"fn\":\"echo\",\"args\":[{a}]}}"))
+            .collect();
+        std::fs::write(dir.join("inputs.json"), format!("[{}]\n", inputs.join(","))).unwrap();
+        let cases: Vec<String> = shaped
+            .iter()
+            .map(|a| format!("{{\"fn\":\"echo\",\"args\":[{a}],\"ok\":{a},\"post\":true}}"))
+            .collect();
+        std::fs::write(dir.join("cases.jsonl"), format!("{}\n", cases.join("\n"))).unwrap();
+        let run = |mode: &str| -> std::process::Output {
+            std::process::Command::new("ruby")
+                .args(["-e", &driver(), mode])
+                .arg(dir.join("targets.json"))
+                .arg(dir.join(if mode == "record" {
+                    "inputs.json"
+                } else {
+                    "cases.jsonl"
+                }))
+                .arg(dir.join(if mode == "record" {
+                    "recorded.jsonl"
+                } else {
+                    "summary.json"
+                }))
+                .arg("0")
+                .arg(dir.join("unit.rb"))
+                .output()
+                .unwrap()
+        };
+        let recorded = run("record");
+        assert!(
+            recorded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&recorded.stderr)
+        );
+        let recorded_text = std::fs::read_to_string(dir.join("recorded.jsonl")).unwrap();
+        let lines: Vec<serde_json::Value> = recorded_text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), shaped.len(), "{recorded_text}");
+        for (line, arg) in lines.iter().zip(&shaped) {
+            assert!(
+                line.get("error").is_none(),
+                "the original never saw the hash: {line}"
+            );
+            let arg: serde_json::Value = serde_json::from_str(arg).unwrap();
+            assert_eq!(line["ok"], arg, "{line}");
+        }
+        let diffed = run("diff");
+        assert!(
+            diffed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&diffed.stderr)
+        );
+        let summary: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("summary.json")).unwrap())
+                .unwrap();
+        assert_eq!(summary["passed"], shaped.len(), "{summary}");
+        assert_eq!(summary["failed"], 0, "{summary}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_driver_reads_a_cases_file_saved_with_a_utf8_bom() {
         let d = driver();
