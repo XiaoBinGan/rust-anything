@@ -4657,7 +4657,7 @@ pub(crate) fn cases_with_status_only_stderr(repo: &Path, config: &Config) -> Vec
         .unwrap_or_default()
         .into_iter()
         .filter(|spec| {
-            !matches!(spec.status, Expect::Code(0) | Expect::Skip)
+            matches!(spec.status, Expect::Code(code) if code != 0)
                 && spec.texts.get("stderr").is_some_and(|t| !t.is_empty())
         })
         .map(|spec| spec.name)
@@ -5313,6 +5313,26 @@ pub struct PassingBuild {
     pub passed: usize,
     pub total: usize,
     pub at: String,
+    #[serde(default)]
+    pub built_by_gate: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tested: Option<Tested>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tested {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile: Option<String>,
+    pub files: String,
+}
+
+impl Tested {
+    pub(crate) fn is_still(&self, now: &Tested) -> bool {
+        self.code == now.code
+            && self.files == now.files
+            && (self.lockfile.is_none() || self.lockfile == now.lockfile)
+    }
 }
 
 /// The crate at `rust/` of a port translated by hand and checked against the app's recorded
@@ -5337,9 +5357,19 @@ pub fn port_crate(repo: &Path) -> Option<PathBuf> {
     .then_some(krate)
 }
 
+pub fn tested(opts: &ReplayOptions) -> Option<Tested> {
+    let build = opts.build.filter(|_| opts.case.is_none())?;
+    crate::port_build::tested(opts.repo, &port_crate(opts.repo)?, build)
+}
+
 /// Saves the build of a full replay that passed every case, when the repository is a port
 /// translated by hand ([`port_crate`]). Where it was saved.
-pub fn save_passing_build(opts: &ReplayOptions, outcome: &ReplayOutcome) -> Option<PathBuf> {
+pub fn save_passing_build(
+    opts: &ReplayOptions,
+    outcome: &ReplayOutcome,
+    tested: Option<Tested>,
+    built_by_gate: bool,
+) -> Option<PathBuf> {
     let build = opts.build?;
     if opts.case.is_some()
         || outcome.selection.is_some()
@@ -5349,13 +5379,32 @@ pub fn save_passing_build(opts: &ReplayOptions, outcome: &ReplayOutcome) -> Opti
         return None;
     }
     let krate = port_crate(opts.repo)?;
+    if crate::port_build::runs_original(opts.repo, &shell_split(build).ok()?, &recorded(opts.repo))
+    {
+        return None;
+    }
+    if let Some(then) = &tested
+        && crate::port_build::tested(opts.repo, &krate, build)?.files != then.files
+    {
+        return None;
+    }
     let saved = PassingBuild {
         build: build.to_string(),
         passed: outcome.passed,
         total: outcome.total,
         at: crate::state::now(),
+        built_by_gate,
+        tested,
     };
+    crate::state::keep_results_from_git(&krate);
     crate::state::save_result(&krate, PASSING_BUILD, &saved).then(|| krate.join(PASSING_BUILD))
+}
+
+pub(crate) fn recorded(repo: &Path) -> Vec<String> {
+    Config::load(repo)
+        .ok()
+        .flatten()
+        .map_or_else(Vec::new, |config| config.run)
 }
 
 /// The build [`save_passing_build`] saved for the crate `crate_dir`.
@@ -6114,12 +6163,24 @@ pub(crate) fn read_inputs_for_test(path: &Path) -> Result<Vec<TestInput>> {
         .collect())
 }
 
+fn check_build_is_current(opts: &ReplayOptions) -> Result<()> {
+    match opts
+        .build
+        .and_then(|build| crate::port_build::out_of_date(opts.repo, build))
+    {
+        Some(why) => bail!("{why}"),
+        None => Ok(()),
+    }
+}
+
 pub fn replay(opts: &ReplayOptions) -> Result<ReplayOutcome> {
+    check_build_is_current(opts)?;
     write_report(replay_unwritten(opts)?)
 }
 
 /// `replay` with `--redact`: the report is only ever written as shapes.
 pub fn replay_redacted(opts: &ReplayOptions) -> Result<ReplayOutcome> {
+    check_build_is_current(opts)?;
     redacted(replay_unwritten(opts)?)
 }
 
@@ -6128,6 +6189,23 @@ pub(crate) fn write_report(outcome: ReplayOutcome) -> Result<ReplayOutcome> {
     std::fs::write(&outcome.report, report_markdown(&outcome))
         .with_context(|| format!("writing {}", outcome.report.display()))?;
     Ok(outcome)
+}
+
+pub(crate) fn write_report_if_news(outcome: ReplayOutcome) -> Result<ReplayOutcome> {
+    fn result(report: &str) -> Vec<&str> {
+        report
+            .lines()
+            .filter(|line| !line.starts_with("Build: "))
+            .collect()
+    }
+    if outcome.failures.is_empty()
+        && std::fs::read_to_string(&outcome.report).map_or(true, |old| {
+            result(&old) == result(&report_markdown(&outcome))
+        })
+    {
+        return Ok(outcome);
+    }
+    write_report(outcome)
 }
 
 /// The outcome as shapes only (`--redact`), its report written again from them.
@@ -6195,6 +6273,7 @@ fn replay_cases(opts: &ReplayOptions) -> Result<ReplayOutcome> {
         }
     };
     ensure!(!command.is_empty(), "the build command is empty");
+    crate::port_build::compile_first(&repo, &command);
     let config = config.unwrap_or_else(|| Config::new("app"));
     let norm = Normalizers::new(&config)?;
     let timeout_secs = opts.timeout_secs.unwrap_or(config.timeout_secs);
@@ -9486,6 +9565,26 @@ mod tests {
             )]))
             .is_empty()
         );
+    }
+
+    #[test]
+    fn status_only_skips_only_cases_replay_relaxes() {
+        let repo = temp_dir("status-only-kinds").unwrap();
+        let dir = cases_dir(&repo);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, status) in [
+            ("code", "status = { code = 2 }\n"),
+            ("failed", "status = \"failed\"\n"),
+            ("interrupted", "status = \"interrupted\"\n"),
+        ] {
+            std::fs::write(dir.join(format!("{name}.toml")), status).unwrap();
+            std::fs::write(dir.join(format!("{name}.stderr")), "boom\n").unwrap();
+        }
+        let mut config = Config::new("app");
+        config.stderr = ErrorText::StatusOnly;
+        let skipped = cases_with_status_only_stderr(&repo, &config);
+        let _ = std::fs::remove_dir_all(&repo);
+        assert_eq!(skipped, ["code"]);
     }
 
     #[test]
