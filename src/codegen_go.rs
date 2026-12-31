@@ -2439,7 +2439,7 @@ pub fn driver(m: &Manifest, import_path: &str) -> String {
             let ty = qualify(&results[0]);
             let _ = writeln!(
                 diff_types,
-                "\t\tif value, ok := values[\"ok\"]; ok {{\n\t\t\tdeclared := reflect.TypeOf((*{ty})(nil)).Elem()\n\t\t\tif rustAnythingTypeHasStringMap(declared) {{ values[\"ok\"] = rustAnythingNormalizeMapNulls(value, declared) }}\n\t\t}}"
+                "\t\tif value, ok := values[\"ok\"]; ok {{\n\t\t\tdeclared := reflect.TypeOf((*{ty})(nil)).Elem()\n\t\t\tif rustAnythingTypeHasMapOrSlice(declared) {{ values[\"ok\"] = rustAnythingNormalizeNulls(value, declared) }}\n\t\t}}"
             );
         } else if !results.is_empty() {
             let types = results
@@ -2452,7 +2452,7 @@ pub fn driver(m: &Manifest, import_path: &str) -> String {
                 .join(", ");
             let _ = writeln!(
                 diff_types,
-                "\t\tif value, ok := values[\"ok\"]; ok {{\n\t\t\tdeclared := []reflect.Type{{{types}}}\n\t\t\tif rustAnythingTypesHaveStringMap(declared...) {{ values[\"ok\"] = rustAnythingNormalizeMapNullList(value, declared...) }}\n\t\t}}"
+                "\t\tif value, ok := values[\"ok\"]; ok {{\n\t\t\tdeclared := []reflect.Type{{{types}}}\n\t\t\tif rustAnythingTypesHaveMapOrSlice(declared...) {{ values[\"ok\"] = rustAnythingNormalizeNullList(value, declared...) }}\n\t\t}}"
             );
         }
         if !f.params.is_empty() {
@@ -2467,7 +2467,7 @@ pub fn driver(m: &Manifest, import_path: &str) -> String {
                 .join(", ");
             let _ = writeln!(
                 diff_types,
-                "\t\tif value, ok := values[\"args_after\"]; ok {{\n\t\t\tdeclared := []reflect.Type{{{types}}}\n\t\t\tif rustAnythingTypesHaveStringMap(declared...) {{ values[\"args_after\"] = rustAnythingNormalizeMapNullList(value, declared...) }}\n\t\t}}"
+                "\t\tif value, ok := values[\"args_after\"]; ok {{\n\t\t\tdeclared := []reflect.Type{{{types}}}\n\t\t\tif rustAnythingTypesHaveMapOrSlice(declared...) {{ values[\"args_after\"] = rustAnythingNormalizeNullList(value, declared...) }}\n\t\t}}"
             );
         }
     }
@@ -2819,11 +2819,11 @@ func rustAnythingJSONValue(value any) (any, bool) {
 	return decoded, true
 }
 
-func rustAnythingTypeHasStringMap(declared reflect.Type) bool {
-	return rustAnythingTypeHasStringMapSeen(declared, map[reflect.Type]bool{})
+func rustAnythingTypeHasMapOrSlice(declared reflect.Type) bool {
+	return rustAnythingTypeHasMapOrSliceSeen(declared, map[reflect.Type]bool{})
 }
 
-func rustAnythingTypeHasStringMapSeen(declared reflect.Type, seen map[reflect.Type]bool) bool {
+func rustAnythingTypeHasMapOrSliceSeen(declared reflect.Type, seen map[reflect.Type]bool) bool {
 	for declared.Kind() == reflect.Pointer {
 		declared = declared.Elem()
 	}
@@ -2834,12 +2834,14 @@ func rustAnythingTypeHasStringMapSeen(declared reflect.Type, seen map[reflect.Ty
 	switch declared.Kind() {
 	case reflect.Map:
 		return declared.Key().Kind() == reflect.String
-	case reflect.Slice, reflect.Array:
-		return rustAnythingTypeHasStringMapSeen(declared.Elem(), seen)
+	case reflect.Slice:
+		return true
+	case reflect.Array:
+		return rustAnythingTypeHasMapOrSliceSeen(declared.Elem(), seen)
 	case reflect.Struct:
 		for i := 0; i < declared.NumField(); i++ {
 			field := declared.Field(i)
-			if field.IsExported() && field.Tag.Get("json") != "-" && rustAnythingTypeHasStringMapSeen(field.Type, seen) {
+			if field.IsExported() && field.Tag.Get("json") != "-" && rustAnythingTypeHasMapOrSliceSeen(field.Type, seen) {
 				return true
 			}
 		}
@@ -2847,9 +2849,9 @@ func rustAnythingTypeHasStringMapSeen(declared reflect.Type, seen map[reflect.Ty
 	return false
 }
 
-func rustAnythingTypesHaveStringMap(declared ...reflect.Type) bool {
+func rustAnythingTypesHaveMapOrSlice(declared ...reflect.Type) bool {
 	for _, item := range declared {
-		if rustAnythingTypeHasStringMap(item) {
+		if rustAnythingTypeHasMapOrSlice(item) {
 			return true
 		}
 	}
@@ -2864,17 +2866,18 @@ func rustAnythingCopyDiffCase(values map[string]any) map[string]any {
 	return out
 }
 
-// rustAnythingNormalizeMapNulls applies the bridge's map representation while diffing. Go nil
-// maps record as null, but their Rust HashMap counterparts return {}.
-func rustAnythingNormalizeMapNulls(value any, declared reflect.Type) any {
+// rustAnythingNormalizeNulls applies the bridge's container representation while diffing. Go nil
+// maps and slices record as null, but their Rust HashMap and Vec counterparts return {} and [].
+// A nil []byte records as null where an empty one is "" (encoding/json's base64).
+func rustAnythingNormalizeNulls(value any, declared reflect.Type) any {
 	decoded, ok := rustAnythingJSONValue(value)
 	if !ok {
 		return value
 	}
-	return rustAnythingNormalizeMapNullsValue(decoded, declared)
+	return rustAnythingNormalizeNullsValue(decoded, declared)
 }
 
-func rustAnythingNormalizeMapNullList(value any, declared ...reflect.Type) any {
+func rustAnythingNormalizeNullList(value any, declared ...reflect.Type) any {
 	decoded, ok := rustAnythingJSONValue(value)
 	if !ok {
 		return value
@@ -2884,12 +2887,12 @@ func rustAnythingNormalizeMapNullList(value any, declared ...reflect.Type) any {
 		return decoded
 	}
 	for i, item := range items {
-		items[i] = rustAnythingNormalizeMapNullsValue(item, declared[i])
+		items[i] = rustAnythingNormalizeNullsValue(item, declared[i])
 	}
 	return items
 }
 
-func rustAnythingNormalizeMapNullsValue(value any, declared reflect.Type) any {
+func rustAnythingNormalizeNullsValue(value any, declared reflect.Type) any {
 	for declared.Kind() == reflect.Pointer {
 		if value == nil {
 			return nil
@@ -2909,16 +2912,22 @@ func rustAnythingNormalizeMapNullsValue(value any, declared reflect.Type) any {
 			return value
 		}
 		for key, item := range items {
-			items[key] = rustAnythingNormalizeMapNullsValue(item, declared.Elem())
+			items[key] = rustAnythingNormalizeNullsValue(item, declared.Elem())
 		}
 		return items
 	case reflect.Slice, reflect.Array:
+		if declared.Kind() == reflect.Slice && value == nil {
+			if declared.Elem().Kind() == reflect.Uint8 {
+				return ""
+			}
+			return []any{}
+		}
 		items, ok := value.([]any)
 		if !ok {
 			return value
 		}
 		for i, item := range items {
-			items[i] = rustAnythingNormalizeMapNullsValue(item, declared.Elem())
+			items[i] = rustAnythingNormalizeNullsValue(item, declared.Elem())
 		}
 		return items
 	case reflect.Struct:
@@ -2933,7 +2942,7 @@ func rustAnythingNormalizeMapNullsValue(value any, declared reflect.Type) any {
 			}
 			name, _ := rustAnythingJSONField(field)
 			if item, ok := items[name]; ok {
-				items[name] = rustAnythingNormalizeMapNullsValue(item, field.Type)
+				items[name] = rustAnythingNormalizeNullsValue(item, field.Type)
 			}
 		}
 	}
@@ -5118,6 +5127,88 @@ func Filled() Result { return Result{Z: 1, A: map[string]int{"x": 3}} }
         assert!(filled.get("compare_expected").is_none(), "{filled}");
         assert!(filled.get("compare_actual").is_none(), "{filled}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_treats_a_nil_slice_result_like_its_empty_rust_vec() {
+        if !std::process::Command::new("perl")
+            .args(["-e", "alarm 900; exec @ARGV", "go", "version"])
+            .output()
+            .is_ok_and(|output| output.status.success())
+        {
+            return;
+        }
+        let dir = crate::app::temp_dir("go-diff-nil-slices").unwrap();
+        std::fs::create_dir_all(dir.join("values")).unwrap();
+        std::fs::create_dir_all(dir.join("drv")).unwrap();
+        let src = r#"package values
+
+type Result struct {
+	Items []int `json:"items"`
+	Bytes []byte `json:"bytes"`
+}
+
+func Values() []int { return []int{} }
+func Recorded() Result { return Result{Items: []int{}, Bytes: []byte{}} }
+"#;
+        std::fs::write(dir.join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
+        std::fs::write(dir.join("values/values.go"), src).unwrap();
+        let manifest = Manifest {
+            schema: String::new(),
+            root: dir.clone(),
+            root_written: None,
+            unit: "values/".into(),
+            language: crate::lang::Lang::Go,
+            kind: crate::bridge::Kind::Ffi,
+            crate_name: "values-rs".into(),
+            exports: crate::lang::go::exports("values/values.go", src),
+            classes: vec![],
+            js_only: vec![],
+            batches: vec![],
+            allocator: Default::default(),
+            float_tolerance: None,
+            ignore_key_order: false,
+            messages: false,
+            no_messages: false,
+            end_state: None,
+            domain: Default::default(),
+            proved_dependencies: Vec::new(),
+        };
+        std::fs::write(
+            dir.join("drv/main.go"),
+            driver(&manifest, "example.com/app/values"),
+        )
+        .unwrap();
+        let cases = dir.join("cases.jsonl");
+        let out = dir.join("out.json");
+        std::fs::write(
+            &cases,
+            concat!(
+                "{\"fn\":\"Values\",\"args\":[],\"ok\":null}\n",
+                "{\"fn\":\"Recorded\",\"args\":[],\"ok\":{\"items\":null,\"bytes\":null}}\n"
+            ),
+        )
+        .unwrap();
+        let status = std::process::Command::new("perl")
+            .current_dir(&dir)
+            .args([
+                "-e",
+                "alarm 900; exec @ARGV",
+                "go",
+                "run",
+                "./drv",
+                "diff",
+                cases.to_str().unwrap(),
+                out.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "go driver diff failed to run");
+        let report = std::fs::read_to_string(&out).unwrap();
+        let summary: serde_json::Value = serde_json::from_str(&report).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(summary["passed"], 2, "{report}");
+        assert_eq!(summary["failed"], 0, "{report}");
     }
 
     #[test]
