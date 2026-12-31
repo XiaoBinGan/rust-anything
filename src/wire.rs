@@ -157,6 +157,17 @@ pub fn rust_read(t: &Ty, rust: &str, schema: &str) -> Option<String> {
     {
         return Some("wire::read_dyn_opt(r)?".into());
     }
+    if *t == Ty::Dyn
+        && let Some(inner) = generic_arg(rust, "Option")
+        && let Some(scalar) = dyn_float(inner)
+    {
+        let read = if scalar == "f32" {
+            "wire::read_dyn_opt_f32(r)?"
+        } else {
+            "wire::read_dyn_opt_f64(r)?"
+        };
+        return Some(read.into());
+    }
     if *t == Ty::Dyn {
         // A JS number into a scalar float port reads the bits: `read_dyn` makes NaN, the
         // infinities and -0 into `{"$num": ...}`, which `from_value` refuses as an object, so
@@ -262,6 +273,21 @@ pub fn rust_write(t: &Ty, rust: &str, expr: &str, schema: &str, depth: usize) ->
                 format!("*{expr}")
             };
             return Some(format!("w.tag(4); w.f64({number});"));
+        }
+        // `Option<f64>`/`Option<f32>`: `None` as null and `Some` as its number; `to_value` turned
+        // `Some(NaN)` and `Some(±Infinity)` into `null`, and the read side refused `{"$num": ...}`.
+        if let Some(inner) = generic_arg(rust, "Option")
+            && let Some(scalar) = dyn_float(inner)
+        {
+            let x = format!("x{depth}");
+            let number = if scalar == "f32" {
+                format!("f64::from(*{x})")
+            } else {
+                format!("*{x}")
+            };
+            return Some(format!(
+                "match {expr} {{ Some({x}) => {{ w.tag(4); w.f64({number}); }} None => w.tag(1) }}"
+            ));
         }
         return Some(format!(
             "wire::write_dyn(w, &serde_json::to_value({expr}).map_err(|e| e.to_string())?);"
@@ -778,6 +804,25 @@ pub fn read_dyn_f32(r: &mut Reader) -> Result<f32, String> {
         return Ok(r.f64()? as f32);
     }
     serde_json::from_value(read_dyn(r)?).map_err(|e| format!("TypeError: {e}"))
+}
+
+/// A JS optional number for an `Option<f64>` port: `undefined` and `null` are `None`, a number
+/// keeps its bits (NaN, the infinities and -0 included). Any other value keeps serde's message.
+pub fn read_dyn_opt_f64(r: &mut Reader) -> Result<Option<f64>, String> {
+    if matches!(r.bytes.get(r.at), Some(0 | 1)) {
+        r.at += 1;
+        return Ok(None);
+    }
+    read_dyn_f64(r).map(Some)
+}
+
+/// The same for an `Option<f32>` port.
+pub fn read_dyn_opt_f32(r: &mut Reader) -> Result<Option<f32>, String> {
+    if matches!(r.bytes.get(r.at), Some(0 | 1)) {
+        r.at += 1;
+        return Ok(None);
+    }
+    read_dyn_f32(r).map(Some)
 }
 
 /// An optional JS value: `undefined` and `null` are `None`, as JSON gives for an `Option`.
@@ -1384,6 +1429,44 @@ mod tests {
                 .unwrap()
                 .contains("from_value")
         );
+    }
+
+    #[test]
+    fn an_optional_scalar_float_under_an_untyped_declaration_keeps_nan_and_undefined() {
+        // `Option<f64>`/`Option<f32>` under `unknown`: `from_value(read_dyn)` refused the
+        // `{"$num": ...}` and `{"$undefined": true}` markers, and `to_value(Some(NaN))` /
+        // `to_value(Some(Infinity))` are `null`, so the port was refused NaN, the infinities
+        // and -0 on the way in and lost NaN and the infinities on the way out.
+        for (spelled, read) in [
+            ("Option<f64>", "wire::read_dyn_opt_f64(r)?"),
+            ("Option<f32>", "wire::read_dyn_opt_f32(r)?"),
+            ("Option<std::primitive::f64>", "wire::read_dyn_opt_f64(r)?"),
+            ("Option<core::primitive::f32>", "wire::read_dyn_opt_f32(r)?"),
+        ] {
+            assert_eq!(
+                rust_read(&Ty::Dyn, spelled, "S").unwrap(),
+                read,
+                "{spelled}"
+            );
+        }
+        for (spelled, value) in [("Option<f64>", "*x0"), ("Option<f32>", "f64::from(*x0)")] {
+            let write = rust_write(&Ty::Dyn, spelled, "out", "S", 0).unwrap();
+            assert_eq!(
+                write,
+                format!(
+                    "match out {{ Some(x0) => {{ w.tag(4); w.f64({value}); }} None => w.tag(1) }}"
+                ),
+                "{spelled}"
+            );
+            assert!(!write.contains("to_value"), "{spelled}: {write}");
+        }
+        // Each helper reads undefined/null as None and tag 4's bits as the number.
+        for helper in [
+            "pub fn read_dyn_opt_f64(r: &mut Reader) -> Result<Option<f64>, String> {",
+            "pub fn read_dyn_opt_f32(r: &mut Reader) -> Result<Option<f32>, String> {",
+        ] {
+            assert!(WIRE_RS.contains(helper), "wire::WIRE_RS lost {helper}");
+        }
     }
 
     #[test]
