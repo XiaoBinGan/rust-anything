@@ -854,7 +854,7 @@ enum Cmd {
         accept_trust_changes: Vec<String>,
         /// A port translated by hand (no rust-anything.json, recorded cases in rust/app-cases):
         /// the command line that runs its build, replayed against the cases as `app replay
-        /// --build` does. Defaults to the build of the last full `app replay --build` that passed.
+        /// --build` does. By default gate builds the crate's own program from the code as it is.
         #[arg(long, value_name = "COMMAND", conflicts_with = "history")]
         build: Option<String>,
         /// Print the passing, known-failing and failing counts of the last gate runs
@@ -1713,6 +1713,23 @@ fn say_groups(groups: &[rust_anything::mismatch::Group], cases: usize) {
 
 fn diff_group_lines(d: &harness::DiffOutcome) -> Vec<String> {
     group_lines(&d.groups, d.failed)
+}
+
+/// The group a `diff --json --group` report carries: the redacted one from the outcome when
+/// `--redact` is on, so `--group` cannot print the values `--redact` hides in `groups`.
+fn reported_group<'a>(
+    d: &'a harness::DiffOutcome,
+    picked: &'a rust_anything::mismatch::Group,
+    redact: bool,
+) -> &'a rust_anything::mismatch::Group {
+    if redact {
+        d.groups
+            .iter()
+            .find(|g| g.id == picked.id)
+            .unwrap_or(picked)
+    } else {
+        picked
+    }
 }
 
 fn say_replay(replay: &app::ReplayOutcome) {
@@ -2905,7 +2922,7 @@ fn run() -> Result<ExitCode> {
             if json {
                 let mut report = serde_json::to_value(&d)?;
                 if let Some((g, _)) = &picked {
-                    report["group"] = serde_json::to_value(g)?;
+                    report["group"] = serde_json::to_value(reported_group(&d, g, redact))?;
                 }
                 report["comparison"] = serde_json::to_value(&loosening)?;
                 report["wording_only"] = rust_anything::mismatch::wording_cases(&d.groups).into();
@@ -2990,7 +3007,7 @@ fn run() -> Result<ExitCode> {
                         examples.len(),
                         counted(g.cases, "case"),
                         g.id,
-                        g.label()
+                        reported_group(&d, g, redact).label()
                     ),
                     None => {
                         for line in diff_group_lines(&d) {
@@ -4469,12 +4486,13 @@ fn run_app(command: AppCmd) -> Result<ExitCode> {
                 port,
                 case: case.as_deref(),
             };
+            let tested = app::tested(&opts);
             let outcome = if redact {
                 app::replay_redacted(&opts)?
             } else {
                 app::replay(&opts)?
             };
-            let saved = app::save_passing_build(&opts, &outcome);
+            let saved = app::save_passing_build(&opts, &outcome, tested, false);
             if json {
                 say!("{}", serde_json::to_string_pretty(&outcome)?);
             } else {
@@ -5079,7 +5097,7 @@ fn rules_empty_hint(root: &std::path::Path, file: &std::path::Path) -> String {
 mod tests {
     use super::{
         bench_summary_lines, diff_group_lines, error_code, fuzz_mismatch_lines, group_lines,
-        recorded_summary, rules_empty_hint, shadow_kept_hint,
+        recorded_summary, reported_group, rules_empty_hint, shadow_kept_hint,
     };
     use rust_anything::harness::{BenchRow, DiffOutcome, verdict};
     use rust_anything::lang::Lang;
@@ -5469,6 +5487,31 @@ mod tests {
             )),
             "result_not_kept"
         );
+    }
+
+    #[test]
+    fn a_redacted_group_report_uses_the_redacted_group() {
+        let mut group = sample_group("dbbd5ba4", "fuzzyScore", 1);
+        group.path = Some("$[\"secret key\"]".into());
+        group.example = json!({
+            "fn": "fuzzyScore",
+            "args": ["a", "secret input"],
+            "expected": {"ok": 1},
+            "actual": {"ok": 2},
+        });
+        let mut d = DiffOutcome {
+            groups: vec![group.clone()],
+            ..Default::default()
+        };
+        rust_anything::mismatch::redact_diff(&mut d);
+        let shown = reported_group(&d, &group, true);
+        let text = shown.example.to_string();
+        assert!(!text.contains("secret input"), "{text}");
+        assert!(shown.example["args"].is_null(), "{text}");
+        assert!(shown.example["case"].is_string(), "{text}");
+        assert!(!shown.label().contains("secret key"), "{}", shown.label());
+        // Without --redact the picked group is kept as it was.
+        assert_eq!(reported_group(&d, &group, false).example, group.example);
     }
 }
 
