@@ -24,13 +24,14 @@ pub fn schema(command: &str) -> String {
         "evidence" => crate::obligations::evidence::EVIDENCE_SCHEMA,
         "standing" => crate::obligations::standing::STANDING_SCHEMA,
         "fallbacks" => crate::obligations::standing::FALLBACKS_SCHEMA,
+        "profile-hotpath" => crate::profile_hotpath::SCHEMA,
         _ => return format!("rust-anything/{command}@1"),
     }
     .to_string()
 }
 
 /// The commands whose JSON carries a `schema`, for `--version --json`.
-pub const SCHEMAS: [&str; 30] = [
+pub const SCHEMAS: [&str; 31] = [
     "batch-sweep",
     "coverage",
     "mutate",
@@ -61,6 +62,7 @@ pub const SCHEMAS: [&str; 30] = [
     "worth-it",
     "projects",
     "drift",
+    "profile-hotpath",
 ];
 
 pub const LAST_MUTATION: &str = ".rust-anything/last-mutation.json";
@@ -381,6 +383,19 @@ impl Stamp {
 /// be written is a warning.
 pub fn save<T: Serialize>(crate_dir: &Path, rel: &str, value: &T) {
     save_result(crate_dir, rel, value);
+}
+
+pub(crate) fn keep_results_from_git(crate_dir: &Path) {
+    let dir = crate_dir.join(".rust-anything");
+    let _ = std::fs::create_dir_all(&dir);
+    keep_from_git(&dir);
+}
+
+pub(crate) fn keep_from_git(dir: &Path) {
+    let ignore = dir.join(".gitignore");
+    if ignore.symlink_metadata().is_err() {
+        let _ = std::fs::write(&ignore, "*\n");
+    }
 }
 
 /// Return persistence status independently of the verdict of the experiment.
@@ -852,6 +867,17 @@ mod tests {
                 .any(|command| schema(command) == history.schema),
             "`gate --history --json` prints {}, which --version --json does not advertise",
             history.schema
+        );
+    }
+
+    #[test]
+    fn version_json_advertises_the_profile_hotpath_schema() {
+        assert!(
+            SCHEMAS
+                .iter()
+                .any(|command| schema(command) == crate::profile_hotpath::SCHEMA),
+            "`profile --hotpath --json` prints {}, which --version --json does not advertise",
+            crate::profile_hotpath::SCHEMA
         );
     }
 }
