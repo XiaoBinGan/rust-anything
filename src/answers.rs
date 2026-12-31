@@ -58,7 +58,14 @@ impl Answers {
         if let Some(steps) = case["results"].as_array() {
             let wanted = recorded["results"].as_array();
             let steps = steps.iter().enumerate().map(|(i, step)| {
-                Value::Object(self.step(step, wanted.and_then(|w| w.get(i)).unwrap_or(step)))
+                let recorded = wanted.and_then(|w| w.get(i)).unwrap_or(step);
+                let mut out = self.step(step, recorded);
+                for key in ["args_after", "stdout"] {
+                    if let Some(v) = step.get(key) {
+                        out.insert(key.into(), v.clone());
+                    }
+                }
+                Value::Object(out)
             });
             out.insert("results".into(), steps.collect());
             return Value::Object(out);
@@ -233,6 +240,32 @@ mod tests {
             &first,
             &json!({ "class": "C", "results": [{ "error": "x" }] })
         ));
+    }
+
+    #[test]
+    fn a_class_step_keeps_what_it_printed_and_changed() {
+        let go = answers("go", json!({}));
+        let run = |printed: &str, after: Value| {
+            json!({
+                "class": "C",
+                "ctor": [],
+                "calls": [{ "method": "m", "args": [] }],
+                "results": [
+                    { "ok": true },
+                    { "ok": 1, "stdout": printed, "args_after": after }
+                ]
+            })
+        };
+        let a = run("x", json!([[2]]));
+        assert!(
+            !go.same(&a, &run("y", json!([[2]]))),
+            "what a class method prints is part of its answer"
+        );
+        assert!(
+            !go.same(&a, &run("x", json!([[3]]))),
+            "what a class method changes is part of its answer"
+        );
+        assert!(go.same(&a, &run("x", json!([[2]]))));
     }
 
     #[test]
