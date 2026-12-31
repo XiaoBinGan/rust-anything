@@ -55,8 +55,11 @@ fn succeeded(what: &str, status: ExitStatus, stderr: &[u8]) -> Result<()> {
 /// code would clash with.
 fn is_entry(path: &Path) -> bool {
     path.file_name().is_some_and(|n| n == "main.swift")
-        || std::fs::read_to_string(path)
-            .is_ok_and(|t| t.lines().any(|l| l.trim_start().starts_with("@main")))
+        || std::fs::read_to_string(path).is_ok_and(|t| {
+            crate::lang::without_bom(&t)
+                .lines()
+                .any(|l| l.trim_start().starts_with("@main"))
+        })
 }
 
 /// The folder of the target a file belongs to: `Sources/<Target>` in a SwiftPM package, else
@@ -873,6 +876,38 @@ fn clear_timings(out: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_entry_point_saved_with_a_utf8_bom_is_still_left_out_of_the_driver() {
+        let root = crate::app::temp_dir("swift-bom-entry").unwrap();
+        write(
+            &root,
+            "Sources/Geo/Geo.swift",
+            "public func twice(_ x: Int) -> Int { 2 * x }\n",
+        );
+        write(
+            &root,
+            "Sources/Geo/App.swift",
+            "\u{feff}@main\nstruct App {\n    static func main() { print(\"ok\") }\n}\n",
+        );
+        let m = manifest(
+            &root,
+            "Sources/Geo/Geo.swift",
+            "twice",
+            "public func twice(_ x: Int) -> Int",
+        );
+        let entry = root.join("Sources/Geo/App.swift");
+        assert!(
+            is_entry(&entry),
+            "an `@main` behind a BOM is the program's entry point, not library code"
+        );
+        let own = sources(&m).unwrap();
+        std::fs::remove_dir_all(&root).ok();
+        assert!(
+            !own.contains(&entry),
+            "the entry point is compiled with the driver: {own:?}"
+        );
+    }
 
     #[test]
     fn a_target_is_its_sources_folder() {
