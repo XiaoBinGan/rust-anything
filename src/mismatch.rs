@@ -377,7 +377,7 @@ pub(crate) fn text_at(kind: &str, expected: &str, actual: &str) -> At {
 }
 
 /// What each wire marker (`{"$bigint": "12"}`) stands for in the original.
-const MARKERS: [(&str, &str); 11] = [
+const MARKERS: [(&str, &str); 15] = [
     ("$undefined", "undefined"),
     ("$num", "number"),
     ("$bigint", "bigint"),
@@ -389,6 +389,11 @@ const MARKERS: [(&str, &str); 11] = [
     ("$bytes", "Uint8Array"),
     ("$buffer", "Buffer"),
     ("$typed", "typed array"),
+    // Results only: the JS codec escapes a plain object shaped like one of these too.
+    ("$function", "function"),
+    ("$symbol", "symbol"),
+    ("$cycle", "cycle"),
+    ("$error", "Error"),
 ];
 
 /// The value a one-key wire marker object stands for (`bigint` for `{"$bigint": "0"}`).
@@ -1369,6 +1374,29 @@ mod tests {
         assert_eq!(at.label(), "return $ (object read as a marker)");
         assert_eq!(at.expected_type.as_deref(), Some("object"));
         assert_eq!(at.actual_type.as_deref(), Some("RegExp"));
+    }
+
+    #[test]
+    fn result_markers_the_js_codec_escapes_are_named_when_the_glue_passes_them_on() {
+        for (marker, stands_for) in [
+            (json!({ "$error": "bad" }), "Error"),
+            (json!({ "$symbol": "ready" }), "symbol"),
+            (json!({ "$function": "f" }), "function"),
+            (json!({ "$cycle": true }), "cycle"),
+        ] {
+            let escaped = json!({ "$object": marker.clone() });
+            let at = locate_value(
+                &json!({ "ok": marker.clone() }),
+                &json!({ "ok": escaped.clone() }),
+            );
+            assert_eq!(at.label(), "return $ (marker not revived)", "{marker}");
+            assert_eq!(at.expected_type.as_deref(), Some(stands_for), "{marker}");
+            assert_eq!(at.actual_type.as_deref(), Some("object"), "{marker}");
+            let at = locate_value(&json!({ "ok": escaped }), &json!({ "ok": marker }));
+            assert_eq!(at.label(), "return $ (object read as a marker)", "{marker}");
+            assert_eq!(at.expected_type.as_deref(), Some("object"), "{marker}");
+            assert_eq!(at.actual_type.as_deref(), Some(stands_for), "{marker}");
+        }
     }
 
     /// Maskito port: the original recursed until V8 threw `Maximum call stack size exceeded` on
