@@ -414,6 +414,7 @@ pub(crate) fn diff_from(
             "key_order": if ignore_key_order { "sort" } else { "keep" },
             "sources": source_paths(manifest),
             "error_text": crate::harness::error_text(crate_dir),
+            "required": required_counts(manifest),
         }),
         text,
     );
@@ -428,6 +429,38 @@ pub(crate) fn diff_from(
     let output =
         crate::harness::watched_with_input(&mut cmd, &crate_dir.join(WORK_DIR), input, text);
     crate::harness::read_sealed_result(crate_dir, &out, "python", &key, output)
+}
+
+/// How many leading positional parameters of each function, constructor and method have no
+/// default. A port's wrapper (`_effects`, `_wrap`, a class wrapper) has a `(*args, **kwargs)`
+/// signature, so the driver cannot count them from the port and takes them from here.
+fn required_counts(manifest: &crate::bridge::Manifest) -> Value {
+    let count = |params: &[crate::ts::exports::Param]| {
+        params
+            .iter()
+            .take_while(|p| !p.rest && !p.keyword_only && !p.optional)
+            .count()
+    };
+    let mut map = serde_json::Map::new();
+    for f in &manifest.exports {
+        map.insert(
+            format!("fn:{}", f.name),
+            serde_json::json!(count(&f.params)),
+        );
+    }
+    for c in &manifest.classes {
+        map.insert(
+            format!("ctor:{}", c.name),
+            serde_json::json!(count(&c.constructor)),
+        );
+        for m in &c.methods {
+            map.insert(
+                format!("method:{}.{}", c.name, m.name),
+                serde_json::json!(count(&m.params)),
+            );
+        }
+    }
+    Value::Object(map)
 }
 
 /// The recorded cases text without a leading UTF-8 BOM: `bench` hands the text to the Python
@@ -483,6 +516,7 @@ pub fn bench(crate_dir: &Path, manifest: &Manifest, min_ms: u64) -> Result<Vec<B
             "name": name,
             "sources": modules,
             "min_ms": min_ms,
+            "required": required_counts(manifest),
         }),
         &bench_cases(&cases)?,
     );
@@ -1074,6 +1108,9 @@ def error_text(e):
     return f"{kind}: {message}"
 
 
+REQUIRED = {}
+
+
 def required_count(fn):
     """How many leading positional parameters of `fn` have no default."""
     try:
@@ -1088,12 +1125,12 @@ def required_count(fn):
     return count
 
 
-def call_args(args, fn=None, initialized=False, instances=None):
+def call_args(args, fn=None, initialized=False, instances=None, required=None):
     """Trailing `undefined` arguments are omitted, so Python defaults apply. A parameter of `fn`
     without a default always gets its argument: `undefined` there is `None`, as in
     `def find(start, stop: Path | None)`, which cannot be called without `stop`."""
     args = list(args)
-    keep = required_count(fn) if fn is not None else 0
+    keep = required if required is not None else required_count(fn) if fn is not None else 0
     while len(args) > keep and args[-1] == {"$undefined": True}:
         args.pop()
     return [dec(a, initialized=initialized, instances=instances) for a in args]
@@ -1131,10 +1168,10 @@ def initialized_values(raw, instances):
     return raw
 
 
-def positional(raw, fn, key, replay, capture):
+def positional(raw, fn, key, replay, capture, required=None):
     """Keep the scenario intact. Freeze initialized fields before the function can mutate them."""
     instances = {} if capture is not None else None
-    args = call_args(replay.get(key, raw), fn, key in replay, instances)
+    args = call_args(replay.get(key, raw), fn, key in replay, instances, required)
     if instances:
         capture[key] = initialized_values(raw, instances)
     return args
@@ -1194,13 +1231,14 @@ def run_case(mod, c, rename=None, capture=None):
     # Only the native side consumes snapshots. Re-record the original
     # from the raw scenario even if the input is a previous cases file.
     replay = c.get("python_initialized", {}) if rename else {}
+    required = REQUIRED if rename else {}
     if c.get("class"):
         cls = getattr(mod, c["class"])
         results = []
         snapshot = c.get("snapshot")
         state = {}
         try:
-            instance = cls(*positional(c["ctor"], cls, "ctor", replay, capture))
+            instance = cls(*positional(c["ctor"], cls, "ctor", replay, capture, required.get("ctor:" + c["class"])))
             results.append({"ok": True})
         except (KeyboardInterrupt, SystemExit, SnapshotError):
             raise
@@ -1213,7 +1251,7 @@ def run_case(mod, c, rename=None, capture=None):
                 state["state"] = fields_of(instance, c.get("ignore", ()))
             try:
                 method = getattr(instance, call["method"])
-                args = positional(call["args"], method, str(i), replay.get("calls", {}), calls)
+                args = positional(call["args"], method, str(i), replay.get("calls", {}), calls, required.get("method:" + c["class"] + "." + call["method"]))
                 results.append({"ok": enc(method(*args))})
             except (KeyboardInterrupt, SystemExit, SnapshotError):
                 raise
@@ -1228,7 +1266,7 @@ def run_case(mod, c, rename=None, capture=None):
     try:
         kwargs = case_kwargs(c, replay, capture)
         fn = getattr(mod, c["fn"])
-        args = positional(c["args"], fn, "args", replay, capture)
+        args = positional(c["args"], fn, "args", replay, capture, required.get("fn:" + c["fn"]))
         before = argument_state(args, kwargs)
         buffer = Capture()
         with contextlib.redirect_stdout(buffer):
@@ -1602,7 +1640,9 @@ def read_input():
     return {**settings, "recorded": recorded.decode("utf-8").split("\n")}
 
 
-def diff(recorded, out_path, package_dir, name, key_order, sources=(), error_text="classes", result_key=""):
+def diff(recorded, out_path, package_dir, name, key_order, sources=(), error_text="classes", result_key="", required=None):
+    global REQUIRED
+    REQUIRED = required or {}
     mod = native(package_dir, name)
     # The original's packages stay importable, as they are in the app: a port raises the
     # original's own exception classes by importing them (`Err("pkg.errors.Bad: ...")`).
@@ -1679,7 +1719,9 @@ def diff(recorded, out_path, package_dir, name, key_order, sources=(), error_tex
         stream.write(f"{seal}\n{report}")
 
 
-def bench(recorded, out_path, package_dir, name, sources, min_ms, result_key):
+def bench(recorded, out_path, package_dir, name, sources, min_ms, result_key, required=None):
+    global REQUIRED
+    REQUIRED = required or {}
     new = native(package_dir, name)
     groups = {}
     for line in recorded:
@@ -1703,7 +1745,7 @@ def bench(recorded, out_path, package_dir, name, sources, min_ms, result_key):
                 prepared = []
                 for c in cases:
                     replay = c.get("python_initialized", {}) if rename else {}
-                    args = positional(c["args"], fn, "args", replay, None)
+                    args = positional(c["args"], fn, "args", replay, None, REQUIRED.get("fn:" + key) if rename else None)
                     prepared.append((args, call_kwargs(case_kwargs(c, replay), rename)))
 
                 def once():
@@ -2602,6 +2644,87 @@ print(json.dumps({
                 "stdlib": false,
             })
         );
+    }
+
+    /// A wrapper around a port function (`_effects`, `_wrap`, a class wrapper) has a
+    /// `(*args, **kwargs)` signature. Counting the required parameters from it drops a trailing
+    /// `{"$undefined": true}` that the original received as `None`, so the port is called with a
+    /// required argument missing. The counts come from the manifest instead.
+    #[test]
+    fn an_effects_wrapper_keeps_a_required_argument_after_a_trailing_undefined() {
+        if !Command::new(python().unwrap())
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let dir = crate::app::temp_dir("py-required-undefined").unwrap();
+        let driver = dir.join("driver.py");
+        std::fs::write(&driver, DRIVER_PY).unwrap();
+        let script = r#"
+import sys, importlib.util, json, types
+spec = importlib.util.spec_from_file_location("driver", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+def f(xs, flag):
+    xs += [1]
+    return flag
+case = {"fn": "f", "args": [[], {"$undefined": True}]}
+recorded = m.run_case(types.SimpleNamespace(f=f), case, capture={})
+assert recorded["ok"] is None, recorded
+line = {"fn": "f", "args": [[], {"$undefined": True}], "ok": None, "post": True,
+        "args_after": recorded["fx"]["args_after"]}
+def inner(xs, flag):
+    if not isinstance(xs, list) or flag is not None:
+        raise AssertionError("the required argument was lost")
+    xs += [1]
+    return flag
+def call(*args, **kwargs):
+    return inner(*args, **kwargs)
+call.__name__ = "f"
+port = types.SimpleNamespace(f=call)
+report = sys.argv[2]
+m.native = lambda *_: port
+m.diff([json.dumps(line)], report, None, "sample", "keep", sources=[], error_text="classes",
+       result_key="k", required={"fn:f": 2})
+result = json.loads(open(report, encoding="utf-8").read().split("\n", 1)[1])
+assert result["passed"] == 1 and result["failed"] == 0, result
+print("ok")
+"#;
+        let output = Command::new(python().unwrap())
+            .arg("-c")
+            .arg(script)
+            .arg(&driver)
+            .arg(dir.join("out.json"))
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "{output:?}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn required_counts_marks_only_leading_parameters_without_a_default() {
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "schema": crate::bridge::SCHEMA,
+            "root": "/",
+            "unit": "u.py",
+            "language": "python",
+            "kind": "pyo3",
+            "crate_name": "u",
+            "exports": [{"name": "f", "file": "u.py", "line": 1, "params": [
+                {"name": "a", "ts_type": "int", "optional": false, "rest": false},
+                {"name": "b", "ts_type": "int", "optional": false, "rest": false},
+                {"name": "c", "ts_type": "int", "optional": true, "rest": false},
+                {"name": "d", "ts_type": "int", "optional": false, "rest": false}
+            ], "returns": "int", "is_async": false}]
+        }))
+        .unwrap();
+        assert_eq!(required_counts(&manifest)["fn:f"], 2);
     }
 
     #[test]
