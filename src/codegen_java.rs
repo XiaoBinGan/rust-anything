@@ -383,7 +383,7 @@ public final class RustAnythingJson {
                 for (Map.Entry<?, ?> e : ((Map<?, ?>) v).entrySet()) {
                     out.put((String) e.getKey(), convert(e.getValue(), args[1]));
                 }
-                return out;
+                return raw == java.util.TreeMap.class ? new java.util.TreeMap<>(out) : out;
             }
             if (Set.class.isAssignableFrom(raw)) {
                 if (!(v instanceof List)) {
@@ -427,7 +427,7 @@ public final class RustAnythingJson {
                 for (Object x : (List<?>) v) {
                     out.add(convert(x, args[0]));
                 }
-                return out;
+                return raw == java.util.LinkedList.class ? new java.util.LinkedList<Object>(out) : out;
             }
             throw new Mismatch("unsupported type " + type);
         }
@@ -3838,5 +3838,84 @@ public class Opts {
                 .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(report["twice"]["cases"].as_u64(), Some(2), "{report}");
+    }
+
+    #[test]
+    fn driver_records_arguments_declared_as_linked_list_or_tree_map() {
+        if !(crate::setup::on_path("javac") && crate::setup::on_path("java")) {
+            return;
+        }
+        let dir = crate::app::temp_dir("java-concrete-collection-arguments").unwrap();
+        std::fs::create_dir_all(dir.join("rustanything")).unwrap();
+        std::fs::create_dir_all(dir.join("acme")).unwrap();
+        std::fs::write(dir.join("rustanything/RustAnythingJson.java"), JSON_JAVA).unwrap();
+        std::fs::write(
+            dir.join("rustanything/RustAnythingDriver.java"),
+            DRIVER_JAVA,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("acme/Shapes.java"),
+            r#"package acme;
+import java.util.LinkedList;
+import java.util.TreeMap;
+public class Shapes {
+    public static LinkedList<Integer> chain(LinkedList<Integer> xs) { return xs; }
+    public static TreeMap<String, Integer> counts(TreeMap<String, Integer> m) { return m; }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("targets.json"),
+            r#"{"chain":["acme.Shapes","chain"],"counts":["acme.Shapes","counts"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("cases.json"),
+            r#"[{"fn":"chain","args":[[1,2]]},{"fn":"counts","args":[{"a":1}]}]"#,
+        )
+        .unwrap();
+        let compiled = std::process::Command::new("javac")
+            .current_dir(&dir)
+            .args([
+                "-d",
+                "out",
+                "rustanything/RustAnythingJson.java",
+                "rustanything/RustAnythingDriver.java",
+                "acme/Shapes.java",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        let ran = std::process::Command::new("java")
+            .current_dir(&dir)
+            .args([
+                "-cp",
+                "out",
+                "rustanything.RustAnythingDriver",
+                "record",
+                "targets.json",
+                "cases.json",
+                "out.jsonl",
+            ])
+            .output()
+            .unwrap();
+        let written = std::fs::read_to_string(dir.join("out.jsonl")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            ran.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&ran.stderr),
+            written
+        );
+        let lines: Vec<&str> = written.lines().collect();
+        assert_eq!(lines.len(), 2, "{written}");
+        assert!(lines[0].contains(r#""ok":[1,2]"#), "{written}");
+        assert!(lines[1].contains(r#""ok":{"a":1}"#), "{written}");
     }
 }
