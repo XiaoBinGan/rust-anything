@@ -55,6 +55,20 @@ fn java_files(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// javac with stable English diagnostics: `missing_classes` reads them, and a localized
+/// `error: cannot find symbol` would leave the CLASSPATH advice out on a non-English machine.
+fn javac_command() -> Command {
+    let mut javac = Command::new("javac");
+    javac.args([
+        "-J-Dfile.encoding=UTF-8",
+        "-J-Duser.language=en",
+        "-encoding",
+        "UTF-8",
+        "-nowarn",
+    ]);
+    javac
+}
+
 /// Compiles the driver with the original sources (`rust: false`) or the wrapper classes.
 fn compile(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<PathBuf> {
     let work = crate_dir.canonical()?.join(WORK_DIR);
@@ -92,8 +106,7 @@ fn compile(crate_dir: &Path, m: &Manifest, rust: bool) -> Result<PathBuf> {
                 .map(|f| m.root.join(&f.path)),
         );
     }
-    let mut javac = Command::new("javac");
-    javac.args(["-J-Dfile.encoding=UTF-8", "-encoding", "UTF-8", "-nowarn"]);
+    let mut javac = javac_command();
     let user = user_classpath();
     if !user.is_empty() {
         javac.arg("-cp").arg(std::env::join_paths(user)?);
@@ -146,6 +159,7 @@ fn javac_argfile(sources: &[PathBuf]) -> String {
 fn missing_classes(javac: &str) -> bool {
     javac.lines().any(|l| {
         l.contains(": error: cannot find symbol")
+            || l.contains(": error: cannot access ")
             || (l.contains(": error: package ") && l.ends_with(" does not exist"))
     })
 }
@@ -366,17 +380,56 @@ mod tests {
     }
 
     #[test]
-    fn missing_classes_spots_the_two_javac_errors_a_classpath_fixes() {
+    fn missing_classes_spots_the_javac_errors_a_classpath_fixes() {
         assert!(missing_classes(
             "src/Text.java:3: error: cannot find symbol\n  symbol: class StringUtils\n1 error"
         ));
         assert!(missing_classes(
             "src/Text.java:1: error: package org.apache.commons.lang3 does not exist\nimport org.apache.commons.lang3.StringUtils;"
         ));
+        assert!(missing_classes(
+            "src/A.java:1: error: cannot access C\n  class file for C not found\n1 error"
+        ));
         assert!(!missing_classes(
             "src/Text.java:5: error: incompatible types: int cannot be converted to String\n1 error"
         ));
         assert!(!missing_classes(""));
+    }
+
+    #[test]
+    fn javac_diagnostics_stay_recognizable_when_the_host_locale_is_not_english() {
+        assert!(
+            javac_command()
+                .get_args()
+                .any(|arg| arg == "-J-Duser.language=en"),
+            "javac can localize a missing-class error, which missing_classes does not recognize"
+        );
+        if Command::new("javac").arg("-version").output().is_err() {
+            return;
+        }
+        let dir = crate::app::temp_dir("java-javac-locale").unwrap();
+        std::fs::write(
+            dir.join("Missing.java"),
+            "public class Missing { public static int f() { return Absent.value; } }\n",
+        )
+        .unwrap();
+        let out = javac_command()
+            .current_dir(&dir)
+            .env("JAVA_TOOL_OPTIONS", "-Duser.language=zh")
+            .args(["-d", "out", "Missing.java"])
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!out.status.success());
+        assert!(
+            missing_classes(&text),
+            "javac diagnostics in the host locale are not recognized:\n{text}"
+        );
     }
 
     #[test]
