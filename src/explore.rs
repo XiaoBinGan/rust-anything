@@ -86,18 +86,42 @@ impl Compare {
                 answer.clone()
             };
         };
-        let text = error.as_str().unwrap_or_default();
-        let class = if self.python {
-            text.split(':').next().unwrap_or_default()
-        } else {
-            match answer.get("error_type").and_then(Value::as_str) {
-                Some(t) if JS_BUILT_IN_ERRORS.contains(&t) => t,
-                Some(_) => "Error",
-                None => "",
+        // A Python exception raised with extra arguments or OSError fields records as
+        // `{"$error": {"type": .., "message": ..}}` rather than a string. Its class is the
+        // recorded type, not the empty class an object stringifies to; `diff` compares it
+        // the same way, and states that raise different classes are not alike.
+        let (class, message) = if self.python {
+            match error {
+                Value::String(text) => (
+                    json!(text.split(':').next().unwrap_or_default()),
+                    json!(text),
+                ),
+                _ => {
+                    let details = &error["$error"];
+                    (
+                        json!([
+                            details["type"],
+                            details["args"],
+                            details["filename"],
+                            details["filename2"],
+                            details["winerror"]
+                        ]),
+                        error.clone(),
+                    )
+                }
             }
+        } else {
+            (
+                json!(match answer.get("error_type").and_then(Value::as_str) {
+                    Some(t) if JS_BUILT_IN_ERRORS.contains(&t) => t,
+                    Some(_) => "Error",
+                    None => "",
+                }),
+                json!(error.as_str().unwrap_or_default()),
+            )
         };
         if self.messages {
-            json!({ "error": class, "message": text })
+            json!({ "error": class, "message": message })
         } else {
             json!({ "error": class })
         }
@@ -2751,6 +2775,60 @@ mod tests {
             ..js
         };
         assert_eq!(seen(&unordered, &ab), seen(&unordered, &ba));
+    }
+
+    #[test]
+    fn python_error_objects_tell_states_apart_by_their_class() {
+        // A Python exception with extra arguments records as `{"$error": ...}` rather than a
+        // string. Exploration has to compare those the way `diff` does: by the exception's
+        // class and arguments, not as the empty class every object became.
+        let mut run = |cases: &[Value]| -> Result<Vec<Option<Value>>> {
+            Ok(cases
+                .iter()
+                .map(|case| {
+                    let kind = case["ctor"][0].as_i64().unwrap();
+                    let class = if kind == 0 { "ValueError" } else { "TypeError" };
+                    let mut results = vec![json!({ "ok": true })];
+                    for _ in case["calls"].as_array().unwrap() {
+                        results.push(json!({ "error": { "$error": {
+                            "type": class,
+                            "message": "('bad', 1)",
+                            "args": ["bad", 1]
+                        } } }));
+                    }
+                    Some(json!({
+                        "class": case["class"], "ctor": case["ctor"],
+                        "calls": case["calls"], "results": results,
+                        "state": { "kind": kind }
+                    }))
+                })
+                .collect())
+        };
+        let domain = Domain {
+            ctors: vec![vec![json!(0)], vec![json!(1)]],
+            calls: vec![Call {
+                method: "fail".into(),
+                args: Vec::new(),
+            }],
+            ignore: Vec::new(),
+        };
+        let mut graph = explore(
+            "Raiser",
+            domain,
+            Bounds {
+                states: 10,
+                depth: 0,
+            },
+            &mut run,
+        )
+        .unwrap();
+        graph.language = Lang::Python;
+        graph.compare = Compare {
+            python: true,
+            ..Compare::default()
+        };
+        assert_eq!(graph.states.len(), 2);
+        assert_eq!(graph.plan().alike, 0, "{}", graph.report());
     }
 
     #[test]
