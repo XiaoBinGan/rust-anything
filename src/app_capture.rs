@@ -100,10 +100,12 @@ impl<S: Write> Write for Limited<S> {
 }
 
 fn method_name(method: &str) -> &'static str {
-    ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
-        .into_iter()
-        .find(|m| *m == method)
-        .unwrap_or("OTHER")
+    [
+        "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT",
+    ]
+    .into_iter()
+    .find(|m| *m == method)
+    .unwrap_or("OTHER")
 }
 
 // A guard against common mistakes in explicitly opted-in fixtures. The default trace
@@ -430,6 +432,29 @@ mod tests {
         };
 
         assert_eq!(skip_reason(&incoming, b"", &response), Some("sensitive"));
+    }
+
+    #[test]
+    fn trace_and_connect_are_supported_method_categories() {
+        assert_eq!(method_name("TRACE"), "TRACE");
+        assert_eq!(method_name("CONNECT"), "CONNECT");
+        let incoming = http::IncomingRequest {
+            req: Req {
+                method: "TRACE".into(),
+                path: "/items".into(),
+                headers: std::collections::BTreeMap::new(),
+                body: None,
+                body_base64: None,
+                body_file: None,
+            },
+            removed_headers: std::collections::BTreeMap::new(),
+        };
+        let response = Resp {
+            status: 200,
+            headers: std::collections::BTreeMap::new(),
+            body: b"ok".to_vec(),
+        };
+        assert_eq!(skip_reason(&incoming, b"", &response), None);
     }
 
     #[test]

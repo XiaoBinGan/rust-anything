@@ -107,7 +107,16 @@ pub fn inspect(root: &Path, filter: &Filter<'_>) -> Result<Report> {
     let valid_method = |s: &str| {
         matches!(
             s,
-            "GET" | "POST" | "PATCH" | "PUT" | "DELETE" | "OPTIONS" | "HEAD" | "OTHER"
+            "GET"
+                | "POST"
+                | "PATCH"
+                | "PUT"
+                | "DELETE"
+                | "OPTIONS"
+                | "HEAD"
+                | "TRACE"
+                | "CONNECT"
+                | "OTHER"
         )
     };
     let method = filter.method.map(str::to_ascii_uppercase);
@@ -241,6 +250,37 @@ mod tests {
         .is_err();
         let _ = std::fs::remove_dir_all(&root);
         assert!(failed, "a BOM before a later record is not whitespace");
+    }
+
+    #[test]
+    fn inspect_accepts_trace_and_connect_method_categories() {
+        let root = crate::app::temp_dir("inspect-trace-methods").unwrap();
+        let rows = [
+            serde_json::json!({
+                "index": 1, "method": "TRACE", "status": 200, "elapsed_ms": 1,
+                "request_bytes": 0, "response_bytes": 2, "result": "metadata",
+            }),
+            serde_json::json!({
+                "index": 2, "method": "CONNECT", "status": 200, "elapsed_ms": 1,
+                "request_bytes": 0, "response_bytes": 2, "result": "metadata",
+            }),
+        ];
+        let text = rows
+            .iter()
+            .map(serde_json::Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(root.join("trace.jsonl"), text).unwrap();
+        let report = inspect(
+            &root,
+            &Filter {
+                limit: 10,
+                ..Filter::default()
+            },
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(report.selected, 2);
     }
 
     #[test]
