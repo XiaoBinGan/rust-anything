@@ -363,14 +363,42 @@ fn go_item_params(item_c: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// The other parameters in C and Rust; strings as bytes and length.
+/// Go's reserved words and the predeclared names the generated body spells (types, `make`,
+/// `len`, `unsafe`, `runtime`), space-separated: a parameter with one of these would shadow it.
+const GO_KEYWORDS: &str = " break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var bool byte error float32 float64 int int8 int16 int32 int64 rune string uint uint8 uint16 uint32 uint64 uintptr make len panic nil unsafe runtime ";
+/// C's reserved words (C23's too, and `stdbool.h`'s macros from the cgo preamble), space-separated.
+const C_KEYWORDS: &str = " alignas alignof asm auto bool break case char const constexpr continue default do double else enum extern false float for goto if inline int long nullptr register restrict return short signed sizeof static static_assert struct switch thread_local true typedef typeof typeof_unqual union unsigned void volatile while ";
+
+/// The port parameters' Rust names as identifiers the target language accepts: a raw identifier
+/// loses its `r#`; a reserved word, a lone `_`, or a name an earlier parameter took gains a `_`.
+/// `Range` arrives as `range` and `Type` as `r#type`, neither of which Go accepts.
+fn safe_param_names(names: &[&str], keywords: &str) -> Vec<String> {
+    let mut taken: Vec<String> = Vec::with_capacity(names.len());
+    names
+        .iter()
+        .map(|n| {
+            let mut name = n.strip_prefix("r#").unwrap_or(n).to_string();
+            while name == "_" || keywords.split(' ').any(|k| k == name) || taken.contains(&name) {
+                name.push('_');
+            }
+            taken.push(name.clone());
+            name
+        })
+        .collect()
+}
+
+/// The other parameters in C and Rust; strings as bytes and length. The C names are sanitised
+/// apart from the Rust ones so a Rust raw identifier or a C keyword (`r#type`, `int`) stays a
+/// valid C parameter in the prototype.
 fn go_fixed_params(
     fixed: &[(String, String, String, crate::codegen_go::Typed)],
 ) -> (Vec<String>, Vec<String>, String) {
+    let names: Vec<&str> = fixed.iter().map(|(n, ..)| n.as_str()).collect();
+    let c_names = safe_param_names(&names, C_KEYWORDS);
     let (mut c, mut rust, mut convert) = (Vec::new(), Vec::new(), String::new());
-    for (n, _, port_ty, t) in fixed {
+    for ((n, _, port_ty, t), c_name) in fixed.iter().zip(&c_names) {
         if t.c == "string" {
-            c.push(format!("const uint8_t *{n}_ptr, size_t {n}_len"));
+            c.push(format!("const uint8_t *{c_name}_ptr, size_t {c_name}_len"));
             rust.push(format!("{n}_ptr: *const u8, {n}_len: usize"));
             let helper = if port_ty == "Vec<u8>" {
                 "go_bytes"
@@ -382,7 +410,7 @@ fn go_fixed_params(
                 "    // SAFETY: Go passes the string's bytes and length.\n    let {n} = unsafe {{ crate::{helper}({n}_ptr, {n}_len) }};"
             );
         } else {
-            c.push(format!("{} {n}", t.c));
+            c.push(format!("{} {c_name}", t.c));
             rust.push(format!("{n}: {}", t.rust));
         }
     }
@@ -710,13 +738,16 @@ pub fn go_wrapper(m: &Manifest, api: &PortApi) -> Result<String, String> {
                 )
             }
         };
+        let port_names: Vec<&str> = g.fixed.iter().map(|(n, ..)| n.as_str()).collect();
+        let go_names = safe_param_names(&port_names, GO_KEYWORDS);
         let params: Vec<String> = g
             .fixed
             .iter()
-            .map(|(n, go, ..)| format!("{n} {go}"))
+            .zip(&go_names)
+            .map(|((_, go, ..), n)| format!("{n} {go}"))
             .collect();
         let mut args = String::new();
-        for (n, _, _, t) in &g.fixed {
+        for ((_, _, _, t), n) in g.fixed.iter().zip(&go_names) {
             let _ = write!(
                 args,
                 ", {}",
@@ -728,7 +759,7 @@ pub fn go_wrapper(m: &Manifest, api: &PortApi) -> Result<String, String> {
                 }
             );
         }
-        let names: Vec<&str> = g.fixed.iter().map(|(n, ..)| n.as_str()).collect();
+        let names: Vec<&str> = go_names.iter().map(String::as_str).collect();
         let recv = local("b", &names);
         let errp = local("errp", &names);
         let res = local("res", &names);
@@ -1986,5 +2017,44 @@ pub fn score(text: String, opts: serde_json::Value, error: i64, guard: i64) -> f
         crate::bridge::match_export_names(&m, &mut api);
         let rs = go_rs(&m, &api).unwrap_or_else(|e| panic!("go_rs rejected &str fixed param: {e}"));
         assert!(rs.contains("crate::go_str(sep_ptr, sep_len)"), "{rs}");
+    }
+
+    /// A Go function may name a fixed parameter `Range` (a Go keyword once lowercased) or `Type`
+    /// (a Rust keyword: the port's name is `r#type`). Both reached the generated Go wrapper's
+    /// parameter list and the C prototypes, where `range` is a Go keyword and `r#type` is not an
+    /// identifier in Go or C, so the generated module did not compile.
+    #[test]
+    fn go_batch_wrappers_and_c_prototypes_use_identifiers_go_and_c_accept() {
+        let m = manifest(
+            crate::lang::Lang::Go,
+            "names.go",
+            "package names\n\nfunc Spaced(text string, Range int, Type int) int {\n\treturn len(text) + Range + Type\n}\n",
+            "Spaced:text",
+        );
+        let go_src = generated(&m, |m, api| go_wrapper(m, api).unwrap());
+        assert!(
+            go_src.contains("func (b *SpacedBatch) Run(range_ int, type_ int) []int"),
+            "{go_src}"
+        );
+        assert!(
+            go_src.contains("C.int64_t(range_), C.int64_t(type_)"),
+            "{go_src}"
+        );
+        assert!(
+            go_src.contains("func (b *SpacedBatch) Rank(range_ int, type_ int, min float64) []int"),
+            "{go_src}"
+        );
+        assert!(!go_src.contains("r#"), "{go_src}");
+        let proto = generated(&m, go_prototypes);
+        assert!(
+            proto.contains(
+                "int rust_anything_b_Spaced_run(const void *h, int64_t range, int64_t type, "
+            ),
+            "{proto}"
+        );
+        assert!(!proto.contains("r#"), "{proto}");
+        // The Rust shim keeps the escaped name, which is valid Rust.
+        let rs = generated(&m, |m, api| go_rs(m, api).unwrap());
+        assert!(rs.contains("r#type: i64"), "{rs}");
     }
 }
