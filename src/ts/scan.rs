@@ -699,9 +699,15 @@ impl<'a> Visit<'a> for Collector {
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
         match &it.source {
             Expression::StringLiteral(s) => self.import(s.value.display().to_string(), false, true),
-            // import(`./page.js`) is as fixed as a string
+            // import(`./page.js`) is as fixed as a string, and the module Node loads is the
+            // text the template cooks to, not the escape spelling written in the file.
             Expression::TemplateLiteral(t) if t.expressions.is_empty() && t.quasis.len() == 1 => {
-                self.import(t.quasis[0].value.raw.to_string(), false, true);
+                match &t.quasis[0].value.cooked {
+                    Some(specifier) => {
+                        self.import(specifier.display().to_string(), false, true);
+                    }
+                    None => self.add(Risk::DynamicCode, it.span),
+                }
             }
             _ => self.add(Risk::DynamicCode, it.span),
         }
@@ -1501,6 +1507,31 @@ mod tests {
         );
         assert!(facts.imports.is_empty());
         assert!(facts.risks.contains_key(&Risk::DynamicCode));
+    }
+
+    #[test]
+    fn a_dynamic_import_of_an_escaped_template_is_the_value_it_cooks_to() {
+        let facts = scan("a.ts", "export const load = () => import(`./pa\\u0067e`)\n");
+        assert_eq!(facts.imports.len(), 1);
+        assert_eq!(facts.imports[0].specifier, "./page");
+    }
+
+    #[test]
+    fn the_import_walk_follows_an_escaped_dynamic_import() {
+        let dir = crate::app::temp_dir("scan-escaped-import").unwrap();
+        std::fs::write(
+            dir.join("a.ts"),
+            "export const load = () => import(`./pa\\u0067e`)\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("page.ts"), "export const page = 1\n").unwrap();
+        let aliases = crate::ts::tsconfig::PathAliases::nearest(&dir, "");
+        let files = crate::gate::with_local_imports(&dir, &aliases, vec![dir.join("a.ts")]);
+        assert!(
+            files.iter().any(|f| f.ends_with("page.ts")),
+            "the import walk missed page.ts: {files:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
