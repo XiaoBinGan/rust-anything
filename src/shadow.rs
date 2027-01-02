@@ -1068,6 +1068,52 @@ fn has_default_export(path: &std::path::Path) -> bool {
     let Ok(src) = std::fs::read_to_string(path) else {
         return false;
     };
+    // Ask the parser: only a real default export (or a value specifier renamed to
+    // `default`) counts. Text in comments, strings, regex literals and type-only
+    // exports does not, and a literal may be written without a space or across lines.
+    let source_type =
+        oxc_span::SourceType::from_path(path).unwrap_or_else(|_| oxc_span::SourceType::ts());
+    let allocator = oxc_allocator::Allocator::default();
+    let ret = oxc_parser::Parser::new(&allocator, &src, source_type).parse();
+    if !ret.fatal_error && !ret.diagnostics.has_errors() {
+        let exports_default =
+            |export_kind: &oxc_ast::ast::ImportOrExportKind,
+             specifiers: &[oxc_ast::ast::ExportSpecifier]| {
+                !export_kind.is_type()
+                    && specifiers
+                        .iter()
+                        .any(|s| !s.export_kind.is_type() && s.exported.name() == "default")
+            };
+        return ret.program.body.iter().any(|statement| match statement {
+            // `export default interface Foo {}` is erased before Node runs the module, so it
+            // is not a runtime default a caller could import.
+            oxc_ast::ast::Statement::ExportDefaultDeclaration(export) => !matches!(
+                export.declaration,
+                oxc_ast::ast::ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+            ),
+            oxc_ast::ast::Statement::ExportNamedDeclaration(export) => {
+                exports_default(&export.export_kind, &export.specifiers)
+            }
+            // `export { value as default } from './values.ts'` supplies the default through
+            // the re-export, which lives in its own statement kind.
+            oxc_ast::ast::Statement::ExportFromDeclaration(export) => {
+                exports_default(&export.export_kind, &export.specifiers)
+            }
+            // `export * as default from './values.ts'` is a renamed export-all, which is
+            // the statement kind that supplies the default.
+            oxc_ast::ast::Statement::ExportAllDeclaration(export)
+                if !export.export_kind.is_type() =>
+            {
+                export
+                    .exported
+                    .as_ref()
+                    .is_some_and(|name| name.name() == "default")
+            }
+            _ => false,
+        });
+    }
+    // A file the parser rejects keeps a text scan, so an unusual module still gets
+    // its default re-export.
     let code = mask_comments_and_strings(&src);
     code.lines().any(|line| {
         let trimmed = line.trim_start();
@@ -2570,6 +2616,91 @@ assert.deepEqual(seen.get(7).expected, { ok: 8 })"#,
         assert!(!super::has_default_export(&path));
         std::fs::write(&path, "export default function real() {}\n").unwrap();
         assert!(super::has_default_export(&path));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn default_export_detection_ignores_type_only_exports_and_regex_literals() {
+        let root = std::env::temp_dir().join(format!(
+            "rust-anything-shadow-default-type-only-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("ghost.ts");
+        std::fs::write(
+            &path,
+            "type T = number\n\
+             export type { T as default }\n\
+             export function test(s: string): boolean {\n\
+               return /export default/.test(s)\n\
+             }\n",
+        )
+        .unwrap();
+        assert!(!super::has_default_export(&path));
+        std::fs::write(&path, "export { type T as default }\n").unwrap();
+        assert!(!super::has_default_export(&path));
+        std::fs::write(&path, "export default interface Foo { x: number }\n").unwrap();
+        assert!(!super::has_default_export(&path));
+        std::fs::write(&path, "export default[1, 2]\n").unwrap();
+        assert!(super::has_default_export(&path));
+        std::fs::write(&path, "export { value as default }\n").unwrap();
+        assert!(super::has_default_export(&path));
+        std::fs::write(&path, "export { value as default } from './values.ts'\n").unwrap();
+        assert!(super::has_default_export(&path));
+        std::fs::write(&path, "export { type T as default } from './values.ts'\n").unwrap();
+        assert!(!super::has_default_export(&path));
+        std::fs::write(&path, "export type { T as default } from './values.ts'\n").unwrap();
+        assert!(!super::has_default_export(&path));
+        std::fs::write(&path, "export * as default from './values.ts'\n").unwrap();
+        assert!(super::has_default_export(&path));
+        std::fs::write(&path, "export * as ns from './values.ts'\n").unwrap();
+        assert!(!super::has_default_export(&path));
+        std::fs::write(&path, "export type * as default from './values.ts'\n").unwrap();
+        assert!(!super::has_default_export(&path));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn typescript_shadow_keeps_a_constant_default_export_without_a_space() {
+        if !std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return;
+        }
+        let source = "export default[1, 2]\n\
+                      export function plus1(n: number): number { return n + 1 }\n";
+        let (root, crate_dir) = bridged("array-default-ts", "array.ts", source);
+        let shadow = super::shadow(&crate_dir, None).unwrap();
+        let out = std::process::Command::new("node")
+            .args(["--no-warnings", "--input-type=module", "-e"])
+            .arg(
+                "import { pathToFileURL } from 'node:url'\n\
+                 const mod = await import(pathToFileURL(process.argv[1]).href)\n\
+                 console.log(JSON.stringify(mod.default), mod.plus1(1))",
+            )
+            .arg(&shadow.path)
+            .current_dir(&root)
+            .env("RUST_ANYTHING_MODE", "old")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[1,2] 2");
+        let _ = std::fs::remove_dir_all(root);
+
+        let source = "const value = [1, 2]\n\
+                      export {\n  value as default,\n}\n\
+                      export function plus1(n: number): number { return n + 1 }\n";
+        let (root, crate_dir) = bridged("listed-default-ts", "listed.ts", source);
+        let shadow = super::shadow(&crate_dir, None).unwrap();
+        let text = std::fs::read_to_string(&shadow.path).unwrap();
+        assert!(text.contains("export { default } from"), "{text}");
         let _ = std::fs::remove_dir_all(root);
     }
 
