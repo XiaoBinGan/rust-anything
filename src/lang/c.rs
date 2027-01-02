@@ -358,23 +358,71 @@ fn is_pragma_pack(node: Node<'_>, source: &str) -> bool {
 }
 
 fn is_platform_attr_name(name: &str) -> bool {
+    is_attr_name(
+        name,
+        &["packed", "aligned", "section", "interrupt", "naked"],
+    )
+}
+
+fn is_packed_attr_name(name: &str) -> bool {
+    // A macro can stand for `packed` (`#define packed_layout packed`), so refuse any
+    // attribute name that mentions packed. Comments and `deprecated("packed")` never
+    // reach this name check.
     let bare = name
         .strip_prefix("__")
         .and_then(|s| s.strip_suffix("__"))
         .unwrap_or(name);
-    matches!(
-        bare,
-        "packed" | "aligned" | "section" | "interrupt" | "naked"
-    )
+    bare.to_ascii_lowercase().contains("packed")
+}
+
+fn is_attr_name(name: &str, names: &[&str]) -> bool {
+    let bare = name
+        .strip_prefix("__")
+        .and_then(|s| s.strip_suffix("__"))
+        .unwrap_or(name);
+    names.contains(&bare)
 }
 
 fn has_platform_attribute(node: Node<'_>, source: &str) -> bool {
+    has_attribute_named(node, source, |_, name| is_platform_attr_name(name), false)
+}
+
+fn has_packed_attribute(node: Node<'_>, source: &str) -> bool {
+    // A scoped C++11 attribute only counts in the GNU namespace: `[[vendor::packed]]`
+    // is a vendor attribute a compiler keeps the natural layout for.
+    has_attribute_named(
+        node,
+        source,
+        |prefix, name| {
+            matches!(prefix, None | Some("gnu") | Some("__gnu__")) && is_packed_attr_name(name)
+        },
+        true,
+    )
+}
+
+/// Whether `node` carries an attribute whose name matches. With `packed_arguments`, a
+/// function-like attribute call also counts when one of its arguments names `packed`
+/// (`__attribute__((ATTR(packed)))` with `#define ATTR(x) x`), since a macro may
+/// forward the word to the compiler. String literals and comments are never inspected.
+fn has_attribute_named(
+    node: Node<'_>,
+    source: &str,
+    matches: impl Fn(Option<&str>, &str) -> bool + Copy,
+    packed_arguments: bool,
+) -> bool {
     match node.kind() {
         "attribute_declaration" => named_children(node).into_iter().any(|child| {
             child.kind() == "attribute"
-                && child
-                    .child_by_field_name("name")
-                    .is_some_and(|n| is_platform_attr_name(text(n, source)))
+                && child.child_by_field_name("name").is_some_and(|n| {
+                    let prefix = child.child_by_field_name("prefix").map(|p| text(p, source));
+                    matches(prefix, text(n, source))
+                        || (packed_arguments
+                            && matches!(prefix, None | Some("gnu") | Some("__gnu__"))
+                            && named_children(child)
+                                .into_iter()
+                                .find(|c| c.kind() == "argument_list")
+                                .is_some_and(|args| mentions_identifier(args, source, matches)))
+                })
         }),
         "attribute_specifier" => {
             let mut stack: Vec<Node<'_>> = named_children(node)
@@ -384,17 +432,28 @@ fn has_platform_attribute(node: Node<'_>, source: &str) -> bool {
                 .collect();
             while let Some(item) = stack.pop() {
                 match item.kind() {
-                    "comment" => {}
+                    "comment" | "string_literal" | "char_literal" => {}
                     "parenthesized_expression" | "comma_expression" => {
                         stack.extend(named_children(item));
                     }
-                    "identifier" if is_platform_attr_name(text(item, source)) => return true,
-                    "call_expression"
-                        if item.child_by_field_name("function").is_some_and(|f| {
-                            f.kind() == "identifier" && is_platform_attr_name(text(f, source))
-                        }) =>
-                    {
-                        return true;
+                    "identifier" if matches(None, text(item, source)) => return true,
+                    // `__attribute__((EMPTY packed EMPTY))` with `#define EMPTY` leaves the
+                    // middle word in a parser ERROR node; the packed check still has to see it.
+                    "ERROR" if packed_arguments => stack.extend(named_children(item)),
+                    "call_expression" => {
+                        let function = item.child_by_field_name("function");
+                        if function.is_some_and(|f| {
+                            f.kind() == "identifier" && matches(None, text(f, source))
+                        }) {
+                            return true;
+                        }
+                        if packed_arguments
+                            && item
+                                .child_by_field_name("arguments")
+                                .is_some_and(|args| mentions_identifier(args, source, matches))
+                        {
+                            return true;
+                        }
                     }
                     _ => {}
                 }
@@ -403,6 +462,46 @@ fn has_platform_attribute(node: Node<'_>, source: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Any identifier under `node` that matches, so an attribute macro forwarding `packed`
+/// keeps the refusal. String literals and comments never count.
+fn mentions_identifier(
+    node: Node<'_>,
+    source: &str,
+    matches: impl Fn(Option<&str>, &str) -> bool + Copy,
+) -> bool {
+    let mut stack = named_children(node);
+    while let Some(item) = stack.pop() {
+        match item.kind() {
+            "comment" | "string_literal" | "char_literal" => {}
+            "identifier" if matches(None, text(item, source)) => return true,
+            _ => stack.extend(named_children(item)),
+        }
+    }
+    false
+}
+
+/// A macro that expands to `(packed)` can leave `__attribute__(packed_args)` in a parser
+/// `ERROR` node instead of an `attribute_specifier`; the attribute is still real to the
+/// compiler. Refuse a record whose error node names `__attribute__` and a packed-looking
+/// identifier. Comments and string literals never count.
+fn error_mentions_packed_attribute(node: Node<'_>, source: &str) -> bool {
+    let mut attribute = false;
+    let mut stack = vec![node];
+    while let Some(item) = stack.pop() {
+        match item.kind() {
+            "comment" | "string_literal" | "char_literal" => continue,
+            "__attribute" | "__attribute__" => attribute = true,
+            _ => {}
+        }
+        for i in 0..item.child_count() {
+            if let Some(child) = item.child(i) {
+                stack.push(child);
+            }
+        }
+    }
+    attribute && mentions_identifier(node, source, |_, name| is_packed_attr_name(name))
 }
 
 /// `#include "x.h"`: the header relative to the including file or the project's include folders,
@@ -1061,13 +1160,55 @@ fn is_packed(node: Node, source: &str, ranges: &[(usize, usize)]) -> bool {
         return true;
     }
     let mut current = Some(node);
-    for _ in 0..3 {
+    for depth in 0..3 {
         let Some(n) = current else { break };
         if n.kind() == "translation_unit" || n.kind() == "compound_statement" {
             break;
         }
-        let written = text(n, source);
-        if written.contains("__attribute__") && written.contains("packed") {
+        // Attributes anywhere inside the record (including on its fields) can change its
+        // layout; attributes on the enclosing declaration or typedef apply to the record
+        // itself. Only those, never comments, strings, or sibling declarations.
+        let packed = if depth == 0 {
+            let mut found = false;
+            syntax::walk(n, |child| {
+                if !found
+                    && child.kind() == "ERROR"
+                    && error_mentions_packed_attribute(child, source)
+                {
+                    found = true;
+                }
+                if !found
+                    && matches!(
+                        child.kind(),
+                        "attribute_specifier" | "attribute_declaration"
+                    )
+                    && has_packed_attribute(child, source)
+                {
+                    found = true;
+                }
+            });
+            found
+        } else {
+            // A trailing macro attribute before the declarator can land in an `ERROR`
+            // node that is a direct child of the declaration or typedef, next to the
+            // struct specifier rather than inside it. Those declarations still apply the
+            // attribute to the record, so a packed-looking error child counts too. The
+            // parent kind is limited to declarations so sibling errors never taint a record.
+            let declares = matches!(
+                n.kind(),
+                "declaration" | "type_definition" | "field_declaration"
+            );
+            named_children(n)
+                .into_iter()
+                .any(|child| match child.kind() {
+                    "attribute_specifier" | "attribute_declaration" => {
+                        has_packed_attribute(child, source)
+                    }
+                    "ERROR" => declares && error_mentions_packed_attribute(child, source),
+                    _ => false,
+                })
+        };
+        if packed {
             return true;
         }
         current = n.parent();
@@ -3159,6 +3300,91 @@ int same(struct T p) { struct T { int x; }; return p.x; }
         assert!(refused["struct S"].contains("different fields"));
         assert!(!bodies.contains_key("struct S"));
         assert_eq!(bodies["struct T"].len(), 1);
+    }
+
+    #[test]
+    fn packed_layout_comes_from_attributes_not_comment_text_or_neighbors() {
+        let header = "struct S { int x; /* not __attribute__((packed)) */ };\n\
+            struct T { int x; } __attribute__((deprecated(\"packed\")));\n\
+            #ifdef FEATURE\n\
+            struct Packed { char a; int b; } __attribute__((packed));\n\
+            struct U { int x; };\n\
+            #endif\n";
+        let dir = std::env::temp_dir().join(format!("ra-packed-attrs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t.h"), header).unwrap();
+        use_typedefs(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let source = "int a(struct S s) { return s.x; }\n\
+            int b(struct T t) { return t.x; }\n\
+            int c(struct U u) { return u.x; }\n\
+            int d(struct Packed p) { return p.a; }\n";
+        let fns = exports("t.c", source);
+        let find = |name: &str| fns.iter().find(|f| f.name == name).unwrap();
+        for (name, ty) in [
+            ("a", "struct:struct S:int x"),
+            ("b", "struct:struct T:int x"),
+            ("c", "struct:struct U:int x"),
+        ] {
+            let f = find(name);
+            assert_eq!(f.blocker, None, "{name}: {f:?}");
+            assert_eq!(f.params[0].ts_type, ty, "{name}: {f:?}");
+        }
+        let d = find("d");
+        assert_eq!(
+            d.blocker.as_deref(),
+            Some("`struct Packed` is a packed struct: the port cannot promise its C layout"),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn packed_layout_refuses_macro_aliases_but_not_vendor_attributes() {
+        let header = "#define packed_layout packed\n\
+            #define ATTR(x) x\n\
+            struct A { char a; int b; } __attribute__((packed_layout));\n\
+            struct D { char a; int b; } __attribute__((ATTR(packed)));\n\
+            #define EMPTY\n\
+            struct F { char a; int b; } __attribute__((EMPTY packed EMPTY));\n\
+            #define packed_args (packed)\n\
+            struct __attribute__(packed_args) G { char a; int b; };\n\
+            typedef struct T { char a; int b; } __attribute__(packed_args) T_t;\n\
+            struct V { char a; int b; } __attribute__(packed_args) v;\n\
+            [[gnu::ATTR(packed)]] struct E { char a; int b; };\n\
+            [[vendor::packed]] struct B { char a; int b; };\n\
+            [[gnu::packed]] struct C { char a; int b; };\n";
+        let dir = std::env::temp_dir().join(format!("ra-packed-macro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("t.h"), header).unwrap();
+        use_typedefs(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let source = "int a(struct A a) { return a.a; }\n\
+            int b(struct B b) { return b.a; }\n\
+            int c(struct C c) { return c.a; }\n\
+            int d(struct D d) { return d.a; }\n\
+            int e(struct E e) { return e.a; }\n\
+            int f(struct F f) { return f.a; }\n\
+            int g(struct G g) { return g.a; }\n\
+            int t(struct T t) { return t.a; }\n\
+            int v(struct V v) { return v.a; }\n";
+        let fns = exports("t.c", source);
+        let find = |name: &str| fns.iter().find(|f| f.name == name).unwrap();
+        let packed = |name: &str| {
+            Some(format!(
+                "`struct {name}` is a packed struct: the port cannot promise its C layout"
+            ))
+        };
+        assert_eq!(find("a").blocker, packed("A"), "{:?}", find("a"));
+        assert_eq!(find("b").blocker, None, "{:?}", find("b"));
+        assert_eq!(find("c").blocker, packed("C"), "{:?}", find("c"));
+        assert_eq!(find("d").blocker, packed("D"), "{:?}", find("d"));
+        assert_eq!(find("e").blocker, packed("E"), "{:?}", find("e"));
+        assert_eq!(find("f").blocker, packed("F"), "{:?}", find("f"));
+        assert_eq!(find("g").blocker, packed("G"), "{:?}", find("g"));
+        assert_eq!(find("t").blocker, packed("T"), "{:?}", find("t"));
+        assert_eq!(find("v").blocker, packed("V"), "{:?}", find("v"));
     }
 
     #[test]
