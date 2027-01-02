@@ -860,7 +860,23 @@ pub fn lib_rs(m: &Manifest, api: &PortApi, modules: &Modules) -> String {
         bind(&mut out, api, m.kind, f, null, &reserved);
     }
     for c in &api.classes {
-        bind_class(&mut out, api, m.kind, c);
+        let nulls: Vec<bool> = c
+            .methods
+            .iter()
+            .map(|(method, _)| {
+                m.classes
+                    .iter()
+                    .find(|e| e.name == c.js_name)
+                    .and_then(|class| class.methods.iter().find(|e| e.name == method.js_name))
+                    .is_some_and(|e| {
+                        let types = scopes
+                            .entry(e.file.as_str())
+                            .or_insert_with(|| crate::codegen_tswire::types_for(m, &e.file));
+                        none_is_null(Some(&e.returns), types)
+                    })
+            })
+            .collect();
+        bind_class(&mut out, api, m.kind, c, &nulls);
     }
     out
 }
@@ -998,7 +1014,7 @@ fn option_inner(ty: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass) {
+fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass, nulls: &[bool]) {
     let (name, js) = (&c.rust_name, &c.js_name);
     let snake = snake_case(name);
     let ctor_params = binding_params(&c.constructor).join(", ");
@@ -1033,7 +1049,8 @@ fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass) {
                     false
                 ))
             );
-            for (m, mutable) in &c.methods {
+            for (i, (m, mutable)) in c.methods.iter().enumerate() {
+                let null = nulls.get(i).copied().unwrap_or(false);
                 let receiver = if *mutable { "&mut self" } else { "&self" };
                 let params = binding_params(m);
                 let sig = if params.is_empty() {
@@ -1046,7 +1063,7 @@ fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass) {
                     out,
                     "    pub fn {}({sig}) -> napi::Result<{}> {{",
                     napi_fn_name(&m.rust_name),
-                    binding_ret(m, kind, false)
+                    binding_ret(m, kind, null)
                 );
                 let borrow = if *mutable {
                     "&mut self.inner"
@@ -1065,7 +1082,7 @@ fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass) {
                         &format!("{target}.{}", m.rust_name),
                         kind,
                         false,
-                        false
+                        null
                     ))
                 );
             }
@@ -1091,7 +1108,8 @@ fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass) {
                     false
                 ))
             );
-            for (m, mutable) in &c.methods {
+            for (i, (m, mutable)) in c.methods.iter().enumerate() {
+                let null = nulls.get(i).copied().unwrap_or(false);
                 let params = binding_params(m);
                 let mut taken: Vec<String> = m.params.iter().map(|(n, _)| n.clone()).collect();
                 let target = fresh_local(&mut taken, "inner");
@@ -1113,14 +1131,14 @@ fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass) {
                 let _ = writeln!(
                     out,
                     "\n{allow}fn {inner}({sig}) -> Result<{}, String> {{\n{}}}",
-                    binding_ret(m, kind, false),
+                    binding_ret(m, kind, null),
                     dedent(&body(
                         api,
                         m,
                         &format!("{target}.{}", m.rust_name),
                         kind,
                         false,
-                        false
+                        null
                     ))
                 );
             }
@@ -1141,7 +1159,8 @@ fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass) {
                 "        let inner = crate::{snake}_new_inner({}).map_err(|e| JsError::new(&e))?;\n        Ok(Self {{ inner }})\n    }}",
                 ctor_args.join(", ")
             );
-            for (m, mutable) in &c.methods {
+            for (i, (m, mutable)) in c.methods.iter().enumerate() {
+                let null = nulls.get(i).copied().unwrap_or(false);
                 let receiver = if *mutable { "&mut self" } else { "&self" };
                 let params = binding_params(m);
                 let sig = if params.is_empty() {
@@ -1164,7 +1183,7 @@ fn bind_class(out: &mut String, api: &PortApi, kind: Kind, c: &PortClass) {
                     out,
                     "    pub fn {}({sig}) -> Result<{}, JsError> {{",
                     m.rust_name,
-                    binding_ret(m, kind, false)
+                    binding_ret(m, kind, null)
                 );
                 let _ = writeln!(
                     out,
@@ -3359,6 +3378,56 @@ mod tests {
         assert!(null.contains("-> napi::Result<Option<String>>"), "{null}");
         assert!(!null.contains("Either"), "{null}");
         assert!(undefined.contains("Either<String, ()>"), "{undefined}");
+    }
+
+    #[test]
+    fn class_method_binds_an_option_by_the_source_return_type() {
+        let class = ExportedClass {
+            name: "Lookup".into(),
+            file: "a.ts".into(),
+            line: 1,
+            constructor: Vec::new(),
+            methods: vec![
+                ExportedFn {
+                    name: "get".into(),
+                    file: "a.ts".into(),
+                    line: 2,
+                    params: Vec::new(),
+                    returns: "string | null".into(),
+                    ..Default::default()
+                },
+                ExportedFn {
+                    name: "loose".into(),
+                    file: "a.ts".into(),
+                    line: 3,
+                    params: Vec::new(),
+                    returns: "string | undefined".into(),
+                    ..Default::default()
+                },
+            ],
+            blocker: None,
+            made_by: None,
+        };
+        let m = manifest(Kind::Napi, Vec::new(), vec![class]);
+        let api = parse_port(&port_rs(&m));
+        let lib = lib_rs(
+            &m,
+            &api,
+            &Modules {
+                utf16: false,
+                js: false,
+            },
+        );
+        assert!(
+            lib.contains("pub fn get(&mut self) -> napi::Result<Option<String>>"),
+            "{lib}"
+        );
+        assert!(
+            lib.contains(
+                "pub fn loose(&mut self) -> napi::Result<napi::bindgen_prelude::Either<String, ()>>"
+            ),
+            "{lib}"
+        );
     }
 
     #[test]
